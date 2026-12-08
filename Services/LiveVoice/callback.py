@@ -12,7 +12,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import URLError
 from urllib.request import ProxyHandler, Request, build_opener
-from sessions import Calls, CallError
+from sessions import Calls, CallError, TTS_SAMPLE_RATE_HZ
 
 
 HTTP = build_opener(ProxyHandler({}))
@@ -187,7 +187,7 @@ class Handler(BaseHTTPRequestHandler):
                     "req_params": {
                         "text": text,
                         "speaker": config["tts_voice"],
-                        "audio_params": {"format": "pcm", "sample_rate": 24000},
+                        "audio_params": {"format": "pcm", "sample_rate": TTS_SAMPLE_RATE_HZ},
                     },
                 }
             ).encode(),

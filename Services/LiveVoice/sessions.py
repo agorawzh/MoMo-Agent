@@ -17,6 +17,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 from agora_agent.agentkit.token import generate_client_token, generate_convo_ai_token
 
 HTTP = build_opener(ProxyHandler({}))
+TTS_SAMPLE_RATE_HZ = 16_000
 
 
 class CallError(Exception):
@@ -178,7 +179,7 @@ class Calls:
                                     "params": {
                                         "model": self.env["BYTEDANCE_TTS_RESOURCE_ID"],
                                         "voice": self.env["BYTEDANCE_TTS_VOICE_TYPE"],
-                                        "sample_rate": 24000,
+                                        "sample_rate": TTS_SAMPLE_RATE_HZ,
                                         "response_format": "pcm",
                                     },
                                 },

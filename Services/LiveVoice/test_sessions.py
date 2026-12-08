@@ -1,9 +1,12 @@
 from contextlib import closing
+from io import BytesIO
+import json
 from tempfile import TemporaryDirectory
 import unittest
 import uuid
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
+from callback import Handler
 from sessions import Calls, CallError
 
 
@@ -52,6 +55,21 @@ class VoiceCallTests(unittest.TestCase):
         self.assertIsNone(
             self.calls.authorize_callback(self.calls.callback_key(self.call))
         )
+
+    def test_iphone_playback_uses_16khz_pcm_at_both_ends(self):
+        self.calls.start(self.call)
+        _, join = self.calls.api.call_args.args
+        tts = join["properties"]["tts"]["params"]
+        self.assertEqual((tts["sample_rate"], tts["response_format"]), (16_000, "pcm"))
+
+        handler = Mock()
+        handler.server.config = {"tts_voice": "voice", "tts_key": "fixture", "tts_resource": "tts"}
+        provider = BytesIO(b'{"code":0,"data":"AQI="}\n{"code":20000000}\n')
+        with patch("callback.HTTP.open", return_value=provider) as opened:
+            Handler.speech(handler, {"input": "你好"})
+        body = json.loads(opened.call_args.args[0].data)
+        self.assertEqual(body["req_params"]["audio_params"], {"format": "pcm", "sample_rate": tts["sample_rate"]})
+        handler.wfile.write.assert_called_once_with(b"\x01\x02")
 
     def test_stop_arriving_before_start_prevents_creation(self):
         self.calls.stop(self.call)
