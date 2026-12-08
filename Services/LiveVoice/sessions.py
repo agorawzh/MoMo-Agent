@@ -161,17 +161,14 @@ class Calls:
                                 "turn_detection": {
                                     "mode": "default",
                                     "config": {
-                                        "start_of_speech": {
-                                            "mode": "vad",
-                                            "vad_config": {
-                                                "interrupt_duration_ms": 320,
-                                                "speaking_interrupt_duration_ms": 800,
-                                                "prefix_padding_ms": 800,
-                                            },
-                                        },
+                                        "start_of_speech": {"mode": "semantic"},
                                         "end_of_speech": {
-                                            "mode": "vad",
-                                            "vad_config": {"silence_duration_ms": 960},
+                                            "mode": "semantic",
+                                            "semantic_config": {
+                                                "silence_duration_ms": 1440,
+                                                "max_wait_ms": 3000,
+                                                "pause_state_enabled": True,
+                                            },
                                         },
                                     },
                                 },

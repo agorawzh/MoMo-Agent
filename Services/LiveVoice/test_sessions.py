@@ -74,14 +74,19 @@ class VoiceCallTests(unittest.TestCase):
         )
         handler.wfile.write.assert_called_once_with(b"\x01\x02")
 
-    def test_join_allows_a_pause_and_requires_sustained_speech_to_interrupt(self):
+    def test_join_requests_semantic_speech_start_and_end(self):
         self.calls.start(self.call)
         _, join = self.calls.api.call_args.args
         detection = join["properties"]["turn_detection"]["config"]
-        self.assertEqual(detection["end_of_speech"]["vad_config"]["silence_duration_ms"], 960)
-        onset = detection["start_of_speech"]["vad_config"]
-        self.assertEqual(onset["interrupt_duration_ms"], 320)
-        self.assertEqual(onset["speaking_interrupt_duration_ms"], 800)
+        self.assertEqual(detection["start_of_speech"], {"mode": "semantic"})
+        self.assertEqual(detection["end_of_speech"], {
+            "mode": "semantic",
+            "semantic_config": {
+                "silence_duration_ms": 1440,
+                "max_wait_ms": 3000,
+                "pause_state_enabled": True,
+            },
+        })
 
     def test_stop_arriving_before_start_prevents_creation(self):
         self.calls.stop(self.call)
