@@ -68,8 +68,20 @@ class VoiceCallTests(unittest.TestCase):
         with patch("callback.HTTP.open", return_value=provider) as opened:
             Handler.speech(handler, {"input": "你好"})
         body = json.loads(opened.call_args.args[0].data)
-        self.assertEqual(body["req_params"]["audio_params"], {"format": "pcm", "sample_rate": tts["sample_rate"]})
+        self.assertEqual(
+            body["req_params"]["audio_params"],
+            {"format": "pcm", "sample_rate": tts["sample_rate"], "speech_rate": -25},
+        )
         handler.wfile.write.assert_called_once_with(b"\x01\x02")
+
+    def test_join_allows_a_pause_and_requires_sustained_speech_to_interrupt(self):
+        self.calls.start(self.call)
+        _, join = self.calls.api.call_args.args
+        detection = join["properties"]["turn_detection"]["config"]
+        self.assertEqual(detection["end_of_speech"]["vad_config"]["silence_duration_ms"], 960)
+        onset = detection["start_of_speech"]["vad_config"]
+        self.assertEqual(onset["interrupt_duration_ms"], 320)
+        self.assertEqual(onset["speaking_interrupt_duration_ms"], 800)
 
     def test_stop_arriving_before_start_prevents_creation(self):
         self.calls.stop(self.call)

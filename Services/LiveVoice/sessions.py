@@ -158,6 +158,23 @@ class Calls:
                                 "remote_rtc_uids": [str(user)],
                                 "idle_timeout": 35,
                                 "asr": {"vendor": "fengming", "language": "zh-CN"},
+                                "turn_detection": {
+                                    "mode": "default",
+                                    "config": {
+                                        "start_of_speech": {
+                                            "mode": "vad",
+                                            "vad_config": {
+                                                "interrupt_duration_ms": 320,
+                                                "speaking_interrupt_duration_ms": 800,
+                                                "prefix_padding_ms": 800,
+                                            },
+                                        },
+                                        "end_of_speech": {
+                                            "mode": "vad",
+                                            "vad_config": {"silence_duration_ms": 960},
+                                        },
+                                    },
+                                },
                                 "llm": {
                                     "url": self.env["MOMO_LLM_URL"],
                                     "api_key": secret,

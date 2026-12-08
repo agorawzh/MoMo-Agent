@@ -187,7 +187,11 @@ class Handler(BaseHTTPRequestHandler):
                     "req_params": {
                         "text": text,
                         "speaker": config["tts_voice"],
-                        "audio_params": {"format": "pcm", "sample_rate": TTS_SAMPLE_RATE_HZ},
+                        "audio_params": {
+                            "format": "pcm",
+                            "sample_rate": TTS_SAMPLE_RATE_HZ,
+                            "speech_rate": -25,
+                        },
                     },
                 }
             ).encode(),
