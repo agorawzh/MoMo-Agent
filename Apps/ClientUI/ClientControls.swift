@@ -53,6 +53,7 @@ struct ClientComposer: View {
     var dictate: (@Sendable ([Float]) async throws -> String)? = nil
     var stopPlayback: () async -> Void = {}
     var voiceInputEnabled = true
+    var openLiveVoice: (() -> Void)? = nil
     #endif
     let send: () -> Void
     @State private var showingFiles = false
@@ -340,7 +341,25 @@ struct ClientComposer: View {
                     .frame(minWidth: 0, maxWidth: .infinity)
                     .frame(height: nativeInputHeight)
                     voiceButton
-                    sendControl
+                    if let openLiveVoice, !canSend, !importingAttachments {
+                        Button {
+                            // Committing marked text can reveal a draft before UIKit finishes composition.
+                            let draft = flushComposerDraft(blur: true)
+                            guard draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+                            openLiveVoice()
+                        } label: {
+                            Image(systemName: "waveform").font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(MoMoPalette.canvas)
+                                .frame(width: 32, height: 32).background(MoMoPalette.ink, in: Circle())
+                                .frame(width: 44, height: 44).contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!voiceInputEnabled || cameraRequest != nil)
+                        .accessibilityLabel("实时语音")
+                        .accessibilityIdentifier("assistant.liveVoice.open")
+                    } else {
+                        sendControl
+                    }
                 }
                 .frame(maxWidth: .infinity)
             }

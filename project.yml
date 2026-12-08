@@ -8,6 +8,9 @@ options:
     macOS: "15.0"
   xcodeVersion: "27.0"
 packages:
+  ShengwangAudio_iOS:
+    url: https://github.com/Shengwang-Lab/ShengwangAudio_iOS.git
+    exactVersion: 4.7.1
   MoMoAgentWeb:
     path: Packages/MoMoAgentWeb
   MoMoAgentAgentClient:
@@ -179,7 +182,7 @@ targets:
           NSExceptionDomains:
             "100.64.0.0/10":
               NSExceptionAllowsInsecureHTTPLoads: true
-        NSMicrophoneUsageDescription: "选择蓝牙耳机作为录音设备后持续录制音频并同步至 Mac 转录；录入声纹或点击语音输入时录制声音。"
+        NSMicrophoneUsageDescription: "录音、声纹和语音输入会使用麦克风。开启实时语音时，声音通过声网传输给 MoMo。"
         NSMotionUsageDescription: "开启后，读取近 24 小时步行、跑步、骑行或乘车等出行状态并同步到配对的 Mac，帮助 MoMo 结合你的出行处境安排提醒与事项。"
         NSCalendarsFullAccessUsageDescription: "开启后，只读日历事项并同步到你的 Mac，由你选用的 AI 服务回答相关问题；不会修改日历。"
         NSRemindersFullAccessUsageDescription: "开启后，只读未完成的提醒事项并同步到你的 Mac，由你选用的 AI 服务回答相关问题；不会修改提醒事项。"
@@ -220,6 +223,8 @@ targets:
         product: MoMoAgentRTC
       - target: MoMoAgentWatch
         embed: true
+      - package: ShengwangAudio_iOS
+        product: RtcBasic
   MoMoAgentWatch:
     type: application
     platform: watchOS

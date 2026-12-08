@@ -1,5 +1,5 @@
 {
-  "originHash" : "943337fd381916ac2042cfd98e016eb2413825eb7e1ec008fcdc7ee396217066",
+  "originHash" : "bc6900b5fb5ca8ca152f072ff127173b02b86a54d6204397f743ef1437a777eb",
   "pins" : [
     {
       "identity" : "onnxruntime-libs",
@@ -8,6 +8,24 @@
       "state" : {
         "revision" : "8ebc5ebf92190903c274a7621ba4c96a732335ec",
         "version" : "1.28.2"
+      }
+    },
+    {
+      "identity" : "shengwangaudio_ios",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/Shengwang-Lab/ShengwangAudio_iOS.git",
+      "state" : {
+        "revision" : "9a7c8b9b17da0958d643fcd8f32ed9ce9e818f4a",
+        "version" : "4.7.1"
+      }
+    },
+    {
+      "identity" : "shengwanginfra_ios",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/Shengwang-Lab/ShengwangInfra_iOS.git",
+      "state" : {
+        "revision" : "c6da7b1eed60df758e8c194a3db8daff703b0758",
+        "version" : "1.3.16"
       }
     },
     {
