@@ -113,6 +113,18 @@ import UIKit
         XCTAssertTrue(app.buttons["assistant.voice.start"].exists)
         live.tap()
         XCTAssertTrue(app.staticTexts["assistant.liveVoice.status"].waitForExistence(timeout: 5))
+        if ProcessInfo.processInfo.environment["MOMO_LIVE_VOICE_SMOKE"] == "1" {
+            let status = app.staticTexts["assistant.liveVoice.status"]
+            let connected = XCTNSPredicateExpectation(
+                predicate: NSPredicate(format: "label IN %@", ["正在听", "Listening", "MoMo 正在说话", "MoMo is speaking"]),
+                object: status)
+            XCTAssertEqual(XCTWaiter.wait(for: [connected], timeout: 35), .completed)
+            let mute = app.buttons["assistant.liveVoice.mute"]
+            XCTAssertTrue(mute.isEnabled)
+            let before = mute.label
+            mute.tap()
+            XCTAssertNotEqual(mute.label, before)
+        }
         capture(app, "MoMo live voice")
         app.buttons["assistant.liveVoice.end"].tap()
         XCTAssertTrue(live.waitForExistence(timeout: 5))

@@ -604,7 +604,13 @@ private struct PhoneComposerHost: View {
                 onError(error.localizedDescription)
             }
         }
-        .fullScreenCover(isPresented: $showsLiveVoice, onDismiss: { liveVoice.end() }) {
+        .fullScreenCover(isPresented: $showsLiveVoice, onDismiss: {
+            liveVoice.end()
+            Task {
+                await liveVoice.waitUntilClosed()
+                await store.refresh(userInitiated: true)
+            }
+        }) {
             LiveVoiceView(session: liveVoice, start: { liveVoice.start(earphone: earphone, stopPlayback: stopPlayback) })
         }
     }

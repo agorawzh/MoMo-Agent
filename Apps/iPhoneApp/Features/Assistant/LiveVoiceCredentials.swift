@@ -33,10 +33,24 @@ struct LiveVoiceCredentials: Codable {
         return directory.appendingPathComponent("channel.json")
     }
 
-    static func load() throws -> Self {
+    enum Configuration {
+        case session(LiveVoiceAccess)
+        case room(LiveVoiceCredentials)
+    }
+
+    static func load() throws -> Configuration {
         let file = try location()
         guard FileManager.default.fileExists(atPath: file.path) else { throw Problem.missing }
-        return try decode(Data(contentsOf: file))
+        return try configuration(Data(contentsOf: file))
+    }
+
+    private static func configuration(_ data: Data) throws -> Configuration {
+        guard data.count <= 16_384 else { throw Problem.invalid }
+        if let access = try? JSONDecoder().decode(LiveVoiceAccess.self, from: data) {
+            guard access.isValid else { throw Problem.invalid }
+            return .session(access)
+        }
+        return .room(try decode(data))
     }
 
     static func importFile(_ url: URL) throws {
@@ -44,8 +58,9 @@ struct LiveVoiceCredentials: Codable {
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
         guard values.isRegularFile == true, let size = values.fileSize, size <= 16_384 else { throw Problem.invalid }
-        let credentials = try decode(Data(contentsOf: url))
-        try JSONEncoder().encode(credentials).write(to: location(), options: [.atomic, .completeFileProtection])
+        let data = try Data(contentsOf: url)
+        _ = try configuration(data)
+        try data.write(to: location(), options: [.atomic, .completeFileProtection])
     }
 
     static func decode(_ data: Data, now: Date = Date()) throws -> Self {
@@ -57,4 +72,49 @@ struct LiveVoiceCredentials: Codable {
         guard value.expiresAt > now.timeIntervalSince1970 else { throw Problem.expired }
         return value
     }
+}
+
+/// Device-scoped permission to start and stop voice calls on the user's gateway.
+struct LiveVoiceAccess: Codable, Sendable {
+    let sessionURL: URL
+    let deviceToken: String
+    var isValid: Bool {
+        sessionURL.scheme?.lowercased() == "https" && sessionURL.host?.isEmpty == false &&
+            sessionURL.user == nil && sessionURL.password == nil && sessionURL.query == nil &&
+            sessionURL.fragment == nil && !deviceToken.isEmpty
+    }
+
+    private final class Transport: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
+
+    private func request(_ action: String, id: UUID) async throws -> Data {
+        var req = URLRequest(url: sessionURL.appendingPathComponent(action))
+        req.httpMethod = "POST"
+        req.timeoutInterval = 22
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.setValue("Bearer " + deviceToken, forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(id.uuidString.lowercased(), forHTTPHeaderField: "Idempotency-Key")
+        req.httpBody = try JSONEncoder().encode(["call_id": id.uuidString.lowercased()])
+        let (data, response) = try await URLSession.shared.data(for: req, delegate: Transport())
+        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        if http.statusCode == 401 || http.statusCode == 403 { throw LiveVoiceCredentials.Problem.invalid }
+        guard http.statusCode == 200 else {
+            throw NSError(domain: "MoMoLiveVoice", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey:
+                http.statusCode == 503 ? String(localized: "暂时连不到 Mac，请检查连接后重试。") :
+                String(localized: "语音连接失败（\(http.statusCode)），请重试。")])
+        }
+        return data
+    }
+
+    func start(_ id: UUID) async throws -> LiveVoiceCredentials {
+        try await LiveVoiceCredentials.decode(request("start", id: id))
+    }
+
+    func stop(_ id: UUID) async throws { _ = try await request("stop", id: id) }
 }

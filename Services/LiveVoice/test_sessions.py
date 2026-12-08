@@ -1,0 +1,112 @@
+from contextlib import closing
+from tempfile import TemporaryDirectory
+import unittest
+import uuid
+from unittest.mock import Mock
+
+from sessions import Calls, CallError
+
+
+class VoiceCallTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.calls = Calls(
+            {
+                "AGORA_APP_ID": "a" * 32,
+                "AGORA_APP_CERTIFICATE": "b" * 32,
+                "AGORA_CUSTOMER_ID": "fixture",
+                "AGORA_CUSTOMER_SECRET": "fixture",
+                "AGORA_USER_UID": "1000",
+                "AGORA_AGENT_UID": "2000",
+                "MOMO_LLM_API_KEY": "fixture-master",
+                "MOMO_LLM_URL": "https://example.test/llm",
+                "MOMO_TTS_URL": "https://example.test/tts",
+                "BYTEDANCE_TTS_RESOURCE_ID": "tts",
+                "BYTEDANCE_TTS_VOICE_TYPE": "voice",
+            },
+            directory.name,
+        )
+        self.calls.mac = Mock(return_value={"ready": True})
+        self.calls.api = Mock(return_value={"agent_id": "test-agent"})
+        self.call = str(uuid.uuid4())
+
+    def test_repeated_start_and_stop_share_one_agent(self):
+        first = self.calls.start(self.call)
+        self.assertEqual(first["channel"], self.calls.start(self.call)["channel"])
+        self.assertEqual(self.calls.api.call_count, 1)
+        self.assertTrue(
+            self.calls.authorize_callback(self.calls.callback_key(self.call))
+        )
+        with self.assertRaises(CallError):
+            self.calls.start(str(uuid.uuid4()))
+        self.calls.stop(self.call)
+        self.calls.stop(self.call)
+        self.assertEqual(
+            1,
+            sum(
+                call.args[0].endswith("/leave")
+                for call in self.calls.api.call_args_list
+            ),
+        )
+        self.assertIsNone(
+            self.calls.authorize_callback(self.calls.callback_key(self.call))
+        )
+
+    def test_stop_arriving_before_start_prevents_creation(self):
+        self.calls.stop(self.call)
+        with self.assertRaises(CallError):
+            self.calls.start(self.call)
+        self.calls.api.assert_not_called()
+
+    def test_recover_lost_join_receipt_uses_channel_filtered_row(self):
+        with closing(self.calls.db()) as db:
+            db.execute(
+                "INSERT INTO calls VALUES(?,NULL,'starting',1,NULL,NULL)", (self.call,)
+            )
+        self.calls.api.return_value = {
+            "data": {"list": [{"agent_id": "already-joined", "status": "RUNNING"}]}
+        }
+        self.calls.start(self.call)
+        self.assertEqual(1, self.calls.api.call_count)
+        self.assertIn(
+            "channel=" + self.calls.channel(self.call), self.calls.api.call_args.args[0]
+        )
+        with closing(self.calls.db()) as db:
+            self.assertEqual(
+                db.execute("SELECT agent FROM calls").fetchone()[0], "already-joined"
+            )
+
+    def test_unavailable_mac_preserves_successive_history_windows(self):
+        self.calls.start(self.call)
+        history_a = [{"role": "user", "content": "first"}]
+        history_b = [{"role": "user", "content": "second"}]
+        self.calls.api.side_effect = [{"contents": history_a}, {"contents": history_b}]
+        with closing(self.calls.db()) as db:
+            for _ in range(2):
+                row = db.execute("SELECT * FROM calls").fetchone()
+                self.calls.collect(db, row)
+            self.calls.mac.side_effect = OSError("offline")
+            with self.assertRaises(OSError):
+                self.calls.deliver(db, self.call)
+            self.calls.mac.reset_mock()
+            self.calls.mac.side_effect = None
+            self.calls.deliver(db, self.call)
+            self.assertEqual(
+                [r.args[1]["contents"] for r in self.calls.mac.call_args_list],
+                [history_a, history_b],
+            )
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM history_outbox").fetchone()[0], 0
+            )
+
+    def test_mac_offline_before_admission_does_not_start_agent(self):
+        self.calls.mac.side_effect = OSError("offline")
+        with self.assertRaises(CallError) as caught:
+            self.calls.start(self.call)
+        self.assertEqual(caught.exception.status, 503)
+        self.calls.api.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
