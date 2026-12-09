@@ -85,10 +85,14 @@ final class LiveVoiceSession {
                 }
             }
             delegate = listener
-            let rtc = AgoraRtcEngineKit.sharedEngine(withAppId: credentials.appID, delegate: listener)
+            let config = AgoraRtcEngineConfig()
+            config.appId = credentials.appID
+            config.channelProfile = .communication
+            config.audioScenario = .aiClient
+            let rtc = AgoraRtcEngineKit.sharedEngine(with: config, delegate: listener)
             engine = rtc
             let options = AgoraRtcChannelMediaOptions()
-            options.channelProfile = .communication
+            options.channelProfile = config.channelProfile
             options.clientRoleType = .broadcaster
             options.publishMicrophoneTrack = true
             options.publishCameraTrack = false

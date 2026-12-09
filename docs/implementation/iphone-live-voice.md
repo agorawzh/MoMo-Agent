@@ -49,3 +49,9 @@ uv run --no-project python -B Services/LiveVoice/collect_diagnostics.py "$CALL_I
   --gateway "$VOICE_HOST" --identity "$VOICE_SSH_KEY" \
   --device "$IPHONE_ID" --bundle-id "$PHONE_BUNDLE_ID" --output "$DIAGNOSTICS_DIR"
 ```
+
+## 2026-12-09 iOS 接收端跳字
+
+11:10 的真机通话保存了 8 个合成片段和 iPhone 接收 WAV。对同一片段内的有声窗口做归一化互相关匹配，第四段原音两个匹配区间之间有 1.98 秒，手机录音中仅相隔 8 毫秒。第六段的间隔从 2.02 秒缩为 11 毫秒。11:04 的另一通同时采集了 Web 与 iPhone 音轨，用户听感正常，其中 3.79 秒原音在两个接收端均连续匹配。单凭一次正常通话无法排除间歇性故障。
+
+在同一 iOS 模拟器、声网 RTC SDK 4.7.1 和正式网关上，用固定中文播报逐次改变引擎音频场景和频道类型。每次将接收 WAV 与当次实际合成的原音匹配。默认音频场景搭配通信频道两次复现约两秒的跳段，搭配直播频道也复现。启用 `.aiClient` 后，通信频道的 6.02 秒原音在接收端连续匹配 6.02 秒，直播频道的两次验证也得到连续匹配。MoMo 在创建引擎时显式设置 `AgoraRtcEngineConfig.audioScenario = .aiClient`，沿用通信频道。真机听感以覆盖安装后的自由通话验证为准。[声网对话式 AI 音频设置](https://docs.shengwang.cn/ai/build/harden-and-optimize/audio-setup)
