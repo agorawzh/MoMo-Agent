@@ -6,7 +6,7 @@
 
 | 文档 | 内容 |
 | --- | --- |
-| [语音交办与任务完成回拨](voice-meeting-delegation.md) | 设计稿。用户在通话里交办会议承诺核对，Mac 持久接单并在挂断后执行，完成时通过前台来电交付可追溯的结果。 |
+| [语音交办与任务完成回拨](voice-meeting-delegation.md) | 首版试用。用户在通话里交办会议承诺核对，Mac 持久接单并在挂断后执行，完成时通过前台来电交付可追溯的结果。 |
 | [Mac 与手机连接升级方案](mac-phone-connection-upgrade-20261114.md) | 2026-11-14：两轮 Gemini 复审完成；P1/P2 首批代码及主机/模拟器验证完成，真机验收与 P3/P5 后续推进 |
 | [Android 客户端（预览切片）](android-client.md) | 2026-11-12：复用 Mac Access 的配对与 SSE 契约，先交付扫码配对、历史与流式对话；录音、记忆、Relay 与 Wear OS 单列待办 |
 | [Android 对齐 iPhone App](android-parity.md) | 2026-11-12：以 iPhone 结构、Web 渲染器、回执和状态机为基准的全量 Android 对齐；核心已实现，本地录音/ASR 与真机验证待补 |

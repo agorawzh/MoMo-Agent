@@ -16,6 +16,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 from agora_agent.agentkit.token import generate_client_token, generate_convo_ai_token
 from diagnostics import CallJournal
+import review_tool
 
 HTTP = build_opener(ProxyHandler({}))
 TTS_SAMPLE_RATE_HZ = 16_000
@@ -44,6 +45,12 @@ class Calls:
             db.execute("""CREATE TABLE IF NOT EXISTS voice_invitations(
                 id TEXT PRIMARY KEY, reason TEXT NOT NULL, opening TEXT NOT NULL, context TEXT NOT NULL,
                 expires REAL NOT NULL, ignored INTEGER NOT NULL DEFAULT 0, call_id TEXT UNIQUE)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS voice_tool_calls(
+                call_id TEXT NOT NULL REFERENCES calls(id) ON DELETE CASCADE, tool_id TEXT NOT NULL,
+                operation TEXT NOT NULL, question TEXT NOT NULL, hint TEXT NOT NULL, parent TEXT, result TEXT,
+                PRIMARY KEY(call_id,tool_id))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS review_invitations(
+                id TEXT PRIMARY KEY REFERENCES voice_invitations(id) ON DELETE CASCADE)""")
             db.execute("""INSERT OR IGNORE INTO history_outbox
                 SELECT id,history_hash,pending_history FROM calls WHERE pending_history IS NOT NULL""")
             db.execute(
@@ -74,6 +81,16 @@ class Calls:
 
     def journal(self, call_id):
         return CallJournal(self.path.parent, call_id)
+
+    def tool_key(self, call_id):
+        return hmac.new(self.callback_key(call_id).encode(), b"meeting-review", hashlib.sha256).hexdigest()
+
+    def tool_call(self, bearer):
+        call, _, signature = bearer.partition(".")
+        if len(call) != 36 or not hmac.compare_digest(signature.encode(), self.tool_key(call).encode()):
+            return None
+        with closing(self.db()) as db:
+            return call if db.execute("SELECT 1 FROM calls WHERE id=? AND state='active'", (call,)).fetchone() else None
 
     def retains_audio(self, call_id):
         with closing(self.db()) as db:
@@ -133,11 +150,19 @@ class Calls:
         if type(ttl) is not int or not 10 <= ttl <= 3600:
             raise ValueError("invalid invitation lifetime")
         with self.invite_changed, closing(self.db()) as db:
+            if "origin_call" in body:
+                origin = str(uuid.UUID(body["origin_call"]))
+                if db.execute("SELECT 1 FROM calls WHERE id=? AND state!='stopped'", (origin,)).fetchone():
+                    raise CallError(409, "original_call_active")
+            db.execute("BEGIN IMMEDIATE")
             db.execute("""INSERT OR IGNORE INTO voice_invitations(id,reason,opening,context,expires)
                           VALUES(?,?,?,?,?)""", (event_id, *values, time.time() + ttl))
             row = db.execute("SELECT * FROM voice_invitations WHERE id=?", (event_id,)).fetchone()
             if [row[key] for key in ("reason", "opening", "context")] != values:
                 raise CallError(409, "event_id_conflict")
+            if "origin_call" in body:
+                db.execute("INSERT OR IGNORE INTO review_invitations VALUES(?)", (event_id,))
+            db.commit()
             self.invite_changed.notify_all()
             return {"id": event_id, "expiresAt": row["expires"]}
 
@@ -158,8 +183,14 @@ class Calls:
 
     def event_for_call(self, call_id):
         with closing(self.db()) as db:
-            row = db.execute("SELECT reason,opening,context FROM voice_invitations WHERE call_id=?", (call_id,)).fetchone()
-            return dict(row) if row else None
+            row = db.execute("SELECT id,reason,opening,context FROM voice_invitations WHERE call_id=?", (call_id,)).fetchone()
+            if not row:
+                return None
+            event = dict(row)
+            identifier = event.pop("id")
+            if db.execute("SELECT 1 FROM review_invitations WHERE id=?", (identifier,)).fetchone():
+                event.update(self.mac("/tasks/review-result", {"id": identifier}))
+            return event
 
     def discover(self, call_id):
         # The list endpoint filters by channel on the server; its rows omit the channel name.
@@ -187,7 +218,7 @@ class Calls:
                 raise CallError(409, "call_ended")
             if not row or row["state"] != "active":
                 try:
-                    self.mac("/ready", {})
+                    ready = self.mac("/ready", {})
                 except (OSError, ValueError):
                     raise CallError(503, "mac_unavailable") from None
                 if db.execute(
@@ -224,6 +255,7 @@ class Calls:
                                 "remote_rtc_uids": [str(user)],
                                 "idle_timeout": 35,
                                 "asr": {"vendor": "fengming", "language": "zh-CN"},
+                                **({"advanced_features": {"enable_tools": True}} if ready.get("meeting_reviews") else {}),
                                 "turn_detection": {
                                     "mode": "default",
                                     "config": {
@@ -239,6 +271,9 @@ class Calls:
                                     },
                                 },
                                 "llm": {
+                                    **({"tools": [review_tool.tool(
+                                        self.env["MOMO_LLM_URL"], call_id + "." + self.tool_key(call_id)
+                                    )]} if ready.get("meeting_reviews") else {}),
                                     **({"greeting_message": event["opening"]} if event else {}),
                                     "url": self.env["MOMO_LLM_URL"],
                                     "api_key": secret,

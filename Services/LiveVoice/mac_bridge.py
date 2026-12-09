@@ -1,7 +1,7 @@
 """Local-only voice context and conversation import, reached through a reverse SSH forward."""
 
 import argparse
-from contextlib import closing
+from contextlib import closing, contextmanager
 import datetime
 import hashlib
 import hmac
@@ -114,22 +114,28 @@ class Archive:
             ],
         }
 
-    def history(self, call, started, entries):
+    @contextmanager
+    def messages(self):
+        from conversation_events import ConversationEvents
         from conversation_store import ProductStore
 
-        with closing(
-            sqlite3.connect(self.conversation.as_uri() + "?mode=ro", uri=True)
-        ) as db:
-            identity = db.execute("SELECT root FROM identity LIMIT 1").fetchone()[0]
-        prefix = "momo-main-"
-        if not identity.startswith(prefix):
-            raise ValueError("Unknown conversation identity")
-        store = ProductStore(
-            self.conversation, {"assistant_id": identity[len(prefix) :]}
-        )
+        # The app owns migrations and restart recovery. A companion writer only appends chat events.
+        class VoiceWriter(ProductStore):
+            def __init__(self, db, identity):
+                self.db = db
+                self.events = ConversationEvents(db, identity)
+
+        with closing(sqlite3.connect(self.conversation.as_uri() + "?mode=rw", uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            identity = db.execute("SELECT id,root FROM identity LIMIT 1").fetchone()
+            if identity is None or not identity["root"].startswith("momo-main-"):
+                raise ValueError("Unknown conversation identity")
+            yield VoiceWriter(db, identity["id"])
+
+    def history(self, call, started, entries):
         urls = {}
         previous = ""
-        try:
+        with self.messages() as store:
             with closing(sqlite3.connect(self.refs)) as db:
                 for index, item in enumerate(entries):
                     role, text = item.get("role"), item.get("content")
@@ -177,9 +183,13 @@ class Archive:
                         "voice:" + call,
                     )
                     previous = raw_text
-        finally:
-            store.db.close()
         return {"saved": True}
+
+    def save_review(self, run, text):
+        with self.messages() as store:
+            key = "voice-review:" + run + ":" + hashlib.sha256(text.encode()).hexdigest()[:20]
+            previous = store.db.execute("SELECT 1 FROM messages WHERE run_id=? AND source_key<>? LIMIT 1", (run, key)).fetchone()
+            return store.append_assistant(key, ("核对结果已更新。\n\n" if previous else "") + text, time.time(), run_id=run)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -205,9 +215,15 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError
             body = json.loads(self.rfile.read(length))
             if self.path == "/ready":
-                return self.send(200, {"ready": True})
+                return self.send(200, {"ready": True, "meeting_reviews": self.server.reviews is not None})
             call = str(uuid.UUID(body["id"]))
-            if self.path == "/context":
+            if self.path == "/tasks/review-meeting-commitments" and self.server.reviews:
+                result = self.server.reviews.admit(body)
+            elif self.path == "/tasks/cancel-meeting-review" and self.server.reviews:
+                result = self.server.reviews.cancel(call)
+            elif self.path == "/tasks/review-result" and self.server.reviews:
+                result = self.server.reviews.context(call)
+            elif self.path == "/context":
                 q = body["queries"]
                 if (
                     not isinstance(q, list)
@@ -246,6 +262,11 @@ def main():
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         server.authorization = ("Bearer " + config["macKey"]).encode()
         server.archive = Archive(Path(config["data"]).resolve())
+        server.reviews = None
+        if config.get("voiceGateway"):
+            from meeting_review import MeetingReviews
+            server.reviews = MeetingReviews(server.archive.data, config["voiceGateway"], config["macKey"], server.archive.save_review)
+            threading.Thread(target=server.reviews.work, daemon=True).start()
         threading.Thread(target=server.serve_forever, daemon=True).start()
         # launchd restarts the bridge when the SSH session drops or the Mac wakes.
         command = [

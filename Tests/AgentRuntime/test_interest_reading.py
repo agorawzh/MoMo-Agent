@@ -831,6 +831,10 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
 
     async def test_momo_internal_pim_bridge_and_cli_maintain_today_todos_end_to_end(self) -> None:
         import momo_cli
+        from unittest.mock import patch
+
+        # Rollover only runs on the active business day or later.
+        self.enterContext(patch.object(ir, "logical_today_day", return_value="2026-12-08"))
 
         self.gateway.bridge_secret = "test-bridge-secret"
         bridge_headers = {"x-momo-bridge": "test-bridge-secret"}
