@@ -73,7 +73,7 @@ class VoiceCallTests(unittest.TestCase):
         body = json.loads(opened.call_args.args[0].data)
         self.assertEqual(
             body["req_params"]["audio_params"],
-            {"format": "pcm", "sample_rate": tts["sample_rate"], "speech_rate": -25},
+            {"format": "pcm", "sample_rate": tts["sample_rate"], "speech_rate": 0},
         )
         handler.wfile.write.assert_called_once_with(b"\x01\x02")
 
