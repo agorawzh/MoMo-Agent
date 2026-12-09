@@ -5,6 +5,7 @@ from tempfile import TemporaryDirectory
 import unittest
 import uuid
 import wave
+import time
 from unittest.mock import Mock, patch
 
 from callback import Handler
@@ -90,6 +91,40 @@ class VoiceCallTests(unittest.TestCase):
                 "pause_state_enabled": True,
             },
         })
+
+    def test_invitation_opens_only_on_accept_and_scopes_evidence_to_that_call(self):
+        event = dict(id=str(uuid.uuid4()), reason="确认会议时间", opening="下午三点方便吗？", context="阿宁提议，青禾会议室")
+        receipt = self.calls.invite(event)
+        self.assertEqual(receipt, self.calls.invite(event))
+        self.assertEqual(self.calls.incoming(timeout=0)["invitation"], {**receipt, "reason": event["reason"]})
+        self.calls.api.assert_not_called()
+        self.calls.start(self.call, invitation_id=event["id"])
+        _, join = self.calls.api.call_args.args
+        self.assertEqual(join["properties"]["llm"]["greeting_message"], event["opening"])
+        self.assertEqual(self.calls.event_for_call(self.call)["context"], event["context"])
+        self.assertIsNone(self.calls.event_for_call(str(uuid.uuid4())))
+        self.calls.start(self.call, invitation_id=event["id"])
+        self.assertEqual(self.calls.api.call_count, 1)
+        self.assertIsNone(self.calls.incoming(timeout=0)["invitation"])
+        self.calls.stop(self.call)
+        with self.assertRaises(CallError):
+            self.calls.start(str(uuid.uuid4()), invitation_id=event["id"])
+
+    def test_ignored_and_expired_invitations_do_not_start_agents(self):
+        for expired in (False, True):
+            eid = str(uuid.uuid4())
+            self.calls.invite(dict(id=eid, reason="reason", opening="opening", context="context"))
+            if expired:
+                with closing(self.calls.db()) as db:
+                    db.execute("UPDATE voice_invitations SET expires=? WHERE id=?", (time.time() - 1, eid))
+            else:
+                self.calls.ignore(eid)
+                self.calls.ignore(eid)
+            self.assertIsNone(self.calls.incoming(timeout=0)["invitation"])
+            with self.assertRaises(CallError) as error:
+                self.calls.start(str(uuid.uuid4()), invitation_id=eid)
+            self.assertEqual(error.exception.status, 410)
+        self.calls.api.assert_not_called()
 
     def test_diagnostics_save_exact_pcm_only_when_requested_and_keep_first_choice(self):
         for keep in (False, True):

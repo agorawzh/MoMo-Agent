@@ -1,5 +1,11 @@
 import Foundation
 
+struct LiveVoiceInvitation: Decodable, Identifiable, Sendable {
+    let id: UUID
+    let reason: String
+    let expiresAt: TimeInterval
+}
+
 /// Short-lived client credentials. The app certificate belongs on the session server.
 struct LiveVoiceCredentials: Codable {
     let appID: String
@@ -95,20 +101,22 @@ struct LiveVoiceAccess: Codable, Sendable {
         }
     }
 
-    private func request(_ action: String, id: UUID, retainAudio: Bool? = nil) async throws -> Data {
+    private func request(_ action: String, body: [String: Any], id: UUID? = nil) async throws -> Data {
         var req = URLRequest(url: sessionURL.appendingPathComponent(action))
         req.httpMethod = "POST"
-        req.timeoutInterval = 22
+        req.timeoutInterval = action == "incoming" ? 30 : 22
         req.cachePolicy = .reloadIgnoringLocalCacheData
         req.setValue("Bearer " + deviceToken, forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue(id.uuidString.lowercased(), forHTTPHeaderField: "Idempotency-Key")
-        var body: [String: Any] = ["call_id": id.uuidString.lowercased()]
-        if let retainAudio { body["retain_audio"] = retainAudio }
+        if let id { req.setValue(id.uuidString.lowercased(), forHTTPHeaderField: "Idempotency-Key") }
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
         let (data, response) = try await URLSession.shared.data(for: req, delegate: Transport())
         guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
         if http.statusCode == 401 || http.statusCode == 403 { throw LiveVoiceCredentials.Problem.invalid }
+        if http.statusCode == 410 {
+            throw NSError(domain: "MoMoLiveVoice", code: 410,
+                          userInfo: [NSLocalizedDescriptionKey: String(localized: "这通来电已结束。")])
+        }
         guard http.statusCode == 200 else {
             throw NSError(domain: "MoMoLiveVoice", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey:
                 http.statusCode == 503 ? String(localized: "暂时连不到 Mac，请检查连接后重试。") :
@@ -117,9 +125,23 @@ struct LiveVoiceAccess: Codable, Sendable {
         return data
     }
 
-    func start(_ id: UUID, retainAudio: Bool) async throws -> LiveVoiceCredentials {
-        try await LiveVoiceCredentials.decode(request("start", id: id, retainAudio: retainAudio))
+    func waitForInvitation() async throws -> LiveVoiceInvitation? {
+        struct Reply: Decodable { let invitation: LiveVoiceInvitation? }
+        let data = try await request("incoming", body: ["action": "wait"])
+        return try JSONDecoder().decode(Reply.self, from: data).invitation
     }
 
-    func stop(_ id: UUID) async throws { _ = try await request("stop", id: id) }
+    func ignore(_ invitation: UUID) async throws {
+        _ = try await request("incoming", body: ["action": "ignore", "id": invitation.uuidString.lowercased()])
+    }
+
+    func start(_ id: UUID, retainAudio: Bool, invitationID: UUID? = nil) async throws -> LiveVoiceCredentials {
+        var body: [String: Any] = ["call_id": id.uuidString.lowercased(), "retain_audio": retainAudio]
+        if let invitationID { body["invitation_id"] = invitationID.uuidString.lowercased() }
+        return try await LiveVoiceCredentials.decode(request("start", body: body, id: id))
+    }
+
+    func stop(_ id: UUID) async throws {
+        _ = try await request("stop", body: ["call_id": id.uuidString.lowercased()], id: id)
+    }
 }

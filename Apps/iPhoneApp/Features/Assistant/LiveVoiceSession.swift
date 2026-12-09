@@ -25,7 +25,7 @@ final class LiveVoiceSession {
     @ObservationIgnored private var deadline: Task<Void, Never>?
     @ObservationIgnored private var journal: PhoneVoiceJournal?
 
-    func start(earphone: EarphoneCaptureRuntime?, stopPlayback: @escaping () async -> Void) {
+    func start(earphone: EarphoneCaptureRuntime?, invitationID: UUID? = nil, stopPlayback: @escaping () async -> Void) {
         end()
         let previous = prepare
         let lastClose = closing
@@ -51,14 +51,19 @@ final class LiveVoiceSession {
             }
             let credentials: LiveVoiceCredentials
             switch configuration {
-            case .room(let existing): credentials = existing
+            case .room(let existing):
+                guard invitationID == nil else {
+                    phase = .failed(String(localized: "来电需要托管语音连接。"))
+                    return
+                }
+                credentials = existing
             case .session(let access):
                 call = (access, id)
                 journal = PhoneVoiceJournal(id: id)
                 let retainAudio = UserDefaults.standard.bool(forKey: LiveVoiceCredentials.retainAudioPreference)
                 journal?.event("session_requested", ["retain_audio": retainAudio])
                 do {
-                    credentials = try await access.start(id, retainAudio: retainAudio)
+                    credentials = try await access.start(id, retainAudio: retainAudio, invitationID: invitationID)
                     if generation == id {
                         journal?.wantsAudio = retainAudio && credentials.retainAudio == true
                     }

@@ -55,3 +55,19 @@ uv run --no-project python -B Services/LiveVoice/collect_diagnostics.py "$CALL_I
 11:10 的真机通话保存了 8 个合成片段和 iPhone 接收 WAV。对同一片段内的有声窗口做归一化互相关匹配，第四段原音两个匹配区间之间有 1.98 秒，手机录音中仅相隔 8 毫秒。第六段的间隔从 2.02 秒缩为 11 毫秒。11:04 的另一通同时采集了 Web 与 iPhone 音轨，用户听感正常，其中 3.79 秒原音在两个接收端均连续匹配。单凭一次正常通话无法排除间歇性故障。
 
 在同一 iOS 模拟器、声网 RTC SDK 4.7.1 和正式网关上，用固定中文播报逐次改变引擎音频场景和频道类型。每次将接收 WAV 与当次实际合成的原音匹配。默认音频场景搭配通信频道两次复现约两秒的跳段，搭配直播频道也复现。启用 `.aiClient` 后，通信频道的 6.02 秒原音在接收端连续匹配 6.02 秒，直播频道的两次验证也得到连续匹配。MoMo 在创建引擎时显式设置 `AgoraRtcEngineConfig.audioScenario = .aiClient`，沿用通信频道。用户在 iPhone 17 覆盖安装后复测，确认播放听感恢复正常。[声网对话式 AI 音频设置](https://docs.shengwang.cn/ai/build/harden-and-optimize/audio-setup)
+
+## 前台事件来电
+
+Mac 可以为一个已经发生的事件发送限时邀请。iPhone 在聊天、转录、今日和记忆页前台时，使用已配置的语音网关连接等待邀请。整屏来电界面显示 MoMo、来电原因、红色拒接键和绿色接听键。接听后在同一个窗口加入独立 RTC 频道，声网用事件的开场白先说话。网关按通话 ID 取用此事件的原因、开场和依据，将它们与 Mac 检索到的上下文一起交给 Qwen。挂断后按原有路径保存聊天。
+
+从已配对 Mac 的仓库运行以下命令可触发「确认会议时间」测试。把 `VOICE_GATEWAY` 设为部署的 HTTPS 基地址（以 `/momo-voice` 结尾）。脚本使用本机 LiveVoiceBridge 配置中的 Mac 凭据，iPhone 使用自己的设备凭据。
+
+```sh
+uv run --no-project python -B Services/LiveVoice/send_invitation.py --gateway "$VOICE_GATEWAY"
+```
+
+测试邀请默认有效五分钟。接听后可以追问「是谁提议的，在哪个会议室？」。通过 `--event <JSON 文件>` 指定 `reason`（来电原因）、`opening`（接通后播报的第一句）和 `context`（供后续问答使用的依据）。需要安全重试的事件提供固定 UUID 字段 `id`，有效期可通过 `ttl_seconds` 指定。拒接、过期或已被另一通电话领取的邀请无法再次建会。
+
+部署时将 `POST /v1/invitations` 和 `POST /v1/session/incoming` 转发到现有语音网关。前者由 Mac 发布事件，后者供 iPhone 等待或拒接邀请。前台长轮询最长 20 秒，代理读取超时需长于此值。
+
+2026-12-09 实测中，独立 RTC 接收端在发送麦克风输入前听到了开场。口头追问后，Qwen 答出了仅保存在该测试事件中的提议人和会议室。两端通话历史均通过原有 Mac 聊天归档路径核对。iPhone 17 全屏版也完成了接听、MoMo 开场、用户发言和挂断。

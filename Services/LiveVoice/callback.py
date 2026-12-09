@@ -37,8 +37,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         config = self.server.config
-        control = self.path in ("/v1/session/start", "/v1/session/stop")
-        if not control and self.path not in (
+        producer = self.path == "/v1/invitations"
+        control = self.path in ("/v1/session/start", "/v1/session/stop", "/v1/session/incoming")
+        if not (control or producer) and self.path not in (
             "/v1/chat/completions",
             "/v1/audio/speech",
         ):
@@ -48,8 +49,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(401, {"error": "unauthorized"})
         bearer = auth[7:]
         calls = self.server.calls
-        if control:
-            if not hmac.compare_digest(bearer.encode(), config["phone_key"].encode()):
+        if control or producer:
+            key = calls.env["MOMO_MAC_CONTEXT_KEY"] if producer else config["phone_key"]
+            if not hmac.compare_digest(bearer.encode(), key.encode()):
                 return self.reply(401, {"error": "unauthorized"})
         else:
             call_id = calls.authorize_callback(bearer)
@@ -62,6 +64,14 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(length))
             if not isinstance(body, dict):
                 raise ValueError
+            if producer:
+                return self.reply(200, calls.invite(body))
+            if self.path == "/v1/session/incoming":
+                if body.get("action") == "wait":
+                    return self.reply(200, calls.incoming())
+                if body.get("action") == "ignore":
+                    return self.reply(200, calls.ignore(str(uuid.UUID(body["id"]))))
+                raise ValueError
             if control:
                 call_id = str(uuid.UUID(body["call_id"]))
                 if call_id != self.headers.get("Idempotency-Key"):
@@ -71,7 +81,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError
                 try:
                     result = (
-                        calls.start(call_id, retain_audio)
+                        calls.start(call_id, retain_audio, str(uuid.UUID(body["invitation_id"])) if "invitation_id" in body else None)
                         if self.path.endswith("/start")
                         else calls.stop(call_id)
                     )
@@ -110,6 +120,8 @@ class Handler(BaseHTTPRequestHandler):
             ]
             if not questions or not questions[-1]:
                 raise ValueError
+        except CallError as error:
+            return self.reply(error.status, {"error": error.code})
         except (ValueError, KeyError, TypeError, AttributeError):
             return self.reply(400, {"error": "invalid_stream_request"})
 
@@ -119,6 +131,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             context = calls.mac("/context", {"id": call_id, "queries": questions[-3:]})
             sources = context["sources"]
+            event = calls.event_for_call(call_id)
+            if event:
+                context["incoming_call_event"] = event
         except (URLError, TimeoutError, ValueError, KeyError):
             return self.reply(502, {"error": "mac_context_unavailable"})
         context_ms = (time.monotonic() - start) * 1000
