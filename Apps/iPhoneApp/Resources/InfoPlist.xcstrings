@@ -218,25 +218,25 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "点击语音输入时录制声音，在手机上识别为可编辑文字。"
+            "value": "录音、声纹和语音输入会使用麦克风。开启实时语音时，声音通过声网传输给 MoMo。"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Record your voice when you tap voice input and convert it to editable text on your iPhone."
+            "value": "MoMo uses the microphone for recordings, voiceprints and dictation. Live voice sends your audio to MoMo over Agora."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "音声入力をタップすると録音し、iPhone 上で編集可能な文字に変換します。"
+            "value": "録音、声紋登録、音声入力にマイクを使用します。リアルタイム音声では Agora を通じて MoMo に音声を送ります。"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "음성 입력을 누르면 녹음하고 iPhone에서 편집 가능한 텍스트로 변환합니다."
+            "value": "녹음, 음성 지문 등록 및 받아쓰기에 마이크를 사용합니다. 실시간 음성 통화 중에는 Agora를 통해 MoMo에 음성을 전송합니다."
           }
         }
       }

@@ -1,0 +1,281 @@
+"""Local-only voice context and conversation import, reached through a reverse SSH forward."""
+
+import argparse
+from contextlib import closing
+import datetime
+import hashlib
+import hmac
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import uuid
+
+
+def fingerprint(text):
+    return hashlib.sha256(re.sub(r"[^\w]", "", text).casefold().encode()).hexdigest()
+
+
+class Archive:
+    def __init__(self, data):
+        from memory_search import MemorySearch
+
+        self.data = data
+        self.search = MemorySearch(data)
+        self.conversation = data / "runtime/conversation.sqlite"
+        self.refs = data / "runtime/voice-citations.sqlite"
+        if (
+            not (data / "context/context.sqlite").is_file()
+            or not self.conversation.is_file()
+        ):
+            raise ValueError("MoMo archive is unavailable")
+        with closing(sqlite3.connect(self.refs)) as db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS refs(call TEXT,question TEXT,urls TEXT,at REAL,PRIMARY KEY(call,question))"
+            )
+
+    def context(self, call, queries):
+        from life_context import core_memory_snapshot
+
+        query = queries[-1][:300]
+        specs = [
+            {
+                "query": query,
+                "alternative_queries": [q[:300] for q in queries[:-1]],
+                "kind": kind,
+                "limit": 6,
+            }
+            for kind in ("all", "note")
+        ]
+        general, notes = self.search.search_batch(specs)
+        sources, seen, urls = [], set(), {}
+        for hit in [
+            *general["matches"][:3],
+            *notes["matches"][:2],
+            *general["matches"][3:],
+        ]:
+            if (
+                hit["id"] in seen
+                or hit.get("speaker_attribution_excluded")
+                or hit.get("basis") == "assistant_statement"
+            ):
+                continue
+            seen.add(hit["id"])
+            label = f"[E{len(sources) + 1}]"
+            item = {"label": label, "type": hit["kind"], "text": hit["text"][:650]}
+            if hit.get("recorded_at"):
+                item["recorded_at"] = (
+                    datetime.datetime.fromtimestamp(hit["recorded_at"])
+                    .astimezone()
+                    .isoformat(timespec="minutes")
+                )
+                item["speaker"] = hit.get("speaker")
+                item["is_owner"] = hit.get("is_owner")
+            if hit.get("path"):
+                item["path"] = hit["path"]
+            if hit["kind"] == "recording":
+                session = hit["source_id"].split("/")[-1]
+                generation, version, *_ = hit["source_revision"].split(":")
+                urls[label] = (
+                    f"momoagent://source/{session}/{hit['span_id']}?version={int(version)}&generation={int(generation)}"
+                )
+            sources.append(item)
+            if len(sources) == 6:
+                break
+        with closing(sqlite3.connect(self.refs)) as db, db:
+            db.execute(
+                "INSERT OR REPLACE INTO refs VALUES(?,?,?,?)",
+                (call, fingerprint(queries[-1]), json.dumps(urls), time.time()),
+            )
+            db.execute("DELETE FROM refs WHERE at<?", (time.time() - 7 * 86400,))
+        core = core_memory_snapshot(self.data)
+        with closing(
+            sqlite3.connect(self.conversation.as_uri() + "?mode=ro", uri=True)
+        ) as db:
+            recent = db.execute(
+                """SELECT role,content FROM messages
+                WHERE role IN ('user','assistant') AND COALESCE(source_session,'')!=?
+                ORDER BY seq DESC LIMIT 6""",
+                ("voice:" + call,),
+            ).fetchall()
+        return {
+            "sources": sources,
+            "now": datetime.datetime.now().astimezone().isoformat(timespec="minutes"),
+            "user_profile": core["user"][:1100],
+            "current_topics": core["memory"][:1000],
+            "recent_chat": [
+                {"role": r, "text": t[:350]} for r, t in reversed(recent) if t
+            ],
+        }
+
+    def history(self, call, started, entries):
+        from conversation_store import ProductStore
+
+        with closing(
+            sqlite3.connect(self.conversation.as_uri() + "?mode=ro", uri=True)
+        ) as db:
+            identity = db.execute("SELECT root FROM identity LIMIT 1").fetchone()[0]
+        prefix = "momo-main-"
+        if not identity.startswith(prefix):
+            raise ValueError("Unknown conversation identity")
+        store = ProductStore(
+            self.conversation, {"assistant_id": identity[len(prefix) :]}
+        )
+        urls = {}
+        previous = ""
+        try:
+            with closing(sqlite3.connect(self.refs)) as db:
+                for index, item in enumerate(entries):
+                    role, text = item.get("role"), item.get("content")
+                    if (
+                        role not in ("user", "assistant")
+                        or not isinstance(text, str)
+                        or not text.strip()
+                    ):
+                        continue
+                    start_ms = item.get("speech_start_ms")
+                    end_ms = item.get("speech_end_ms")
+                    if role == "assistant" and not end_ms and index == len(entries) - 1:
+                        continue
+                    raw_text = text
+                    if role == "user":
+                        row = db.execute(
+                            "SELECT urls FROM refs WHERE call=? AND question=?",
+                            (call, fingerprint(text)),
+                        ).fetchone()
+                        urls = json.loads(row[0]) if row else {}
+                    else:
+                        text = re.sub(
+                            r"\[E(\d+)\]",
+                            lambda m: f"[原音]({urls[m[0]]})" if m[0] in urls else "",
+                            text,
+                        ).strip()
+                    if not text:
+                        continue
+                    key = (
+                        str(start_ms)
+                        if isinstance(start_ms, (int, float)) and start_ms > 0
+                        else fingerprint(previous + " " + raw_text)
+                    )
+                    created = (
+                        start_ms / 1000
+                        if isinstance(start_ms, (int, float)) and start_ms > 0
+                        else started + index * 0.001
+                    )
+                    store.append_legacy(
+                        "voice:" + call + ":" + role + ":" + key,
+                        role,
+                        text,
+                        created,
+                        None,
+                        "voice:" + call,
+                    )
+                    previous = raw_text
+        finally:
+            store.db.close()
+        return {"saved": True}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def send(self, status, payload):
+        data = json.dumps(payload, ensure_ascii=False).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_POST(self):
+        if not hmac.compare_digest(
+            self.headers.get("Authorization", "").encode(), self.server.authorization
+        ):
+            return self.send(401, {"error": "unauthorized"})
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 256 * 1024:
+                raise ValueError
+            body = json.loads(self.rfile.read(length))
+            if self.path == "/ready":
+                return self.send(200, {"ready": True})
+            call = str(uuid.UUID(body["id"]))
+            if self.path == "/context":
+                q = body["queries"]
+                if (
+                    not isinstance(q, list)
+                    or not 1 <= len(q) <= 3
+                    or not all(isinstance(s, str) and s.strip() for s in q)
+                ):
+                    raise ValueError
+                result = self.server.archive.context(call, q)
+            elif self.path == "/history":
+                entries = body["contents"]
+                if not isinstance(entries, list) or not all(
+                    isinstance(s, dict) for s in entries
+                ):
+                    raise ValueError
+                result = self.server.archive.history(
+                    call, float(body["started"]), entries
+                )
+            else:
+                return self.send(404, {"error": "unknown_path"})
+            self.send(200, result)
+        except (TypeError, KeyError, ValueError, AttributeError):
+            self.send(400, {"error": "invalid_request"})
+        except (OSError, sqlite3.Error, RuntimeError):
+            self.send(503, {"error": "archive_unavailable"})
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("config", type=Path)
+    config = json.loads(parser.parse_args().config.read_text())
+    runtime = Path(config["runtime"])
+    sys.path[:0] = [
+        str(runtime / "Apps/MacApp" / name) for name in ("Context", "Runtime", "Access")
+    ]
+    os.umask(0o077)
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        server.authorization = ("Bearer " + config["macKey"]).encode()
+        server.archive = Archive(Path(config["data"]).resolve())
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        # launchd restarts the bridge when the SSH session drops or the Mac wakes.
+        command = [
+            "/usr/bin/ssh",
+            "-NT",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            "ExitOnForwardFailure=yes",
+            "-o",
+            "ServerAliveInterval=15",
+            "-o",
+            "ServerAliveCountMax=2",
+            "-o",
+            "ConnectTimeout=8",
+            "-i",
+            config["identityFile"],
+            "-R",
+            f"127.0.0.1:{config['remotePort']}:127.0.0.1:{server.server_port}",
+            config["sshTarget"],
+        ]
+        try:
+            return subprocess.call(command)
+        finally:
+            server.shutdown()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

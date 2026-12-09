@@ -1,0 +1,345 @@
+"""The single-user voice gateway owns each agent until its phone hangs up."""
+
+import base64
+import hashlib
+import hmac
+import json
+import sqlite3
+import threading
+import time
+import uuid
+from contextlib import closing
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import ProxyHandler, Request, build_opener
+
+from agora_agent.agentkit.token import generate_client_token, generate_convo_ai_token
+from diagnostics import CallJournal
+
+HTTP = build_opener(ProxyHandler({}))
+TTS_SAMPLE_RATE_HZ = 16_000
+
+
+class CallError(Exception):
+    def __init__(self, status, code):
+        self.status, self.code = status, code
+
+
+class Calls:
+    def __init__(self, env, state):
+        self.env = env
+        self.lock = threading.RLock()
+        self.path = Path(state) / "calls.sqlite"
+        with closing(self.db()) as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS calls(
+                id TEXT PRIMARY KEY, agent TEXT, state TEXT NOT NULL, created REAL NOT NULL,
+                pending_history TEXT, history_hash TEXT)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS audio_capture(
+                call_id TEXT PRIMARY KEY REFERENCES calls(id) ON DELETE CASCADE)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS history_outbox(
+                call_id TEXT, signature TEXT, payload TEXT NOT NULL,
+                PRIMARY KEY(call_id,signature))""")
+            db.execute("""INSERT OR IGNORE INTO history_outbox
+                SELECT id,history_hash,pending_history FROM calls WHERE pending_history IS NOT NULL""")
+            db.execute(
+                "UPDATE calls SET pending_history=NULL WHERE pending_history IS NOT NULL"
+            )
+        self.base = (
+            "https://api.agora.io/cn/api/conversational-ai-agent/v2/projects/"
+            + env["AGORA_APP_ID"]
+        )
+        self.authorization = (
+            "Basic "
+            + base64.b64encode(
+                (env["AGORA_CUSTOMER_ID"] + ":" + env["AGORA_CUSTOMER_SECRET"]).encode()
+            ).decode()
+        )
+
+    def db(self):
+        db = sqlite3.connect(self.path, isolation_level=None, timeout=5)
+        db.execute("PRAGMA foreign_keys=ON")
+        db.row_factory = sqlite3.Row
+        return db
+
+    def callback_key(self, call_id):
+        signature = hmac.new(
+            self.env["MOMO_LLM_API_KEY"].encode(), call_id.encode(), hashlib.sha256
+        ).hexdigest()
+        return call_id + "." + signature
+
+    def journal(self, call_id):
+        return CallJournal(self.path.parent, call_id)
+
+    def retains_audio(self, call_id):
+        with closing(self.db()) as db:
+            return db.execute("SELECT 1 FROM audio_capture WHERE call_id=?", (call_id,)).fetchone() is not None
+
+    def authorize_callback(self, bearer):
+        call_id = bearer.partition(".")[0]
+        if len(call_id) != 36 or not hmac.compare_digest(
+            bearer.encode(), self.callback_key(call_id).encode()
+        ):
+            return None
+        with closing(self.db()) as db:
+            row = db.execute(
+                "SELECT state FROM calls WHERE id=?", (call_id,)
+            ).fetchone()
+        return (
+            call_id
+            if row and row["state"] in ("starting", "active", "stopping")
+            else None
+        )
+
+    def api(self, path, body=None):
+        req = Request(
+            self.base + path,
+            data=None if body is None else json.dumps(body).encode(),
+            headers={
+                "Authorization": self.authorization,
+                "Content-Type": "application/json",
+            },
+        )
+        with HTTP.open(req, timeout=10) as res:
+            return json.loads(res.read() or b"{}")
+
+    def mac(self, path, body):
+        req = Request(
+            "http://127.0.0.1:" + self.env["MOMO_MAC_CONTEXT_PORT"] + path,
+            data=json.dumps(body).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": "Bearer " + self.env["MOMO_MAC_CONTEXT_KEY"],
+            },
+        )
+        with HTTP.open(req, timeout=5) as res:
+            return json.load(res)
+
+    @staticmethod
+    def channel(call_id):
+        return "momo-" + uuid.UUID(call_id).hex
+
+    def discover(self, call_id):
+        # The list endpoint filters by channel on the server; its rows omit the channel name.
+        for state in ("RUNNING", "STARTING"):
+            page = self.api(
+                "/agents?"
+                + urlencode({"channel": self.channel(call_id), "state": state})
+            )
+            items = page["data"]["list"]
+            if items:
+                return items[0]["agent_id"]
+        return None
+
+    def start(self, call_id, retain_audio=False):
+        app, certificate = self.env["AGORA_APP_ID"], self.env["AGORA_APP_CERTIFICATE"]
+        user, agent = int(self.env["AGORA_USER_UID"]), int(self.env["AGORA_AGENT_UID"])
+        room = self.channel(call_id)
+        with self.lock, closing(self.db()) as db:
+            row = db.execute("SELECT * FROM calls WHERE id=?", (call_id,)).fetchone()
+            if row and row["state"] in ("stopped", "stopping"):
+                raise CallError(409, "call_ended")
+            if not row or row["state"] != "active":
+                try:
+                    self.mac("/ready", {})
+                except (OSError, ValueError):
+                    raise CallError(503, "mac_unavailable") from None
+                if db.execute(
+                    "SELECT 1 FROM calls WHERE id<>? AND state IN ('starting','active','stopping')",
+                    (call_id,),
+                ).fetchone():
+                    raise CallError(409, "call_in_progress")
+                if not row:
+                    with db:
+                        db.execute("BEGIN IMMEDIATE")
+                        db.execute("INSERT INTO calls(id,state,created) VALUES(?,'starting',?)", (call_id, time.time()))
+                        if retain_audio:
+                            db.execute("INSERT INTO audio_capture VALUES(?)", (call_id,))
+                    self.journal(call_id).event("session_start", retain_audio=retain_audio)
+                existing = self.discover(call_id) if row else None
+                secret = self.callback_key(call_id)
+                if not existing:
+                    reply = self.api(
+                        "/join",
+                        {
+                            "name": room,
+                            "properties": {
+                                "channel": room,
+                                "token": generate_convo_ai_token(
+                                    app, certificate, room, agent, token_expire=86400
+                                ),
+                                "agent_rtc_uid": str(agent),
+                                "remote_rtc_uids": [str(user)],
+                                "idle_timeout": 35,
+                                "asr": {"vendor": "fengming", "language": "zh-CN"},
+                                "turn_detection": {
+                                    "mode": "default",
+                                    "config": {
+                                        "start_of_speech": {"mode": "semantic"},
+                                        "end_of_speech": {
+                                            "mode": "semantic",
+                                            "semantic_config": {
+                                                "silence_duration_ms": 1440,
+                                                "max_wait_ms": 3000,
+                                                "pause_state_enabled": True,
+                                            },
+                                        },
+                                    },
+                                },
+                                "llm": {
+                                    "url": self.env["MOMO_LLM_URL"],
+                                    "api_key": secret,
+                                    "vendor": "custom",
+                                    "style": "openai",
+                                    "max_history": 16,
+                                    "params": {"model": "momo-voice"},
+                                    "system_messages": [
+                                        {
+                                            "role": "system",
+                                            "content": "你是 MoMo，一位私人助手。",
+                                        }
+                                    ],
+                                },
+                                "tts": {
+                                    "vendor": "generic_http",
+                                    "url": self.env["MOMO_TTS_URL"],
+                                    "headers": {"Authorization": "Bearer " + secret},
+                                    "params": {
+                                        "model": self.env["BYTEDANCE_TTS_RESOURCE_ID"],
+                                        "voice": self.env["BYTEDANCE_TTS_VOICE_TYPE"],
+                                        "sample_rate": TTS_SAMPLE_RATE_HZ,
+                                        "response_format": "pcm",
+                                    },
+                                },
+                            },
+                        },
+                    )
+                    existing = reply["agent_id"]
+                db.execute(
+                    "UPDATE calls SET agent=?,state='active' WHERE id=?",
+                    (existing, call_id),
+                )
+            expires = 86400
+            return {
+                "appID": app,
+                "channel": room,
+                "uid": user,
+                "agentUID": agent,
+                "token": generate_client_token(
+                    app, certificate, room, user, token_expire=expires
+                ),
+                "expiresAt": time.time() + expires - 5,
+                "retainAudio": self.retains_audio(call_id),
+            }
+
+    def collect(self, db, row):
+        history = self.api("/agents/" + row["agent"] + "/history").get("contents", [])
+        if history:
+            payload = json.dumps(history, ensure_ascii=False)
+            signature = hashlib.sha256(payload.encode()).hexdigest()
+            if signature != row["history_hash"]:
+                self.journal(row["id"]).event(
+                    "transcript_snapshot",
+                    messages=[
+                        {k: item[k] for k in ("role", "content", "speech_start_ms", "speech_end_ms") if k in item}
+                        for item in history if isinstance(item, dict) and item.get("role") in ("user", "assistant")
+                    ],
+                )
+                db.execute(
+                    "INSERT OR IGNORE INTO history_outbox VALUES(?,?,?)",
+                    (row["id"], signature, payload),
+                )
+                db.execute(
+                    "UPDATE calls SET history_hash=? WHERE id=?", (signature, row["id"])
+                )
+
+    def deliver(self, db, call_id):
+        rows = db.execute(
+            """SELECT o.signature,o.payload,c.created
+            FROM history_outbox o JOIN calls c ON c.id=o.call_id
+            WHERE c.id=? ORDER BY o.rowid""",
+            (call_id,),
+        ).fetchall()
+        for row in rows:
+            self.mac(
+                "/history",
+                {
+                    "id": call_id,
+                    "started": row["created"],
+                    "contents": json.loads(row["payload"]),
+                },
+            )
+            db.execute(
+                "DELETE FROM history_outbox WHERE call_id=? AND signature=?",
+                (call_id, row["signature"]),
+            )
+
+    def stop(self, call_id):
+        with self.lock, closing(self.db()) as db:
+            db.execute(
+                "INSERT OR IGNORE INTO calls(id,state,created) VALUES(?,'stopped',?)",
+                (call_id, time.time()),
+            )
+            row = db.execute("SELECT * FROM calls WHERE id=?", (call_id,)).fetchone()
+            if row["state"] != "stopped":
+                db.execute("UPDATE calls SET state='stopping' WHERE id=?", (call_id,))
+                agent = row["agent"] or self.discover(call_id)
+                if agent:
+                    if row["agent"]:
+                        try:
+                            self.collect(db, row)
+                        except (OSError, ValueError):
+                            pass
+                    try:
+                        self.api("/agents/" + agent + "/leave", {})
+                    except HTTPError as error:
+                        if error.code != 404:
+                            raise
+                db.execute("UPDATE calls SET state='stopped' WHERE id=?", (call_id,))
+                self.journal(call_id).event("session_stop")
+            try:
+                self.deliver(db, call_id)
+            except (OSError, ValueError):
+                pass  # The outbox is retried by maintain().
+            return {"stopped": True}
+
+    def maintain(self):
+        while True:
+            time.sleep(8)
+            with self.lock, closing(self.db()) as db:
+                for row in db.execute(
+                    "SELECT * FROM calls WHERE state!='stopped' OR id IN (SELECT call_id FROM history_outbox)"
+                ).fetchall():
+                    try:
+                        if row["state"] == "active":
+                            try:
+                                self.collect(db, row)
+                            except HTTPError as error:
+                                if error.code != 404:
+                                    if error.code != 400:
+                                        raise
+                                    details = self.api("/agents/" + row["agent"])
+                                    if str(details.get("status", "")).upper() not in (
+                                        "4",
+                                        "6",
+                                        "STOPPED",
+                                        "FAILED",
+                                    ):
+                                        raise
+                                db.execute(
+                                    "UPDATE calls SET state='stopped' WHERE id=?",
+                                    (row["id"],),
+                                )
+                        elif row["state"] == "stopping" or (
+                            row["state"] == "starting"
+                            and time.time() - row["created"] > 45
+                        ):
+                            self.stop(row["id"])
+                        self.deliver(db, row["id"])
+                    except (OSError, ValueError, KeyError):
+                        continue
+                db.execute(
+                    """DELETE FROM calls WHERE state='stopped' AND created<?
+                       AND NOT EXISTS (SELECT 1 FROM history_outbox WHERE call_id=calls.id)""",
+                    (time.time() - 86400 * 2,),
+                )

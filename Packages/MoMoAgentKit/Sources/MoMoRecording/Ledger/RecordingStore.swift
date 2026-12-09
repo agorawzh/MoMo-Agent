@@ -218,7 +218,7 @@ public actor RecordingStore {
                   let library = UUID(uuidString: RecordingDatabase.text(row, 1)) else {
                 throw RecordingDatabaseError(code: SQLITE_CORRUPT, message: "Invalid receiver identity")
             }
-            return (device, library)
+            return (deviceID: device, libraryInstanceID: library)
         }.first
     }
 

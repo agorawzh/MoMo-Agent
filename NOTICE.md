@@ -17,6 +17,7 @@ Keep the license and attribution files supplied with each component when redistr
 - Silero VAD (`snakers4/silero-vad`), by Silero Team: MIT. Converted to Apple Core ML on Mac for speech endpointing.
 - Legacy speech libraries and downloaded model weights have their own licenses. See [speech dependencies](Native/SpeechVendor/README.md), their manifests, and the license notices bundled with the distributions. The project license does not relicense model weights.
 - WebRTC and other bundled dependencies retain their accompanying license and notice files.
+- The iPhone live voice feature uses [Shengwang's iOS audio RTC SDK](https://github.com/Shengwang-Lab/ShengwangAudio_iOS). Its binary frameworks are distributed by Shengwang.
 
 ## Artwork and marks
 

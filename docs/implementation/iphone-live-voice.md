@@ -1,0 +1,57 @@
+# iPhone 实时语音
+
+在聊天输入栏点波形即可进入通话。iPhone 先用本设备的授权向 HTTPS 网关申请新会话，然后发布麦克风，订阅该会话中 MoMo 的声音。窗口用实际 RTC 事件显示连接、等待、倾听、说话和静音。挂断、窗口关闭、系统中断或进入后台时会退房并通知网关结束智能体，异步释放引擎后交还耳机采集。
+
+## 通话和记忆
+
+网关给每次通话分配独立频道和短期 RTC Token。声网负责实时收发、断句和识别。每轮 HTTPS 模型回调通过 Mac 常驻的本地服务检索当前用户的 Markdown 记忆、历史录音和聊天，加入少量最近上下文，交给配置的 Qwen 流式生成。火山 TTS 合成回答并由 RTC 播回。Mac 离线时，建会接口会返回连接失败，用户可在通话窗口重试。
+
+网关读取声网实际产生的短期对话历史，按通话 ID 和发言身份写入 Mac 的产品聊天库。带原音依据的文本可从聊天跳回录音；声纹标签和来源版本随原始转录维护。结束通话后 iPhone 刷新聊天。没有播报结束依据的尾部回答等后续历史确认。Mac 暂时掉线时，网关暂存待回写快照，收到确认后清除。重试建会、退会和历史投递均使用稳定身份去重。
+
+## 部署和设备配置
+
+- 网关运行 `Services/LiveVoice/callback.py`，依赖 `agora-agents==2.16.0`。服务绑定 loopback，由受信任的 HTTPS 入口转发 `/v1/session/start`、`/v1/session/stop`、`/v1/chat/completions` 和 `/v1/audio/speech`。生产配置中的域名、端口和密钥由部署者提供。
+- 网关环境使用 `AGORA_APP_ID`、`AGORA_APP_CERTIFICATE`、`AGORA_CUSTOMER_ID`、`AGORA_CUSTOMER_SECRET`、`AGORA_USER_UID`、`AGORA_AGENT_UID`、`MOMO_VOICE_PHONE_KEY`、`MOMO_LLM_API_KEY`、`MOMO_LLM_URL`、`MOMO_TTS_URL`、`MOMO_CALLBACK_PORT`、`MOMO_MAC_CONTEXT_PORT`、`MOMO_MAC_CONTEXT_KEY`、`BYTEDANCE_TTS_API_KEY`、`BYTEDANCE_TTS_RESOURCE_ID` 和 `BYTEDANCE_TTS_VOICE_TYPE`。用 `STATE_DIRECTORY` 指定服务私有 SQLite 目录。个人部署支持一个同时进行的通话，空频道在 35 秒后由声网回收。
+- Mac 用户登录服务运行 `mac_bridge.py <config.json>`。配置字段为 `runtime`（安装包内的 AgentRuntime）、`data`（用户的 Agent 数据目录）、`identityFile`、`sshTarget`、`remotePort` 和 `macKey`。隧道使用受限 SSH 身份，只开放网关指定的 loopback 反向端口。Mac 重连后继续使用同一资料库。
+- iPhone 的托管配置是含 `sessionURL`（HTTPS 地址，以 `/v1/session` 结尾）和 `deviceToken` 的 JSON。首次可用文件选择器导入，或由开发机写入应用私有目录 `Library/Application Support/MoMoAgent/LiveVoice/channel.json`。之后每次点击都会换取相应的 RTC 凭据。旧联调文件的 `appID`、`channel`、`uid`、`agentUID`、`token`、`expiresAt` 格式继续支持已有的固定频道。
+
+## 2026-12-08 验收
+
+- iPhone 17 已覆盖安装并启动 0.8.33，读回的资料库身份与升级前一致，原有 2,938 个录音分片均在。iPhone 17 Pro 模拟器从空输入栏点波形后等到了真实智能体入会，随后完成静音、挂断和返回输入。
+- 将随机口令临时写入 Mac 的记忆目录后，独立 RTC 客户端用中文语音询问口令。Qwen 的答复命中了该口令，客户端从远端音轨解码到有声 PCM。重复建会和挂断后，Mac 的同一通话仍只有一条提问和一条回答。测试结束后移除了临时记忆。真机麦克风、扬声器和实际听感需在设备上体验。
+- 网关部署后从服务器检查 Mac 就绪接口返回成功，活动会话和待回写记录均为零。5 项会话回归通过，核心运行时套件共 228 项，跳过 7 项，其余通过。架构约束检查通过。
+- 随后在同一台 iPhone 17 上用同一句中文复测外放。直接通过 RTC 播放参考录音时听感正常；使用 24 kHz 的正式 ConvAI 通话听起来像倍速，字音难辨。独立 ConvAI 通话将火山输出和声网接收同时设为 16 kHz PCM 后，用户确认语速正常。正式网关沿用此次试听的采样率与原音色。
+
+## 正式聊天的语速与打断
+
+用户在 23:38 的自由对话中仍听到语速过快和抢话。声网记录显示，一次计划播报 5.51 秒的回答在 1.68 秒处被新的人声截断，紧接着的输入只有 250 毫秒。当时已使用 16 kHz PCM，播报中的语音活动检测门限为 160 毫秒。
+
+当时的 VAD 配置在开始收听时要求 320 毫秒人声，保留 800 毫秒前置音频，句尾等待 960 毫秒静音。MoMo 播报时，持续人声达到 800 毫秒可打断。火山以 `speech_rate=-25` 合成所有回答。对同一句中文各合成两次，默认语速用时 5.57–5.81 秒，调整后为 7.43–7.74 秒。
+
+通过正式建会接口向麦克风轨道送入同一段中文提问，中间停顿 550 毫秒，再于 Qwen 自由回答时加入约 250 毫秒人声。修改前声网记为三轮；修改后完整提问进入同一轮，回答正常播完 10.61 秒。另一次测试在回答期间持续说话 1.20 秒，声网以 800 毫秒门限触发打断并回答新一轮。此处的接收音频来自独立 RTC 客户端，手机外放听感需在正式聊天中单独确认。
+
+## 2026-12-09 语义轮次
+
+正式网关在建会时将 `turn_detection.config.start_of_speech.mode` 和 `end_of_speech.mode` 都设为 `semantic`。公开文档列出了语义 EOS；本项目对语义 SOS 的依据是在同一声网项目中实际建会成功，并用无效模式复核得到 HTTP 400。[声网建会 API](https://docs.shengwang.cn/api-reference/api-ref/conversational-ai/join)
+
+EOS 配置为最短静音 1440 毫秒、语义判定最长等待 3000 毫秒，并开启 `pause_state_enabled`。用默认的 240 毫秒联调时，中文条件句在停顿处被拆开。调到 1440 毫秒后，RTC 测试客户端从正式入口发出同一段问题，中间停 1.2 秒，Mac 聊天中保存了包含前后两段的一条用户消息。MoMo 回答时继续追问，声网记录了由新语音触发的打断，追问也作为一条完整用户消息保存。
+
+## 通话日志和 WAV
+
+托管通话按通话 UUID 分目录保存。网关的 `gateway.jsonl` 记录已识别的用户提问、声网返回的对话历史快照、每个 TTS 请求的播报文本和首段 PCM 时间。每个合成片段有独立标识，结束事件记录已收到的 PCM 字节数和是否读到火山完成事件。iPhone 的 `iphone.jsonl` 记录加入、退出、SDK 远端音轨状态及原因。两端的 `ts_ms` 使用各自设备的 Unix 毫秒时钟，`rtc_elapsed_ms` 使用 SDK 的入会相对时间。历史快照可重复包含早先发言。
+
+在 iPhone「设置 → 通用 → 实时语音」打开「保留通话诊断音频」，对下一通生效，默认关闭。开启后，网关按请求把实际收到的单声道 16 kHz PCM 写入 `tts-*.wav`。iPhone 通过声网 SDK 的 playback 录制选项保存 `iphone-received.wav`，单声道 48 kHz，从入会持续到挂断，包含通话里的静音。该文件测量 SDK 播放链路，扬声器的物理输出需另行实录。
+
+网关文件位于服务的 `STATE_DIRECTORY/diagnostics/<call-id>`。iPhone 文件位于私有容器的 `Library/Application Support/MoMoAgent/LiveVoice/diagnostics/<call-id>`，排除系统备份。文件保留到手动删除。可用网关目录名取得通话 ID。挂断后在配对的 Mac 运行以下命令，填入当前设备、SSH 主机及通话 ID。导出目录含两端原件以及按时间排序的 `timeline.jsonl`。
+
+```sh
+uv run --no-project python -B Services/LiveVoice/collect_diagnostics.py "$CALL_ID" \
+  --gateway "$VOICE_HOST" --identity "$VOICE_SSH_KEY" \
+  --device "$IPHONE_ID" --bundle-id "$PHONE_BUNDLE_ID" --output "$DIAGNOSTICS_DIR"
+```
+
+## 2026-12-09 iOS 接收端跳字
+
+11:10 的真机通话保存了 8 个合成片段和 iPhone 接收 WAV。对同一片段内的有声窗口做归一化互相关匹配，第四段原音两个匹配区间之间有 1.98 秒，手机录音中仅相隔 8 毫秒。第六段的间隔从 2.02 秒缩为 11 毫秒。11:04 的另一通同时采集了 Web 与 iPhone 音轨，用户听感正常，其中 3.79 秒原音在两个接收端均连续匹配。单凭一次正常通话无法排除间歇性故障。
+
+在同一 iOS 模拟器、声网 RTC SDK 4.7.1 和正式网关上，用固定中文播报逐次改变引擎音频场景和频道类型。每次将接收 WAV 与当次实际合成的原音匹配。默认音频场景搭配通信频道两次复现约两秒的跳段，搭配直播频道也复现。启用 `.aiClient` 后，通信频道的 6.02 秒原音在接收端连续匹配 6.02 秒，直播频道的两次验证也得到连续匹配。MoMo 在创建引擎时显式设置 `AgoraRtcEngineConfig.audioScenario = .aiClient`，沿用通信频道。用户在 iPhone 17 覆盖安装后复测，确认播放听感恢复正常。[声网对话式 AI 音频设置](https://docs.shengwang.cn/ai/build/harden-and-optimize/audio-setup)

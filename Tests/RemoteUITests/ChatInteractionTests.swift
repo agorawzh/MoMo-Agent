@@ -99,6 +99,43 @@ import UIKit
         XCTAssertEqual(Set(selection), Set(expected))
     }
 
+    func testLiveVoiceEntryAndDraftShareTrailingControl() throws {
+        let app = XCUIApplication()
+        app.launchEnvironment["MOMO_UI_TEST_RUN_ID"] = "5F12C378-A804-4E20-A46D-213FE37495AB"
+        app.launchEnvironment["MOMO_UI_TEST_TIMELINE_FIXTURE"] = "chat"
+        app.launch()
+        defer { app.terminate() }
+        if app.buttons["welcome.skip"].waitForExistence(timeout: 5) { app.buttons["welcome.skip"].tap() }
+        if app.buttons["welcome.start"].waitForExistence(timeout: 5) { app.buttons["welcome.start"].tap() }
+        if app.buttons["onboarding.finish"].waitForExistence(timeout: 5) { app.buttons["onboarding.finish"].tap() }
+        let live = app.buttons["assistant.liveVoice.open"]
+        XCTAssertTrue(live.waitForExistence(timeout: 20))
+        XCTAssertTrue(app.buttons["assistant.voice.start"].exists)
+        live.tap()
+        XCTAssertTrue(app.staticTexts["assistant.liveVoice.status"].waitForExistence(timeout: 5))
+        if ProcessInfo.processInfo.environment["MOMO_LIVE_VOICE_SMOKE"] == "1" {
+            let status = app.staticTexts["assistant.liveVoice.status"]
+            let connected = XCTNSPredicateExpectation(
+                predicate: NSPredicate(format: "label IN %@", ["正在听", "Listening", "MoMo 正在说话", "MoMo is speaking"]),
+                object: status)
+            XCTAssertEqual(XCTWaiter.wait(for: [connected], timeout: 35), .completed)
+            let mute = app.buttons["assistant.liveVoice.mute"]
+            XCTAssertTrue(mute.isEnabled)
+            let before = mute.label
+            mute.tap()
+            XCTAssertNotEqual(mute.label, before)
+        }
+        capture(app, "MoMo live voice")
+        app.buttons["assistant.liveVoice.end"].tap()
+        XCTAssertTrue(live.waitForExistence(timeout: 5))
+        let input = app.textViews["remote.input"]
+        input.tap()
+        input.typeText("A draft")
+        XCTAssertFalse(live.exists)
+        XCTAssertTrue(app.buttons["remote.send"].isEnabled)
+        XCTAssertEqual(input.value as? String, "A draft")
+    }
+
     func testVoiceInputKeepsDraftWhenCancelledOrLeavingChat() async throws {
         continueAfterFailure = false
         let app = XCUIApplication()

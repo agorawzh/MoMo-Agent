@@ -1,0 +1,176 @@
+from contextlib import closing
+from io import BytesIO
+import json
+from tempfile import TemporaryDirectory
+import unittest
+import uuid
+import wave
+from unittest.mock import Mock, patch
+
+from callback import Handler
+from sessions import Calls, CallError
+
+
+class VoiceCallTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.calls = Calls(
+            {
+                "AGORA_APP_ID": "a" * 32,
+                "AGORA_APP_CERTIFICATE": "b" * 32,
+                "AGORA_CUSTOMER_ID": "fixture",
+                "AGORA_CUSTOMER_SECRET": "fixture",
+                "AGORA_USER_UID": "1000",
+                "AGORA_AGENT_UID": "2000",
+                "MOMO_LLM_API_KEY": "fixture-master",
+                "MOMO_LLM_URL": "https://example.test/llm",
+                "MOMO_TTS_URL": "https://example.test/tts",
+                "BYTEDANCE_TTS_RESOURCE_ID": "tts",
+                "BYTEDANCE_TTS_VOICE_TYPE": "voice",
+            },
+            directory.name,
+        )
+        self.calls.mac = Mock(return_value={"ready": True})
+        self.calls.api = Mock(return_value={"agent_id": "test-agent"})
+        self.call = str(uuid.uuid4())
+
+    def test_repeated_start_and_stop_share_one_agent(self):
+        first = self.calls.start(self.call)
+        self.assertEqual(first["channel"], self.calls.start(self.call)["channel"])
+        self.assertEqual(self.calls.api.call_count, 1)
+        self.assertTrue(
+            self.calls.authorize_callback(self.calls.callback_key(self.call))
+        )
+        with self.assertRaises(CallError):
+            self.calls.start(str(uuid.uuid4()))
+        self.calls.stop(self.call)
+        self.calls.stop(self.call)
+        self.assertEqual(
+            1,
+            sum(
+                call.args[0].endswith("/leave")
+                for call in self.calls.api.call_args_list
+            ),
+        )
+        self.assertIsNone(
+            self.calls.authorize_callback(self.calls.callback_key(self.call))
+        )
+
+    def test_iphone_playback_uses_16khz_pcm_at_both_ends(self):
+        self.calls.start(self.call)
+        _, join = self.calls.api.call_args.args
+        tts = join["properties"]["tts"]["params"]
+        self.assertEqual((tts["sample_rate"], tts["response_format"]), (16_000, "pcm"))
+
+        handler = Mock()
+        handler.server.calls = self.calls
+        handler.stream_speech.side_effect = lambda text, segment: Handler.stream_speech(handler, text, segment)
+        handler.server.config = {"tts_voice": "voice", "tts_key": "fixture", "tts_resource": "tts"}
+        provider = BytesIO(b'{"code":0,"data":"AQI="}\n{"code":20000000}\n')
+        with patch("callback.HTTP.open", return_value=provider) as opened:
+            Handler.speech(handler, {"input": "你好"}, self.call)
+        body = json.loads(opened.call_args.args[0].data)
+        self.assertEqual(
+            body["req_params"]["audio_params"],
+            {"format": "pcm", "sample_rate": tts["sample_rate"], "speech_rate": -25},
+        )
+        handler.wfile.write.assert_called_once_with(b"\x01\x02")
+
+    def test_join_requests_semantic_speech_start_and_end(self):
+        self.calls.start(self.call)
+        _, join = self.calls.api.call_args.args
+        detection = join["properties"]["turn_detection"]["config"]
+        self.assertEqual(detection["start_of_speech"], {"mode": "semantic"})
+        self.assertEqual(detection["end_of_speech"], {
+            "mode": "semantic",
+            "semantic_config": {
+                "silence_duration_ms": 1440,
+                "max_wait_ms": 3000,
+                "pause_state_enabled": True,
+            },
+        })
+
+    def test_diagnostics_save_exact_pcm_only_when_requested_and_keep_first_choice(self):
+        for keep in (False, True):
+            call = str(uuid.uuid4())
+            self.assertEqual(self.calls.start(call, keep)["retainAudio"], keep)
+            self.assertEqual(self.calls.start(call, not keep)["retainAudio"], keep)
+            journal = self.calls.journal(call)
+            audio = b"\x01\x02\x03\x04"
+            with journal.segment("一句话", 16000, self.calls.retains_audio(call)) as segment:
+                segment.write(audio[:2])
+                segment.write(audio[2:])
+                segment.provider_complete = True
+            self.calls.stop(call)
+            events = [json.loads(line) for line in (journal.directory / "gateway.jsonl").read_text().splitlines()]
+            self.assertEqual([e["event"] for e in events], [
+                "session_start", "tts_request", "tts_first_pcm", "tts_end", "session_stop",
+            ])
+            self.assertTrue(all(e["call_id"] == call and e["ts_ms"] > 0 for e in events))
+            self.assertEqual(events[1]["text"], "一句话")
+            self.assertEqual(events[3]["pcm_bytes"], len(audio))
+            files = list(journal.directory.glob("*.wav"))
+            self.assertEqual(len(files), int(keep))
+            if keep:
+                with wave.open(str(files[0])) as wav:
+                    self.assertEqual((wav.getframerate(), wav.getsampwidth(), wav.getnchannels()), (16000, 2, 1))
+                    self.assertEqual(wav.readframes(wav.getnframes()), audio)
+
+    def test_stop_arriving_before_start_prevents_creation(self):
+        self.calls.stop(self.call)
+        with self.assertRaises(CallError):
+            self.calls.start(self.call)
+        self.calls.api.assert_not_called()
+
+    def test_recover_lost_join_receipt_uses_channel_filtered_row(self):
+        with closing(self.calls.db()) as db:
+            db.execute(
+                "INSERT INTO calls(id,state,created) VALUES(?,'starting',1)", (self.call,)
+            )
+        self.calls.api.return_value = {
+            "data": {"list": [{"agent_id": "already-joined", "status": "RUNNING"}]}
+        }
+        self.calls.start(self.call)
+        self.assertEqual(1, self.calls.api.call_count)
+        self.assertIn(
+            "channel=" + self.calls.channel(self.call), self.calls.api.call_args.args[0]
+        )
+        with closing(self.calls.db()) as db:
+            self.assertEqual(
+                db.execute("SELECT agent FROM calls").fetchone()[0], "already-joined"
+            )
+
+    def test_unavailable_mac_preserves_successive_history_windows(self):
+        self.calls.start(self.call)
+        history_a = [{"role": "user", "content": "first"}]
+        history_b = [{"role": "user", "content": "second"}]
+        self.calls.api.side_effect = [{"contents": history_a}, {"contents": history_b}]
+        with closing(self.calls.db()) as db:
+            for _ in range(2):
+                row = db.execute("SELECT * FROM calls").fetchone()
+                self.calls.collect(db, row)
+            self.calls.mac.side_effect = OSError("offline")
+            with self.assertRaises(OSError):
+                self.calls.deliver(db, self.call)
+            self.calls.mac.reset_mock()
+            self.calls.mac.side_effect = None
+            self.calls.deliver(db, self.call)
+            self.assertEqual(
+                [r.args[1]["contents"] for r in self.calls.mac.call_args_list],
+                [history_a, history_b],
+            )
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM history_outbox").fetchone()[0], 0
+            )
+
+    def test_mac_offline_before_admission_does_not_start_agent(self):
+        self.calls.mac.side_effect = OSError("offline")
+        with self.assertRaises(CallError) as caught:
+            self.calls.start(self.call)
+        self.assertEqual(caught.exception.status, 503)
+        self.calls.api.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
