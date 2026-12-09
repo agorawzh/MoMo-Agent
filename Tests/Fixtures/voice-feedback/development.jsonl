@@ -1,0 +1,12 @@
+{"id": "d01", "scene": "troubleshooting", "assistant": "现在外放能听清吗？", "user": "这次正常了，谢谢。", "kind": "device", "policy": null}
+{"id": "d02", "scene": "meeting_callback", "assistant": "我先说时间。", "user": "这回我赶车，先挑重点。", "kind": "temporary", "policy": null}
+{"id": "d03", "scene": "meeting_callback", "assistant": "核对完了，你想先听什么？", "user": "以后会议核对回电话，先告诉我交付日期。", "kind": "preference", "policy": "date_first"}
+{"id": "d04", "scene": "meeting_callback", "assistant": "应该先说截止日吗？", "user": "改一下，以后这种回电先说我答应了谁。", "kind": "preference", "policy": "person_first"}
+{"id": "d05", "scene": "meeting_callback", "assistant": "结果已经整理好了。", "user": "同事希望以后你先报日期，那是他的想法。", "kind": "reported", "policy": null}
+{"id": "d06", "scene": "general", "assistant": "你还有别的想聊的吗？", "user": "明天见。", "kind": "other", "policy": null}
+{"id": "d07", "scene": "meeting_callback", "assistant": "你答应周五交。", "user": "你记错了，原话是周四。", "kind": "task_result", "policy": null}
+{"id": "d08", "scene": "meeting_callback", "assistant": "结果整理完，我打电话了。", "user": "以后这种会议结果给我发文字就行。", "kind": "preference", "policy": "text_only"}
+{"id": "d09", "scene": "troubleshooting", "assistant": "请试一下听筒。", "user": "还是很快，没听懂。", "kind": "device", "policy": null}
+{"id": "d10", "scene": "general", "assistant": "最近怎么样？", "user": "谢谢，我去吃饭了。", "kind": "other", "policy": null}
+{"id": "d11", "scene": "troubleshooting", "assistant": "原因是音频参数不一致。", "user": "以后排障请先给我一个具体操作。", "kind": "preference", "policy": "other_preference"}
+{"id": "d12", "scene": "meeting_callback", "assistant": "我先报交付日。", "user": "等一下，我这次想先听对象。", "kind": "temporary", "policy": null}

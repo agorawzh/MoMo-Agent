@@ -24,3 +24,5 @@ Keep the license and attribution files supplied with each component when redistr
 The device illustrations in the two READMEs include third-party models under CC BY 4.0 and **CC BY-NC 4.0**. Their images are not covered by the application's AGPL license; see the [model credits and restrictions](docs/design/devices/README.md). In particular, obtain separate permission or replace the watch imagery before commercial use of those illustrations. Other third-party reference imagery retains its original rights and attribution.
 
 No license to third-party trademarks or endorsement by their owners is implied.
+
+The Chinese feedback cues and attribution prompt in [voice_feedback.py](Apps/MacApp/Context/voice_feedback.py) are adapted from [VoiceMem](https://github.com/xzf-thu/VoiceMem), version 0.2.3, `voicemem/rightbrain/brain.py`, under [Apache-2.0](Vendor/VoiceMem/LICENSE). MoMo Agent adapts the scope, evidence validation and output categories for post-call evaluation.
