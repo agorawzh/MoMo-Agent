@@ -30,6 +30,7 @@ class Calls:
     def __init__(self, env, state):
         self.env = env
         self.lock = threading.RLock()
+        self.invite_changed = threading.Condition()
         self.path = Path(state) / "calls.sqlite"
         with closing(self.db()) as db:
             db.execute("""CREATE TABLE IF NOT EXISTS calls(
@@ -40,6 +41,9 @@ class Calls:
             db.execute("""CREATE TABLE IF NOT EXISTS history_outbox(
                 call_id TEXT, signature TEXT, payload TEXT NOT NULL,
                 PRIMARY KEY(call_id,signature))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS voice_invitations(
+                id TEXT PRIMARY KEY, reason TEXT NOT NULL, opening TEXT NOT NULL, context TEXT NOT NULL,
+                expires REAL NOT NULL, ignored INTEGER NOT NULL DEFAULT 0, call_id TEXT UNIQUE)""")
             db.execute("""INSERT OR IGNORE INTO history_outbox
                 SELECT id,history_hash,pending_history FROM calls WHERE pending_history IS NOT NULL""")
             db.execute(
@@ -119,6 +123,44 @@ class Calls:
     def channel(call_id):
         return "momo-" + uuid.UUID(call_id).hex
 
+    def invite(self, body):
+        event_id = str(uuid.UUID(body["id"]))
+        values = [body[key] for key in ("reason", "opening", "context")]
+        for value, limit in zip(values, (100, 160, 2400)):
+            if not isinstance(value, str) or not value.strip() or len(value) > limit:
+                raise ValueError("invalid invitation")
+        ttl = body.get("ttl_seconds", 300)
+        if type(ttl) is not int or not 10 <= ttl <= 3600:
+            raise ValueError("invalid invitation lifetime")
+        with self.invite_changed, closing(self.db()) as db:
+            db.execute("""INSERT OR IGNORE INTO voice_invitations(id,reason,opening,context,expires)
+                          VALUES(?,?,?,?,?)""", (event_id, *values, time.time() + ttl))
+            row = db.execute("SELECT * FROM voice_invitations WHERE id=?", (event_id,)).fetchone()
+            if [row[key] for key in ("reason", "opening", "context")] != values:
+                raise CallError(409, "event_id_conflict")
+            self.invite_changed.notify_all()
+            return {"id": event_id, "expiresAt": row["expires"]}
+
+    def incoming(self, timeout=20):
+        def pending():
+            with closing(self.db()) as db:
+                row = db.execute("""SELECT id,reason,expires AS expiresAt FROM voice_invitations
+                    WHERE ignored=0 AND call_id IS NULL AND expires>? ORDER BY rowid LIMIT 1""",
+                    (time.time(),)).fetchone()
+                return dict(row) if row else None
+        with self.invite_changed:
+            return {"invitation": self.invite_changed.wait_for(pending, timeout) or None}
+
+    def ignore(self, event_id):
+        with closing(self.db()) as db:
+            db.execute("UPDATE voice_invitations SET ignored=1 WHERE id=? AND call_id IS NULL", (event_id,))
+        return {"ignored": True}
+
+    def event_for_call(self, call_id):
+        with closing(self.db()) as db:
+            row = db.execute("SELECT reason,opening,context FROM voice_invitations WHERE call_id=?", (call_id,)).fetchone()
+            return dict(row) if row else None
+
     def discover(self, call_id):
         # The list endpoint filters by channel on the server; its rows omit the channel name.
         for state in ("RUNNING", "STARTING"):
@@ -131,12 +173,16 @@ class Calls:
                 return items[0]["agent_id"]
         return None
 
-    def start(self, call_id, retain_audio=False):
+    def start(self, call_id, retain_audio=False, invitation_id=None):
         app, certificate = self.env["AGORA_APP_ID"], self.env["AGORA_APP_CERTIFICATE"]
         user, agent = int(self.env["AGORA_USER_UID"]), int(self.env["AGORA_AGENT_UID"])
         room = self.channel(call_id)
         with self.lock, closing(self.db()) as db:
             row = db.execute("SELECT * FROM calls WHERE id=?", (call_id,)).fetchone()
+            if row:
+                bound = db.execute("SELECT id FROM voice_invitations WHERE call_id=?", (call_id,)).fetchone()
+                if (bound["id"] if bound else None) != invitation_id:
+                    raise CallError(409, "call_invitation_conflict")
             if row and row["state"] in ("stopped", "stopping"):
                 raise CallError(409, "call_ended")
             if not row or row["state"] != "active":
@@ -152,6 +198,11 @@ class Calls:
                 if not row:
                     with db:
                         db.execute("BEGIN IMMEDIATE")
+                        if invitation_id:
+                            claimed = db.execute("""UPDATE voice_invitations SET call_id=? WHERE id=?
+                                AND ignored=0 AND call_id IS NULL AND expires>?""", (call_id, invitation_id, time.time()))
+                            if not claimed.rowcount:
+                                raise CallError(410, "invitation_unavailable")
                         db.execute("INSERT INTO calls(id,state,created) VALUES(?,'starting',?)", (call_id, time.time()))
                         if retain_audio:
                             db.execute("INSERT INTO audio_capture VALUES(?)", (call_id,))
@@ -159,6 +210,7 @@ class Calls:
                 existing = self.discover(call_id) if row else None
                 secret = self.callback_key(call_id)
                 if not existing:
+                    event = self.event_for_call(call_id) if invitation_id else None
                     reply = self.api(
                         "/join",
                         {
@@ -187,6 +239,7 @@ class Calls:
                                     },
                                 },
                                 "llm": {
+                                    **({"greeting_message": event["opening"]} if event else {}),
                                     "url": self.env["MOMO_LLM_URL"],
                                     "api_key": secret,
                                     "vendor": "custom",
@@ -343,3 +396,6 @@ class Calls:
                        AND NOT EXISTS (SELECT 1 FROM history_outbox WHERE call_id=calls.id)""",
                     (time.time() - 86400 * 2,),
                 )
+                db.execute("""DELETE FROM voice_invitations WHERE expires<?
+                    AND (call_id IS NULL OR NOT EXISTS (SELECT 1 FROM calls WHERE id=voice_invitations.call_id))""",
+                    (time.time() - 86400 * 2,))

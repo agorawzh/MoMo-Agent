@@ -208,6 +208,7 @@ struct PhoneRootView: View {
             )
             .ignoresSafeArea()
         }
+        .modifier(ForegroundVoiceCalls(runtime: runtime, listening: scenePhase == .active && !showingSettings))
     }
 
     private func updateChatVisibility() {

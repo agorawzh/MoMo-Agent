@@ -568,9 +568,7 @@ private struct PhoneTaskControlsHost: View {
 }
 
 private struct PhoneComposerHost: View {
-    @Environment(EarphoneCaptureRuntime.self) private var earphone: EarphoneCaptureRuntime?
-    @State private var showsLiveVoice = false
-    @State private var liveVoice = LiveVoiceSession()
+    @Environment(\.openMoMoVoiceCall) private var openVoiceCall
     let store: RemoteTaskStore
     var focusRequestToken: UInt64 = 0
     let voiceInputEnabled: Bool
@@ -594,7 +592,7 @@ private struct PhoneComposerHost: View {
             dictate: dictate,
             stopPlayback: stopPlayback,
             voiceInputEnabled: voiceInputEnabled,
-            openLiveVoice: { showsLiveVoice = true }
+            openLiveVoice: openVoiceCall
         ) {
             do {
                 try store.enqueue()
@@ -603,15 +601,6 @@ private struct PhoneComposerHost: View {
             } catch {
                 onError(error.localizedDescription)
             }
-        }
-        .fullScreenCover(isPresented: $showsLiveVoice, onDismiss: {
-            liveVoice.end()
-            Task {
-                await liveVoice.waitUntilClosed()
-                await store.refresh(userInitiated: true)
-            }
-        }) {
-            LiveVoiceView(session: liveVoice, start: { liveVoice.start(earphone: earphone, stopPlayback: stopPlayback) })
         }
     }
 }
