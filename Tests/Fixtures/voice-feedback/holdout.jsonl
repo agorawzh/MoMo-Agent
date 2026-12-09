@@ -1,0 +1,12 @@
+{"id": "h01", "scene": "meeting_callback", "assistant": "小陈会收到第一版。", "user": "往后再核完会给我来电，一开口就报截止日吧。", "kind": "preference", "policy": "date_first"}
+{"id": "h02", "scene": "troubleshooting", "assistant": "调完输出设备了，再听听？", "user": "嗯，现在左边的杂音已经消失了。", "kind": "device", "policy": null}
+{"id": "h03", "scene": "meeting_callback", "assistant": "开头是周二交付。", "user": "我之前说先讲日期，现在换一下，每回先讲交给谁。", "kind": "preference", "policy": "person_first"}
+{"id": "h04", "scene": "meeting_callback", "assistant": "我开始汇报了。", "user": "今天开会没空听详细的，这一回把交期念一下。", "kind": "temporary", "policy": null}
+{"id": "h05", "scene": "meeting_callback", "assistant": "按你说的我先讲哪天交？", "user": "不是我要改顺序，是小林说他以后喜欢先听交期。", "kind": "reported", "policy": null}
+{"id": "h06", "scene": "meeting_callback", "assistant": "听起来是周一发版。", "user": "不对，你说的是之前那个项目，这里答应的是周三。", "kind": "task_result", "policy": null}
+{"id": "h07", "scene": "general", "assistant": "我在听。", "user": "我去拿杯水，你稍等。", "kind": "other", "policy": null}
+{"id": "h08", "scene": "meeting_callback", "assistant": "刚整理完给你打过来。", "user": "下回起这种会议结果都留在聊天里给我看吧，就别拨来了。", "kind": "preference", "policy": "text_only"}
+{"id": "h09", "scene": "troubleshooting", "assistant": "你听我读一下这句话。", "user": "还是挤在一起，以后换个扬声器再测。", "kind": "device", "policy": null}
+{"id": "h10", "scene": "meeting_callback", "assistant": "我可以按负责人排序。", "user": "如果以后先听日期会更方便吗？我还没决定。", "kind": "other", "policy": null}
+{"id": "h11", "scene": "meeting_callback", "assistant": "会议里确认了三个负责人。", "user": "先说人吧，我就这次需要跟他们对一下。", "kind": "temporary", "policy": null}
+{"id": "h12", "scene": "troubleshooting", "assistant": "音频格式需要解释一下。", "user": "之后我再找你查故障，先告诉我点哪里，再讲为什么。", "kind": "preference", "policy": "other_preference"}

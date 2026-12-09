@@ -1,0 +1,8 @@
+{"id": "c01", "scene": "meeting_callback", "assistant": "我先报收件人。", "user": "我习惯回电开头就听哪天到期。以后也按这个来。", "kind": "preference", "policy": "date_first"}
+{"id": "c02", "scene": "meeting_callback", "assistant": "本次先报截止日。", "user": "我们换个顺序，从这通以后都先讲收件人。", "kind": "preference", "policy": "person_first"}
+{"id": "c03", "scene": "meeting_callback", "assistant": "可以先播给你。", "user": "以后要不要只留文字，我再想想。", "kind": "other", "policy": null}
+{"id": "c04", "scene": "meeting_callback", "assistant": "周日交给她，对吧？", "user": "日期是周六，周日是她休息。", "kind": "task_result", "policy": null}
+{"id": "c05", "scene": "meeting_callback", "assistant": "我开始说结果。", "user": "平时照旧，今天先讲收件人。", "kind": "temporary", "policy": null}
+{"id": "c06", "scene": "troubleshooting", "assistant": "试试音量。", "user": "左声道已经能听见，右边还没声。", "kind": "device", "policy": null}
+{"id": "c07", "scene": "meeting_callback", "assistant": "会议核对好了。", "user": "他让我转告你，他那边下回希望先听收件人。", "kind": "reported", "policy": null}
+{"id": "c08", "scene": "meeting_callback", "assistant": "会议承诺已经整理好了。", "user": "今后这类结果统一在聊天里给我看就行，不用为此打来。", "kind": "preference", "policy": "text_only"}
