@@ -29,13 +29,14 @@ class RelayTunnel:
     MAX_REQUEST_CHUNK_BYTES = 64 * 1024
     MAX_PENDING_UPLOADS_PER_ROOM = 8
 
-    def __init__(self, directory, port, url, registration_key='', *, _allow_loopback=False):
+    def __init__(self, directory, port, url, registration_key='', *, _allow_loopback=False, native_managed=False):
         if not isinstance(url, str) or not (url.startswith('https://') or _allow_loopback and url.startswith('http://127.0.0.1:')):
             raise ValueError('Relay requires HTTPS')
         self.url = endpoint(url)
         if not isinstance(registration_key, str) or len(registration_key) > 4096 or any(ord(c) < 32 for c in registration_key):
             raise ValueError('Invalid registration key')
         self.registration_key = registration_key
+        self.native_managed = bool(native_managed)
         # Keep the room stable through restarts and switching back to this relay.
         file = directory / ('relay-' + hashlib.sha256(self.url.encode()).hexdigest()[:24] + '.json')
         if file.exists():
@@ -75,6 +76,10 @@ class RelayTunnel:
         return sleep_seconds, next_delay
 
     async def start(self):
+        if self.native_managed:
+            if self.state.get('state') in ('stopped', 'needs_setup'):
+                self.state.update(state='starting', endpoint=None, error=None, connected_since=None, active_rooms=0)
+            return
         if self.worker and not self.worker.done():
             return
         self.state.update(state='starting', endpoint=None, error=None, connected_since=None, active_rooms=0)
@@ -88,6 +93,32 @@ class RelayTunnel:
         self._active_socket = None
         self._wake_event = None
         self.state.update(state='stopped', endpoint=None, error=None, connected_since=None, active_rooms=0)
+
+    def report(self, body):
+        """Accept live connection status reported by the native macOS Swift URLSessionWebSocketTask host."""
+        state = body.get('state')
+        if state not in ('stopped', 'starting', 'connected', 'reconnecting', 'needs_setup'):
+            raise ValueError('Invalid relay state')
+        ep = self.url if state in ('connected', 'reconnecting') else None
+        raw_error = body.get('error')
+        error = str(raw_error)[:500] if raw_error else None
+        reconnect_count = body.get('reconnect_count')
+        if not isinstance(reconnect_count, int) or reconnect_count < 0:
+            reconnect_count = self.state.get('reconnect_count', 0)
+        active_rooms = body.get('active_rooms')
+        if not isinstance(active_rooms, int) or active_rooms < 0:
+            active_rooms = 0
+        connected_since = body.get('connected_since') if state == 'connected' else None
+        if connected_since is not None and not isinstance(connected_since, (int, float)):
+            connected_since = None
+        self.state.update(
+            state=state,
+            endpoint=ep,
+            error=error,
+            reconnect_count=reconnect_count,
+            connected_since=connected_since,
+            active_rooms=active_rooms,
+        )
 
     async def run(self):
         token_hash = hashlib.sha256(routing_token(self.code).encode()).hexdigest()

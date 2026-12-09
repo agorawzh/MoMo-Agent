@@ -6,7 +6,6 @@ import MoMoContracts
 
 struct DesktopRoot: View {
     @Bindable var model: DesktopModel
-    @State private var sidebarLabelsVisible = true
     @State private var visitedTabs: Set<String> = ["chat"]
     @State private var chatDetailOpen = false
     @State private var memoryDetailOpen = ProcessInfo.processInfo.environment["MOMO_UI_PREVIEW"] == "1"
@@ -53,7 +52,6 @@ struct DesktopRoot: View {
         VStack(spacing: 0) {
             DesktopTopChromeBar(
                 model: model,
-                sidebarLabelsVisible: $sidebarLabelsVisible,
                 chatDetailOpen: $chatDetailOpen,
                 activeDetailOpen: activeDetailBinding
             )
@@ -64,7 +62,6 @@ struct DesktopRoot: View {
                     online: model.status?.agentOnline == true,
                     busy: model.taskStore?.hasActiveTask == true,
                     memoryCount: model.vaultSnapshot.flatVisibleItems.count,
-                    showLabels: sidebarLabelsVisible,
                     onSelect: { target in
                         if target == "sources" && model.selection == "sources" {
                             sourcesResetToken &+= 1
@@ -76,7 +73,7 @@ struct DesktopRoot: View {
                         openWindow(id: MoMoAgentMacApp.settingsID)
                     }
                 )
-                .frame(width: sidebarLabelsVisible ? 74 : 58)
+                .frame(width: 74)
 
                 // Floating white workspace card framed against the outer gray shell (#F2F2F4 / #0D0D0F).
                 VStack(spacing: 0) {
@@ -365,11 +362,9 @@ private struct DesktopKeepAliveTabHost<Content: View>: NSViewRepresentable {
     }
 }
 
-/// Unified 44pt top gray chrome bar housing traffic lights space, sidebar density toggle aligned flush with the
-/// floating workspace card's left edge, and right-aligned toolbar controls.
+/// Unified 44pt top gray chrome bar housing traffic lights clearance and right-aligned toolbar controls.
 private struct DesktopTopChromeBar: View {
     @Bindable var model: DesktopModel
-    @Binding var sidebarLabelsVisible: Bool
     @Binding var chatDetailOpen: Bool
     @Binding var activeDetailOpen: Bool
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
@@ -379,16 +374,10 @@ private struct DesktopTopChromeBar: View {
             DesktopWindowDragRegion()
 
             HStack(spacing: 0) {
-                // Keep clear of native traffic lights (~70pt) and align flush with the B2 ceramic rail edge.
+                // Keep clear of native traffic lights (~70pt) and the B2 ceramic rail width.
                 Color.clear
-                    .frame(width: sidebarLabelsVisible ? 74 : 72)
+                    .frame(width: 74)
                     .allowsHitTesting(false)
-
-                DesktopSidebarToggleButton(sidebarVisible: sidebarLabelsVisible) {
-                    withAnimation(reducedMotion ? nil : .spring(duration: 0.28, bounce: 0.08)) {
-                        sidebarLabelsVisible.toggle()
-                    }
-                }
 
                 Spacer(minLength: 12)
 
@@ -520,14 +509,12 @@ struct DesktopRightInspectorContainer<Content: View>: View {
 }
 
 /// Elevated ceramic narrow rail resting directly on the outer desktop shell (B2: crisp white/graphite floating tile).
-/// Defaults to a 74pt icon + micro-caption rail (`showLabels == true`) and toggles to a
-/// 58pt icon-only rail (`showLabels == false`) while preserving all ⌘1–⌘4 / ⌘, affordances.
+/// Fixed 74pt icon + micro-caption rail preserving all ⌘1–⌘4 / ⌘, affordances.
 private struct DesktopSidebarRail: View {
     let selection: String
     let online: Bool
     let busy: Bool
     let memoryCount: Int
-    let showLabels: Bool
     let onSelect: (String) -> Void
     let onOpenSettings: () -> Void
     @State private var commandHeld = false
@@ -547,7 +534,7 @@ private struct DesktopSidebarRail: View {
     var body: some View {
         VStack(alignment: .center, spacing: 0) {
             DesktopSidebarBrandBadge(
-                size: showLabels ? 32 : 28,
+                size: 32,
                 online: online,
                 busy: busy,
                 helpText: brandHelpText
@@ -570,7 +557,6 @@ private struct DesktopSidebarRail: View {
                     icon: "bubble.left",
                     activeIcon: "bubble.left.fill",
                     isSelected: selection == "chat",
-                    showLabel: showLabels,
                     keycap: commandHeld ? "⌘1" : nil,
                     showBusyDot: busy && selection != "chat",
                     accessibilityID: "desktop.destination.chat",
@@ -585,7 +571,6 @@ private struct DesktopSidebarRail: View {
                     icon: "sun.horizon",
                     activeIcon: "sun.horizon.fill",
                     isSelected: selection == "today",
-                    showLabel: showLabels,
                     keycap: commandHeld ? "⌘2" : nil,
                     showBusyDot: false,
                     accessibilityID: "desktop.destination.today",
@@ -600,7 +585,6 @@ private struct DesktopSidebarRail: View {
                     icon: "waveform",
                     activeIcon: "waveform",
                     isSelected: selection == "sources",
-                    showLabel: showLabels,
                     keycap: commandHeld ? "⌘3" : nil,
                     showBusyDot: false,
                     accessibilityID: "desktop.destination.sources",
@@ -615,7 +599,6 @@ private struct DesktopSidebarRail: View {
                     icon: "book.closed",
                     activeIcon: "book.closed.fill",
                     isSelected: selection == "memory",
-                    showLabel: showLabels,
                     keycap: commandHeld ? "⌘4" : nil,
                     showBusyDot: false,
                     accessibilityID: "desktop.destination.memory",
@@ -639,7 +622,6 @@ private struct DesktopSidebarRail: View {
                 title: String(localized: "设置"),
                 helpText: String(localized: "设置（⌘,）"),
                 icon: "gearshape",
-                showLabel: showLabels,
                 keycap: commandHeld ? "⌘," : nil,
                 action: onOpenSettings
             )
@@ -929,31 +911,6 @@ private struct CodexSidebarPaneIcon: View {
     }
 }
 
-private struct DesktopSidebarToggleButton: View {
-    let sidebarVisible: Bool
-    let action: () -> Void
-    @State private var hovered = false
-
-    var body: some View {
-        Button(action: action) {
-            CodexSidebarPaneIcon(side: .left)
-                .foregroundStyle(hovered ? MoMoPalette.ink : MoMoPalette.ink.opacity(0.62))
-                .frame(width: 30, height: 30)
-                .background(
-                    hovered ? MoMoPalette.hoverFill : Color.clear,
-                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                )
-                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        }
-        .buttonStyle(MoMoPressableButtonStyle(scale: 0.95))
-        .onHover { hovered = $0 }
-        .help(sidebarVisible ? "收起侧栏文字（⌃⌘S）" : "显示侧栏文字（⌃⌘S）")
-        .accessibilityLabel(sidebarVisible ? "收起侧栏文字" : "显示侧栏文字")
-        .accessibilityIdentifier("desktop.sidebarToggle")
-        .keyboardShortcut("s", modifiers: [.command, .control])
-    }
-}
-
 private struct DesktopRightPanelToggleButton: View {
     let isOpen: Bool
     let action: () -> Void
@@ -985,7 +942,6 @@ private struct DesktopSidebarRailItem: View {
     let icon: String
     let activeIcon: String
     let isSelected: Bool
-    let showLabel: Bool
     let keycap: String?
     let showBusyDot: Bool
     let accessibilityID: String?
@@ -1013,7 +969,7 @@ private struct DesktopSidebarRailItem: View {
     }
 
     var body: some View {
-        let tileWidth: CGFloat = showLabel ? 42 : 38
+        let tileWidth: CGFloat = 42
         let tileShape = RoundedRectangle(cornerRadius: 11, style: .continuous)
 
         let btn = Button(action: action) {
@@ -1055,25 +1011,23 @@ private struct DesktopSidebarRailItem: View {
                 }
                 .frame(width: tileWidth, height: 34)
 
-                if showLabel {
-                    Group {
-                        if let keycap {
-                            Text(keycap)
-                                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                                .foregroundStyle(isSelected ? MoMoPalette.ink : MoMoPalette.muted)
-                        } else {
-                            Text(LocalizedStringKey(title))
-                                .font(.system(size: 10.5, weight: isSelected ? .semibold : .regular))
-                                .tracking(-0.08)
-                                .foregroundStyle(isSelected ? MoMoPalette.ink : (hovered ? MoMoPalette.ink.opacity(0.86) : MoMoPalette.muted.opacity(0.88)))
-                        }
+                Group {
+                    if let keycap {
+                        Text(keycap)
+                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(isSelected ? MoMoPalette.ink : MoMoPalette.muted)
+                    } else {
+                        Text(LocalizedStringKey(title))
+                            .font(.system(size: 10.5, weight: isSelected ? .semibold : .regular))
+                            .tracking(-0.08)
+                            .foregroundStyle(isSelected ? MoMoPalette.ink : (hovered ? MoMoPalette.ink.opacity(0.86) : MoMoPalette.muted.opacity(0.88)))
                     }
-                    .lineLimit(1)
-                    .frame(height: 13)
                 }
+                .lineLimit(1)
+                .frame(height: 13)
             }
-            .frame(width: showLabel ? 58 : 44)
-            .padding(.vertical, showLabel ? 2 : 1)
+            .frame(width: 58)
+            .padding(.vertical, 2)
             .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .buttonStyle(MoMoPressableButtonStyle(scale: 0.95))
@@ -1095,13 +1049,12 @@ private struct DesktopSidebarRailUtilityButton: View {
     let title: String
     let helpText: String
     let icon: String
-    let showLabel: Bool
     let keycap: String?
     let action: () -> Void
     @State private var hovered = false
 
     var body: some View {
-        let tileWidth: CGFloat = showLabel ? 42 : 38
+        let tileWidth: CGFloat = 42
         Button(action: action) {
             VStack(spacing: 3.5) {
                 Image(systemName: icon)
@@ -1114,25 +1067,23 @@ private struct DesktopSidebarRailUtilityButton: View {
                     )
                     .accessibilityHidden(true)
 
-                if showLabel {
-                    Group {
-                        if let keycap {
-                            Text(keycap)
-                                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                                .foregroundStyle(MoMoPalette.muted)
-                        } else {
-                            Text(LocalizedStringKey(title))
-                                .font(.system(size: 10.5, weight: .regular))
-                                .tracking(-0.08)
-                                .foregroundStyle(hovered ? MoMoPalette.ink.opacity(0.86) : MoMoPalette.muted.opacity(0.85))
-                        }
+                Group {
+                    if let keycap {
+                        Text(keycap)
+                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(MoMoPalette.muted)
+                    } else {
+                        Text(LocalizedStringKey(title))
+                            .font(.system(size: 10.5, weight: .regular))
+                            .tracking(-0.08)
+                            .foregroundStyle(hovered ? MoMoPalette.ink.opacity(0.86) : MoMoPalette.muted.opacity(0.85))
                     }
-                    .lineLimit(1)
-                    .frame(height: 13)
                 }
+                .lineLimit(1)
+                .frame(height: 13)
             }
-            .frame(width: showLabel ? 58 : 44)
-            .padding(.vertical, showLabel ? 2 : 1)
+            .frame(width: 58)
+            .padding(.vertical, 2)
             .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .buttonStyle(MoMoPressableButtonStyle(scale: 0.95))
@@ -1282,10 +1233,8 @@ struct DesktopDevices: View {
                     }
                 }
                 DesktopNetworkProxy(model: model)
-                if model.status?.tunnel.mode != "relay" {
-                    Divider().padding(.vertical, 2)
-                    DesktopBackupRelay(model: model)
-                }
+                Divider().padding(.vertical, 2)
+                DesktopBackupRelay(model: model)
             }.padding(.top, 12).padding(.leading, 5)
         } label: {
             Text("连接详情")
@@ -1358,7 +1307,7 @@ private struct DesktopBackupRelay: View {
                 Spacer()
                 Text(statusText).font(.callout).foregroundStyle(backup?.state == "connected" ? .green : .secondary)
             }
-            Text("与 Tailscale 并行运行，主链路受阻时手机自动无感切换。")
+            Text("与主通道并行运行，主链路受阻时手机自动无感切换。")
                 .font(.caption).foregroundStyle(.secondary)
             TextField("https://relay.example.com", text: $endpoint)
                 .textFieldStyle(.roundedBorder)

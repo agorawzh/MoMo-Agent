@@ -12,6 +12,7 @@
 [![License](https://img.shields.io/badge/license-AGPL--3.0--only-3B82F6?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-watchOS%2010%2B%20%7C%20iOS%2018%2B%20%7C%20macOS%2015%2B-4A4A46?style=flat-square)](https://github.com/Miri-Labs/MoMo-Agent)
 [![Models](https://img.shields.io/badge/Hugging%20Face-CoreML%20Models-FFD21E?style=flat-square)](https://huggingface.co/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML)
+[![Benchmark](https://img.shields.io/badge/Benchmark-MoMo%20Personal%20Agent-6E40C9?style=flat-square)](https://github.com/Miri-Labs/MoMo-Personal-Agent-Benchmark)
 
 English | [简体中文](./README.zh-CN.md)
 
@@ -157,6 +158,22 @@ uvx --from huggingface_hub hf download xilanhua12138/MoMo-Agent-Mac-Speech-CoreM
 2. Open `MoMoAgent.xcodeproj`. Select the `MoMoAgent` scheme and your iPhone as the run destination. Press **⌘R**.
 3. If the companion app does not install automatically, open the Watch app on your iPhone. Find MoMo Agent under **Available Apps** and tap **Install**.
 4. Open MoMo Agent on the iPhone and scan the pairing QR code on your Mac.
+
+---
+
+### Open Benchmark & Built-in `benchmark-contribute` Skill
+
+We maintain the open [**MoMo Personal Agent Benchmark**](https://github.com/Miri-Labs/MoMo-Personal-Agent-Benchmark) (standard **PALE LifePack 1.0** format, starting with 40 synthetic tasks and open to any scenario across `notes`, `tasks`, `mail`, `calendar`, `messages`, `contacts`, and `files`) to evaluate personal agents on real-world reliability: pending/failed transcripts, revised/deleted records, speaker ambiguity, cross-app conflicts, prompt injections, and write-authorization boundaries.
+
+MoMo Agent ships with a built-in **`benchmark-contribute`** skill so you can turn any tricky real-world session or edge case into an anonymized benchmark PR directly from chat:
+
+- **Explicit user-initiated only**: MoMo never triggers or suggests benchmark contributions proactively during normal chats, recordings, or daily pulses. It activates **only when you explicitly ask** in chat, e.g.:
+  > *"Anonymize this case and open a PR to MoMo Personal Agent Benchmark"*
+  > （or in Chinese: *「把刚才这个 case 脱敏后给 MoMo Personal Agent Benchmark 提个 PR」*）
+- **100% synthetic anonymization & owner blocklist**: Replaces all real names, organizations, locations, dates, and amounts with coherent fictional equivalents (RFC 2606 `@example.com` emails, FCC `555-01xx` phones), and runs `scripts/pii_audit.py` against both your case and a local blocklist extracted from your `USER.md` / `MEMORY.md` (with **Presidio**, **`detect-secrets`**, and **Gitleaks** enforced in PR CI).
+- **Mandatory preview & approval gate**: MoMo always displays the full sanitized preview and a one-tap confirmation card first—it will never run `git push`, fork, or `gh pr create` until you explicitly approve.
+
+You can also contribute via CLI or other agents (Claude Code, Codex, Antigravity) using [`CONTRIBUTING.md`](https://github.com/Miri-Labs/MoMo-Personal-Agent-Benchmark/blob/main/CONTRIBUTING.md) and the portable skill [`skills/contribute-benchmark-case/SKILL.md`](https://github.com/Miri-Labs/MoMo-Personal-Agent-Benchmark/blob/main/skills/contribute-benchmark-case/SKILL.md).
 
 ---
 

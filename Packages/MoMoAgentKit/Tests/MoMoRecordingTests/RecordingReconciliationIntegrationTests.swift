@@ -56,16 +56,15 @@ import MoMoRecording
                         _ = try await phone.commitReceivedChunk(deliver(chunk, to: phone, root: fixture.root))
                         retransmitted += 1
                     }
-                    try await watch.fileReplaysScheduled(batch)
                 }
                 pages += 1
             }
         }
         #expect(retransmitted == 252, "Files already on the phone only need receipts, not another transfer.")
-        #expect(pages == 64)
+        // Round 1 reconciles all 503 pending chunks (32 pages); Round 2 reconciles only the 252 still-pending chunks (16 pages), skipping the 251 already removed.
+        #expect(pages == 48)
         #expect(try await watch.queueSummary(sessionID: m.sessionID).pendingChunkCount == 0)
         #expect(try await phone.pendingReceipts().isEmpty)
-        #expect(try await watch.pendingFileReplays().isEmpty)
         for index in [0, 251, 502] {
             let envelope = encoded[index].envelope
             let lease = try await phone.acquireAudioLease(chunkID: envelope.manifest.chunkID)
@@ -110,12 +109,6 @@ import MoMoRecording
 
         let restartedWatch = try fixture.store()
         #expect(try await restartedWatch.confirmedReceipt(chunkID: chunk.envelope.manifest.chunkID) == nil)
-        let replay = try await restartedWatch.pendingFileReplays()
-        #expect(replay == [chunk.envelope.manifest.chunkID])
-        try await restartedWatch.fileReplaysScheduled(replay)
-        await #expect(throws: RecordingError.receiptNeedsReconciliation(chunk.envelope.manifest.chunkID)) {
-            try await restartedWatch.applyReceipt(originalReceipt)
-        }
         #expect(try await restartedWatch.cleanupAcknowledgedChunks().isEmpty)
         let page = try await restartedWatch.pendingChunkBatch(after: 0)
         let resend = try #require(page.first).chunk
@@ -123,28 +116,24 @@ import MoMoRecording
             Issue.record("Matching preserved original must repair the missing phone file"); return
         }
         #expect(repairedReceipt == originalReceipt)
-        let repairedRequest = try #require(await restartedWatch.nextReconciliationRequest(sourceDeviceID: m.sourceDeviceID, beginNewRound: true))
-        let repairedResponse = try await phone.receiveReconcileRequest(repairedRequest)
-        #expect(repairedResponse.results.map(\.state) == [.received(originalReceipt)])
-        let confirmation = try await restartedWatch.applyReconciliationResponse(repairedResponse)
-        let applied = try #require(confirmation.receiptApplications.first)
+        // Direct restored Receipt from iPhone is accepted immediately without forcing another reconciliation hold cycle.
+        let applied = try await restartedWatch.applyReceipt(repairedReceipt)
+        #expect(applied.receipt == repairedReceipt)
         #expect(try await restartedWatch.confirmedReceipt(chunkID: chunk.envelope.manifest.chunkID) == repairedReceipt)
         #expect(try await restartedWatch.cleanupAcknowledgedChunks() == [chunk.envelope.manifest.chunkID])
         #expect(!FileManager.default.fileExists(atPath: chunk.audioURL.path))
         #expect(try await restartedWatch.applyReconciliationResponse(previousSuccess).ignored)
 
-        // Drop ReceiptApplied too. Both stores retain enough identity to resend the same acknowledgment.
+        // Drop ReceiptApplied too: Watch keeps it undelivered in controlBatch(kind: .receipt), and removed chunks are never re-audited.
         let reopenedWatch = try fixture.store()
         let reopenedPhone = try ArchiveStore(rootURL: phone.rootURL, receiverDeviceID: fixture.receiverID)
-        let finalRequest = try #require(await reopenedWatch.nextReconciliationRequest(sourceDeviceID: m.sourceDeviceID, beginNewRound: true))
-        let finalResponse = try await reopenedPhone.receiveReconcileRequest(finalRequest)
-        let final = try await reopenedWatch.applyReconciliationResponse(finalResponse)
-        #expect(final.receiptApplications == [applied])
+        #expect(try await reopenedWatch.nextReconciliationRequest(sourceDeviceID: m.sourceDeviceID, beginNewRound: true) == nil)
+        let pendingControls = try await reopenedWatch.controlBatch(kind: .receipt, after: 0)
+        #expect(pendingControls.map(\.message) == [.receiptApplied(applied)])
         try await reopenedPhone.applyReceipt(applied)
         try await reopenedPhone.applyReceipt(applied)
         #expect(try await reopenedPhone.pendingReceipts().isEmpty)
         #expect(try await reopenedWatch.pendingChunks().isEmpty)
-        #expect(try await reopenedWatch.pendingFileReplays().isEmpty)
         let restoredLease = try await reopenedPhone.acquireAudioLease(chunkID: chunk.envelope.manifest.chunkID)
         #expect(try ContentHash.sha256(fileAt: restoredLease.audioURL) == chunk.envelope.manifest.audioSHA256)
         await reopenedPhone.releaseAudioLease(id: restoredLease.id)

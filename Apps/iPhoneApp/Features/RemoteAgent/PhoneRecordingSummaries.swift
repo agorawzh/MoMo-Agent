@@ -19,6 +19,9 @@ final class PhoneRecordingSummaries {
     @ObservationIgnored private var polling: Task<Void, Never>?
     @ObservationIgnored private var inFlight: Task<Void, Never>?
     @ObservationIgnored private var active = false
+    @ObservationIgnored private var lastValidatedToken: ArchiveStore.TimelineRevisionToken?
+    @ObservationIgnored private var lastValidatedRevisions: Set<String> = []
+    @ObservationIgnored private var idlePollStreak = 0
     nonisolated private static let terminalStates: Set<String> = ["done", "needs_review", "superseded"]
 
     nonisolated private static func isTerminal(_ state: String?) -> Bool {
@@ -122,7 +125,11 @@ final class PhoneRecordingSummaries {
                 updated.items[revision] = Item(window: window)
             }
         }
-        if updated.items.keys != saved.items.keys { try await commitAsync(updated) }
+        if updated.items.keys != saved.items.keys {
+            idlePollStreak = 0
+            lastValidatedToken = nil
+            try await commitAsync(updated)
+        }
         if active { refresh() }
         return saved.items.reduce(into: [:]) { result, entry in
             if valid.contains(entry.key), let receipt = entry.value.receipt,
@@ -132,26 +139,40 @@ final class PhoneRecordingSummaries {
 
     func foreground() {
         active = true
+        idlePollStreak = 0
         guard polling == nil else { return }
         polling = Task { [weak self] in
             while !Task.isCancelled {
                 self?.refresh()
-                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                let streak = self?.idlePollStreak ?? 0
+                let delaySeconds: Int = switch streak {
+                case 0: 5
+                case 1: 10
+                case 2: 20
+                default: 30
+                }
+                do { try await Task.sleep(for: .seconds(delaySeconds)) } catch { return }
             }
         }
     }
     func background() {
         active = false; polling?.cancel(); polling = nil
         inFlight?.cancel() // Detaches only. Never cancels a Mac run.
+        idlePollStreak = 0
     }
     private func refresh() {
         guard inFlight == nil, hasActiveItems else { return }
         inFlight = Task { [weak self] in
             guard let self else { return }
             defer { inFlight = nil }
-            do { try await synchronize(); failure = nil }
+            do {
+                let progressed = try await synchronize()
+                failure = nil
+                idlePollStreak = progressed ? 0 : min(idlePollStreak + 1, 3)
+            }
             catch is CancellationError { }
             catch {
+                idlePollStreak = min(idlePollStreak + 1, 3)
                 if case AgentClientError.http(401, _, _, _) = error {
                     background(); onAuthenticationRequired?(error)
                 } else {
@@ -161,20 +182,31 @@ final class PhoneRecordingSummaries {
             }
         }
     }
-    private func synchronize() async throws {
+    private func synchronize() async throws -> Bool {
         var pendingWindows: [String: TimelineWindow] = [:]
         for (revision, item) in saved.items where !Self.isTerminal(item.receipt?.state) {
             if let window = item.window {
                 pendingWindows[revision] = window
             }
         }
-        guard !pendingWindows.isEmpty else { return }
-        let valid = try await archive.validTimelineSummaryRevisions(Array(pendingWindows.values))
+        guard !pendingWindows.isEmpty else { return false }
+        let pendingKeys = Set(pendingWindows.keys)
+        let validatedToken = try await archive.timelineRevisionToken()
+        let valid: Set<String>
+        if lastValidatedToken == validatedToken, pendingKeys.isSubset(of: lastValidatedRevisions) {
+            valid = lastValidatedRevisions
+        } else {
+            valid = try await archive.validTimelineSummaryRevisions(Array(pendingWindows.values))
+            lastValidatedToken = validatedToken
+            lastValidatedRevisions = valid
+        }
         var updated = saved
         var dirty = false
+        var madeProgress = false
         for revision in pendingWindows.keys where !valid.contains(revision) {
             updated.items[revision] = nil
             dirty = true
+            madeProgress = true
         }
         if dirty { try await commitAsync(updated); dirty = false }
         let orderedRevisions = pendingWindows.keys.filter { valid.contains($0) && saved.items[$0] != nil }.sorted { lhs, rhs in
@@ -203,15 +235,23 @@ final class PhoneRecordingSummaries {
                 guard receipt.revision == revision, item.receipt == nil || item.receipt?.id == receipt.id,
                       ["pending", "running", "done", "needs_review", "superseded"].contains(receipt.state),
                       receipt.state != "done" || receipt.text?.isEmpty == false else { throw AgentClientError.invalidResponse }
-                // The source may have changed while the network was suspended.
-                let current = try await archive.validTimelineSummaryRevisions([window])
-                guard current.contains(revision), saved.items[revision] != nil else { continue }
+                // Re-validate against SQLite ONLY when archive.sqlite actually mutated while the
+                // network request was in flight, avoiding N redundant full timelineDay rebuilds.
+                let tokenAfter = try await archive.timelineRevisionToken()
+                if tokenAfter != validatedToken {
+                    let current = try await archive.validTimelineSummaryRevisions([window])
+                    lastValidatedToken = nil
+                    guard current.contains(revision), saved.items[revision] != nil else { continue }
+                } else {
+                    guard saved.items[revision] != nil else { continue }
+                }
                 if saved.items[revision]?.receipt != receipt {
                     saved.items[revision]?.receipt = receipt
                     if Self.isTerminal(receipt.state) {
                         saved.items[revision]?.window = nil
                     }
                     dirty = true
+                    madeProgress = true
                     if receipt.state == "done" { anyCompleted = true }
                 }
             } catch is CancellationError {
@@ -228,6 +268,7 @@ final class PhoneRecordingSummaries {
         if dirty { try await commitAsync(saved) }
         if anyCompleted { onChanged?() }
         if let firstError { throw firstError }
+        return madeProgress
     }
     private func commitAsync(_ state: State) async throws {
         let previous = saved

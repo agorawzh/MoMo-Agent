@@ -491,6 +491,26 @@ final class LifeIllustrationJourneyLayoutTests: XCTestCase {
         let parallelElapsed = t0.duration(to: clock.now)
         XCTAssertEqual(batch.count, 4)
         XCTAssertLessThan(parallelElapsed, .milliseconds(220), "4 legs must resolve in parallel, took \(parallelElapsed)")
+
+        // 4) Negative-cache: an unsnappable leg fails once and is skipped synchronously on subsequent opens.
+        let failCounter = Counter()
+        let failingCache = JourneyRoadRouteCache(storageURL: nil) { _, _, _ in
+            failCounter.inc()
+            return nil
+        }
+        let unsnappableCoords: [CLLocationCoordinate2D] = [
+            .init(latitude: 31.1000, longitude: 121.3000),
+            .init(latitude: 31.1100, longitude: 121.3100),
+        ]
+        XCTAssertFalse(failingCache.isKnownUnsnappable(coordinates: unsnappableCoords))
+        let firstAttempt = await failingCache.resolve(coordinates: unsnappableCoords)
+        XCTAssertNil(firstAttempt)
+        let callsAfterFirst = failCounter.value
+        XCTAssertGreaterThan(callsAfterFirst, 0)
+        XCTAssertTrue(failingCache.isKnownUnsnappable(coordinates: unsnappableCoords))
+        let secondAttempt = await failingCache.resolve(coordinates: unsnappableCoords)
+        XCTAssertNil(secondAttempt)
+        XCTAssertEqual(failCounter.value, callsAfterFirst, "Negative cache must prevent repeated MKDirections retries")
     }
 
     func testRoundTripSamePlaceLegPreservesVisitTurnaroundAndSelectAnchorsKeepsApex() {

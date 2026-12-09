@@ -610,6 +610,18 @@ extension ArchiveStore {
         guard try validTimelineSummaryRevisions([window]).contains(window.summaryRevision) else { throw ArchiveError.staleSource }
     }
 
+    /// Lightweight archive revision snapshot so summary pollers can skip rebuilding `timelineDay`
+    /// when SQLite has not mutated since the previous validation pass.
+    public struct TimelineRevisionToken: Equatable, Sendable {
+        public let dataVersion: Int64
+        public let timelineRevision: UInt64
+    }
+
+    public func timelineRevisionToken() throws -> TimelineRevisionToken {
+        let dataVersion = try database.rows("PRAGMA data_version").first?.integer(0) ?? 0
+        return TimelineRevisionToken(dataVersion: dataVersion, timelineRevision: database.timelineRevision)
+    }
+
     /// One authoritative day read per batch. No validation survives this call or a source change.
     public func validTimelineSummaryRevisions(_ windows: [TimelineWindow]) throws -> Set<String> {
         struct DayKey: Hashable { let day: TimelineDay; let fingerprint: String? }

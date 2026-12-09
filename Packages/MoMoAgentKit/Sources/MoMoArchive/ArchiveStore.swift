@@ -83,6 +83,7 @@ public actor ArchiveStore {
     var cachedMacAudioUploadCounts: (dataVersion: Int64, revision: UInt64, value: MacAudioUploadCounts)?
     var cachedMacAuthoritativeSessionIDs: (dataVersion: Int64, revision: UInt64, value: Set<UUID>)?
     var cachedUnsettledMacAudioEmpty: (dataVersion: Int64, revision: UInt64, nextRecheckAt: Double?)?
+    var cachedHasOrphanChunksWithoutJob: (dataVersion: Int64, revision: UInt64, value: Bool)?
     var cachedEarliestTimelineDay: (dataVersion: Int64, timelineRevision: UInt64, value: TimelineDay?)?
     var cachedLatestTimelineDay: (dataVersion: Int64, timelineRevision: UInt64, value: TimelineDay?)?
     var insightCatalogCache: InsightCatalogCache?

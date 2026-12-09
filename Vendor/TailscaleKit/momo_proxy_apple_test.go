@@ -134,26 +134,32 @@ func TestMoMoAppleAutoProxyDirectFirstWithSystemFallback(t *testing.T) {
 		t.Fatalf("expected 0 probe calls without system proxy, got calls=%d proxy=%v err=%v", probeCalls, got, err)
 	}
 
-	// 5. Clash/Surge/Mihomo Fake-IP range (198.18.0.0/15, NAT64 64:ff9b::/96 wrapping Fake-IP,
-	//    IPv6 benchmark 2001:2::/48), CGNAT (100.64.0.0/10), RFC1918, and loopback must NEVER
-	//    be treated as directly routable public IPs.
-	for _, fakeOrPrivate := range []string{
-		"198.18.0.37", "198.19.255.254", "64:ff9b::c612:0025", "64:ff9b::10.0.0.1", "2001:2::1",
-		"100.64.0.1", "100.118.16.18", "127.0.0.1", "10.0.0.1", "192.168.1.1", "::1",
-	} {
-		if isDirectPublicIP(net.ParseIP(fakeOrPrivate)) {
-			t.Fatalf("expected isDirectPublicIP(%s) == false", fakeOrPrivate)
+	// 5. Clash/Surge/Mihomo Fake-IP range (198.18.0.0/15, NAT64 64:ff9b::/96 wrapping Fake-IP)
+	//    is never treated as a directly routable public IP (pure TUN-only users skip probeDirect
+	//    via sysProxy==nil, while dual Fake-IP TUN + System Proxy users must route via CONNECT
+	//    so derphttp does not bypass Fake-IP domain rules with raw IPv4 literals).
+	for _, fake := range []string{"198.18.0.37", "198.19.255.254", "64:ff9b::c612:0025"} {
+		ip := net.ParseIP(fake)
+		if !isFakeIP(ip) || isDirectPublicIP(ip) {
+			t.Fatalf("unexpected Fake-IP classification for %s", fake)
+		}
+	}
+	for _, nonRoutable := range []string{"64:ff9b::10.0.0.1", "2001:2::1", "100.64.0.1", "100.118.16.18", "127.0.0.1", "10.0.0.1", "192.168.1.1", "::1"} {
+		ip := net.ParseIP(nonRoutable)
+		if isDirectPublicIP(ip) {
+			t.Fatalf("expected non-routable IP %s to be rejected", nonRoutable)
 		}
 	}
 	for _, pub := range []string{"1.1.1.1", "8.8.8.8", "64:ff9b::1.1.1.1", "198.20.0.1", "198.17.255.254", "2606:4700:4700::1111"} {
-		if !isDirectPublicIP(net.ParseIP(pub)) {
-			t.Fatalf("expected isDirectPublicIP(%s) == true", pub)
+		ip := net.ParseIP(pub)
+		if !isDirectPublicIP(ip) {
+			t.Fatalf("expected public IP %s to be accepted", pub)
 		}
 	}
 	clearAutoDirectCache()
 	fakeURL, _ := url.Parse("https://198.18.0.37/key")
 	if defaultProbeDirectHost(fakeURL) {
-		t.Fatal("defaultProbeDirectHost must immediately reject Fake-IP 198.18.0.37")
+		t.Fatal("defaultProbeDirectHost must immediately reject literal Fake-IP 198.18.0.37")
 	}
 
 	// 6. NEW-P1-1 regression: alternating per-target system proxy signatures (e.g. macOS bypass
@@ -212,5 +218,79 @@ func TestMoMoAppleProxyRecoversWithoutClientRestart(t *testing.T) {
 		if string(body) != marker {
 			t.Fatal("response did not use current proxy")
 		}
+	}
+}
+
+func TestMoMoNetnsDisabledForUserspaceTsnet(t *testing.T) {
+	mon, err := netmon.New(eventbus.New(), t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mon.Close()
+	d, ok := netns.NewDialer(t.Logf, mon).(*net.Dialer)
+	if !ok {
+		t.Fatalf("expected plain *net.Dialer when netns is disabled, got %T", netns.NewDialer(t.Logf, mon))
+	}
+	if d.Control != nil {
+		t.Fatal("netns.NewDialer must not attach IP_BOUND_IF Control hook in userspace tsnet")
+	}
+	lc := netns.Listener(t.Logf, mon)
+	if lc.Control != nil {
+		t.Fatal("netns.Listener must not attach IP_BOUND_IF Control hook in userspace tsnet")
+	}
+}
+
+func TestMoMoApplePACEvaluationAndCaching(t *testing.T) {
+	target, _ := url.Parse("https://controlplane.tailscale.com/key")
+
+	// 1. DIRECT PAC result.
+	got, err := evalPACScript(`function FindProxyForURL(url, host) { return "DIRECT"; }`, target)
+	if err != nil || got != nil {
+		t.Fatalf("expected DIRECT (nil proxy), got proxy=%v err=%v", got, err)
+	}
+
+	// 2. HTTP PROXY PAC result.
+	got, err = evalPACScript(`function FindProxyForURL(url, host) { return "PROXY 127.0.0.1:7892; DIRECT"; }`, target)
+	if err != nil || got == nil || got.String() != "http://127.0.0.1:7892" {
+		t.Fatalf("expected http://127.0.0.1:7892, got proxy=%v err=%v", got, err)
+	}
+
+	// 3. Both SOCKS and SOCKS5 PAC results resolve to an authenticated loopback HTTP-CONNECT bridge.
+	socksAddr, stopSocks := startMockSOCKS5(t)
+	defer stopSocks()
+	for _, directive := range []string{"SOCKS " + socksAddr, "SOCKS5 " + socksAddr} {
+		got, err = evalPACScript(`function FindProxyForURL(url, host) { return "`+directive+`"; }`, target)
+		if err != nil || got == nil || got.Scheme != "http" || got.User == nil {
+			t.Fatalf("expected authenticated loopback bridge for PAC %q, got proxy=%v err=%v", directive, got, err)
+		}
+	}
+
+	// 4. PAC URL fetching + caching + clearAutoDirectCache invalidation.
+	clearAutoDirectCache()
+	fetches := 0
+	pacServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fetches++
+		_, _ = io.WriteString(w, `function FindProxyForURL(url, host) { return "PROXY 127.0.0.1:7890"; }`)
+	}))
+	defer pacServer.Close()
+
+	s1, err := fetchPACScriptCached(pacServer.URL + "/proxy.pac")
+	if err != nil || s1 == "" {
+		t.Fatalf("first PAC fetch failed: %v", err)
+	}
+	s2, err := fetchPACScriptCached(pacServer.URL + "/proxy.pac")
+	if err != nil || s2 != s1 || fetches != 1 {
+		t.Fatalf("expected cached PAC script with 1 fetch, got fetches=%d err=%v", fetches, err)
+	}
+	clearAutoDirectCache()
+	_, err = fetchPACScriptCached(pacServer.URL + "/proxy.pac")
+	if err != nil || fetches != 2 {
+		t.Fatalf("expected second fetch after clearAutoDirectCache, got fetches=%d err=%v", fetches, err)
+	}
+
+	// 5. ES6 const FindProxyForURL and non-UTF8 comment bytes must evaluate safely without TypeError/NULL.
+	got, err = evalPACScript("// \xff\xfe gbk-comment\nconst FindProxyForURL = (url, host) => 'PROXY 127.0.0.1:7893';", target)
+	if err != nil || got == nil || got.String() != "http://127.0.0.1:7893" {
+		t.Fatalf("expected const/non-UTF8 PAC to resolve to http://127.0.0.1:7893, got proxy=%v err=%v", got, err)
 	}
 }

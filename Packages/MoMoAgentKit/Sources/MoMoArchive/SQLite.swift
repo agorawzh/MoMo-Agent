@@ -369,6 +369,8 @@ final class ArchiveDatabase: @unchecked Sendable {
             "CREATE INDEX IF NOT EXISTS sessions_source_deleted ON sessions(source_device, deleted, id)",
             "CREATE INDEX IF NOT EXISTS receipt_outbox_sent_chunk ON receipt_outbox(sent, chunk_id)",
             "CREATE INDEX IF NOT EXISTS mac_audio_uploads_uploaded ON mac_audio_uploads(upload_state, uploaded_at DESC, chunk_id)",
+            "CREATE INDEX IF NOT EXISTS mac_audio_uploads_actionable ON mac_audio_uploads(upload_state, next_retry_at, chunk_id) WHERE upload_state IN ('pending', 'failed')",
+            "CREATE INDEX IF NOT EXISTS transcription_jobs_incomplete ON transcription_jobs(chunk_id) WHERE state != 'complete'",
             "CREATE INDEX IF NOT EXISTS epochs_session ON epochs(session_id)",
             "CREATE INDEX IF NOT EXISTS epochs_wall_clock ON epochs(wall_clock_anchor)",
             "CREATE INDEX IF NOT EXISTS analysis_windows_session ON analysis_windows(session_id)",

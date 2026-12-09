@@ -57,6 +57,14 @@ public struct RelayTransport: AgentTransport, Sendable {
         await pool.suspend()
     }
 
+    /// Immediately fences any active or connecting WebSocket when `NWPathMonitor` detects a
+    /// primary interface switch (Wi-Fi <-> 5G) or VPN/TUN toggle so requests reconnect in <300ms
+    /// instead of waiting 20-31s for two missed WebSocket pings.
+    public func handleNetworkPathChange(shouldReset: Bool) async {
+        guard shouldReset else { return }
+        await pool.suspend()
+    }
+
     private func validateRequest(_ request: URLRequest) throws {
         guard let url = request.url, url.scheme == endpoint.scheme, url.host == endpoint.host,
               url.port == endpoint.port, url.user == nil, url.password == nil, url.fragment == nil,

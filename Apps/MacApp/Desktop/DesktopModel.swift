@@ -179,6 +179,9 @@ final class DesktopModel {
     let isLivePreviewClient: Bool
     private let liveSourceDirectory: URL?
     let tailnet: EmbeddedTailnet
+    @ObservationIgnored private let relayCoordinator = DesktopRelayCoordinator()
+    @ObservationIgnored private var pendingRelayReports: [String: NativeRelayHost.Snapshot] = [:]
+    @ObservationIgnored private var relayReportTasks: [String: Task<Void, Never>] = [:]
     private(set) var tailnetAccessError: String?
     @ObservationIgnored private var lastEmbeddedEndpoint: String?
     @ObservationIgnored private var embeddedProbeFailures = 0
@@ -342,6 +345,7 @@ final class DesktopModel {
                     self.servedEmbeddedNode = nil
                     self.embeddedHealth = EmbeddedAccessHealth()
                     self.tailnet.prepareForSystemWake()
+                    self.relayCoordinator.wakeAll()
                     if self.status?.tunnel.mode == "relay" || self.status?.backupRelay != nil {
                         if let updated = try? await self.controlRequest("tunnel/wake", body: [:]) {
                             self.updateStatus(updated)
@@ -612,7 +616,7 @@ final class DesktopModel {
 
     func startAccess() throws {
         if accessProcess?.isRunning == true { return }
-        accessProcess = try process("Apps/MacApp/Access/access_server.py", [])
+        accessProcess = try process("Apps/MacApp/Access/access_server.py", ["--native-relay"])
     }
 
     func connectService() async {
@@ -860,6 +864,9 @@ final class DesktopModel {
             let nextOnline = next.agentOnline
             if isAgentOnline != nextOnline { isAgentOnline = nextOnline }
             failure = nil
+            if path.hasPrefix("tunnel/") {
+                await refreshNativeRelay()
+            }
             return true
         } catch {
             if !Task.isCancelled { failure = error.localizedDescription }
@@ -925,6 +932,7 @@ final class DesktopModel {
                     failure = nil
                 }
                 await refreshEmbeddedAccess()
+                await refreshNativeRelay()
                 if setupStep == .pair || isPairingDevice {
                     if status?.tunnel.state == "connected", status?.invitation == nil, !pairingAccepted {
                         updateStatus(try await controlRequest("pair/invite", body: [:]))
@@ -1002,6 +1010,62 @@ final class DesktopModel {
         embeddedHealth = EmbeddedAccessHealth()
         try await tailnet.updateProxy(settings)
         await refreshEmbeddedAccess()
+    }
+
+    private func fetchRelayConfig() async throws -> DesktopRelayCoordinator.DesiredConfig {
+        guard let connection, let port = connection.baseURL.port,
+              let url = URL(string: "http://127.0.0.1:\(port + 3)/tunnel/relay-config") else {
+            throw DesktopError.message(String(localized: "请先准备运行环境。"))
+        }
+        var request = URLRequest(url: url); request.timeoutInterval = 10
+        request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
+        let (data, response) = try await controlSession.data(for: request, delegate: ControlNoRedirects.shared)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+            throw DesktopError.message(String(localized: "无法读取中继配置。"))
+        }
+        return try JSONDecoder().decode(DesktopRelayCoordinator.DesiredConfig.self, from: data)
+    }
+
+    private func enqueueRelayStateReport(role: String, snapshot: NativeRelayHost.Snapshot) {
+        guard !shuttingDown else { return }
+        // Latest-wins per-role serialized queue so an earlier slow `"starting"` POST can never
+        // arrive after `"connected"` and regress Python's access_server state.
+        pendingRelayReports[role] = snapshot
+        guard relayReportTasks[role] == nil else { return }
+        relayReportTasks[role] = Task { @MainActor [weak self] in
+            defer { self?.relayReportTasks[role] = nil }
+            while let self, !self.shuttingDown, let next = self.pendingRelayReports.removeValue(forKey: role) {
+                var body: [String: Any] = [
+                    "role": role,
+                    "endpoint": next.configuredEndpoint,
+                    "state": next.state,
+                    "reconnect_count": next.reconnectCount,
+                    "active_rooms": next.activeRooms,
+                ]
+                if let error = next.error { body["error"] = error }
+                if let connectedSince = next.connectedSince { body["connected_since"] = connectedSince }
+                if let updated = try? await self.controlRequest("tunnel/relay-state", body: body) {
+                    self.updateStatus(updated)
+                }
+            }
+        }
+    }
+
+    private func refreshNativeRelay() async {
+        guard !shuttingDown else { return }
+        let needsCheck = status?.tunnel.mode == "relay"
+            || status?.backupRelay != nil
+            || relayCoordinator.hasActiveHosts
+        guard needsCheck else { return }
+        guard let desired = try? await fetchRelayConfig() else { return }
+        guard !shuttingDown else { return }
+        let reported = DesktopRelayCoordinator.ReportedStates(
+            primary: status?.tunnel.mode == "relay" ? status?.tunnel.state : nil,
+            backup: status?.backupRelay?.state
+        )
+        await relayCoordinator.reconcile(desired, reportedStates: reported) { [weak self] role, snapshot in
+            self?.enqueueRelayStateReport(role: role, snapshot: snapshot)
+        }
     }
 
     private func refreshEmbeddedAccess() async {
@@ -1492,13 +1556,25 @@ final class DesktopModel {
 
     func shutdown() {
         if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver); self.wakeObserver = nil }
+        shuttingDown = true
+        relayCoordinator.markShuttingDown()
+        pendingRelayReports.removeAll()
+        for task in relayReportTasks.values { task.cancel() }
+        relayReportTasks.removeAll()
         if let activeObserver { NotificationCenter.default.removeObserver(activeObserver); self.activeObserver = nil }
         if let backgroundActivity { ProcessInfo.processInfo.endActivity(backgroundActivity); self.backgroundActivity = nil }
-        Task { await tailnet.close() }
+        let tailnetRef = tailnet
+        let relayRef = relayCoordinator
+        Task {
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask { await tailnetRef.close() }
+                group.addTask { await relayRef.stopAll() }
+            }
+        }
         speechHost.stop()
         desktopHost?.stop(); desktopHost = nil
         cancelModelConnection()
-        shuttingDown = true; timer?.cancel(); taskStore?.background(); accessProcess?.terminate(); agentProcess?.terminate()
+        timer?.cancel(); taskStore?.background(); accessProcess?.terminate(); agentProcess?.terminate()
         controlSession.finishTasksAndInvalidate()
     }
     func showFiles() { NSWorkspace.shared.open(dataDirectory.appendingPathComponent("workspace")) }

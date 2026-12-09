@@ -81,7 +81,7 @@ export class Replies extends EnginePart {
     const ready = !ticket || !trigger || ticket.answers?.includes(trigger.id)
     if (request.purpose === 'answer' && !ready && !existing) throw new UserError('noAnswer')
     const asker = attention?.triggerId ? this.repo.triggers.get(attention.triggerId) : undefined
-    const channel = request.purpose === 'answer' ? trigger!.channel : asker?.channel ?? (ticket ? this.sourceChannel(ticket) : undefined)
+    const channel = request.purpose === 'answer' ? trigger!.channel : asker?.channel ?? (ticket ? this.resultChannel(ticket) : undefined)
     if (!channel) throw new UserError('noChannel')
     // The worker's question can contain the only usable approval link or identity choices.
     const text = attention && channel.source === 'momo' && channel.address.stream === 'chat'
@@ -96,4 +96,23 @@ export class Replies extends EnginePart {
   }
   /** The conversation a ticket started in: its origin Trigger's Channel, else its first Channel. */
   private sourceChannel(ticket: Ticket): ChannelRef | undefined { return this.source(ticket)?.channel ?? ticket.channels[0] }
+  /**
+   * Where a ticket's closing result goes: normally its origin conversation, or for a MoMo chat ticket with a newer
+   * cross-thread attached MoMo chat follow-up, that active follow-up's chat channel so its run settles with the result.
+   */
+  private resultChannel(ticket: Ticket): ChannelRef | undefined {
+    const origin = this.sourceChannel(ticket)
+    if (origin?.source === 'momo' && origin.address.stream === 'chat') {
+      for (let i = ticket.inputs.length - 1; i >= 0; i--) {
+        const input = ticket.inputs[i]!
+        if (input.kind !== 'trigger') continue
+        const latest = this.repo.triggers.get(input.triggerId)
+        if (latest?.human && latest.channel?.source === 'momo' && latest.channel.address.stream === 'chat'
+          && latest.channel.thread !== origin.thread) {
+          return latest.channel
+        }
+      }
+    }
+    return origin
+  }
 }

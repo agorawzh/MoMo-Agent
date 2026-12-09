@@ -524,6 +524,140 @@ final class InterestReadingOfflineSyncTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(store.todos.first(where: { $0.id == "td_initial_1" })?.completed, true)
     }
 
+    @MainActor
+    func testNoOpRefreshSkipsRedundantObservableMutationsAndMaintainsSummaryIndex() async throws {
+        let dir = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let todo = TodayTodoItem(
+            id: "td_noop_1",
+            day: "2026-12-08",
+            category: .work,
+            title: "保持冷静",
+            status: .confirmed,
+            completed: false,
+            origin: "manual"
+        )
+        let transport = TodaySyncMockTransport(
+            initialTodos: [todo],
+            embedSummariesInEdition: true,
+            availableDays: ["2026-12-08", "2026-12-07", "2026-12-06"]
+        )
+        let client = try makeClient(transport: transport)
+        let store = InterestReadingStore(directory: dir)
+        store.configure(client: client, scope: "workspace-noop-diff-test")
+
+        await store.refresh(minimumInterval: 0)
+        await store.waitForPendingDiskWrites()
+        XCTAssertEqual(store.availableDays, ["2026-12-08", "2026-12-07", "2026-12-06"])
+        XCTAssertEqual(store.editionSummaryByDay.count, 3)
+        XCTAssertEqual(store.editionSummaryByDay["2026-12-07"]?.day, "2026-12-07")
+
+        // Verify disk rehydration populates editionSummaryByDay in O(1).
+        let rehydrated = InterestReadingStore(directory: dir)
+        rehydrated.configure(client: client, scope: "workspace-noop-diff-test")
+        XCTAssertEqual(rehydrated.editionSummaryByDay.count, 3)
+        XCTAssertEqual(rehydrated.editionSummaryByDay["2026-12-08"]?.day, "2026-12-08")
+
+        // An identical server response must not re-fire @Observable mutations on content/days/summaries.
+        final class InvalidationFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            func mark() { lock.withLock { value = true } }
+            var triggered: Bool { lock.withLock { value } }
+        }
+        let invalidated = InvalidationFlag()
+        withObservationTracking {
+            _ = store.currentEdition
+            _ = store.availableDays
+            _ = store.editionSummaries
+            _ = store.editionSummaryByDay
+            _ = store.todos
+            _ = store.items
+            _ = store.feed
+            _ = store.selectedDay
+            _ = store.error
+        } onChange: {
+            invalidated.mark()
+        }
+
+        await store.refresh(minimumInterval: 0)
+        XCTAssertFalse(invalidated.triggered, "No-op Today refresh must not trigger redundant @Observable invalidations")
+    }
+
+    @MainActor
+    func testPerDayAndPerImageObservationIsolationAndScrollDeferral() async throws {
+        let dir = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let jpegData = makeTestJPEGData()
+        let itemA = InterestReadingItem(
+            id: "ir_iso_a",
+            day: "2026-12-08",
+            title: "文章 A",
+            source: "Source A",
+            url: "https://example.com/a",
+            hook: "Hook A",
+            reason: "Reason A",
+            topicSlug: "tech",
+            imageFile: "iso-a.jpg"
+        )
+        let itemB = InterestReadingItem(
+            id: "ir_iso_b",
+            day: "2026-12-08",
+            title: "文章 B",
+            source: "Source B",
+            url: "https://example.com/b",
+            hook: "Hook B",
+            reason: "Reason B",
+            topicSlug: "tech",
+            imageFile: "iso-b.jpg"
+        )
+        let transport = TodaySyncMockTransport(
+            initialTodos: [],
+            initialReadingItems: [itemA, itemB],
+            imageBytesByFilename: ["iso-a.jpg": jpegData, "iso-b.jpg": jpegData],
+            embedSummariesInEdition: true,
+            availableDays: ["2026-12-08", "2026-12-07"]
+        )
+        let client = try makeClient(transport: transport)
+        let store = InterestReadingStore(directory: dir)
+        store.configure(client: client, scope: "workspace-slot-isolation")
+
+        // While vertical scrolling is active, image Vision classification pauses cleanly until scroll settles.
+        store.setVerticalScrolling(true)
+        await store.refresh(minimumInterval: 0)
+        try? await Task.sleep(for: .milliseconds(120))
+        XCTAssertNil(store.coverImageURL(for: itemA), "Cover Vision/publish must wait while vertical scrolling is active")
+
+        // Track Today's EditionSlot only: prefetching 2026-12-07 must NEVER invalidate 2026-12-08's slot.
+        final class Flag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var hit = false
+            func mark() { lock.withLock { hit = true } }
+            var value: Bool { lock.withLock { hit } }
+        }
+        let todayEditionInvalidated = Flag()
+        withObservationTracking {
+            _ = store.cachedEdition(for: "2026-12-08")
+        } onChange: {
+            todayEditionInvalidated.mark()
+        }
+
+        store.setVerticalScrolling(false)
+        for _ in 0..<60 {
+            if store.coverImageURL(for: itemA) != nil && store.coverImageURL(for: itemB) != nil { break }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertNotNil(store.coverImageURL(for: itemA), "Cover A must resolve once vertical scrolling settles")
+        XCTAssertNotNil(store.coverImageURL(for: itemB), "Cover B must resolve once vertical scrolling settles")
+
+        // Trigger selecting/fetching neighbor day 2026-12-07 and confirm 2026-12-08's EditionSlot was not invalidated.
+        await store.selectDay("2026-12-07")
+        XCTAssertNotNil(store.cachedEdition(for: "2026-12-07"))
+        XCTAssertFalse(todayEditionInvalidated.value, "Mutating 2026-12-07 EditionSlot must never invalidate 2026-12-08 EditionSlot")
+    }
+
     // MARK: - Helpers
 
     private func makeTestJPEGData() -> Data {

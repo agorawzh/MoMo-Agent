@@ -8,6 +8,7 @@ import { SettingsSchema } from '../src/policy.ts'
 import { Commands } from '../src/infra/commands.ts'
 import { deferred, waitUntil } from './fixtures/async.ts'
 import { CHAT, MEMBER, feishu, startRuntime, type Host } from './fixtures/host.ts'
+import { momoTrigger } from '../src/sources/momo.ts'
 
 let h: Host
 beforeEach(async () => { h = await startRuntime() })
@@ -501,6 +502,38 @@ describe('a worker whose work runs in the background', () => {
     try { idle(one.sessionId); await minutes(30) } finally { vi.useRealTimers() }
     await vi.waitFor(() => expect(latestAssignment(h.runtime.store.tickets.get(one.ticket.id)!)?.report).toMatchObject({ state: 'waiting',
       summary: 'Subagents still ran 30 minutes after the worker\'s turn ended.' }))
+  })
+  it('authorizes and relays an answer when a worker goes idle after an unanswered attached MoMo chat follow-up', async () => {
+    const settings = h.runtime.store.settings()
+    h.runtime.store.saveSettings({ ...settings, policy: { ...settings.policy, sources: { ...settings.policy.sources,
+      momo: { allowed: [{ id: 'owner' }], admission: {} },
+    } } })
+    const origin = momoTrigger({ cursor: '1', id: 'origin', stream: 'chat', thread_id: 'chat:work-1',
+      actor_id: 'owner', human: true, addressed: 'direct', at: '2026-11-15T09:10:00Z', text: '帮我改周一评审时间', reply_allowed: true,
+    }, 'http://127.0.0.1:18787')
+    const one = await h.acceptedTicket(origin)
+    const followup = momoTrigger({ cursor: '2', id: 'followup', stream: 'chat', thread_id: 'chat:work-2',
+      actor_id: 'owner', human: true, addressed: 'direct', at: '2026-11-15T15:30:00Z', text: 'Alex 回复了吗？', reply_allowed: true,
+    }, 'http://127.0.0.1:18787')
+    h.runtime.store.triggers.save(followup)
+    await h.route({ kind: 'attach', trigger_id: followup.id, ticket_id: one.ticket.id, acknowledgement: '我去查一下 Alex 是否回复。' })
+    await h.runtime.idle()
+    said(one.sessionId, 'Alex 已经回复确认周一 1-2 点，目前等待你进一步确认会议室。')
+    idle(one.sessionId)
+    await vi.waitFor(() => expect(h.runtime.store.tickets.get(one.ticket.id)?.answers).toContain(followup.id))
+    expect(h.relays(h.runtime.masterId).at(-1)).toMatchObject({
+      kind: 'worker_report', state: 'waiting', answer_to: followup.id,
+      summary: 'Alex 已经回复确认周一 1-2 点，目前等待你进一步确认会议室。',
+    })
+    await h.runTool(h.runtime.masterId, 'orchestrator_reply', {
+      purpose: 'answer', trigger_id: followup.id, text: 'Alex 已回复确认周一 1-2 点。',
+    })
+    expect(h.runtime.store.receipts.replied(followup.channel!)).toBe(true)
+    expect(h.runtime.store.tickets.get(one.ticket.id)?.answers ?? []).not.toContain(followup.id)
+    // Once replied, a subsequent idle on the same turn must not re-authorize the answered trigger.
+    idle(one.sessionId)
+    await h.runtime.idle()
+    expect(h.runtime.store.tickets.get(one.ticket.id)?.answers ?? []).not.toContain(followup.id)
   })
   it('holds a delivery that reached a worker while a hand-off stopped its subagents until the stop ended', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))

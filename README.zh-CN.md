@@ -12,6 +12,7 @@
 [![License](https://img.shields.io/badge/license-AGPL--3.0--only-3B82F6?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-watchOS%2010%2B%20%7C%20iOS%2018%2B%20%7C%20macOS%2015%2B-4A4A46?style=flat-square)](https://github.com/Miri-Labs/MoMo-Agent)
 [![Models](https://img.shields.io/badge/Hugging%20Face-CoreML%20模型包-FFD21E?style=flat-square)](https://huggingface.co/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML)
+[![Benchmark](https://img.shields.io/badge/评测集-MoMo%20Personal%20Agent%20Benchmark-6E40C9?style=flat-square)](https://github.com/Miri-Labs/MoMo-Personal-Agent-Benchmark)
 
 [English](./README.md) | 简体中文
 
@@ -159,6 +160,21 @@ uvx --from huggingface_hub hf download xilanhua12138/MoMo-Agent-Mac-Speech-CoreM
 2. 打开 `MoMoAgent.xcodeproj`，选择 `MoMoAgent` scheme 和你的 iPhone，按 **⌘R** 运行。
 3. 如果手表没有自动安装，在 iPhone 上打开 Watch App，在「可用 App」中找到 MoMo Agent，点「安装」。
 4. 在 iPhone 上打开 MoMo Agent，扫描 Mac 上的配对二维码。
+
+---
+
+### 开源评测集与内置 `benchmark-contribute` 脱敏贡献 Skill
+
+我们同时开源了 [**MoMo Personal Agent Benchmark**](https://github.com/Miri-Labs/MoMo-Personal-Agent-Benchmark)（标准 **PALE LifePack 1.0** 格式，首发 40 个合成任务，并向社区开放覆盖 `notes`、`tasks`、`mail`、`calendar`、`messages`、`contacts`、`files` 全部 7 个 PALE 应用的任意个人助理场景），专门测试转写未就绪/失败、录音修订/删除、说话人归属歧义、跨应用日程冲突、提示注入与写权限边界等真实可靠性难题。
+
+MoMo Agent 已内置 **`benchmark-contribute`** Skill，方便你直接从日常真实使用场景脱敏贡献 benchmark 用例：
+
+- **仅限用户主动触发（绝不打扰）**：日常聊天、同步录音或生活脉搏绝不会主动触发或顺口推销；**只有当你自己在聊天中明确要求时**才会启用，例如直接发一句：
+  > *「把刚才这个 case 脱敏后给 MoMo Personal Agent Benchmark 提个 PR」*
+- **100% 合成替换 + 主人实体黑名单门禁**：自动将原素材中的真实人名、公司、地点、日期与金额改写为逻辑自洽的虚构实体（仅用 `@example.com` 合成邮箱与 `555-01xx` 合成号段），并结合你本地 `USER.md` / `MEMORY.md` 自动生成隔离黑名单跑 `pii_audit.py` 校验（PR CI 同步强制跑 **Presidio + `detect-secrets` + Gitleaks**）。
+- **先审阅完整预览，确认后才推送远端**：MoMo 会先向你展示完整的脱敏用例预览和一键确认卡片，在你明确点选同意前绝不执行 `git push`、fork 或 `gh pr create`。
+
+如需通过命令行或其他 Agent（Claude Code / Codex / Antigravity）贡献，也可直接使用仓库内的 [`CONTRIBUTING.md`](https://github.com/Miri-Labs/MoMo-Personal-Agent-Benchmark/blob/main/CONTRIBUTING.md) 与通用 Skill [`skills/contribute-benchmark-case/SKILL.md`](https://github.com/Miri-Labs/MoMo-Personal-Agent-Benchmark/blob/main/skills/contribute-benchmark-case/SKILL.md)。
 
 ---
 

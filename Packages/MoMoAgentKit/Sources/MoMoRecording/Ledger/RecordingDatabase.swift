@@ -33,6 +33,9 @@ final class RecordingDatabase {
         connection = pointer
         sqlite3_busy_timeout(connection, 5_000)
         try execute("PRAGMA foreign_keys = ON")
+        if (try rows("PRAGMA page_count") { sqlite3_column_int64($0, 0) }.first ?? 0) == 0 {
+            try execute("PRAGMA auto_vacuum = INCREMENTAL")
+        }
         try execute("PRAGMA journal_mode = WAL")
         try execute("PRAGMA synchronous = FULL")
         RecordingFileProtection.applyToSQLiteFiles(at: url)

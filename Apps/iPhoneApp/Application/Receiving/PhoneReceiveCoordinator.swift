@@ -125,7 +125,7 @@ final class PhoneReceiveCoordinator {
             coalescedChangedTask = Task { @MainActor [weak self] in
                 guard let self else { return }
                 await self.onChanged()
-                try? await self.archive.writeSyncDiagnostic(minimumInterval: 180, skipIfUnchanged: true)
+                try? await self.archive.writeSyncDiagnostic(minimumInterval: 600, skipIfUnchanged: true)
                 self.coalescedChangedTask = nil
                 if self.pendingCoalescedChanged {
                     self.pendingCoalescedChanged = false
@@ -145,7 +145,7 @@ final class PhoneReceiveCoordinator {
             self.pendingCoalescedChanged = false
             self.lastChangedNotificationUptime = Double(DispatchTime.now().uptimeNanoseconds) * 1e-9
             await self.onChanged()
-            try? await self.archive.writeSyncDiagnostic(minimumInterval: 180, skipIfUnchanged: true)
+            try? await self.archive.writeSyncDiagnostic(minimumInterval: 600, skipIfUnchanged: true)
         }
     }
 
@@ -802,7 +802,7 @@ final class PhoneReceiveCoordinator {
     }
 
     func publishStatus(refreshObservation: Bool = false) async {
-        do { try await archive.writeSyncDiagnostic(minimumInterval: 180, skipIfUnchanged: !refreshObservation) }
+        do { try await archive.writeSyncDiagnostic(minimumInterval: 600, skipIfUnchanged: !refreshObservation) }
         catch { logger.notice("Receive diagnostic deferred: \(String(describing: error), privacy: .public)") }
         guard active, let transport, transport.peerState == .available else { return }
         do {

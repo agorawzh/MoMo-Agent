@@ -108,6 +108,12 @@ import MoMoContracts
         let store = try fixture.store()
         let m = fixture.envelope.manifest
         let chunk = try await store.sealChunk(audioAt: fixture.source, envelope: fixture.envelope)
+        let pendingManifest = try ChunkManifest(sessionID: m.sessionID, epochID: m.epochID, sourceDeviceID: m.sourceDeviceID,
+            sourceBuild: m.sourceBuild, sequence: 1, frames: FrameRange(start: 160, count: 160), timebaseHz: 16_000,
+            wallClockAnchor: m.wallClockAnchor, timezoneOffset: m.timezoneOffset, codec: .pcmInt16, sampleRate: 16_000,
+            channels: 1, decodedFrameCount: 160, byteCount: m.byteCount, audioSHA256: m.audioSHA256, sourceKind: .fixture)
+        let pendingEnvelope = try ManifestEnvelope(manifest: pendingManifest)
+        _ = try await store.sealChunk(audioAt: fixture.source, envelope: pendingEnvelope)
         try await store.saveIntent(.paused, sessionID: m.sessionID)
         try await store.bindReceiver(deviceID: fixture.receiverID, libraryInstanceID: fixture.libraryID)
         let application = try await store.applyReceipt(fixture.receipt())
@@ -120,7 +126,7 @@ import MoMoContracts
         #expect(try await migrated.pendingReceiptApplications() == [application])
         #expect(try ContentHash.sha256(fileAt: chunk.audioURL) == m.audioSHA256)
         let request = try #require(await migrated.nextReconciliationRequest(sourceDeviceID: m.sourceDeviceID))
-        #expect(request.items == [try ReconcileChunkIdentity(envelope: fixture.envelope)])
+        #expect(request.items == [try ReconcileChunkIdentity(envelope: pendingEnvelope)])
         let payload = try WatchCaptureStatus(receiverLibraryInstanceID: fixture.libraryID, sessionID: m.sessionID,
             epochID: nil, activity: .paused, capturedDuration: 0.01, sealedDuration: 0.01, pendingChunkCount: 0, pendingBytes: 0)
         let status = try await migrated.saveStatus(sourceDeviceID: m.sourceDeviceID, sourceBuild: "tests", payload: payload)

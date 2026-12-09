@@ -259,6 +259,10 @@ export class Store implements Repositories {
     behind: (id: string, failures: number): boolean => !!this.db.prepare(`SELECT 1 FROM outbox earlier
       JOIN outbox message ON message.id = ? LEFT JOIN effect ON effect.kind = 'reply' AND effect.key = earlier.id
       WHERE earlier.pending = message.pending AND earlier.rowid < message.rowid AND IFNULL(effect.attempts, 0) < ? LIMIT 1`).get(id, failures),
+    /** True when a non-acknowledgement reply has already been queued or sent to `channel`'s exact message/thread. */
+    replied: (channel: ChannelRef): boolean => !!this.db.prepare(
+      "SELECT 1 FROM outbox WHERE value ->> '$.kind' = 'reply' AND value ->> '$.channel.source' = ? AND value ->> '$.channel.thread' = ? AND COALESCE(value ->> '$.channel.address.messageId', '') = ? LIMIT 1",
+    ).get(channel.source, channel.thread, String(channel.address.messageId ?? '')),
     /**
      * Records a new pending message receipt; an already-recorded message ID keeps its original receipt.
      * @returns Whether the message ID was newly recorded.

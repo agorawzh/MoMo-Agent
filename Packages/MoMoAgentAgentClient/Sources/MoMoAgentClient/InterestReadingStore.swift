@@ -13,6 +13,7 @@ public final class InterestReadingStore {
     public private(set) var currentEdition: TodayEdition?
     public private(set) var availableDays: [String] = []
     public private(set) var editionSummaries: [TodayEditionSummary] = []
+    public private(set) var editionSummaryByDay: [String: TodayEditionSummary] = [:]
     public private(set) var selectedDay: String = ""
     public private(set) var isLoadingEdition = false
     public private(set) var isRegeneratingBriefing = false
@@ -96,12 +97,39 @@ public final class InterestReadingStore {
         var editions: [TodayEdition] = []
     }
 
-    /// Observable in-memory cache of loaded editions by day (`YYYY-MM-DD`) so adjacent pages update smoothly on prefetch.
-    private var editionCache: [String: TodayEdition] = [:]
-    /// Cached local file URLs for downloaded cover images (keyed by filename).
-    private var localImageURLs: [String: URL] = [:]
-    /// On-device Apple Vision OCR verdicts (true = text-heavy title card -> show Serif poster instead).
-    private var visionTitleCardFlags: [String: Bool] = [:]
+    /// Per-day observable slot so updating an adjacent prefetched day only invalidates that day's page,
+    /// never the active Today page while the user is scrolling vertically.
+    @MainActor @Observable
+    fileprivate final class EditionSlot {
+        var edition: TodayEdition?
+        init(_ edition: TodayEdition? = nil) { self.edition = edition }
+    }
+
+    /// Per-image observable slot so downloading/classifying a cover image (especially for a prefetched
+    /// neighbor day) never invalidates unrelated cards or the active Today reading section.
+    @MainActor @Observable
+    fileprivate final class CoverImageSlot {
+        var url: URL?
+        init(_ url: URL? = nil) { self.url = url }
+    }
+
+    /// Serializes Apple Vision OCR classification on a low-priority background executor so multiple
+    /// arriving cover images never contend with scrolling or GPU/ANE display compositing.
+    private actor VisionTitleCardClassifier {
+        static let shared = VisionTitleCardClassifier()
+
+        func classify(at fileURL: URL) -> Bool {
+            InterestReadingStore.loadOrClassifyTitleCard(at: fileURL)
+        }
+    }
+
+    /// Non-Observable backing dictionary paired with per-day `EditionSlot`s for fine-grained observation.
+    @ObservationIgnored private var editionCache: [String: TodayEdition] = [:]
+    @ObservationIgnored private var editionSlots: [String: EditionSlot] = [:]
+    /// Non-Observable raw disk URL & Vision verdict maps paired with per-filename `CoverImageSlot`s.
+    @ObservationIgnored private var localImageURLs: [String: URL] = [:]
+    @ObservationIgnored private var visionTitleCardFlags: [String: Bool] = [:]
+    @ObservationIgnored private var coverSlots: [String: CoverImageSlot] = [:]
     private var locallyDismissedIDs: Set<String> = []
     private var locallyOpenedIDs: Set<String> = []
 
@@ -129,6 +157,8 @@ public final class InterestReadingStore {
     @ObservationIgnored private var deferredPrefetchTask: Task<Void, Never>?
     @ObservationIgnored private var summariesFallbackTask: Task<Void, Never>?
     @ObservationIgnored private var inFlightImages: Set<String> = []
+    @ObservationIgnored private var verticalScrolling = false
+    @ObservationIgnored private var scrollIdleWaiters: [CheckedContinuation<Void, Never>] = []
     @ObservationIgnored private let diskQueue = DispatchQueue(label: "com.momoagent.today.disk", qos: .utility)
 
     private static let retryBackoffSeconds: [UInt64] = [3, 10, 25]
@@ -163,10 +193,49 @@ public final class InterestReadingStore {
     public var day: String { selectedDay.isEmpty ? feed.day : selectedDay }
 
     public func cachedEdition(for day: String) -> TodayEdition? {
-        if let current = currentEdition, current.day == day {
-            return current
+        guard !day.isEmpty else { return currentEdition }
+        return editionSlot(for: day).edition
+    }
+
+    private func editionSlot(for day: String) -> EditionSlot {
+        if let existing = editionSlots[day] {
+            return existing
         }
-        return editionCache[day]
+        let created = EditionSlot(editionCache[day])
+        editionSlots[day] = created
+        return created
+    }
+
+    private func setCachedEdition(_ edition: TodayEdition, for day: String) {
+        guard !day.isEmpty else { return }
+        editionCache[day] = edition
+        let slot = editionSlot(for: day)
+        if slot.edition != edition {
+            slot.edition = edition
+        }
+    }
+
+    private func coverSlot(for filename: String) -> CoverImageSlot {
+        if let existing = coverSlots[filename] {
+            return existing
+        }
+        let initial: URL? = (visionTitleCardFlags[filename] == true) ? nil : localImageURLs[filename]
+        let created = CoverImageSlot(initial)
+        coverSlots[filename] = created
+        return created
+    }
+
+    private func publishCoverImageState(filename: String, fileURL: URL, isTitleCard: Bool) {
+        localImageURLs[filename] = fileURL
+        visionTitleCardFlags[filename] = isTitleCard
+        let resolved: URL? = isTitleCard ? nil : fileURL
+        if let existing = coverSlots[filename] {
+            if existing.url != resolved {
+                existing.url = resolved
+            }
+        } else if let resolved {
+            coverSlots[filename] = CoverImageSlot(resolved)
+        }
     }
     public var isViewingLatestDay: Bool {
         guard let latest = availableDays.first, !latest.isEmpty else { return true }
@@ -207,6 +276,7 @@ public final class InterestReadingStore {
         deferredPrefetchTask?.cancel(); deferredPrefetchTask = nil
         summariesFallbackTask?.cancel(); summariesFallbackTask = nil
         inFlightImages.removeAll()
+        setVerticalScrolling(false)
         if self.scope == scope {
             if hasPendingMutations {
                 scheduleFlush()
@@ -232,13 +302,21 @@ public final class InterestReadingStore {
         isTodosGenerating = false
         currentEdition = nil
         availableDays = []
-        editionSummaries = []
+        setEditionSummaries([])
         selectedDay = ""
         editionCache = [:]
+        for slot in editionSlots.values where slot.edition != nil {
+            slot.edition = nil
+        }
+        editionSlots.removeAll()
         isLoadingEdition = false
         isRegeneratingBriefing = false
         localImageURLs = [:]
         visionTitleCardFlags = [:]
+        for slot in coverSlots.values where slot.url != nil {
+            slot.url = nil
+        }
+        coverSlots.removeAll()
         locallyDismissedIDs = []
         locallyOpenedIDs = []
         pendingTodoMutations = [:]
@@ -274,6 +352,7 @@ public final class InterestReadingStore {
         deferredPrefetchTask?.cancel(); deferredPrefetchTask = nil
         summariesFallbackTask?.cancel(); summariesFallbackTask = nil
         inFlightImages.removeAll()
+        setVerticalScrolling(false)
         editionFetchedAt.removeAll()
         client = nil
         refreshedAt = .distantPast
@@ -283,11 +362,10 @@ public final class InterestReadingStore {
     }
 
     /// Returns a verified non-title-card local cover image URL when ready; nil triggers the editorial Serif poster.
-    /// Pure O(1) in-memory lookup (zero FileManager syscalls on MainActor during SwiftUI body evaluation).
+    /// Tracks ONLY this specific filename's `CoverImageSlot` (O(1) per-card observation isolation).
     public func coverImageURL(for item: InterestReadingItem) -> URL? {
         guard let filename = item.imageFile, !filename.isEmpty, !item.imageIsTitleCard else { return nil }
-        if visionTitleCardFlags[filename] == true { return nil }
-        return localImageURLs[filename]
+        return coverSlot(for: filename).url
     }
 
     /// Marks cached Today edition freshness stale so the next tab appearance or refresh fetches immediately
@@ -295,6 +373,31 @@ public final class InterestReadingStore {
     public func markStale() {
         refreshedAt = .distantPast
         editionFetchedAt.removeAll()
+    }
+
+    /// Tracks whether the user is actively dragging/decelerating the vertical Today scroll view so
+    /// low-priority offscreen neighbor-day commits and Vision OCR pause until scrolling settles.
+    public func setVerticalScrolling(_ active: Bool) {
+        guard verticalScrolling != active else { return }
+        verticalScrolling = active
+        if !active && !scrollIdleWaiters.isEmpty {
+            let waiters = scrollIdleWaiters
+            scrollIdleWaiters.removeAll()
+            for waiter in waiters {
+                waiter.resume()
+            }
+        }
+    }
+
+    private func waitUntilVerticalScrollIdle() async {
+        guard verticalScrolling else { return }
+        await withCheckedContinuation { continuation in
+            if !verticalScrolling {
+                continuation.resume()
+            } else {
+                scrollIdleWaiters.append(continuation)
+            }
+        }
     }
 
     public func refresh(minimumInterval: TimeInterval = 0) async {
@@ -338,7 +441,7 @@ public final class InterestReadingStore {
                     guard self.revision == owner else { return }
                     self.applyEdition(edition)
                     self.refreshedAt = Date()
-                    self.error = nil
+                    if self.error != nil { self.error = nil }
                     if edition.reading.generating || edition.todosGenerating {
                         self.scheduleGenerationPoll(owner: owner)
                     }
@@ -353,7 +456,7 @@ public final class InterestReadingStore {
                     guard self.revision == owner else { return }
                     self.applyFeed(fetched)
                     self.refreshedAt = Date()
-                    self.error = nil
+                    if self.error != nil { self.error = nil }
                     if fetched.generating {
                         self.scheduleGenerationPoll(owner: owner)
                     }
@@ -419,7 +522,7 @@ public final class InterestReadingStore {
                 let fetched = try await client.todayEdition(day: trimmed, prefetch: false)
                 guard self.revision == owner else { return nil }
                 let resolved = self.overlayPendingEdition(fetched)
-                self.editionCache[trimmed] = resolved
+                self.setCachedEdition(resolved, for: trimmed)
                 self.editionFetchedAt[trimmed] = Date()
                 return fetched
             } catch {
@@ -775,7 +878,7 @@ public final class InterestReadingStore {
             var updatedTodos = cached.todos
             mutate(&updatedTodos)
             updatedTodos = Self.sortedTodos(updatedTodos)
-            editionCache[targetDay] = TodayEdition(
+            setCachedEdition(TodayEdition(
                 day: cached.day,
                 briefingMarkdown: cached.briefingMarkdown,
                 briefingGeneratedAt: cached.briefingGeneratedAt,
@@ -785,7 +888,7 @@ public final class InterestReadingStore {
                 todos: updatedTodos,
                 todosGenerating: cached.todosGenerating,
                 availableDays: cached.availableDays
-            )
+            ), for: targetDay)
         }
         persistFeedToDisk(immediate: true)
     }
@@ -1016,7 +1119,7 @@ public final class InterestReadingStore {
             var updatedTodos = cached.todos
             updatedTodos[idx] = updated
             updatedTodos = Self.sortedTodos(updatedTodos)
-            editionCache[targetDay] = TodayEdition(
+            setCachedEdition(TodayEdition(
                 day: cached.day,
                 briefingMarkdown: cached.briefingMarkdown,
                 briefingGeneratedAt: cached.briefingGeneratedAt,
@@ -1026,7 +1129,7 @@ public final class InterestReadingStore {
                 todos: updatedTodos,
                 todosGenerating: cached.todosGenerating,
                 availableDays: cached.availableDays
-            )
+            ), for: targetDay)
         }
     }
 
@@ -1148,7 +1251,7 @@ public final class InterestReadingStore {
         )
         currentEdition = updated
         if !updated.day.isEmpty {
-            editionCache[updated.day] = updated
+            setCachedEdition(updated, for: updated.day)
         }
     }
 
@@ -1175,7 +1278,7 @@ public final class InterestReadingStore {
         )
         currentEdition = updated
         if !updated.day.isEmpty {
-            editionCache[updated.day] = updated
+            setCachedEdition(updated, for: updated.day)
         }
     }
 
@@ -1185,33 +1288,64 @@ public final class InterestReadingStore {
 
     // MARK: - Private helpers
 
+    private func setEditionSummaries(_ summaries: [TodayEditionSummary]) {
+        guard editionSummaries != summaries else { return }
+        editionSummaries = summaries
+        editionSummaryByDay = Dictionary(summaries.map { ($0.day, $0) }, uniquingKeysWith: { _, latest in latest })
+    }
+
     private func applyEdition(_ edition: TodayEdition, persist: Bool = true) {
         let wasViewingLatest = isViewingLatestDay
         let resolved = overlayPendingEdition(edition)
-        currentEdition = resolved
-        todos = resolved.todos
-        sortTodosInPlace()
-        isTodosGenerating = resolved.todosGenerating
-        if !resolved.editionSummaries.isEmpty {
-            editionSummaries = resolved.editionSummaries
+        var stateChanged = false
+        if currentEdition != resolved {
+            currentEdition = resolved
+            stateChanged = true
         }
+        if todos != resolved.todos {
+            todos = resolved.todos
+            stateChanged = true
+        }
+        if isTodosGenerating != resolved.todosGenerating {
+            isTodosGenerating = resolved.todosGenerating
+            stateChanged = true
+        }
+        if !resolved.editionSummaries.isEmpty {
+            if editionSummaries != resolved.editionSummaries {
+                setEditionSummaries(resolved.editionSummaries)
+                stateChanged = true
+            }
+        }
+        let nextAvailableDays: [String]?
         if !resolved.availableDays.isEmpty {
-            availableDays = resolved.availableDays
+            nextAvailableDays = resolved.availableDays
         } else if !resolved.editionSummaries.isEmpty {
-            availableDays = resolved.editionSummaries.map(\.day)
+            nextAvailableDays = resolved.editionSummaries.map(\.day)
         } else if !resolved.day.isEmpty, !availableDays.contains(resolved.day) {
-            availableDays = [resolved.day]
+            nextAvailableDays = [resolved.day]
+        } else {
+            nextAvailableDays = nil
+        }
+        if let nextAvailableDays, availableDays != nextAvailableDays {
+            availableDays = nextAvailableDays
+            stateChanged = true
         }
         if !resolved.day.isEmpty {
-            editionCache[resolved.day] = resolved
+            if editionCache[resolved.day] != resolved {
+                setCachedEdition(resolved, for: resolved.day)
+                stateChanged = true
+            }
             if persist {
                 editionFetchedAt[resolved.day] = Date()
             }
             if selectedDay.isEmpty || (wasViewingLatest && resolved.day >= selectedDay) {
-                selectedDay = resolved.day
+                if selectedDay != resolved.day {
+                    selectedDay = resolved.day
+                    stateChanged = true
+                }
             }
         }
-        applyFeed(resolved.reading, persist: persist)
+        applyFeed(resolved.reading, persist: persist, onlyPersistIfChanged: !stateChanged)
         if !resolved.day.isEmpty {
             prefetchAdjacentDays(around: resolved.day)
         }
@@ -1230,17 +1364,30 @@ public final class InterestReadingStore {
                   !Task.isCancelled,
                   self.revision == owner,
                   !summaries.isEmpty else { return }
-            self.editionSummaries = summaries
-            self.availableDays = summaries.map(\.day)
+            self.setEditionSummaries(summaries)
+            let nextDays = summaries.map(\.day)
+            if self.availableDays != nextDays {
+                self.availableDays = nextDays
+            }
             self.persistFeedToDisk()
         }
     }
 
-    private func applyFeed(_ next: InterestReadingFeed, persist: Bool = true) {
-        feed = next
-        hasLoaded = true
+    private func applyFeed(_ next: InterestReadingFeed, persist: Bool = true, onlyPersistIfChanged: Bool = false) {
+        var feedChanged = false
+        if feed != next {
+            feed = next
+            feedChanged = true
+        }
+        if !hasLoaded {
+            hasLoaded = true
+            feedChanged = true
+        }
         let visible = overlayPendingReading(next.items)
-        items = visible
+        if items != visible {
+            items = visible
+            feedChanged = true
+        }
         if let cur = currentEdition, cur.day == next.day || cur.day.isEmpty {
             let updatedFeed = InterestReadingFeed(
                 day: next.day,
@@ -1261,12 +1408,16 @@ public final class InterestReadingStore {
                 availableDays: cur.availableDays,
                 editionSummaries: cur.editionSummaries
             )
-            currentEdition = updatedEdition
-            if !updatedEdition.day.isEmpty {
-                editionCache[updatedEdition.day] = updatedEdition
+            if currentEdition != updatedEdition {
+                currentEdition = updatedEdition
+                feedChanged = true
+            }
+            if !updatedEdition.day.isEmpty, editionCache[updatedEdition.day] != updatedEdition {
+                setCachedEdition(updatedEdition, for: updatedEdition.day)
+                feedChanged = true
             }
         }
-        if persist {
+        if persist && (!onlyPersistIfChanged || feedChanged) {
             persistFeedToDisk()
         }
         prefetchImages(for: visible)
@@ -1287,6 +1438,8 @@ public final class InterestReadingStore {
         deferredPrefetchTask = Task(priority: .utility) { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(600))
             guard let self, !Task.isCancelled, self.revision == owner, self.client != nil else { return }
+            await self.waitUntilVerticalScrollIdle()
+            guard !Task.isCancelled, self.revision == owner, self.client != nil else { return }
             self.deferredPrefetchTask = nil
             for targetDay in missing {
                 if self.editionCache[targetDay] != nil || self.inFlightDayTasks[targetDay] != nil {
@@ -1297,8 +1450,11 @@ public final class InterestReadingStore {
                     guard let self, self.revision == owner else { return nil }
                     guard let fetched = try? await client.todayEdition(day: targetDay, prefetch: true),
                           self.revision == owner else { return nil }
+                    // Wait until any active vertical scroll settles before mounting an offscreen neighbor page.
+                    await self.waitUntilVerticalScrollIdle()
+                    guard !Task.isCancelled, self.revision == owner else { return nil }
                     let resolved = self.overlayPendingEdition(fetched)
-                    self.editionCache[targetDay] = resolved
+                    self.setCachedEdition(resolved, for: targetDay)
                     self.editionFetchedAt[targetDay] = Date()
                     self.prefetchImages(for: resolved.reading.items)
                     self.persistFeedToDisk()
@@ -1362,17 +1518,18 @@ public final class InterestReadingStore {
                         self?.inFlightImages.remove(filename)
                     }
                 }
-                let cachedResult: (exists: Bool, isTitleCard: Bool) = await Task.detached(priority: .utility) {
-                    guard FileManager.default.fileExists(atPath: fileURL.path) else {
-                        return (false, false)
-                    }
-                    let isTC = Self.loadOrClassifyTitleCard(at: fileURL)
-                    return (true, isTC)
+                let fileExists: Bool = await Task.detached(priority: .background) {
+                    FileManager.default.fileExists(atPath: fileURL.path)
                 }.value
                 guard let self, self.revision == owner else { return }
-                if cachedResult.exists {
-                    self.visionTitleCardFlags[filename] = cachedResult.isTitleCard
-                    self.localImageURLs[filename] = fileURL
+                if fileExists {
+                    await self.waitUntilVerticalScrollIdle()
+                    guard !Task.isCancelled, self.revision == owner else { return }
+                    let isTC = await Task.detached(priority: .background) {
+                        await VisionTitleCardClassifier.shared.classify(at: fileURL)
+                    }.value
+                    guard self.revision == owner else { return }
+                    self.publishCoverImageState(filename: filename, fileURL: fileURL, isTitleCard: isTC)
                     return
                 }
                 var downloaded: Data?
@@ -1396,29 +1553,34 @@ public final class InterestReadingStore {
                     }
                 }
                 guard let data = downloaded, self.revision == owner else { return }
-                let classified: Bool? = await Task.detached(priority: .utility) {
+                let wrote: Bool = await Task.detached(priority: .background) {
                     do {
                         try FileManager.default.createDirectory(at: imagesDir, withIntermediateDirectories: true)
                         try data.write(to: fileURL, options: .atomic)
-                        return Self.loadOrClassifyTitleCard(at: fileURL)
+                        return true
                     } catch {
-                        return nil
+                        return false
                     }
                 }.value
-                guard let isTitleCard = classified, self.revision == owner else { return }
-                // Set Vision verdict before publishing localImageURLs so a rejected title card never flashes.
-                self.visionTitleCardFlags[filename] = isTitleCard
-                self.localImageURLs[filename] = fileURL
+                guard wrote, self.revision == owner else { return }
+                await self.waitUntilVerticalScrollIdle()
+                guard !Task.isCancelled, self.revision == owner else { return }
+                let isTitleCard = await Task.detached(priority: .background) {
+                    await VisionTitleCardClassifier.shared.classify(at: fileURL)
+                }.value
+                guard self.revision == owner else { return }
+                // Publish into the single filename's CoverImageSlot only after Vision verdict settles.
+                self.publishCoverImageState(filename: filename, fileURL: fileURL, isTitleCard: isTitleCard)
             }
         }
     }
 
     private func classifyTitleCardAsync(filename: String, fileURL: URL, owner: Int) {
-        Task.detached(priority: .utility) {
-            let isTitleCard = Self.loadOrClassifyTitleCard(at: fileURL)
+        Task.detached(priority: .background) {
+            let isTitleCard = await VisionTitleCardClassifier.shared.classify(at: fileURL)
             await MainActor.run { [weak self] in
                 guard let self, self.revision == owner else { return }
-                self.visionTitleCardFlags[filename] = isTitleCard
+                self.publishCoverImageState(filename: filename, fileURL: fileURL, isTitleCard: isTitleCard)
             }
         }
     }
@@ -1437,9 +1599,23 @@ public final class InterestReadingStore {
 
     /// Dayflow-grade Vision OCR title-card detector: images whose recognized text covers >= 3% of
     /// image area are auto-generated text share cards; preferring the native Serif poster looks much cleaner.
+    /// Always downsamples to <= 512px before Vision OCR so multi-megapixel covers never allocate huge
+    /// RGBA pixel buffers or starve display compositing during active scrolling.
     nonisolated private static func detectTitleCardWithVision(at url: URL) -> Bool {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+        let sourceOptions: [CFString: Any] = [
+            kCGImageSourceShouldCache: false,
+        ]
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) else {
+            return false
+        }
+        let thumbOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: false,
+            kCGImageSourceThumbnailMaxPixelSize: 512,
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary)
+                ?? CGImageSourceCreateImageAtIndex(source, 0, nil) else {
             return false
         }
         let request = VNRecognizeTextRequest()
@@ -1470,11 +1646,11 @@ public final class InterestReadingStore {
            let savedCache = try? JSONDecoder().decode(PersistedTodayCache.self, from: rawCache),
            !savedCache.editions.isEmpty {
             if !savedCache.editionSummaries.isEmpty {
-                editionSummaries = savedCache.editionSummaries
+                setEditionSummaries(savedCache.editionSummaries)
             }
             for rawEd in savedCache.editions where !rawEd.day.isEmpty {
                 let resolved = overlayPendingEdition(rawEd)
-                editionCache[resolved.day] = resolved
+                setCachedEdition(resolved, for: resolved.day)
                 hydrateCachedImages(for: resolved.reading.items, in: imagesDir)
             }
             let primaryDay = !savedCache.latestDay.isEmpty ? savedCache.latestDay : (savedCache.editions.first?.day ?? "")
@@ -1502,10 +1678,10 @@ public final class InterestReadingStore {
             currentEdition = resolvedEd
             if !resolvedEd.day.isEmpty {
                 selectedDay = resolvedEd.day
-                editionCache[resolvedEd.day] = resolvedEd
+                setCachedEdition(resolvedEd, for: resolvedEd.day)
             }
             if !resolvedEd.editionSummaries.isEmpty {
-                editionSummaries = resolvedEd.editionSummaries
+                setEditionSummaries(resolvedEd.editionSummaries)
             }
             availableDays = resolvedEd.availableDays
             feed = resolvedEd.reading
@@ -1568,7 +1744,10 @@ public final class InterestReadingStore {
                 localImageURLs[fn] = path
                 let flagPath = path.appendingPathExtension("tc")
                 if let savedFlag = try? String(contentsOf: flagPath, encoding: .utf8) {
-                    visionTitleCardFlags[fn] = (savedFlag.trimmingCharacters(in: .whitespacesAndNewlines) == "1")
+                    let isTC = (savedFlag.trimmingCharacters(in: .whitespacesAndNewlines) == "1")
+                    publishCoverImageState(filename: fn, fileURL: path, isTitleCard: isTC)
+                } else {
+                    publishCoverImageState(filename: fn, fileURL: path, isTitleCard: false)
                 }
             }
         }

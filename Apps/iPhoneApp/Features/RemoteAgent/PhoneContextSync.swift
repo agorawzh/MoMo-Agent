@@ -786,23 +786,26 @@ final class PhoneContextSync {
                                  workspaceID: state.connection.workspaceID,
                                  memories: items, revision: revision, lastSynced: syncedAt)
         try await memoryWriter.write(cached, to: memoryFile)
+        let resolvedFallback = await Task.detached(priority: .utility) {
+            DreamBriefingDocument.resolve(from: items)
+        }.value
         try Task.checkCancellation()
         guard memoryGeneration == owner else { throw CancellationError() }
-        setMemories(items)
+        setMemories(items, precomputedFallback: resolvedFallback)
         notebookRevision = revision
         lastSynced = cached.lastSynced
         lastLiveMemorySyncAt = syncedAt
     }
 
-    private func setMemories(_ items: [ContextMemory]) {
+    private func setMemories(_ items: [ContextMemory], precomputedFallback: DreamBriefingDocument?? = nil) {
         if memories != items {
             memories = items
-            let resolved = DreamBriefingDocument.resolve(from: items)
+            let resolved = precomputedFallback ?? DreamBriefingDocument.resolve(from: items)
             if cachedFallbackBriefing != resolved {
                 cachedFallbackBriefing = resolved
             }
         } else if cachedFallbackBriefing == nil, !items.isEmpty {
-            let resolved = DreamBriefingDocument.resolve(from: items)
+            let resolved = precomputedFallback ?? DreamBriefingDocument.resolve(from: items)
             if resolved != nil {
                 cachedFallbackBriefing = resolved
             }

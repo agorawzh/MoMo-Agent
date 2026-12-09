@@ -296,8 +296,8 @@ final class WatchCaptureReliabilityTests: XCTestCase {
         } while ContinuousClock.now < observationEnds
 
         let reopened = try RecordingStore(rootURL: fixture.rootURL)
-        let pausedIntent = try await reopened.intent(sessionID: sessionID)
-        XCTAssertEqual(pausedIntent, .paused)
+        let stoppedIntent = try await reopened.intent(sessionID: sessionID)
+        XCTAssertEqual(stoppedIntent, .stopped)
         let retained = try await reopened.pendingChunks()
         XCTAssertEqual(retained.map { $0.envelope.manifest.chunkID }, chunks.map { $0.envelope.manifest.chunkID })
         let retainedEvents = try await reopened.pendingCaptureEvents()
@@ -309,8 +309,8 @@ final class WatchCaptureReliabilityTests: XCTestCase {
             "scope": "real_simulator_sampling_controlled_runtime_media_reset_event_no_WC",
             "rootID": fixture.rootURL.lastPathComponent, "sessionID": sessionID.uuidString,
             "disruptedEpoch": firstEpoch.uuidString, "recoveredEpoch": secondEpoch.uuidString,
-            "diagnosticEpoch": reset.epochID?.uuidString ?? "", "pausedFrames": pausedState.capturedFrames,
-            "retainedChunkCount": retained.count, "lateEventsKeptPaused": true
+            "diagnosticEpoch": reset.epochID?.uuidString ?? "", "stoppedFrames": stoppedState.capturedFrames,
+            "retainedChunkCount": retained.count, "lateEventsKeptStopped": true
         ])
     }
 

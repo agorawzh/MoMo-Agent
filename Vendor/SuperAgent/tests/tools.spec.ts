@@ -278,10 +278,11 @@ it('answers a MoMo follow-up in its own chat and preserves the worker’s exact 
   await expect(h.route(attach)).rejects.toThrow('needs acknowledgement')
   expect(h.runtime.store.tickets.get(ticket.id)!.inputs).toHaveLength(0)
   await h.route({ ...attach, acknowledgement: reply })
-  const receipt = h.runtime.store.receipts.get(key('attach-reply', followup.id))
-  expect(receipt).toMatchObject({ kind: 'reply', channel: followup.channel, text: reply })
-  expect(receipt?.ticketId).toBeUndefined()
+  const receipt = h.runtime.store.receipts.get(key('ack', followup.id))
+  expect(receipt).toMatchObject({ kind: 'acknowledgement', channel: followup.channel, text: reply, ticketId: ticket.id })
   expect(h.runtime.store.tickets.get(ticket.id)!.inputs).toEqual([expect.objectContaining({ triggerId: followup.id })])
+  const workerAck = await h.runTool(sessionId, 'orchestrator_ack', { trigger_id: followup.id, text: '重复确认。' })
+  expect(workerAck).toMatchObject({ reused: true })
 
   const question = '请在本条聊天回复「使用群机器人」。手机和 Mac 都可以在这里回复。'
   await h.runTool(sessionId, 'orchestrator_report', { state: 'blocked', summary: '等待选择读取身份。',
@@ -292,6 +293,33 @@ it('answers a MoMo follow-up in its own chat and preserves the worker’s exact 
   expect(h.runtime.store.receipts.get(key('attention-reply', attention.id))).toMatchObject({
     channel: followup.channel, text: `目前没有生成链接。\n\n${question}`,
   })
+})
+
+it('routes a MoMo chat ticket closing result to the latest attached cross-thread MoMo chat follow-up', async () => {
+  const settings = h.runtime.store.settings()
+  h.runtime.store.saveSettings({ ...settings, policy: { ...settings.policy, sources: { ...settings.policy.sources,
+    momo: { allowed: [{ id: 'owner' }], admission: {} },
+  } } })
+  const origin = momoTrigger({ cursor: '1', id: 'origin', stream: 'chat', thread_id: 'chat:work-1',
+    actor_id: 'owner', human: true, addressed: 'direct', at: '2026-11-15T09:10:00Z', text: '帮我改周一评审时间', reply_allowed: true,
+  }, 'http://127.0.0.1:18787')
+  const { ticket, sessionId } = await h.acceptedTicket(origin)
+  const followup = momoTrigger({ cursor: '2', id: 'followup', stream: 'chat', thread_id: 'chat:work-2',
+    actor_id: 'owner', human: true, addressed: 'direct', at: '2026-11-15T15:30:00Z', text: 'Alex 回复了吗？', reply_allowed: true,
+  }, 'http://127.0.0.1:18787')
+  h.runtime.store.triggers.save(followup)
+  await h.route({ kind: 'attach', trigger_id: followup.id, ticket_id: ticket.id, acknowledgement: '我去查一下 Alex 有没有回复。' })
+  expect(h.runtime.store.receipts.get(key('ack', followup.id))).toMatchObject({
+    kind: 'acknowledgement', channel: followup.channel, ticketId: ticket.id,
+  })
+  expect(h.runtime.store.receipts.replied(followup.channel!)).toBe(false)
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Alex 已确认下午 1-2 点，日历已更新。' })
+  const resultText = 'Alex 确认了周一 1–2 点，我已把设计评审改到这个时间。'
+  await h.runTool(h.runtime.masterId, 'orchestrator_reply', { purpose: 'result', ticket_id: ticket.id, text: resultText })
+  expect(h.runtime.store.receipts.get(key('reply', ticket.id, resultText))).toMatchObject({
+    kind: 'reply', channel: followup.channel, ticketId: ticket.id, text: resultText,
+  })
+  expect(h.runtime.store.receipts.replied(followup.channel!)).toBe(true)
 })
 
 it('returns where a reply stands: sent, or dropped when its conversation can no longer receive it', async () => {

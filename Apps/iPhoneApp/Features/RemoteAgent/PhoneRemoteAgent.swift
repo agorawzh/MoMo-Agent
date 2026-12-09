@@ -95,9 +95,7 @@ final class PhoneRemoteAgent {
         onFailure: { [weak self] error in self?.macProbeFailed(error) },
         onRestored: { [weak self] in self?.startConnectedServices() },
         onPathUpdate: { [weak self] path in
-            guard let self else { return }
-            self.routeCatalog?.resetSilentBackoff()
-            self.tailnet.handleNetworkPathUpdate(path)
+            await self?.handleNetworkPathUpdate(path)
         },
         checkHostFresh: { [weak self] in
             guard let self else { return false }
@@ -546,6 +544,14 @@ final class PhoneRemoteAgent {
             return false
         } catch {
             return false
+        }
+    }
+
+    private func handleNetworkPathUpdate(_ path: NWPath) async {
+        routeCatalog?.resetSilentBackoff()
+        let routeChanged = tailnet.handleNetworkPathUpdate(path)
+        if routeChanged, let relay = relayTransport {
+            await relay.handleNetworkPathChange(shouldReset: true)
         }
     }
 

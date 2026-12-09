@@ -112,7 +112,7 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
       }
       const chatFollowup = incoming?.source === 'momo' && incoming.meta.stream === 'chat' && incoming.human && incoming.channel
       if (chatFollowup && !item.acknowledgement?.trim()) {
-        return { refused: 'MoMo chat attach needs acknowledgement: answer the person’s immediate question or tell them exactly what you will check.' }
+        return { refused: 'MoMo chat attach needs acknowledgement: tell the person concisely what you will check or handle on this ticket (sent as an acknowledgement while the worker runs, not a final reply).' }
       }
       const ticket = host.quietly(() => host.engine.attach(item.ticket_id!, item.trigger_id, item.note ?? undefined,
         chatFollowup ? item.acknowledgement!.trim() : undefined))
@@ -233,7 +233,7 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
     }),
     tool({
       name: 'orchestrator_reply',
-      description: `Send an answer to a human question, a ready result, or attention requiring human action, as the replies section says; the gate refuses anything else, such as progress. purpose=result needs a ticket in person/review after a ready report, a completed or merged one, or a dropped one whose matched rule asks for a closing message. IM limit: ${IM_WORDS} words.`,
+      description: `Send an answer to a human question, a ready result, or attention requiring human action, as the replies section says; the gate refuses anything else, such as progress. Never use purpose=answer to send a deferred-action promise (e.g., "I will check...") without an active ticket; use orchestrator_route(accept or attach) with acknowledgement instead. purpose=result needs a ticket in person/review after a ready report, a completed or merged one, or a dropped one whose matched rule asks for a closing message. IM limit: ${IM_WORDS} words.`,
       schema: z.object({
         trigger_id: z.string().optional().describe('The original human question, for an answer only.'),
         ticket_id: z.string().optional(),

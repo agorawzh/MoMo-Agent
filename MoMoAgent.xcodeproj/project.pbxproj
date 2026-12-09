@@ -238,6 +238,7 @@
 		BB3B7B010386D2816F3943A8 /* PhoneConnectionOnboardingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD47AD83F58AE3494D08F171 /* PhoneConnectionOnboardingTests.swift */; };
 		BD6D951554F6F1351E60F255 /* PhoneHealthReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = EC12A67C17710BBB8FEBB125 /* PhoneHealthReader.swift */; };
 		C176A19A813C730829DBA12E /* TailnetDiagnostics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3ECB088E088AB48305371C6C /* TailnetDiagnostics.swift */; };
+		C5269E94456AC8DE8C85C391 /* DesktopRelayCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB6E34CC13E88A424A26D1BE /* DesktopRelayCoordinator.swift */; };
 		C7B98389A76E02412671E7E6 /* DesktopPIMDriver.swift in Sources */ = {isa = PBXBuildFile; fileRef = 102DEAFD55CA9F2F76DE47CC /* DesktopPIMDriver.swift */; };
 		C7C4B07EE5F81027A5C11816 /* DesktopVideoHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F730386459CD44FED3F7E10 /* DesktopVideoHost.swift */; };
 		C831CCABBDB9D559D0639B71 /* PhoneHistoryDrawerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 48D6931E9E783AB003F5D3B0 /* PhoneHistoryDrawerTests.swift */; };
@@ -656,6 +657,7 @@
 		D99CB3FB12C75027D24B31D3 /* PhonePairing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhonePairing.swift; sourceTree = "<group>"; };
 		DA1A9B05D3B4A616946D9D0C /* ChatHistoryDrawer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatHistoryDrawer.swift; sourceTree = "<group>"; };
 		DA86FB3E8BF546E7DF810D07 /* TodayMagazineView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TodayMagazineView.swift; sourceTree = "<group>"; };
+		DB6E34CC13E88A424A26D1BE /* DesktopRelayCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopRelayCoordinator.swift; sourceTree = "<group>"; };
 		DCAA89BEEADF572CA23093D1 /* MoMoAgent.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = MoMoAgent.entitlements; sourceTree = "<group>"; };
 		DD9DAC1D105849AEE8EA65F9 /* StorageUsageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StorageUsageView.swift; sourceTree = "<group>"; };
 		E110FC6970DFCA934FC1B784 /* HistoryDrawerInteractionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HistoryDrawerInteractionTests.swift; sourceTree = "<group>"; };
@@ -824,6 +826,7 @@
 				2171662CEE788F7E52214DD4 /* DesktopPermissionState.swift */,
 				102DEAFD55CA9F2F76DE47CC /* DesktopPIMDriver.swift */,
 				94F9C6BA6AE0118960A338F0 /* DesktopPreparationProgress.swift */,
+				DB6E34CC13E88A424A26D1BE /* DesktopRelayCoordinator.swift */,
 				89743E8CDDC2723BD4C81608 /* DesktopScreenStream.swift */,
 				B9E3B87B4F8AAB9CEDEC8527 /* DesktopTranscripts.swift */,
 				162F2B4A7ABE7E6588CF82C5 /* DesktopVideoCapture.swift */,
@@ -1428,7 +1431,7 @@
 			path = SharedUI;
 			sourceTree = "<group>";
 		};
-		"TEMP_0E715699-DFD9-4D1C-9F19-59E678C1911D" /* Rendering */ = {
+		"TEMP_A428D70D-7FE5-4615-A781-8CB572E754EA" /* Rendering */ = {
 			isa = PBXGroup;
 			children = (
 			);
@@ -2050,6 +2053,7 @@
 				840E8BD782DD2C4B582EE5D7 /* DesktopPermissions.swift in Sources */,
 				7BFE8C678D6BA277E61D7CFF /* DesktopPermissionsController.swift in Sources */,
 				A278E404CA0704E68A45A8AE /* DesktopPreparationProgress.swift in Sources */,
+				C5269E94456AC8DE8C85C391 /* DesktopRelayCoordinator.swift in Sources */,
 				0E5BB39EDAD54E5CFAAEF1F4 /* DesktopScreenStream.swift in Sources */,
 				4C654C814163350163731679 /* DesktopTranscripts.swift in Sources */,
 				A65E8C034FF5EF77FCE1D908 /* DesktopVideoCapture.swift in Sources */,

@@ -360,4 +360,91 @@ struct MacAudioUploadStoreTests {
         #expect(byID[sMid2] == chunkIDs[2])
         #expect(byID[sAfter] == chunkIDs[3])
     }
+
+    @Test func partialIndexUploadQueriesScaleAndMatchExactCountsAndUnsettledStatus() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let store = try fixture.store()
+        let base = Date(timeIntervalSince1970: 1_798_000_000)
+
+        // Seed 60 settled/uploaded chunks + 2 pending + 1 failed-due + 1 failed-in-backoff + 1 uploaded-unsettled.
+        var settledIDs: [UUID] = []
+        for idx in 0..<60 {
+            let cid = UUID()
+            settledIDs.append(cid)
+            let env = try fixture.envelope(
+                chunkID: cid,
+                startFrame: Int64(idx * 16_000),
+                frameCount: 16_000,
+                sequence: Int64(idx),
+                sealedAt: base.addingTimeInterval(Double(idx))
+            )
+            _ = try await store.commitReceivedChunk(try fixture.deliver(env, to: store))
+            try await store.markMacAudioChunkUploaded(chunkID: cid, remoteSHA256: env.manifest.audioSHA256, remoteSourceID: "lib/s")
+        }
+        _ = try await store.markMacAudioChunksStatus(Dictionary(uniqueKeysWithValues: settledIDs.map { ($0, "done") }))
+
+        let pendingA = UUID(), pendingB = UUID(), failedDue = UUID(), failedLater = UUID(), unsettled = UUID()
+        let extras: [(UUID, Int64, TimeInterval)] = [
+            (pendingA, 60, 100), (pendingB, 61, 101), (failedDue, 62, 102), (failedLater, 63, 103), (unsettled, 64, 104)
+        ]
+        var extraSHAs: [UUID: String] = [:]
+        for (cid, seq, offset) in extras {
+            let env = try fixture.envelope(
+                chunkID: cid,
+                startFrame: seq * 16_000,
+                frameCount: 16_000,
+                sequence: seq,
+                sealedAt: base.addingTimeInterval(offset)
+            )
+            extraSHAs[cid] = env.manifest.audioSHA256
+            _ = try await store.commitReceivedChunk(try fixture.deliver(env, to: store))
+        }
+        try await store.markMacAudioChunkFailed(chunkID: failedDue, error: "timeout", permanent: false, now: base.addingTimeInterval(100), retryDelay: 5)
+        try await store.markMacAudioChunkFailed(chunkID: failedLater, error: "timeout", permanent: false, now: base.addingTimeInterval(100), retryDelay: 600)
+        try await store.markMacAudioChunkUploaded(chunkID: unsettled, remoteSHA256: extraSHAs[unsettled]!, remoteSourceID: "lib/s")
+
+        let queryNow = base.addingTimeInterval(120)
+        let pending = try await store.pendingMacAudioUploads(limit: 16, now: queryNow)
+        #expect(Set(pending.map(\.chunkID)) == [pendingA, pendingB, failedDue])
+        #expect(!pending.map(\.chunkID).contains(failedLater))
+
+        let counts = try await store.macAudioUploadCounts()
+        #expect(counts.pending == 2)
+        #expect(counts.failed == 2)
+        #expect(counts.uploaded == 61)
+        #expect(counts.permanentFailed == 0)
+
+        let unsettledRows = try await store.uploadedUnsettledMacAudioChunks(limit: 16, now: queryNow)
+        #expect(unsettledRows.map(\.chunkID) == [unsettled])
+
+        // Verify partial indexes exist and SQLite drives from them without full-scanning `chunks`.
+        let db = try ArchiveDatabase(url: store.rootURL.appendingPathComponent("Library/Application Support/MoMoAgent/archive.sqlite"))
+        let indexNames = Set(try db.rows("SELECT name FROM sqlite_master WHERE type='index'").compactMap { $0.string(0) })
+        #expect(indexNames.contains("transcription_jobs_incomplete"))
+        #expect(indexNames.contains("mac_audio_uploads_actionable"))
+        let pendingPlan = try db.rows("""
+            EXPLAIN QUERY PLAN
+            WITH candidates(chunk_id) AS MATERIALIZED (
+                SELECT chunk_id FROM mac_audio_uploads
+                WHERE upload_state IN ('pending', 'failed')
+                  AND (next_retry_at IS NULL OR next_retry_at <= ?)
+                UNION
+                SELECT chunk_id FROM transcription_jobs
+                WHERE state != 'complete'
+            )
+            SELECT c.id FROM candidates cand
+            CROSS JOIN chunks c ON c.id = cand.chunk_id
+            CROSS JOIN sessions s ON s.id = c.session_id
+            LEFT JOIN mac_audio_uploads u ON u.chunk_id = c.id
+            LEFT JOIN transcription_jobs j ON j.chunk_id = c.id
+            WHERE s.deleted = 0 AND c.retention = 'present'
+            """, [.double(queryNow.timeIntervalSince1970)]).compactMap { $0.string(3) }
+        #expect(!pendingPlan.contains(where: { $0 == "SCAN c" || $0.hasPrefix("SCAN chunks") }),
+                "pendingMacAudioUploads must drive from partial indexes, got plan: \(pendingPlan)")
+        #expect(pendingPlan.contains(where: { $0.contains("mac_audio_uploads_actionable") }),
+                "pendingMacAudioUploads must use mac_audio_uploads_actionable, got plan: \(pendingPlan)")
+        #expect(pendingPlan.contains(where: { $0.contains("transcription_jobs_incomplete") }),
+                "pendingMacAudioUploads must use transcription_jobs_incomplete, got plan: \(pendingPlan)")
+    }
 }

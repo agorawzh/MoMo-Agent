@@ -62,7 +62,7 @@ export interface ExecutorHost {
   /** Where the Executor reports what happened to Assignments and Inputs. */
   readonly engine: Pick<EngineForExecutor, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed' | 'report'
     | 'assignmentInterrupted'>
-  readonly store: Pick<Store, 'tickets' | 'triggers' | 'set' | 'settings' | 'atomic' | 'afterCommit'>
+  readonly store: Pick<Store, 'tickets' | 'triggers' | 'receipts' | 'set' | 'settings' | 'atomic' | 'afterCommit'>
   /** Durable effect queue through which launches and input deliveries run. */
   readonly effects: Pick<Effects, 'enqueue' | 'handle'>
   /** The `worker` health entry, which reports whether background worker event handling failed. */
@@ -686,9 +686,31 @@ export class DshExecutor implements Executor {
     const said = [text, stopped].filter(Boolean).join('\n\n')
     this.host.store.atomic(() => {
       const before = latestReport(current)?.summary ?? ''
-      const updated = this.host.engine.report(ticket.id, { state: 'waiting', summary: said || before })
+      const summary = said || before
+      // If a MoMo chat request or attached follow-up reached this worker and has not received a real reply yet,
+      // authorize the main Session to answer it so the user is never stranded after an acknowledgement.
+      let pendingChatTriggerId: string | undefined
+      if (!current.attention && summary.trim()) {
+        const latestDelivered = [...current.inputs].reverse().find(input => {
+          if (input.kind !== 'trigger' || input.deliveredTo !== idle.id) return false
+          const trig = this.host.store.triggers.get(input.triggerId)
+          return !!trig?.human && trig.source === 'momo' && trig.meta.stream === 'chat' && !!trig.channel
+        })
+        const candidateId = latestDelivered?.kind === 'trigger' ? latestDelivered.triggerId : current.origin.triggerId
+        const trig = this.host.store.triggers.get(candidateId)
+        if (trig?.human && trig.source === 'momo' && trig.meta.stream === 'chat' && trig.channel
+          && !current.answers?.includes(trig.id) && !this.host.store.receipts.replied(trig.channel)) {
+          pendingChatTriggerId = trig.id
+        }
+      }
+      const updated = this.host.engine.report(ticket.id, {
+        state: 'waiting',
+        summary,
+        ...(pendingChatTriggerId ? { answers: pendingChatTriggerId } : {}),
+      })
       // A quiet final after orchestrator_report is not a new status or an empty handoff.
-      if (said) this.relay(resultRelay(updated, 'waiting', said))
+      if (said) this.relay(resultRelay(updated, 'waiting', said, pendingChatTriggerId))
+      else if (pendingChatTriggerId) this.relay(resultRelay(updated, 'waiting', summary, pendingChatTriggerId))
       else if (!before.trim()) {
         this.relay(resultRelay(updated, 'waiting', 'Worker ended without a status report. Use orchestrator_ticket_request_status to request one.'))
       }

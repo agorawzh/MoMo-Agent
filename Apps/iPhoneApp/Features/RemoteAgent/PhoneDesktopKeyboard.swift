@@ -24,11 +24,11 @@ struct PhoneDesktopKeyboard: UIViewRepresentable {
     }
     func updateUIView(_ view: RemoteTextView, context: Context) {
         view.sendText = sendText; view.sendKey = sendKey; view.didClose = didClose
-        view.wantsKeyboard = active
-        if active && !view.isFirstResponder { view.becomeFirstResponder() }
-        else if !active && view.isFirstResponder { view.resignFirstResponder() }
+        view.setKeyboardActive(active)
     }
-    static func dismantleUIView(_ view: RemoteTextView, coordinator: ()) { view.resignFirstResponder() }
+    static func dismantleUIView(_ view: RemoteTextView, coordinator: ()) {
+        view.setKeyboardActive(false)
+    }
 
     final class RemoteTextView: UITextView, UITextViewDelegate {
         static let sentinel = "\u{200B}"
@@ -38,6 +38,45 @@ struct PhoneDesktopKeyboard: UIViewRepresentable {
         private var selectedModifiers: Set<String> = []
         private var modifierButtons: [String: UIButton] = [:]
         var wantsKeyboard = false
+        private var focusGeneration: UInt64 = 0
+        nonisolated(unsafe) private var backgroundObserver: NSObjectProtocol?
+
+        override init(frame: CGRect, textContainer: NSTextContainer?) {
+            super.init(frame: frame, textContainer: textContainer)
+            backgroundObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.didEnterBackgroundNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.setKeyboardActive(false)
+                }
+            }
+        }
+
+        required init?(coder: NSCoder) { fatalError() }
+
+        deinit {
+            if let backgroundObserver {
+                NotificationCenter.default.removeObserver(backgroundObserver)
+            }
+        }
+
+        func setKeyboardActive(_ active: Bool) {
+            wantsKeyboard = active
+            focusGeneration &+= 1
+            if active {
+                guard window != nil, !isFirstResponder else { return }
+                let gen = focusGeneration
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.focusGeneration == gen, self.wantsKeyboard,
+                          self.window != nil, !self.isFirstResponder else { return }
+                    _ = self.becomeFirstResponder()
+                }
+            } else if isFirstResponder {
+                resignFirstResponder()
+            }
+        }
         func installAccessory() {
             let accessory = UIInputView(frame: CGRect(x: 0, y: 0, width: 0, height: 52), inputViewStyle: .keyboard)
             accessory.autoresizingMask = .flexibleWidth
@@ -118,7 +157,11 @@ struct PhoneDesktopKeyboard: UIViewRepresentable {
         }
         override func didMoveToWindow() {
             super.didMoveToWindow()
-            if window != nil && wantsKeyboard { becomeFirstResponder() }
+            if window != nil && wantsKeyboard {
+                setKeyboardActive(true)
+            } else if window == nil && isFirstResponder {
+                resignFirstResponder()
+            }
         }
         override func deleteBackward() {
             if markedTextRange == nil, text == Self.sentinel { emitKey("backspace", []); return }

@@ -2,9 +2,6 @@ import CoreLocation
 import MapKit
 import MoMoAgentClient
 import SwiftUI
-#if os(iOS)
-import UIKit
-#endif
 
 enum LifeIllustrationDisplayMode: String, Hashable {
     case stickers
@@ -33,6 +30,7 @@ struct LifeIllustrationJourneyMapView: View {
     @State private var hapticModeTick = 0
     @State private var hapticCardTick = 0
 
+    @Namespace private var modePillNamespace
     @Environment(\.locale) private var locale
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
@@ -80,78 +78,126 @@ struct LifeIllustrationJourneyMapView: View {
         let effectiveMode: LifeIllustrationDisplayMode = hasGeographic ? mode : .stickers
         let featured = featuredItem(in: snapshot.items)
 
-        Group {
+        GeometryReader { geometry in
+            let safeTop = geometry.safeAreaInsets.top
+            let safeBottom = geometry.safeAreaInsets.bottom
             #if os(iOS)
-            NavigationStack {
-                mainCanvas(
+            let topChromeHeight: CGFloat = 60
+            let floatingCardReserve: CGFloat = 204
+            #else
+            let topChromeHeight: CGFloat = 58
+            let floatingCardReserve: CGFloat = 176
+            #endif
+            let mapInsets = EdgeInsets(
+                top: safeTop + topChromeHeight + 36,
+                leading: 48,
+                bottom: safeBottom + floatingCardReserve + 22,
+                trailing: 64
+            )
+
+            ZStack {
+                // Keep MapKit surface warm once opened so switching 贴纸 ⇄ 地图 has zero reload flicker.
+                if hasGeographic && (hasMountedMap || effectiveMode == .map) {
+                    mapSurfaceLayer(snapshot: snapshot, featured: featured, insets: mapInsets)
+                        .opacity(effectiveMode == .map ? 1 : 0)
+                        .allowsHitTesting(effectiveMode == .map)
+                        .accessibilityHidden(effectiveMode != .map)
+                }
+
+                // Peer View 1: A3 Pure Bare Sticker Stack
+                if effectiveMode == .stickers {
+                    LifeIllustrationStickerStage(
+                        store: store,
+                        items: snapshot.items,
+                        selection: selectionBinding(in: snapshot.items),
+                        dayTitle: dayTitle(day: snapshot.day),
+                        topChromeInset: topChromeHeight + 4,
+                        showDayInSubtitle: hasGeographic,
+                        onZoomChanged: { isStickerZoomed = $0 },
+                        onShowSource: { source in
+                            closeExperience()
+                            showSource(source)
+                        },
+                        onDelete: { delete($0) }
+                    )
+                    #if os(iOS)
+                    .background {
+                        VerticalPullDismissInstaller(enabled: !isStickerZoomed) {
+                            closeExperience()
+                        }
+                    }
+                    #endif
+                    .transition(.opacity)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(LifeIllustrationStickerPalette.canvas(for: colorScheme).ignoresSafeArea())
+            .overlay(alignment: .top) {
+                // Symmetrical 1 : Center : 1 Floating Liquid Glass Top Bar — zero horizontal seam over Map
+                floatingTopBar(
                     snapshot: snapshot,
                     featured: featured,
                     hasGeographic: hasGeographic,
                     effectiveMode: effectiveMode
                 )
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbarBackgroundVisibility(.hidden, for: .navigationBar)
-                .lifeIllustrationHideTopScrollEdge()
-                .toolbarVisibility(effectiveMode == .stickers && isStickerZoomed ? .hidden : .visible, for: .navigationBar)
-                .toolbar {
-                    ToolbarItem(placement: .topBarLeading) {
-                        Button(action: closeExperience) {
-                            Image(systemName: "xmark")
-                        }
-                        .accessibilityLabel("关闭")
-                        .accessibilityIdentifier(effectiveMode == .map ? "lifeIllustration.map.close" : "lifeIllustration.viewer.close")
-                    }
-
-                    ToolbarItem(placement: .principal) {
-                        if hasGeographic {
-                            nativePeerModePicker(snapshot: snapshot)
-                        } else {
-                            Text(dayTitle(day: snapshot.day))
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(MoMoPalette.muted)
-                                .lineLimit(1)
-                        }
-                    }
-
-                    if let featured {
-                        ToolbarItemGroup(placement: .topBarTrailing) {
-                            if let url = store.imageURL(for: featured, thumbnail: false) {
-                                ShareLink(item: url) {
-                                    Image(systemName: "square.and.arrow.up")
-                                }
-                                .accessibilityLabel("分享")
-                                .accessibilityIdentifier("lifeIllustration.viewer.share")
-                            }
-
-                            Menu {
-                                Button("查看转录", systemImage: "text.alignleft") {
-                                    closeExperience()
-                                    showSource(featured)
-                                }
-                                Button("删除", systemImage: "trash", role: .destructive) {
-                                    delete(featured)
-                                }
-                            } label: {
-                                Image(systemName: "ellipsis")
-                            }
-                            .accessibilityLabel("更多")
-                            .accessibilityIdentifier("lifeIllustration.viewer.more")
-                        }
-                    }
+                .opacity(effectiveMode == .stickers && isStickerZoomed ? 0.14 : 1)
+                .animation(.easeOut(duration: 0.18), value: isStickerZoomed)
+            }
+            .overlay(alignment: .topTrailing) {
+                if effectiveMode == .map && !projection.mapLoaded && !projection.mapFailed {
+                    ProgressView()
+                        .labelsHidden()
+                        .controlSize(.small)
+                        .frame(width: 36, height: 36)
+                        .lifeIllustrationGlassCircle(interactive: false)
+                        .padding(.top, topChromeHeight + 10)
+                        .padding(.trailing, 16)
+                        .accessibilityLabel("载入地图")
+                        .accessibilityIdentifier("lifeIllustration.map.loading")
                 }
             }
-            .tint(MoMoPalette.ink)
-            #else
-            mainCanvas(
-                snapshot: snapshot,
-                featured: featured,
-                hasGeographic: hasGeographic,
-                effectiveMode: effectiveMode
-            )
-            #endif
+            .overlay(alignment: .bottomTrailing) {
+                if effectiveMode == .map {
+                    mapZoomControls
+                        .padding(.trailing, 16)
+                        #if os(iOS)
+                        .padding(.bottom, 198)
+                        #else
+                        .padding(.bottom, 184)
+                        #endif
+                        .allowsHitTesting(effectiveMode == .map)
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if effectiveMode == .map {
+                    floatingStopCard(snapshot: snapshot, featured: featured, width: geometry.size.width)
+                        .padding(.horizontal, 16)
+                        #if os(iOS)
+                        .padding(.bottom, 10)
+                        #else
+                        .padding(.bottom, 18)
+                        #endif
+                        .allowsHitTesting(effectiveMode == .map)
+                }
+            }
         }
         .sensoryFeedback(.selection, trigger: hapticModeTick)
         .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.65), trigger: hapticCardTick)
+        .task(id: "\(snapshot.signature)|\(hasGeographic ? 1 : 0)") {
+            guard hasGeographic else { return }
+            async let routes: Void = JourneyRoadRouteCache.shared.prewarm(
+                items: snapshot.items,
+                debounce: .zero,
+                maxConcurrency: 4
+            )
+            if !hasMountedMap {
+                try? await Task.sleep(for: .milliseconds(220))
+                if !Task.isCancelled {
+                    hasMountedMap = true
+                }
+            }
+            _ = await routes
+        }
         .task(id: snapshot.stops.map { "\($0.id):\($0.place ?? "")" }.joined(separator: "|")) {
             await resolveMissingPlaceNames(stops: snapshot.stops)
         }
@@ -191,205 +237,58 @@ struct LifeIllustrationJourneyMapView: View {
         } message: { Text(failure ?? "") }
     }
 
-    private func mainCanvas(
-        snapshot: JourneyDaySnapshot,
-        featured: LifeIllustration?,
-        hasGeographic: Bool,
-        effectiveMode: LifeIllustrationDisplayMode
-    ) -> some View {
-        GeometryReader { geometry in
-            let safeTop = geometry.safeAreaInsets.top
-            let safeBottom = geometry.safeAreaInsets.bottom
-            #if os(iOS)
-            let topChromeHeight: CGFloat = 0
-            let stickerTopInset: CGFloat = 6
-            let floatingCardReserve: CGFloat = 204
-            #else
-            let topChromeHeight: CGFloat = 58
-            let stickerTopInset: CGFloat = topChromeHeight + 4
-            let floatingCardReserve: CGFloat = 176
-            #endif
-            let mapInsets = EdgeInsets(
-                top: safeTop + topChromeHeight + 28,
-                leading: 48,
-                bottom: safeBottom + floatingCardReserve + 22,
-                trailing: 64
-            )
+    // MARK: - Symmetrical Floating Liquid Glass Top Chrome (1 : Center : 1)
 
-            ZStack {
-                // Keep MapKit surface warm once opened so switching 贴纸 ⇄ 地图 has zero reload flicker.
-                if hasGeographic && (hasMountedMap || effectiveMode == .map) {
-                    mapSurfaceLayer(snapshot: snapshot, featured: featured, insets: mapInsets)
-                        .opacity(effectiveMode == .map ? 1 : 0)
-                        .allowsHitTesting(effectiveMode == .map)
-                        .accessibilityHidden(effectiveMode != .map)
-                }
-
-                // Peer View 1: A3 Pure Bare Sticker Stack
-                if effectiveMode == .stickers {
-                    LifeIllustrationStickerStage(
-                        store: store,
-                        items: snapshot.items,
-                        selection: selectionBinding(in: snapshot.items),
-                        dayTitle: dayTitle(day: snapshot.day),
-                        topChromeInset: stickerTopInset,
-                        showDayInSubtitle: hasGeographic,
-                        onZoomChanged: { isStickerZoomed = $0 },
-                        onShowSource: { source in
-                            closeExperience()
-                            showSource(source)
-                        },
-                        onDelete: { delete($0) }
-                    )
-                    #if os(iOS)
-                    .background {
-                        VerticalPullDismissInstaller(enabled: !isStickerZoomed) {
-                            closeExperience()
-                        }
-                    }
-                    #endif
-                    .transition(.opacity)
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(LifeIllustrationStickerPalette.canvas(for: colorScheme).ignoresSafeArea())
-            #if os(macOS)
-            .overlay(alignment: .top) {
-                floatingTopBar(
-                    snapshot: snapshot,
-                    featured: featured,
-                    hasGeographic: hasGeographic,
-                    effectiveMode: effectiveMode
-                )
-                .opacity(effectiveMode == .stickers && isStickerZoomed ? 0.14 : 1)
-                .animation(.easeOut(duration: 0.18), value: isStickerZoomed)
-            }
-            #endif
-            .overlay(alignment: .topTrailing) {
-                if effectiveMode == .map && !projection.mapLoaded && !projection.mapFailed {
-                    ProgressView()
-                        .labelsHidden()
-                        .controlSize(.small)
-                        .frame(width: 36, height: 36)
-                        .lifeIllustrationGlassCircle(interactive: false)
-                        .padding(.top, topChromeHeight + 10)
-                        .padding(.trailing, 16)
-                        .accessibilityLabel("载入地图")
-                        .accessibilityIdentifier("lifeIllustration.map.loading")
-                }
-            }
-            .overlay(alignment: .bottomTrailing) {
-                if effectiveMode == .map {
-                    mapZoomControls
-                        .padding(.trailing, 16)
-                        #if os(iOS)
-                        .padding(.bottom, 198)
-                        #else
-                        .padding(.bottom, 184)
-                        #endif
-                        .allowsHitTesting(effectiveMode == .map)
-                }
-            }
-            .overlay(alignment: .bottom) {
-                if effectiveMode == .map {
-                    floatingStopCard(snapshot: snapshot, featured: featured, width: geometry.size.width)
-                        .padding(.horizontal, 16)
-                        #if os(iOS)
-                        .padding(.bottom, 10)
-                        #else
-                        .padding(.bottom, 18)
-                        #endif
-                        .allowsHitTesting(effectiveMode == .map)
-                }
-            }
-        }
-    }
-
-    private func modeSelectionBinding(snapshot: JourneyDaySnapshot) -> Binding<LifeIllustrationDisplayMode> {
-        Binding(
-            get: { mode },
-            set: { next in
-                switchMode(to: next)
-                if next == .map,
-                   let featured = featuredItem(in: snapshot.items),
-                   let stop = snapshot.stops.first(where: { $0.contains(id: featured.id) }),
-                   stop.coordinate != nil,
-                   projection.cameraCustomized {
-                    sendMapCommand(.revealStop(stop.id))
-                }
-            }
-        )
-    }
-
-    private func nativePeerModePicker(snapshot: JourneyDaySnapshot) -> some View {
-        #if os(iOS)
-        NativeGlassModeSegmentedControl(
-            selection: modeSelectionBinding(snapshot: snapshot),
-            stickersTitle: String(localized: "贴纸"),
-            mapTitle: String(localized: "地图")
-        )
-        .frame(width: 152)
-        #else
-        Picker("视图", selection: modeSelectionBinding(snapshot: snapshot)) {
-            Text("贴纸")
-                .tag(LifeIllustrationDisplayMode.stickers)
-                .accessibilityIdentifier("lifeIllustration.mode.stickers")
-            Text("地图")
-                .tag(LifeIllustrationDisplayMode.map)
-                .accessibilityIdentifier("lifeIllustration.mode.map")
-        }
-        .pickerStyle(.segmented)
-        .labelsHidden()
-        .frame(width: 148)
-        .overlay {
-            Group {
-                Button("") { modeSelectionBinding(snapshot: snapshot).wrappedValue = .stickers }
-                    .keyboardShortcut("1", modifiers: .command)
-                Button("") { modeSelectionBinding(snapshot: snapshot).wrappedValue = .map }
-                    .keyboardShortcut("2", modifiers: .command)
-            }
-            .frame(width: 0, height: 0)
-            .opacity(0)
-            .accessibilityHidden(true)
-        }
-        #endif
-    }
-
-    // MARK: - macOS Floating Top Chrome
-
-    #if os(macOS)
     private func floatingTopBar(
         snapshot: JourneyDaySnapshot,
         featured: LifeIllustration?,
         hasGeographic: Bool,
         effectiveMode: LifeIllustrationDisplayMode
     ) -> some View {
-        LifeIllustrationGlassContainer(spacing: 10) {
+        LifeIllustrationGlassContainer(spacing: 12) {
             ZStack {
                 HStack(spacing: 8) {
                     Button(action: closeExperience) {
+                        #if os(iOS)
+                        Image(systemName: "xmark")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(MoMoPalette.ink)
+                            .frame(width: glassButtonSize, height: glassButtonSize)
+                            .contentShape(Circle())
+                            .lifeIllustrationGlassCircle(interactive: true)
+                        #else
                         Image(systemName: "chevron.left")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(MoMoPalette.ink)
                             .frame(width: glassButtonSize, height: glassButtonSize)
                             .contentShape(Circle())
                             .lifeIllustrationGlassCircle(interactive: true)
+                        #endif
                     }
                     .buttonStyle(.plain)
                     .keyboardShortcut(.cancelAction)
+                    #if os(iOS)
+                    .accessibilityLabel("关闭")
+                    #else
                     .accessibilityLabel("返回")
                     .help("返回")
+                    #endif
                     .accessibilityIdentifier(effectiveMode == .map ? "lifeIllustration.map.close" : "lifeIllustration.viewer.close")
 
                     Spacer(minLength: 8)
 
                     if let featured {
-                        trailingActionChrome(for: featured)
+                        trailingMoreButton(for: featured)
+                    } else {
+                        Color.clear
+                            .frame(width: glassButtonSize, height: glassButtonSize)
+                            .allowsHitTesting(false)
                     }
                 }
 
+                // Mathematically centered 50/50 peer switcher (or quiet day title when no coordinates exist)
                 if hasGeographic {
-                    nativePeerModePicker(snapshot: snapshot)
+                    peerModeToggle(effectiveMode: effectiveMode, snapshot: snapshot)
                 } else {
                     Text(dayTitle(day: snapshot.day))
                         .font(.system(size: 14, weight: .medium))
@@ -399,55 +298,185 @@ struct LifeIllustrationJourneyMapView: View {
                 }
             }
         }
+        #if os(iOS)
+        .padding(.horizontal, 16)
+        .padding(.top, 6)
+        .frame(height: 56)
+        #else
         .padding(.horizontal, 20)
         .padding(.top, 12)
         .frame(height: 54)
+        #endif
     }
 
-    @ViewBuilder
-    private func trailingActionChrome(for featured: LifeIllustration) -> some View {
-        HStack(spacing: 8) {
-            if let url = store.imageURL(for: featured, thumbnail: false) {
+    private func trailingMoreButton(for featured: LifeIllustration) -> some View {
+        Menu {
+            if let url = store.imageURL(for: featured, thumbnail: false) ?? store.imageURL(for: featured) {
                 ShareLink(item: url) {
-                    Image(systemName: "square.and.arrow.up")
-                        .font(.system(size: trailingIconSize, weight: .medium))
-                        .foregroundStyle(MoMoPalette.ink)
-                        .frame(width: glassButtonSize, height: glassButtonSize)
-                        .contentShape(Circle())
-                        .lifeIllustrationGlassCircle(interactive: true)
+                    Label("分享贴纸", systemImage: "square.and.arrow.up")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("分享")
-                .help("分享贴纸")
-                .accessibilityIdentifier("lifeIllustration.viewer.share")
             }
-
-            Menu {
-                Button("查看转录", systemImage: "text.alignleft") {
-                    closeExperience()
-                    showSource(featured)
-                }
-                Button("删除", systemImage: "trash", role: .destructive) {
-                    delete(featured)
-                }
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: trailingIconSize, weight: .semibold))
-                    .foregroundStyle(MoMoPalette.ink)
-                    .frame(width: glassButtonSize, height: glassButtonSize)
-                    .contentShape(Circle())
-                    .lifeIllustrationGlassCircle(interactive: true)
+            Button("查看转录", systemImage: "text.alignleft") {
+                closeExperience()
+                showSource(featured)
             }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .accessibilityLabel("更多")
-            .accessibilityIdentifier("lifeIllustration.viewer.more")
+            Button("删除", systemImage: "trash", role: .destructive) {
+                delete(featured)
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: trailingIconSize, weight: .semibold))
+                .foregroundStyle(MoMoPalette.ink)
+                .frame(width: glassButtonSize, height: glassButtonSize)
+                .contentShape(Circle())
+                .lifeIllustrationGlassCircle(interactive: true)
         }
+        #if os(macOS)
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        #endif
+        .accessibilityLabel("更多")
+        .accessibilityIdentifier("lifeIllustration.viewer.more")
     }
 
-    private var glassButtonSize: CGFloat { 32 }
-    private var trailingIconSize: CGFloat { 13.5 }
-    #endif
+    private func peerModeToggle(effectiveMode: LifeIllustrationDisplayMode, snapshot: JourneyDaySnapshot) -> some View {
+        let onMapActivated: () -> Void = {
+            if let featured = featuredItem(in: snapshot.items),
+               let stop = snapshot.stops.first(where: { $0.contains(id: featured.id) }),
+               stop.coordinate != nil,
+               projection.cameraCustomized {
+                sendMapCommand(.revealStop(stop.id))
+            }
+        }
+
+        return HStack(spacing: 2) {
+            modePillButton(
+                title: "贴纸",
+                systemImage: "sparkles.rectangle.stack",
+                target: .stickers,
+                active: effectiveMode == .stickers,
+                identifier: "lifeIllustration.mode.stickers"
+            )
+            #if os(macOS)
+            .keyboardShortcut("1", modifiers: .command)
+            #endif
+
+            modePillButton(
+                title: "地图",
+                systemImage: "map",
+                target: .map,
+                active: effectiveMode == .map,
+                identifier: "lifeIllustration.mode.map",
+                onActivated: onMapActivated
+            )
+            #if os(macOS)
+            .keyboardShortcut("2", modifiers: .command)
+            #endif
+        }
+        .padding(4)
+        .frame(height: glassButtonSize)
+        .background {
+            if effectiveMode == .map {
+                Capsule()
+                    .fill(.ultraThinMaterial)
+                    .overlay {
+                        Capsule().fill(
+                            colorScheme == .dark
+                                ? Color.black.opacity(0.24)
+                                : Color.white.opacity(0.22)
+                        )
+                    }
+                    .overlay {
+                        Capsule().strokeBorder(LifeIllustrationStickerPalette.hairline(for: colorScheme), lineWidth: 0.5)
+                    }
+            } else {
+                Capsule()
+                    .fill(
+                        colorScheme == .dark
+                            ? Color.white.opacity(0.085)
+                            : Color.black.opacity(0.055)
+                    )
+                    .overlay {
+                        Capsule().strokeBorder(LifeIllustrationStickerPalette.hairline(for: colorScheme), lineWidth: 0.5)
+                    }
+            }
+        }
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 12)
+                .onEnded { value in
+                    guard abs(value.translation.width) > abs(value.translation.height) else { return }
+                    if value.translation.width > 18 && effectiveMode != .map {
+                        switchMode(to: .map)
+                        onMapActivated()
+                    } else if value.translation.width < -18 && effectiveMode != .stickers {
+                        switchMode(to: .stickers)
+                    }
+                }
+        )
+        .animation(reduceMotion ? .easeInOut(duration: 0.16) : .spring(response: 0.34, dampingFraction: 0.80), value: effectiveMode)
+    }
+
+    private func modePillButton(
+        title: String,
+        systemImage: String,
+        target: LifeIllustrationDisplayMode,
+        active: Bool,
+        identifier: String,
+        onActivated: (() -> Void)? = nil
+    ) -> some View {
+        let label = HStack(spacing: 5) {
+            Image(systemName: systemImage)
+                .font(.system(size: 12, weight: active ? .semibold : .medium))
+            Text(title)
+                .font(.system(size: 13.5, weight: active ? .semibold : .medium))
+                .lineLimit(1)
+        }
+        .foregroundStyle(active ? MoMoPalette.ink : MoMoPalette.ink.opacity(colorScheme == .dark ? 0.68 : 0.56))
+        .frame(minWidth: modeSegmentMinWidth)
+        .padding(.horizontal, 12)
+        .frame(maxHeight: .infinity)
+        .contentShape(Capsule())
+
+        return Button {
+            switchMode(to: target)
+            onActivated?()
+        } label: {
+            if active {
+                label
+                    .lifeIllustrationGlassCapsule(interactive: true)
+                    .lifeIllustrationGlassEffectID("peerModeThumb", in: modePillNamespace)
+            } else {
+                label
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(active ? [.isSelected] : [])
+        .accessibilityIdentifier(identifier)
+    }
+
+    private var glassButtonSize: CGFloat {
+        #if os(iOS)
+        44
+        #else
+        32
+        #endif
+    }
+
+    private var modeSegmentMinWidth: CGFloat {
+        #if os(iOS)
+        56
+        #else
+        52
+        #endif
+    }
+
+    private var trailingIconSize: CGFloat {
+        #if os(iOS)
+        15
+        #else
+        13.5
+        #endif
+    }
 
     // MARK: - Full-Bleed Map Surface & Floating Chrome
 
@@ -816,7 +845,12 @@ struct LifeIllustrationJourneyMapView: View {
     }
 
     private func displayPlace(for stop: IllustrationJourneyStop) -> String? {
-        stop.place ?? resolvedPlaces[stop.id]
+        if let place = stop.place, !place.isEmpty { return place }
+        if let local = resolvedPlaces[stop.id], !local.isEmpty { return local }
+        if let coord = stop.coordinate, let cached = JourneyPlaceNameCache.shared.cached(for: coord) {
+            return cached
+        }
+        return nil
     }
 
     private func resolveMissingPlaceNames(stops: [IllustrationJourneyStop]) async {
@@ -824,12 +858,17 @@ struct LifeIllustrationJourneyMapView: View {
         for stop in stops {
             if Task.isCancelled { return }
             guard stop.place == nil, resolvedPlaces[stop.id] == nil, let coord = stop.coordinate else { continue }
+            if let cached = JourneyPlaceNameCache.shared.cached(for: coord) {
+                resolvedPlaces[stop.id] = cached
+                continue
+            }
             do {
                 let placemarks = try await geocoder.reverseGeocodeLocation(
                     CLLocation(latitude: coord.latitude, longitude: coord.longitude)
                 )
                 guard !Task.isCancelled, let placemark = placemarks.first,
                       let title = JourneyPlaceFormatter.format(placemark) else { continue }
+                JourneyPlaceNameCache.shared.store(title, for: coord)
                 resolvedPlaces[stop.id] = title
             } catch {
                 continue
@@ -989,111 +1028,61 @@ private enum JourneyPalette {
     }
 }
 
-#if os(iOS)
-private extension View {
-    @ViewBuilder func lifeIllustrationHideTopScrollEdge() -> some View {
-        if #available(iOS 26, *) {
-            scrollEdgeEffectHidden(true, for: .top)
-        } else {
-            self
+/// Persistent memory + disk cache for reverse-geocoded stop titles (~110 m coordinate grid)
+/// so reopening a day's map never re-hits CLGeocoder over the network.
+private final class JourneyPlaceNameCache: @unchecked Sendable {
+    static let shared = JourneyPlaceNameCache()
+    private static let maxEntries = 400
+
+    private let lock = NSLock()
+    private let storageURL: URL?
+    private var entries: [String: String] = [:]
+    private var persistTask: Task<Void, Never>?
+
+    private init() {
+        let url = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("journey-place-names-v1.json")
+        self.storageURL = url
+        if let url,
+           let raw = try? Data(contentsOf: url),
+           let loaded = try? JSONDecoder().decode([String: String].self, from: raw) {
+            self.entries = loaded
         }
+    }
+
+    private static func key(for coordinate: CLLocationCoordinate2D) -> String {
+        "\(Int((coordinate.latitude * 1_000).rounded())),\(Int((coordinate.longitude * 1_000).rounded()))"
+    }
+
+    func cached(for coordinate: CLLocationCoordinate2D) -> String? {
+        let k = Self.key(for: coordinate)
+        lock.lock()
+        defer { lock.unlock() }
+        return entries[k]
+    }
+
+    func store(_ title: String, for coordinate: CLLocationCoordinate2D) {
+        guard !title.isEmpty else { return }
+        let k = Self.key(for: coordinate)
+        lock.lock()
+        entries[k] = title
+        if entries.count > Self.maxEntries {
+            for dropKey in entries.keys.prefix(entries.count - Self.maxEntries) {
+                entries.removeValue(forKey: dropKey)
+            }
+        }
+        persistTask?.cancel()
+        let url = storageURL
+        let snapshot = entries
+        persistTask = Task.detached(priority: .utility) {
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled, let url, let data = try? JSONEncoder().encode(snapshot) else { return }
+            try? FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try? data.write(to: url, options: .atomic)
+        }
+        lock.unlock()
     }
 }
-
-/// Native UIKit segmented control so iOS 26+ renders the real interactive Liquid Glass
-/// refraction droplet when tapping or sliding between 贴纸 and 地图, while exposing
-/// deterministic accessibility identifiers for each segment.
-private struct NativeGlassModeSegmentedControl: UIViewRepresentable {
-    @Binding var selection: LifeIllustrationDisplayMode
-    let stickersTitle: String
-    let mapTitle: String
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(selection: $selection)
-    }
-
-    func makeUIView(context: Context) -> ModeSegmentedControl {
-        let control = ModeSegmentedControl(items: [stickersTitle, mapTitle])
-        control.stickersTitle = stickersTitle
-        control.mapTitle = mapTitle
-        control.selectedSegmentIndex = selection == .map ? 1 : 0
-        control.apportionsSegmentWidthsByContent = false
-        control.addTarget(
-            context.coordinator,
-            action: #selector(Coordinator.valueChanged(_:)),
-            for: .valueChanged
-        )
-        return control
-    }
-
-    func updateUIView(_ uiView: ModeSegmentedControl, context: Context) {
-        context.coordinator.selection = $selection
-        if uiView.titleForSegment(at: 0) != stickersTitle {
-            uiView.setTitle(stickersTitle, forSegmentAt: 0)
-        }
-        if uiView.titleForSegment(at: 1) != mapTitle {
-            uiView.setTitle(mapTitle, forSegmentAt: 1)
-        }
-        uiView.stickersTitle = stickersTitle
-        uiView.mapTitle = mapTitle
-        let desiredIndex = selection == .map ? 1 : 0
-        if uiView.selectedSegmentIndex != desiredIndex {
-            uiView.selectedSegmentIndex = desiredIndex
-        }
-        uiView.applySegmentAccessibilityIdentifiers()
-    }
-
-    func sizeThatFits(_ proposal: ProposedViewSize, uiView: ModeSegmentedControl, context: Context) -> CGSize? {
-        let intrinsic = uiView.intrinsicContentSize
-        let width = proposal.width ?? max(152, intrinsic.width)
-        let height = intrinsic.height > 0 ? intrinsic.height : 36
-        return CGSize(width: width, height: height)
-    }
-
-    @MainActor
-    final class Coordinator: NSObject {
-        var selection: Binding<LifeIllustrationDisplayMode>
-
-        init(selection: Binding<LifeIllustrationDisplayMode>) {
-            self.selection = selection
-        }
-
-        @objc func valueChanged(_ sender: UISegmentedControl) {
-            let next: LifeIllustrationDisplayMode = sender.selectedSegmentIndex == 1 ? .map : .stickers
-            if selection.wrappedValue != next {
-                selection.wrappedValue = next
-            }
-        }
-    }
-
-    final class ModeSegmentedControl: UISegmentedControl {
-        var stickersTitle = ""
-        var mapTitle = ""
-
-        override func layoutSubviews() {
-            super.layoutSubviews()
-            applySegmentAccessibilityIdentifiers()
-        }
-
-        func applySegmentAccessibilityIdentifiers() {
-            var segments: [UIView] = []
-            func collect(in view: UIView) {
-                for subview in view.subviews {
-                    let className = String(describing: type(of: subview))
-                    if className.contains("Segment") && !className.contains("Image") && !className.contains("Label") {
-                        segments.append(subview)
-                    } else {
-                        collect(in: subview)
-                    }
-                }
-            }
-            collect(in: self)
-            let ordered = segments.sorted { $0.frame.minX < $1.frame.minX }
-            if ordered.count >= 2 {
-                ordered[0].accessibilityIdentifier = "lifeIllustration.mode.stickers"
-                ordered[1].accessibilityIdentifier = "lifeIllustration.mode.map"
-            }
-        }
-    }
-}
-#endif

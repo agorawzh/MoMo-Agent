@@ -494,4 +494,45 @@ import UIKit
             clearInput()
         }
     }
+
+    func testChatKeyboardExpandCollapseDragLoopStaysConsistent() async throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchEnvironment["MOMO_UI_TEST_RUN_ID"] = "5F12C378-A804-4E20-A46D-213FE37495AB"
+        app.launchEnvironment["MOMO_UI_TEST_TIMELINE_FIXTURE"] = "chat"
+        app.launchEnvironment["MOMO_UI_TEST_AVATAR_UNAVAILABLE"] = "1"
+        app.launchArguments += ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launch()
+        defer { app.terminate() }
+
+        if app.buttons["welcome.skip"].waitForExistence(timeout: 5) {
+            app.buttons["welcome.skip"].tap()
+            if app.buttons["welcome.start"].waitForExistence(timeout: 5) { app.buttons["welcome.start"].tap() }
+        }
+        if app.buttons["onboarding.finish"].waitForExistence(timeout: 8) { app.buttons["onboarding.finish"].tap() }
+
+        let input = app.textViews["remote.input"]
+        XCTAssertTrue(input.waitForExistence(timeout: 15), app.debugDescription)
+        let win = app.windows.firstMatch
+        let winH = win.frame.height
+        let baselineMaxY = input.frame.maxY
+        let kb = app.keyboards.firstMatch
+
+        let inputCoord = win.coordinate(withNormalizedOffset: CGVector(dx: 0.45, dy: (baselineMaxY - 22) / winH))
+        let dragStart = win.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.34))
+        let dragEnd = win.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.68))
+
+        for cycle in 1...6 {
+            inputCoord.tap()
+            XCTAssertTrue(kb.waitForExistence(timeout: 4), "Cycle \(cycle): keyboard must present on composer tap")
+            XCTAssertGreaterThan(kb.keys.count, 10, "Cycle \(cycle): keyboard must render live keys (not blank container)")
+            XCTAssertGreaterThan(kb.frame.height, 140, "Cycle \(cycle): keyboard must have non-zero height")
+            XCTAssertLessThan(input.frame.maxY, baselineMaxY - 120, "Cycle \(cycle): composer must lift above keyboard")
+
+            dragStart.press(forDuration: 0.01, thenDragTo: dragEnd, withVelocity: .fast, thenHoldForDuration: 0)
+            try await Task.sleep(for: .milliseconds(250))
+            XCTAssertFalse(kb.exists, "Cycle \(cycle): downward drag on chat must dismiss keyboard cleanly")
+            XCTAssertGreaterThan(input.frame.maxY, baselineMaxY - 24, "Cycle \(cycle): composer must return to baseline after collapse")
+        }
+    }
 }

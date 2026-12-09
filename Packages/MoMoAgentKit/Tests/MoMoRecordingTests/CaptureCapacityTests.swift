@@ -307,6 +307,22 @@ struct CaptureCapacityTests {
                 manifestSHA256: sealed.envelope.manifestSHA256
             )
             receiptsByChunk[receipt.chunkID] = receipt
+            // Generate > 2 processed reconciliation requests while this recent chunk is still pending.
+            if seq == 0 {
+                for roundIndex in 0..<4 {
+                    let roundDate = baseTime.addingTimeInterval(Double(roundIndex + 2) * 86_400)
+                    let request = try #require(await store.nextReconciliationRequest(sourceDeviceID: sourceDeviceID, beginNewRound: true))
+                    let reply = try ReconcileResponse(
+                        requestID: request.messageID,
+                        requestSHA256: request.requestSHA256,
+                        sourceDeviceID: request.sourceDeviceID,
+                        receiverDeviceID: fixture.receiverID,
+                        libraryInstanceID: fixture.libraryID,
+                        results: request.items.map { try ReconcileResult(chunkID: $0.chunkID, state: .unknown) }
+                    )
+                    _ = try await store.applyReconciliationResponse(reply, now: roundDate)
+                }
+            }
             let applied = try await store.applyReceipt(receipt)
             try await store.markControlPreserved(.receiptApplied(applied), receiverDeviceID: fixture.receiverID, libraryInstanceID: fixture.libraryID)
             recentChunkIDs.append(receipt.chunkID)
@@ -316,26 +332,6 @@ struct CaptureCapacityTests {
         try await store.markControlPreserved(.epochEnded(recentEnded), receiverDeviceID: fixture.receiverID, libraryInstanceID: fixture.libraryID)
 
         _ = try await store.cleanupAcknowledgedChunks()
-
-        // Run multiple full reconciliation rounds to advance round.cursor and generate > 2 processed reconciliation_requests.
-        for roundIndex in 0..<4 {
-            let roundDate = baseTime.addingTimeInterval(Double(roundIndex + 2) * 86_400)
-            while let request = try await store.nextReconciliationRequest(sourceDeviceID: sourceDeviceID, beginNewRound: true, now: roundDate) {
-                let items = try request.items.map { item in
-                    try ReconcileResult(chunkID: item.chunkID, state: .received(try #require(receiptsByChunk[item.chunkID])))
-                }
-                let reply = try ReconcileResponse(
-                    requestID: request.messageID,
-                    requestSHA256: request.requestSHA256,
-                    sourceDeviceID: request.sourceDeviceID,
-                    receiverDeviceID: fixture.receiverID,
-                    libraryInstanceID: fixture.libraryID,
-                    results: items
-                )
-                _ = try await store.applyReconciliationResponse(reply, now: roundDate)
-                break
-            }
-        }
 
         let db = try RecordingDatabase(url: fixture.root.appendingPathComponent("watch/recording.sqlite"))
         let maxRowBefore = try db.rows("SELECT COALESCE(MAX(rowid), 0) FROM chunks") { sqlite3_column_int64($0, 0) }.first ?? 0

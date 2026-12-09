@@ -253,7 +253,7 @@ struct DesktopConnectionSetup: View {
             if model.status?.tunnel.mode == "relay", let error = model.status?.tunnel.error {
                 Text(error).font(.system(size: 12)).foregroundStyle(MoMoPalette.failure)
             }
-            Text("切换后重新扫码。单次请求上限 512 KB；较大附件请使用 Tailscale。")
+            Text("切换后重新扫码。单次请求上限 8 MB，通过原生系统网络栈端到端加密传输。")
                 .font(.system(size: 12)).foregroundStyle(.secondary)
             HStack {
                 Link("部署 Alma Relay", destination: URL(string: "https://github.com/yetone/alma-relay")!)

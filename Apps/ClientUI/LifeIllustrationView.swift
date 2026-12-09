@@ -429,6 +429,15 @@ extension View {
             )
         )
     }
+
+    @ViewBuilder
+    func lifeIllustrationGlassEffectID(_ id: String, in namespace: Namespace.ID) -> some View {
+        if #available(iOS 26, macOS 26, *) {
+            self.glassEffectID(id, in: namespace)
+        } else {
+            self.matchedGeometryEffect(id: id, in: namespace)
+        }
+    }
 }
 
 /// Renders a tight-cropped die-cut sticker directly without any rectangular frame,
@@ -1356,27 +1365,58 @@ struct LifeIllustrationStickerStage: View {
                     .accessibilityIdentifier("lifeIllustration.viewer.summary")
             }
 
-            // Quiet Liquid Glass action row: Fan Spread + View Transcript
+            // Symmetrical Liquid Glass action row: [ Share ] [ Fan Spread ] [ Transcript ]
+            let shareURL = store.imageURL(for: item, thumbnail: false) ?? store.imageURL(for: item)
+            let sideMinWidth: CGFloat = {
+                #if os(iOS)
+                items.count > 1 ? 78 : 96
+                #else
+                items.count > 1 ? 68 : 84
+                #endif
+            }()
+
             LifeIllustrationGlassContainer(spacing: 10) {
                 HStack(spacing: 10) {
-                    if items.count > 1 {
-                        lifeIllustrationPillButton(
-                            title: isFanned ? "收拢叠放" : "轻扇展开",
-                            systemImage: isFanned ? "rectangle.stack" : "square.grid.2x2",
-                            active: isFanned
-                        ) {
-                            toggleFan()
+                    if let shareURL {
+                        ShareLink(item: shareURL) {
+                            pillLabel(title: "分享", systemImage: "square.and.arrow.up")
+                                .frame(minWidth: sideMinWidth)
+                                .lifeIllustrationGlassCapsule(interactive: true)
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("分享")
+                        #if os(macOS)
+                        .help("分享贴纸")
+                        #endif
+                        .accessibilityIdentifier("lifeIllustration.viewer.share")
+                    }
+
+                    if items.count > 1 {
+                        Button {
+                            toggleFan()
+                        } label: {
+                            pillLabel(
+                                title: isFanned ? "收拢叠放" : "轻扇展开",
+                                systemImage: isFanned ? "rectangle.stack" : "square.grid.2x2"
+                            )
+                            .lifeIllustrationGlassCapsule(
+                                interactive: true,
+                                tint: isFanned ? LifeIllustrationStickerPalette.activeGlassTint(for: colorScheme) : nil
+                            )
+                        }
+                        .buttonStyle(.plain)
                         .accessibilityIdentifier("lifeIllustration.stack.fan")
                     }
 
-                    lifeIllustrationPillButton(
-                        title: "查看转录",
-                        systemImage: "text.alignleft",
-                        active: false
-                    ) {
+                    Button {
                         onShowSource(item)
+                    } label: {
+                        pillLabel(title: "转录", systemImage: "text.alignleft")
+                            .frame(minWidth: sideMinWidth)
+                            .lifeIllustrationGlassCapsule(interactive: true)
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("查看转录")
                     .accessibilityIdentifier("lifeIllustration.viewer.source")
                 }
             }
@@ -1477,6 +1517,20 @@ struct LifeIllustrationStickerStage: View {
     }
     #endif
 
+    private func pillLabel(title: LocalizedStringKey, systemImage: String) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: systemImage)
+                .font(.system(size: 12, weight: .medium))
+            Text(title)
+                .font(.system(size: 13, weight: .medium))
+                .lineLimit(1)
+        }
+        .foregroundStyle(MoMoPalette.ink)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .contentShape(Capsule())
+    }
+
     @ViewBuilder
     private func lifeIllustrationPillButton(
         title: LocalizedStringKey,
@@ -1484,45 +1538,14 @@ struct LifeIllustrationStickerStage: View {
         active: Bool,
         action: @escaping () -> Void
     ) -> some View {
-        let label = HStack(spacing: 5) {
-            Image(systemName: systemImage)
-                .font(.system(size: 12, weight: .medium))
-            Text(title)
-                .font(.system(size: 13, weight: .medium))
+        Button(action: action) {
+            pillLabel(title: title, systemImage: systemImage)
+                .lifeIllustrationGlassCapsule(
+                    interactive: true,
+                    tint: active ? LifeIllustrationStickerPalette.activeGlassTint(for: colorScheme) : nil
+                )
         }
-        if #available(iOS 26, macOS 26, *) {
-            if active {
-                Button(action: action) {
-                    label
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 2)
-                }
-                .buttonStyle(.glassProminent)
-                .tint(MoMoPalette.ink)
-                .foregroundStyle(MoMoPalette.canvas)
-            } else {
-                Button(action: action) {
-                    label
-                        .foregroundStyle(MoMoPalette.ink)
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 2)
-                }
-                .buttonStyle(.glass)
-            }
-        } else {
-            Button(action: action) {
-                label
-                    .foregroundStyle(MoMoPalette.ink)
-                    .padding(.horizontal, 15)
-                    .padding(.vertical, 9)
-                    .contentShape(Capsule())
-                    .lifeIllustrationGlassCapsule(
-                        interactive: true,
-                        tint: active ? LifeIllustrationStickerPalette.activeGlassTint(for: colorScheme) : nil
-                    )
-            }
-            .buttonStyle(.plain)
-        }
+        .buttonStyle(.plain)
     }
 
     private func lerp(_ a: CGFloat, _ b: CGFloat, _ t: CGFloat) -> CGFloat {

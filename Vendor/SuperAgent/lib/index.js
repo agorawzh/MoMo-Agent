@@ -1573,7 +1573,7 @@ var Replies = class extends EnginePart {
 		const ready = !ticket || !trigger || ticket.answers?.includes(trigger.id);
 		if (request.purpose === "answer" && !ready && !existing) throw new UserError("noAnswer");
 		const asker = attention?.triggerId ? this.repo.triggers.get(attention.triggerId) : void 0;
-		const channel = request.purpose === "answer" ? trigger.channel : asker?.channel ?? (ticket ? this.sourceChannel(ticket) : void 0);
+		const channel = request.purpose === "answer" ? trigger.channel : asker?.channel ?? (ticket ? this.resultChannel(ticket) : void 0);
 		if (!channel) throw new UserError("noChannel");
 		const text = attention && channel.source === "momo" && channel.address.stream === "chat" && !request.text.includes(attention.question) ? `${request.text}\n\n${attention.question}` : request.text;
 		this.options.outbox.send({
@@ -1597,6 +1597,20 @@ var Replies = class extends EnginePart {
 	/** The conversation a ticket started in: its origin Trigger's Channel, else its first Channel. */
 	sourceChannel(ticket) {
 		return this.source(ticket)?.channel ?? ticket.channels[0];
+	}
+	/**
+	* Where a ticket's closing result goes: normally its origin conversation, or for a MoMo chat ticket with a newer
+	* cross-thread attached MoMo chat follow-up, that active follow-up's chat channel so its run settles with the result.
+	*/
+	resultChannel(ticket) {
+		const origin = this.sourceChannel(ticket);
+		if (origin?.source === "momo" && origin.address.stream === "chat") for (let i = ticket.inputs.length - 1; i >= 0; i--) {
+			const input = ticket.inputs[i];
+			if (input.kind !== "trigger") continue;
+			const latest = this.repo.triggers.get(input.triggerId);
+			if (latest?.human && latest.channel?.source === "momo" && latest.channel.address.stream === "chat" && latest.channel.thread !== origin.thread) return latest.channel;
+		}
+		return origin;
 	}
 };
 //#endregion
@@ -1702,10 +1716,11 @@ var Engine = class {
 			this.tickets.attach(ticketId, trigger, note);
 			this.evals.routed(triggerId, ticketId);
 			if (replyToSender && trigger.human && trigger.channel) this.options.outbox.send({
-				id: key("attach-reply", triggerId),
+				id: key("ack", triggerId),
 				channel: trigger.channel,
 				text: replyToSender,
-				kind: "reply"
+				kind: "acknowledgement",
+				ticketId
 			});
 			this.tickets.wake(ticketId);
 			return this.repo.tickets.get(ticketId);
@@ -5993,11 +6008,25 @@ var DshExecutor = class {
 		const said = [last?.type === "assistant/message" ? last.data.message.content.filter((block) => block.type === "text").map((block) => block.text).join("\n").trim() : "", stopped].filter(Boolean).join("\n\n");
 		this.host.store.atomic(() => {
 			const before = latestReport(current)?.summary ?? "";
+			const summary = said || before;
+			let pendingChatTriggerId;
+			if (!current.attention && summary.trim()) {
+				const latestDelivered = [...current.inputs].reverse().find((input) => {
+					if (input.kind !== "trigger" || input.deliveredTo !== idle.id) return false;
+					const trig = this.host.store.triggers.get(input.triggerId);
+					return !!trig?.human && trig.source === "momo" && trig.meta.stream === "chat" && !!trig.channel;
+				});
+				const candidateId = latestDelivered?.kind === "trigger" ? latestDelivered.triggerId : current.origin.triggerId;
+				const trig = this.host.store.triggers.get(candidateId);
+				if (trig?.human && trig.source === "momo" && trig.meta.stream === "chat" && trig.channel && !current.answers?.includes(trig.id) && !this.host.store.receipts.replied(trig.channel)) pendingChatTriggerId = trig.id;
+			}
 			const updated = this.host.engine.report(ticket.id, {
 				state: "waiting",
-				summary: said || before
+				summary,
+				...pendingChatTriggerId ? { answers: pendingChatTriggerId } : {}
 			});
-			if (said) this.relay(resultRelay(updated, "waiting", said));
+			if (said) this.relay(resultRelay(updated, "waiting", said, pendingChatTriggerId));
+			else if (pendingChatTriggerId) this.relay(resultRelay(updated, "waiting", summary, pendingChatTriggerId));
 			else if (!before.trim()) this.relay(resultRelay(updated, "waiting", "Worker ended without a status report. Use orchestrator_ticket_request_status to request one."));
 		});
 	}
@@ -7312,6 +7341,8 @@ var Store = class {
 		behind: (id, failures) => !!this.db.prepare(`SELECT 1 FROM outbox earlier
       JOIN outbox message ON message.id = ? LEFT JOIN effect ON effect.kind = 'reply' AND effect.key = earlier.id
       WHERE earlier.pending = message.pending AND earlier.rowid < message.rowid AND IFNULL(effect.attempts, 0) < ? LIMIT 1`).get(id, failures),
+		/** True when a non-acknowledgement reply has already been queued or sent to `channel`'s exact message/thread. */
+		replied: (channel) => !!this.db.prepare("SELECT 1 FROM outbox WHERE value ->> '$.kind' = 'reply' AND value ->> '$.channel.source' = ? AND value ->> '$.channel.thread' = ? AND COALESCE(value ->> '$.channel.address.messageId', '') = ? LIMIT 1").get(channel.source, channel.thread, String(channel.address.messageId ?? "")),
 		/**
 		* Records a new pending message receipt; an already-recorded message ID keeps its original receipt.
 		* @returns Whether the message ID was newly recorded.
@@ -10156,12 +10187,15 @@ const SLEEP = /(?:^|[;&|({!`\n]|\b(?:do|then|else|elif|if|while|until|time|exec|
 * a command 60 seconds and a job wait lasts 30 seconds by default, so a command needs a timeout or the background, and a
 * job wait its timeout; the router preset ends both after 5 seconds.
 */
-/** Default orchestrator-only context cap (kept safely below Gemini's 200K 2x pricing cliff) and verbatim retention tail. */
+/** Default orchestrator-only context cap (kept safely below Gemini's 200K 2x pricing cliff) and real-token retention target. */
 const DEFAULT_ORCHESTRATOR_MAX_CONTEXT_TOKENS = 12e4;
-const ORCHESTRATOR_RETAIN_TOKENS = 24e3;
+const ORCHESTRATOR_RETAIN_TOKENS = 16e3;
+const ORCHESTRATOR_MIN_HEURISTIC_RETAIN_TOKENS = 2e3;
+const MIN_COMPACTION_DENSITY_SCALE = 1;
+const MAX_COMPACTION_DENSITY_SCALE = 4;
 const ORCHESTRATOR_CAP_FAILURE_BACKOFF_STEPS = 3;
 /**
-* Compute the effective orchestrator context compaction cap and verbatim retention tail for a model's context window.
+* Compute the effective orchestrator context compaction cap and real-token verbatim retention target for a model's context window.
 * Keeps long-context models (e.g. 1M Gemini) below 120K while scaling safely for medium windows (e.g. 128K -> 89,600),
 * and returns `null` for small windows (`<= 64_000`) so the custom hook defers to DSH's built-in threshold instead of thrashing.
 */
@@ -10174,11 +10208,78 @@ function orchestratorContextCap(contextWindow, env = process.env) {
 		if (contextWindow <= 64e3) return null;
 		cap = Math.min(configured, Math.floor(contextWindow * .7));
 	}
-	const retainTokens = Math.min(ORCHESTRATOR_RETAIN_TOKENS, Math.floor(cap * .25));
+	const retainTokens = Math.min(ORCHESTRATOR_RETAIN_TOKENS, Math.floor(cap * .15));
 	return {
 		cap,
 		retainTokens
 	};
+}
+function clampDensityScale(scale) {
+	if (!Number.isFinite(scale)) return MIN_COMPACTION_DENSITY_SCALE;
+	return Math.min(MAX_COMPACTION_DENSITY_SCALE, Math.max(MIN_COMPACTION_DENSITY_SCALE, scale));
+}
+/** Mirrors `@deepseek-ai/dsh-token-meter`'s `estimateToolsTokens` without importing the optional host package. */
+function estimateHeaderToolsTokens(header) {
+	const tools = header?.tools;
+	if (!Array.isArray(tools) || tools.length === 0) return 0;
+	return Math.ceil(JSON.stringify(tools).length / 4) + 4;
+}
+/**
+* Cold-start fallback density multiplier (`[1.0, 4.0]`) from UTF-8 bytes per UTF-16 code unit across visible metered nodes.
+* Yields 1.0 for ASCII/empty text, ~2.0 for Cyrillic/Arabic, and ~3.0 for CJK without language-specific regexes.
+*/
+function estimateSurfaceDensityScale(session, pricedNodes) {
+	if (!session.eventAt || pricedNodes.length === 0) return MIN_COMPACTION_DENSITY_SCALE;
+	let utf8Bytes = 0;
+	let chars = 0;
+	const addText = (text) => {
+		if (typeof text !== "string" || text.length === 0) return;
+		chars += text.length;
+		utf8Bytes += Buffer.byteLength(text, "utf8");
+	};
+	for (const node of pricedNodes) {
+		const event = session.eventAt(node.seq);
+		if (!event) continue;
+		const data = event.data;
+		const blocks = Array.isArray(data?.content) ? data.content : Array.isArray(data?.message?.content) ? data.message.content : void 0;
+		if (!blocks) continue;
+		for (const block of blocks) {
+			if (!block || typeof block !== "object") continue;
+			if (block.type === "text" || block.type === "reasoning") addText(block.text);
+			else if (block.type === "tool-call") {
+				addText(block.name);
+				addText(block.arguments);
+			}
+		}
+	}
+	if (chars === 0) return MIN_COMPACTION_DENSITY_SCALE;
+	return clampDensityScale(utf8Bytes / chars);
+}
+/**
+* Derive the live real-to-heuristic token density scale (`[1.0, 4.0]`) from `TokenMeter.measure()`'s provider usage anchor,
+* falling back to UTF-8 surface byte density before a usage anchor exists.
+*/
+function calibrateCompactionDensityScale(session, measurement, estTools = 0) {
+	if (measurement.baseline?.kind === "usage" && typeof measurement.baseline.tokens === "number" && Number.isFinite(measurement.baseline.tokens) && typeof measurement.surfaceTokens === "number" && Number.isFinite(measurement.surfaceTokens) && typeof measurement.surfaceDeltaTokens === "number" && Number.isFinite(measurement.surfaceDeltaTokens)) {
+		const anchorSurfaceTokens = measurement.surfaceTokens - measurement.surfaceDeltaTokens;
+		if (anchorSurfaceTokens > 0 && measurement.baseline.tokens > estTools) {
+			const rawScale = (measurement.baseline.tokens - estTools) / anchorSurfaceTokens;
+			if (Number.isFinite(rawScale)) return clampDensityScale(rawScale);
+		}
+	}
+	return estimateSurfaceDensityScale(session, measurement.nodes);
+}
+/**
+* Re-express a `usage`-anchored measurement in consistent scaled real tokens so negative heuristic `surfaceDeltaTokens`
+* (right after compaction/pruning before the next LLM reply) never mix real baseline tokens with `chars/4` deltas.
+* For unanchored cold-start measurements (`baseline.kind !== 'usage'`), `totalTokens` is already pure unmixed units
+* matching pre-compaction `currentTokens`, so return it directly instead of overshooting `retryAtTokens` by 3x.
+*/
+function estimateScaledRealTokens(measurement, densityScale, estTools) {
+	if (measurement.baseline?.kind !== "usage" || typeof measurement.baseline.tokens !== "number" || !Number.isFinite(measurement.baseline.tokens) || typeof measurement.surfaceTokens !== "number" || !Number.isFinite(measurement.surfaceTokens) || typeof measurement.surfaceDeltaTokens !== "number" || !Number.isFinite(measurement.surfaceDeltaTokens)) return measurement.totalTokens;
+	const scaledSurface = Math.round(measurement.surfaceTokens * densityScale) + estTools;
+	const scaledFromAnchor = Math.max(0, Math.round(measurement.baseline.tokens + measurement.surfaceDeltaTokens * densityScale));
+	return Math.max(scaledSurface, scaledFromAnchor);
 }
 function isCompactionSummaryEvent(event) {
 	if (event?.type !== "user/message") return false;
@@ -10675,8 +10776,9 @@ var Sessions = class {
 	}
 	/**
 	* Enforce an Orchestrator-only absolute context cap before each step so long-context models (e.g. 1M Gemini)
-	* summarize cleanly back to ~24K instead of crossing 200K pricing cliffs; Worker sessions keep their full model window.
-	* Re-measures after compaction to latch a high-water threshold on non-convergence/no-ops and backs off on failures.
+	* summarize cleanly back to calibrated real-token retention (~16K) instead of crossing 200K pricing cliffs;
+	* Worker sessions keep their full model window. Re-measures after compaction in consistent scaled units to
+	* latch a high-water threshold only on real non-convergence/no-ops and backs off on failures.
 	*/
 	installOrchestratorContextCap(agent) {
 		const state = {
@@ -10724,16 +10826,27 @@ var Sessions = class {
 			state.backoffUntilStep = 0;
 			return;
 		}
-		if (state.retryAtTokens !== null && measurement.totalTokens < state.retryAtTokens) return;
-		const range = selectBalancedCompactionRange(agent.session, measurement.nodes, retainTokens);
+		const estTools = estimateHeaderToolsTokens(header);
+		const sessionView = agent.session;
+		const densityScale = calibrateCompactionDensityScale(sessionView, measurement, estTools);
+		const currentTokens = measurement.baseline?.kind === "usage" && typeof measurement.surfaceDeltaTokens === "number" && Number.isFinite(measurement.surfaceDeltaTokens) && measurement.surfaceDeltaTokens < 0 ? estimateScaledRealTokens(measurement, densityScale, estTools) : measurement.totalTokens;
+		if (currentTokens < cap) {
+			state.retryAtTokens = null;
+			state.consecutiveFailures = 0;
+			state.backoffUntilStep = 0;
+			return;
+		}
+		if (state.retryAtTokens !== null && currentTokens < state.retryAtTokens) return;
+		const effectiveHeuristicRetain = Math.max(ORCHESTRATOR_MIN_HEURISTIC_RETAIN_TOKENS, Math.floor(retainTokens / densityScale));
+		const range = selectBalancedCompactionRange(sessionView, measurement.nodes, effectiveHeuristicRetain);
 		if (!range) {
-			state.retryAtTokens = measurement.totalTokens + retainTokens;
+			state.retryAtTokens = currentTokens + retainTokens;
 			return;
 		}
 		const result = await compaction.compactRegion(range.start, range.end, agent, signal);
-		const after = meter.measure(agent.session, header);
-		if (result == null) state.retryAtTokens = Math.max(measurement.totalTokens, after.totalTokens) + retainTokens;
-		else if (after.totalTokens >= cap) state.retryAtTokens = after.totalTokens + retainTokens;
+		const estimatedAfterRealTokens = estimateScaledRealTokens(meter.measure(agent.session, header), densityScale, estTools);
+		if (result == null) state.retryAtTokens = Math.max(currentTokens, estimatedAfterRealTokens) + retainTokens;
+		else if (estimatedAfterRealTokens >= cap) state.retryAtTokens = estimatedAfterRealTokens + retainTokens;
 		else state.retryAtTokens = null;
 		state.consecutiveFailures = 0;
 		state.backoffUntilStep = 0;
@@ -11039,7 +11152,7 @@ function route(host, item, decided) {
 			const incoming = host.store.triggers.get(item.trigger_id);
 			if (destination && incoming && isCreatorRequest(incoming) !== isCreatorRequest(host.store.triggers.get(destination.origin.triggerId))) return { refused: "This ticket uses a different chat mode. Accept a new ticket for this request." };
 			const chatFollowup = incoming?.source === "momo" && incoming.meta.stream === "chat" && incoming.human && incoming.channel;
-			if (chatFollowup && !item.acknowledgement?.trim()) return { refused: "MoMo chat attach needs acknowledgement: answer the person’s immediate question or tell them exactly what you will check." };
+			if (chatFollowup && !item.acknowledgement?.trim()) return { refused: "MoMo chat attach needs acknowledgement: tell the person concisely what you will check or handle on this ticket (sent as an acknowledgement while the worker runs, not a final reply)." };
 			return {
 				reason: "Attached: the ticket follows the trigger's thread and receives the trigger",
 				ticketId: host.quietly(() => host.engine.attach(item.ticket_id, item.trigger_id, item.note ?? void 0, chatFollowup ? item.acknowledgement.trim() : void 0)).id
@@ -11208,7 +11321,7 @@ function mainTools(host, agent) {
 		}),
 		tool({
 			name: "orchestrator_reply",
-			description: `Send an answer to a human question, a ready result, or attention requiring human action, as the replies section says; the gate refuses anything else, such as progress. purpose=result needs a ticket in person/review after a ready report, a completed or merged one, or a dropped one whose matched rule asks for a closing message. IM limit: 100 words.`,
+			description: `Send an answer to a human question, a ready result, or attention requiring human action, as the replies section says; the gate refuses anything else, such as progress. Never use purpose=answer to send a deferred-action promise (e.g., "I will check...") without an active ticket; use orchestrator_route(accept or attach) with acknowledgement instead. purpose=result needs a ticket in person/review after a ready report, a completed or merged one, or a dropped one whose matched rule asks for a closing message. IM limit: 100 words.`,
 			schema: z.object({
 				trigger_id: z.string().optional().describe("The original human question, for an answer only."),
 				ticket_id: z.string().optional(),

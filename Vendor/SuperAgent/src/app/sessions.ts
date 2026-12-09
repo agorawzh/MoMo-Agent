@@ -94,15 +94,18 @@ const SLEEP = /(?:^|[;&|({!`\n]|\b(?:do|then|else|elif|if|while|until|time|exec|
  * a command 60 seconds and a job wait lasts 30 seconds by default, so a command needs a timeout or the background, and a
  * job wait its timeout; the router preset ends both after 5 seconds.
  */
-/** Default orchestrator-only context cap (kept safely below Gemini's 200K 2x pricing cliff) and verbatim retention tail. */
+/** Default orchestrator-only context cap (kept safely below Gemini's 200K 2x pricing cliff) and real-token retention target. */
 export const DEFAULT_ORCHESTRATOR_MAX_CONTEXT_TOKENS = 120_000
 export const MIN_ORCHESTRATOR_MAX_CONTEXT_TOKENS = 16_000
 export const MIN_ORCHESTRATOR_CAP_CONTEXT_WINDOW = 64_000
-export const ORCHESTRATOR_RETAIN_TOKENS = 24_000
+export const ORCHESTRATOR_RETAIN_TOKENS = 16_000
+const ORCHESTRATOR_MIN_HEURISTIC_RETAIN_TOKENS = 2_000
+const MIN_COMPACTION_DENSITY_SCALE = 1.0
+const MAX_COMPACTION_DENSITY_SCALE = 4.0
 const ORCHESTRATOR_CAP_FAILURE_BACKOFF_STEPS = 3
 
 /**
- * Compute the effective orchestrator context compaction cap and verbatim retention tail for a model's context window.
+ * Compute the effective orchestrator context compaction cap and real-token verbatim retention target for a model's context window.
  * Keeps long-context models (e.g. 1M Gemini) below 120K while scaling safely for medium windows (e.g. 128K -> 89,600),
  * and returns `null` for small windows (`<= 64_000`) so the custom hook defers to DSH's built-in threshold instead of thrashing.
  */
@@ -120,14 +123,21 @@ export function orchestratorContextCap(
     if (contextWindow <= MIN_ORCHESTRATOR_CAP_CONTEXT_WINDOW) return null
     cap = Math.min(configured, Math.floor(contextWindow * 0.7))
   }
-  const retainTokens = Math.min(ORCHESTRATOR_RETAIN_TOKENS, Math.floor(cap * 0.25))
+  const retainTokens = Math.min(ORCHESTRATOR_RETAIN_TOKENS, Math.floor(cap * 0.15))
   return { cap, retainTokens }
 }
 
 /** Structural views of optional DSH compaction/metering services resolved at runtime without adding package dependencies. */
 interface MeterNode { readonly seq: SessionSeq; readonly tokens: number }
+interface TokenMeasurementLike {
+  readonly totalTokens: number
+  readonly nodes: readonly MeterNode[]
+  readonly baseline?: { readonly kind?: string; readonly tokens?: number }
+  readonly surfaceTokens?: number
+  readonly surfaceDeltaTokens?: number
+}
 interface TokenMeterLike {
-  measure(session: Agent['session'], header?: unknown): { totalTokens: number; nodes: readonly MeterNode[] }
+  measure(session: Agent['session'], header?: unknown): TokenMeasurementLike
 }
 interface CompactionLike {
   compactRegion(start: SessionSeq, end: SessionSeq, agent: Agent, signal?: AbortSignal): Promise<unknown>
@@ -141,6 +151,115 @@ interface ContextCapGuardState {
   retryAtTokens: number | null
   backoffUntilStep: number
   consecutiveFailures: number
+}
+
+function clampDensityScale(scale: number): number {
+  if (!Number.isFinite(scale)) return MIN_COMPACTION_DENSITY_SCALE
+  return Math.min(MAX_COMPACTION_DENSITY_SCALE, Math.max(MIN_COMPACTION_DENSITY_SCALE, scale))
+}
+
+/** Mirrors `@deepseek-ai/dsh-token-meter`'s `estimateToolsTokens` without importing the optional host package. */
+function estimateHeaderToolsTokens(header: unknown): number {
+  const tools = (header as { tools?: readonly unknown[] } | undefined)?.tools
+  if (!Array.isArray(tools) || tools.length === 0) return 0
+  return Math.ceil(JSON.stringify(tools).length / 4) + 4
+}
+
+/**
+ * Cold-start fallback density multiplier (`[1.0, 4.0]`) from UTF-8 bytes per UTF-16 code unit across visible metered nodes.
+ * Yields 1.0 for ASCII/empty text, ~2.0 for Cyrillic/Arabic, and ~3.0 for CJK without language-specific regexes.
+ */
+export function estimateSurfaceDensityScale(
+  session: { eventAt?: (seq: SessionSeq) => { type: string; data?: unknown } | undefined },
+  pricedNodes: readonly MeterNode[],
+): number {
+  if (!session.eventAt || pricedNodes.length === 0) return MIN_COMPACTION_DENSITY_SCALE
+  let utf8Bytes = 0
+  let chars = 0
+  const addText = (text: unknown) => {
+    if (typeof text !== 'string' || text.length === 0) return
+    chars += text.length
+    utf8Bytes += Buffer.byteLength(text, 'utf8')
+  }
+  for (const node of pricedNodes) {
+    const event = session.eventAt(node.seq)
+    if (!event) continue
+    const data = event.data as {
+      content?: readonly { type?: string; text?: unknown; name?: unknown; arguments?: unknown }[]
+      message?: { content?: readonly { type?: string; text?: unknown; name?: unknown; arguments?: unknown }[] }
+    } | undefined
+    const blocks = Array.isArray(data?.content)
+      ? data.content
+      : Array.isArray(data?.message?.content)
+        ? data.message.content
+        : undefined
+    if (!blocks) continue
+    for (const block of blocks) {
+      if (!block || typeof block !== 'object') continue
+      if (block.type === 'text' || block.type === 'reasoning') {
+        addText(block.text)
+      } else if (block.type === 'tool-call') {
+        addText(block.name)
+        addText(block.arguments)
+      }
+    }
+  }
+  if (chars === 0) return MIN_COMPACTION_DENSITY_SCALE
+  return clampDensityScale(utf8Bytes / chars)
+}
+
+/**
+ * Derive the live real-to-heuristic token density scale (`[1.0, 4.0]`) from `TokenMeter.measure()`'s provider usage anchor,
+ * falling back to UTF-8 surface byte density before a usage anchor exists.
+ */
+export function calibrateCompactionDensityScale(
+  session: { eventAt?: (seq: SessionSeq) => { type: string; data?: unknown } | undefined },
+  measurement: TokenMeasurementLike,
+  estTools = 0,
+): number {
+  if (
+    measurement.baseline?.kind === 'usage'
+    && typeof measurement.baseline.tokens === 'number'
+    && Number.isFinite(measurement.baseline.tokens)
+    && typeof measurement.surfaceTokens === 'number'
+    && Number.isFinite(measurement.surfaceTokens)
+    && typeof measurement.surfaceDeltaTokens === 'number'
+    && Number.isFinite(measurement.surfaceDeltaTokens)
+  ) {
+    const anchorSurfaceTokens = measurement.surfaceTokens - measurement.surfaceDeltaTokens
+    if (anchorSurfaceTokens > 0 && measurement.baseline.tokens > estTools) {
+      const rawScale = (measurement.baseline.tokens - estTools) / anchorSurfaceTokens
+      if (Number.isFinite(rawScale)) return clampDensityScale(rawScale)
+    }
+  }
+  return estimateSurfaceDensityScale(session, measurement.nodes)
+}
+
+/**
+ * Re-express a `usage`-anchored measurement in consistent scaled real tokens so negative heuristic `surfaceDeltaTokens`
+ * (right after compaction/pruning before the next LLM reply) never mix real baseline tokens with `chars/4` deltas.
+ * For unanchored cold-start measurements (`baseline.kind !== 'usage'`), `totalTokens` is already pure unmixed units
+ * matching pre-compaction `currentTokens`, so return it directly instead of overshooting `retryAtTokens` by 3x.
+ */
+function estimateScaledRealTokens(
+  measurement: TokenMeasurementLike,
+  densityScale: number,
+  estTools: number,
+): number {
+  if (
+    measurement.baseline?.kind !== 'usage'
+    || typeof measurement.baseline.tokens !== 'number'
+    || !Number.isFinite(measurement.baseline.tokens)
+    || typeof measurement.surfaceTokens !== 'number'
+    || !Number.isFinite(measurement.surfaceTokens)
+    || typeof measurement.surfaceDeltaTokens !== 'number'
+    || !Number.isFinite(measurement.surfaceDeltaTokens)
+  ) {
+    return measurement.totalTokens
+  }
+  const scaledSurface = Math.round(measurement.surfaceTokens * densityScale) + estTools
+  const scaledFromAnchor = Math.max(0, Math.round(measurement.baseline.tokens + measurement.surfaceDeltaTokens * densityScale))
+  return Math.max(scaledSurface, scaledFromAnchor)
 }
 
 function isCompactionSummaryEvent(event: { type: string; data?: unknown } | undefined): boolean {
@@ -613,8 +732,9 @@ export class Sessions {
   }
   /**
    * Enforce an Orchestrator-only absolute context cap before each step so long-context models (e.g. 1M Gemini)
-   * summarize cleanly back to ~24K instead of crossing 200K pricing cliffs; Worker sessions keep their full model window.
-   * Re-measures after compaction to latch a high-water threshold on non-convergence/no-ops and backs off on failures.
+   * summarize cleanly back to calibrated real-token retention (~16K) instead of crossing 200K pricing cliffs;
+   * Worker sessions keep their full model window. Re-measures after compaction in consistent scaled units to
+   * latch a high-water threshold only on real non-convergence/no-ops and backs off on failures.
    */
   private installOrchestratorContextCap(agent: Agent): () => void {
     const state: ContextCapGuardState = {
@@ -679,18 +799,36 @@ export class Sessions {
       state.backoffUntilStep = 0
       return
     }
-    if (state.retryAtTokens !== null && measurement.totalTokens < state.retryAtTokens) return
-    const range = selectBalancedCompactionRange(agent.session as Parameters<typeof selectBalancedCompactionRange>[0], measurement.nodes, retainTokens)
+    const estTools = estimateHeaderToolsTokens(header)
+    const sessionView = agent.session as Parameters<typeof selectBalancedCompactionRange>[0]
+    const densityScale = calibrateCompactionDensityScale(sessionView, measurement, estTools)
+    // Right after a compaction/prune without a fresh LLM reply, negative surfaceDeltaTokens mixes real usage with chars/4 delta.
+    const currentTokens = measurement.baseline?.kind === 'usage'
+      && typeof measurement.surfaceDeltaTokens === 'number'
+      && Number.isFinite(measurement.surfaceDeltaTokens)
+      && measurement.surfaceDeltaTokens < 0
+      ? estimateScaledRealTokens(measurement, densityScale, estTools)
+      : measurement.totalTokens
+    if (currentTokens < cap) {
+      state.retryAtTokens = null
+      state.consecutiveFailures = 0
+      state.backoffUntilStep = 0
+      return
+    }
+    if (state.retryAtTokens !== null && currentTokens < state.retryAtTokens) return
+    const effectiveHeuristicRetain = Math.max(ORCHESTRATOR_MIN_HEURISTIC_RETAIN_TOKENS, Math.floor(retainTokens / densityScale))
+    const range = selectBalancedCompactionRange(sessionView, measurement.nodes, effectiveHeuristicRetain)
     if (!range) {
-      state.retryAtTokens = measurement.totalTokens + retainTokens
+      state.retryAtTokens = currentTokens + retainTokens
       return
     }
     const result = await compaction.compactRegion(range.start, range.end, agent, signal)
     const after = meter.measure(agent.session, header)
+    const estimatedAfterRealTokens = estimateScaledRealTokens(after, densityScale, estTools)
     if (result == null) {
-      state.retryAtTokens = Math.max(measurement.totalTokens, after.totalTokens) + retainTokens
-    } else if (after.totalTokens >= cap) {
-      state.retryAtTokens = after.totalTokens + retainTokens
+      state.retryAtTokens = Math.max(currentTokens, estimatedAfterRealTokens) + retainTokens
+    } else if (estimatedAfterRealTokens >= cap) {
+      state.retryAtTokens = estimatedAfterRealTokens + retainTokens
     } else {
       state.retryAtTokens = null
     }

@@ -112,6 +112,10 @@ final class PhoneMacConnectionManager {
     @ObservationIgnored private var needsRestoreNotification = true
     @ObservationIgnored private var pathSignature: String?
     @ObservationIgnored private var pathSatisfied: Bool?
+    @ObservationIgnored private var pathSessionID = UUID()
+    @ObservationIgnored private var pathUpdateSequence: UInt64 = 0
+    @ObservationIgnored private var pathUpdateTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingPathProbe = false
     @ObservationIgnored private var monitor: NWPathMonitor?
     @ObservationIgnored private var lastError: Error?
 
@@ -119,7 +123,7 @@ final class PhoneMacConnectionManager {
     private let probe: (Trigger) async throws -> Void
     private let onFailure: (Error) -> Void
     private let onRestored: () -> Void
-    private let onPathUpdate: ((NWPath) -> Void)?
+    private let onPathUpdate: ((NWPath) async -> Void)?
     private let checkHostFresh: (() async -> Bool)?
     private let onSilentSocketDetected: (() async -> Void)?
     private let checkBetterRoute: (() async -> Bool)?
@@ -130,7 +134,7 @@ final class PhoneMacConnectionManager {
         probe: @escaping (Trigger) async throws -> Void,
         onFailure: @escaping (Error) -> Void,
         onRestored: @escaping () -> Void,
-        onPathUpdate: ((NWPath) -> Void)? = nil,
+        onPathUpdate: ((NWPath) async -> Void)? = nil,
         checkHostFresh: (() async -> Bool)? = nil,
         onSilentSocketDetected: (() async -> Void)? = nil,
         checkBetterRoute: (() async -> Bool)? = nil,
@@ -174,6 +178,7 @@ final class PhoneMacConnectionManager {
     func foreground(monitor: NWPathMonitor? = NWPathMonitor()) {
         guard !active else { return }
         active = true
+        pathSessionID = UUID()
         let wasLongSuspension: Bool
         if let backgroundedAt {
             wasLongSuspension = backgroundedAt.duration(to: .now) >= longSuspensionThreshold
@@ -188,19 +193,56 @@ final class PhoneMacConnectionManager {
         monitor.pathUpdateHandler = { [weak self, weak monitor] path in
             let satisfied = path.status == .satisfied
             let signature = Self.primaryPathSignature(for: path)
-            Task { @MainActor in
-                guard let self, let monitor, self.monitor === monitor else { return }
-                // Update the underlying tailnet transport deterministically before probing on the new path.
-                self.onPathUpdate?(path)
-                self.pathChanged(signature: signature, satisfied: satisfied)
+            DispatchQueue.main.async { [weak self, weak monitor] in
+                MainActor.assumeIsolated {
+                    guard let self, let monitor, self.monitor === monitor else { return }
+                    self.enqueuePathUpdate(signature: signature, satisfied: satisfied, monitor: monitor) { [weak self] in
+                        await self?.onPathUpdate?(path)
+                    }
+                }
             }
         }
         monitor.start(queue: DispatchQueue(label: "com.momoagent.remote.path"))
     }
 
+    /// Serializes `NWPathMonitor` updates on `@MainActor` so async transport resets (`onPathUpdate`, e.g.
+    /// fencing `RelaySessionPool`) always finish BEFORE `pathChanged` launches the `.networkPath` probe,
+    /// while coalescing bursty transitions without dropping intermediate offline/VPN flaps.
+    @discardableResult
+    func enqueuePathUpdate(
+        signature: String,
+        satisfied: Bool,
+        monitor: NWPathMonitor? = nil,
+        prePathUpdate: (() async -> Void)? = nil
+    ) -> Task<Void, Never> {
+        let previousTask = pathUpdateTask
+        let sessionID = pathSessionID
+        pathUpdateSequence &+= 1
+        let sequence = pathUpdateSequence
+        let task = Task { @MainActor [weak self] in
+            await previousTask?.value
+            guard let self, !Task.isCancelled, self.active, self.pathSessionID == sessionID else { return }
+            defer {
+                if self.pathUpdateSequence == sequence {
+                    self.pathUpdateTask = nil
+                }
+            }
+            if let monitor, self.monitor !== monitor { return }
+            if let prePathUpdate {
+                await prePathUpdate()
+            }
+            guard !Task.isCancelled, self.active, self.pathSessionID == sessionID else { return }
+            if let monitor, self.monitor !== monitor { return }
+            let isLatest = self.pathUpdateSequence == sequence
+            self.pathChanged(signature: signature, satisfied: satisfied, startProbe: isLatest)
+        }
+        pathUpdateTask = task
+        return task
+    }
+
     /// Computes a path signature anchored to the primary active interface (wired > wifi > cellular > other)
-    /// so iOS Wi-Fi Assist / multipath secondary cellular toggles do not cause spurious `.checking` pauses
-    /// or forced tailnet wakes while real interface switches still re-probe immediately.
+    /// plus active VPN/TUN (`.other`, e.g. `utun*`) interfaces so iOS Wi-Fi Assist / multipath secondary
+    /// cellular toggles stay ignored while real interface switches and VPN/TUN toggles re-probe immediately.
     private nonisolated static func primaryPathSignature(for path: NWPath) -> String {
         guard path.status == .satisfied else { return "false:none" }
         let orderedTypes: [(NWInterface.InterfaceType, String)] = [
@@ -209,20 +251,52 @@ final class PhoneMacConnectionManager {
             (.cellular, "cellular"),
             (.other, "other"),
         ]
+        let vpnNames = path.availableInterfaces
+            .filter { $0.type == .other && path.usesInterfaceType(.other) }
+            .map(\.name)
+            .sorted()
         for (type, label) in orderedTypes where path.usesInterfaceType(type) {
             let names = path.availableInterfaces
                 .filter { $0.type == type }
                 .map(\.name)
                 .sorted()
-                .joined(separator: ",")
-            return "true:\(label):\(names)"
+            return formatPrimaryPathSignature(
+                satisfied: true,
+                primaryType: label,
+                primaryNames: names,
+                vpnNames: type == .other ? [] : vpnNames
+            )
         }
-        return "true:other"
+        return formatPrimaryPathSignature(satisfied: true, primaryType: nil, primaryNames: [], vpnNames: vpnNames)
+    }
+
+    nonisolated static func formatPrimaryPathSignature(
+        satisfied: Bool,
+        primaryType: String?,
+        primaryNames: [String],
+        vpnNames: [String]
+    ) -> String {
+        guard satisfied else { return "false:none" }
+        let sortedVPN = vpnNames.sorted()
+        let vpnSuffix = sortedVPN.isEmpty ? "" : "|vpn:\(sortedVPN.joined(separator: ","))"
+        guard let primaryType else {
+            return "true:other\(vpnSuffix)"
+        }
+        let sortedPrimary = primaryNames.sorted().joined(separator: ",")
+        if primaryType == "other" {
+            return "true:other:\(sortedPrimary)"
+        }
+        return "true:\(primaryType):\(sortedPrimary)\(vpnSuffix)"
     }
 
     func background() {
         active = false
         backgroundedAt = .now
+        pathSessionID = UUID()
+        pathUpdateSequence &+= 1
+        pathUpdateTask?.cancel()
+        pathUpdateTask = nil
+        pendingPathProbe = false
         monitor?.cancel()
         monitor = nil
         pathSignature = nil
@@ -246,6 +320,7 @@ final class PhoneMacConnectionManager {
         lastAttemptWasManual = false
         lastTrigger = nil
         pendingImmediateBetterRouteCheck = false
+        pendingPathProbe = false
         consecutiveLivenessMisses = 0
         needsRestoreNotification = true
         lastProof = nil
@@ -290,16 +365,23 @@ final class PhoneMacConnectionManager {
         needsRestoreNotification = true
     }
 
-    func pathChanged(signature: String, satisfied: Bool) {
+    func pathChanged(signature: String, satisfied: Bool, startProbe: Bool = true) {
         let previous = pathSignature
         pathSignature = signature
         pathSatisfied = satisfied
-        guard previous != signature else { return }
+        if previous == signature {
+            if satisfied && startProbe && pendingPathProbe {
+                pendingPathProbe = false
+                request(.networkPath)
+            }
+            return
+        }
         if previous != nil || !satisfied {
             pathRevision &+= 1
             lastProof = nil
         }
         if !satisfied {
+            pendingPathProbe = false
             cancelTimer()
             cancelStabilityTimer()
             cancelLivenessTasks()
@@ -318,7 +400,12 @@ final class PhoneMacConnectionManager {
             if activeRouteKind > .lan {
                 pendingImmediateBetterRouteCheck = true
             }
-            request(.networkPath)
+            if startProbe {
+                pendingPathProbe = false
+                request(.networkPath)
+            } else {
+                pendingPathProbe = true
+            }
         }
     }
 

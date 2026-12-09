@@ -611,4 +611,122 @@ final class PhoneMacConnectionManagerTests: XCTestCase {
         // Already `.ready`: wakeIfBackedOff is a no-op.
         XCTAssertNil(manager.wakeIfBackedOff())
     }
+
+    func testVPNPathSignatureTriggersRecoveryAndAwaitsAsyncPrePathResetBeforeProbing() async throws {
+        // Wi-Fi Assist secondary cellular stays ignored (only primary interface + active .other VPN interfaces enter signature).
+        let wifiOnly = PhoneMacConnectionManager.formatPrimaryPathSignature(
+            satisfied: true, primaryType: "wifi", primaryNames: ["en0"], vpnNames: []
+        )
+        let wifiWithVPN = PhoneMacConnectionManager.formatPrimaryPathSignature(
+            satisfied: true, primaryType: "wifi", primaryNames: ["en0"], vpnNames: ["utun4"]
+        )
+        let wifiWithNewVPN = PhoneMacConnectionManager.formatPrimaryPathSignature(
+            satisfied: true, primaryType: "wifi", primaryNames: ["en0"], vpnNames: ["utun5"]
+        )
+        let pureOther = PhoneMacConnectionManager.formatPrimaryPathSignature(
+            satisfied: true, primaryType: "other", primaryNames: ["utun4"], vpnNames: ["utun4"]
+        )
+        XCTAssertEqual(wifiOnly, "true:wifi:en0")
+        XCTAssertEqual(wifiWithVPN, "true:wifi:en0|vpn:utun4")
+        XCTAssertEqual(wifiWithNewVPN, "true:wifi:en0|vpn:utun5")
+        XCTAssertEqual(pureOther, "true:other:utun4")
+        XCTAssertEqual(
+            PhoneMacConnectionManager.formatPrimaryPathSignature(satisfied: false, primaryType: "wifi", primaryNames: ["en0"], vpnNames: ["utun4"]),
+            "false:none"
+        )
+
+        var timeline: [String] = []
+        var betterRouteChecked = 0
+        var allowPromotion = false
+        let firstNetworkProbeDone = expectation(description: "first networkPath probe completed after burst")
+        let promoted = expectation(description: "better route checked after VPN toggle off")
+        let manager = PhoneMacConnectionManager(
+            canProbe: { _ in true },
+            probe: { trigger in
+                timeline.append("probe:\(trigger.rawValue)")
+                if trigger == .networkPath && !allowPromotion {
+                    firstNetworkProbeDone.fulfill()
+                }
+                if trigger == .betterRoute {
+                    promoted.fulfill()
+                }
+            },
+            onFailure: { _ in XCTFail("Unexpected probe failure") },
+            onRestored: {},
+            checkBetterRoute: {
+                guard allowPromotion else { return false }
+                betterRouteChecked += 1
+                return true
+            }
+        )
+        manager.livenessInterval = nil
+        manager.betterRouteInterval = .seconds(3600)
+        manager.activeRouteKind = .relay
+        defer { manager.background() }
+
+        manager.foreground(monitor: nil)
+        await (try XCTUnwrap(manager.request(.foreground))).value
+        manager.pathChanged(signature: wifiOnly, satisfied: true)
+        timeline.removeAll()
+
+        // Rapid VPN burst (utun4 -> utun5): async transport resets run in FIFO order, and `.networkPath`
+        // probe starts ONLY AFTER the final reset finishes (never racing with RelaySessionPool.suspend()).
+        var releaseFirstReset: CheckedContinuation<Void, Never>?
+        let firstResetStarted = expectation(description: "first pre-path reset started")
+        let task1 = manager.enqueuePathUpdate(signature: wifiWithVPN, satisfied: true) {
+            timeline.append("reset:utun4:start")
+            firstResetStarted.fulfill()
+            await withCheckedContinuation { releaseFirstReset = $0 }
+            timeline.append("reset:utun4:done")
+        }
+        await fulfillment(of: [firstResetStarted], timeout: 2)
+
+        let task2 = manager.enqueuePathUpdate(signature: wifiWithNewVPN, satisfied: true) {
+            timeline.append("reset:utun5:start")
+            try? await Task.sleep(for: .milliseconds(20))
+            timeline.append("reset:utun5:done")
+        }
+
+        releaseFirstReset?.resume()
+        await task1.value
+        await task2.value
+        await fulfillment(of: [firstNetworkProbeDone], timeout: 2)
+
+        XCTAssertEqual(timeline, [
+            "reset:utun4:start",
+            "reset:utun4:done",
+            "reset:utun5:start",
+            "reset:utun5:done",
+            "probe:networkPath",
+        ])
+
+        // Turning VPN off with a duplicate burst (wifiOnly -> wifiOnly) still fires `.networkPath` once
+        // after both resets finish and arms immediate better-route promotion.
+        timeline.removeAll()
+        allowPromotion = true
+        var releaseOffReset: CheckedContinuation<Void, Never>?
+        let offResetStarted = expectation(description: "vpn off reset started")
+        let offTask1 = manager.enqueuePathUpdate(signature: wifiOnly, satisfied: true) {
+            timeline.append("reset:off1:start")
+            offResetStarted.fulfill()
+            await withCheckedContinuation { releaseOffReset = $0 }
+            timeline.append("reset:off1:done")
+        }
+        await fulfillment(of: [offResetStarted], timeout: 2)
+        let offTask2 = manager.enqueuePathUpdate(signature: wifiOnly, satisfied: true) {
+            timeline.append("reset:off2")
+        }
+        releaseOffReset?.resume()
+        await offTask1.value
+        await offTask2.value
+        await fulfillment(of: [promoted], timeout: 3)
+        XCTAssertEqual(betterRouteChecked, 1)
+        XCTAssertEqual(timeline, [
+            "reset:off1:start",
+            "reset:off1:done",
+            "reset:off2",
+            "probe:networkPath",
+            "probe:betterRoute",
+        ])
+    }
 }

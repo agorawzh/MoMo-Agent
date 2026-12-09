@@ -159,7 +159,16 @@ private struct FileQueueDiagnostic: Encodable {
         try saveAttempts(next)
         controlSubmissions = LinkControlSubmissionState()
         interactiveControls = LinkControlSubmissionState(maximumOutstandingCount: 16)
-        for transfer in session.outstandingUserInfoTransfers where transfer.userInfo["control"] is Data { transfer.cancel() }
+        let session = self.session
+        let activeGeneration = fileAttempts.controlGeneration
+        Self.cancelQueue.async {
+            for transfer in session.outstandingUserInfoTransfers where transfer.userInfo["control"] is Data {
+                let generation = (transfer.userInfo["control_generation"] as? String).flatMap(UUID.init(uuidString:))
+                if generation != activeGeneration {
+                    transfer.cancel()
+                }
+            }
+        }
     }
     public func allowControlReplay(_ message: ControlMessage) throws {
         try controlSubmissions.allowReplay(message)
@@ -273,15 +282,23 @@ private struct FileQueueDiagnostic: Encodable {
         logger.notice("Retired stalled SDK attempt; chunk=\(candidate.chunkID.uuidString, privacy: .public); original remains pending")
     }
 
+    private nonisolated static let cancelQueue = DispatchQueue(label: "com.momoagent.link.wc-cancel", qos: .utility)
+
     /// Call only after the durable store validates the peer's application acknowledgement.
     public func confirmControlDelivery(_ message: ControlMessage) throws {
         try controlSubmissions.confirmDelivery(message)
         try interactiveControls.confirmDelivery(message)
         guard session.activationState == .activated else { return }
         let expected = try WireJSON.encode(message)
-        for transfer in session.outstandingUserInfoTransfers {
-            if transfer.userInfo["protocol_version"] as? Int == 1,
-               transfer.userInfo["control"] as? Data == expected { transfer.cancel() }
+        // `WCSession.outstandingUserInfoTransfers` synchronously blocks on WatchConnectivity's
+        // internal NSOperationQueue (`waitUntilFinished`), which can hit FrontBoard's 10s
+        // `scene-update` watchdog (0x8BADF00D) if called on @MainActor during background resume.
+        nonisolated(unsafe) let activeSession = session
+        Self.cancelQueue.async {
+            for transfer in activeSession.outstandingUserInfoTransfers {
+                if transfer.userInfo["protocol_version"] as? Int == 1,
+                   transfer.userInfo["control"] as? Data == expected { transfer.cancel() }
+            }
         }
     }
 
@@ -667,7 +684,8 @@ private struct FileQueueDiagnostic: Encodable {
         lastDiagnosticsAt = now
         let snapshot = FileQueueDiagnostic(observedAt: Date(), activated: session.activationState == .activated,
             reachable: session.isReachable, peerAvailable: peerState == .available,
-            hasPendingContent: session.hasContentPending, outstandingControls: session.outstandingUserInfoTransfers.count,
+            hasPendingContent: session.hasContentPending,
+            outstandingControls: controlSubmissions.outstandingCount + interactiveControls.outstandingCount,
             outstandingFiles: transfers.count, audioBlockChunkID: audioBlockChunkID,
             audioBlockRetryAfter: max(0, audioBlockRetryAt - now),
             audioBlockOffset: audioBlockOffset, audioBlockPhase: audioBlockPhase,

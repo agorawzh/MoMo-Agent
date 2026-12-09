@@ -1,5 +1,8 @@
 import SwiftUI
 import WebKit
+#if os(iOS)
+import UIKit
+#endif
 
 /// Original product artwork; never replace it with a waveform or a font glyph.
 struct PhoneBrandIcon: View {
@@ -58,9 +61,18 @@ struct PhoneBrandWordmark: View {
                     .opacity(shimmerActive && colorScheme == .dark ? 0.84 : 1)
                     .overlay {
                         if shimmerActive {
+                            #if os(iOS)
+                            WordmarkShimmerSweep(
+                                assetName: name.asset,
+                                isDark: colorScheme == .dark,
+                                travel: max(64, size * 4.8)
+                            )
+                            .transition(.opacity)
+                            #else
                             WordmarkShimmerSweep(isDark: colorScheme == .dark, travel: max(64, size * 4.8))
                                 .mask { wordmark }
                                 .transition(.opacity)
+                            #endif
                         }
                     }
                     .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: shimmerActive)
@@ -71,11 +83,21 @@ struct PhoneBrandWordmark: View {
 }
 
 private struct WordmarkShimmerSweep: View {
+    #if os(iOS)
+    let assetName: String
+    #endif
     let isDark: Bool
     let travel: CGFloat
+    #if !os(iOS)
     @State private var sweeping = false
+    #endif
 
     var body: some View {
+        #if os(iOS)
+        WordmarkShimmerLayerView(assetName: assetName, isDark: isDark, travel: travel)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        #else
         LinearGradient(
             stops: [
                 .init(color: .clear, location: 0.0),
@@ -97,8 +119,95 @@ private struct WordmarkShimmerSweep: View {
             }
         }
         .onDisappear { sweeping = false }
+        #endif
     }
 }
+
+#if os(iOS)
+private struct WordmarkShimmerLayerView: UIViewRepresentable {
+    let assetName: String
+    let isDark: Bool
+    let travel: CGFloat
+
+    func makeUIView(context: Context) -> ShimmerUIView {
+        ShimmerUIView()
+    }
+
+    func updateUIView(_ view: ShimmerUIView, context: Context) {
+        view.configure(assetName: assetName, isDark: isDark, travel: travel)
+    }
+
+    @MainActor
+    final class ShimmerUIView: UIView {
+        private let gradientLayer = CAGradientLayer()
+        private let maskImageView = UIImageView()
+        private var currentAssetName: String?
+        private var currentIsDark: Bool?
+        private var currentTravel: CGFloat = 0
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            isUserInteractionEnabled = false
+            backgroundColor = .clear
+            clipsToBounds = true
+            maskImageView.contentMode = .scaleAspectFit
+            mask = maskImageView
+            gradientLayer.startPoint = CGPoint(x: 0, y: 0)
+            gradientLayer.endPoint = CGPoint(x: 1, y: 1)
+            gradientLayer.locations = [0.0, 0.34, 0.50, 0.66, 1.0]
+            layer.addSublayer(gradientLayer)
+        }
+
+        required init?(coder: NSCoder) { fatalError() }
+
+        func configure(assetName: String, isDark: Bool, travel: CGFloat) {
+            if currentAssetName != assetName {
+                currentAssetName = assetName
+                maskImageView.image = UIImage(named: assetName)
+            }
+            if currentIsDark != isDark {
+                currentIsDark = isDark
+                let peak = UIColor.white.withAlphaComponent(isDark ? 0.92 : 0.42).cgColor
+                let clear = UIColor.clear.cgColor
+                gradientLayer.colors = [clear, clear, peak, clear, clear]
+            }
+            if abs(currentTravel - travel) > 0.5 {
+                currentTravel = travel
+                syncAnimation()
+            }
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            maskImageView.frame = bounds
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            let w = bounds.width * 2.4
+            let h = bounds.height * 1.4
+            gradientLayer.bounds = CGRect(x: 0, y: 0, width: w, height: h)
+            gradientLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
+            CATransaction.commit()
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            syncAnimation()
+        }
+
+        private func syncAnimation() {
+            gradientLayer.removeAnimation(forKey: "shimmerSweep")
+            guard window != nil, currentTravel > 0 else { return }
+            let anim = CABasicAnimation(keyPath: "transform.translation.x")
+            anim.fromValue = -currentTravel
+            anim.toValue = currentTravel
+            anim.duration = 1.8
+            anim.repeatCount = .infinity
+            anim.isRemovedOnCompletion = false
+            gradientLayer.add(anim, forKey: "shimmerSweep")
+        }
+    }
+}
+#endif
 
 enum PersonalAgentExpression: String, CaseIterable {
     case present, listening, thinking, working, speaking, settled, concerned, greeting, connecting
@@ -171,7 +280,7 @@ struct PersonalAgentActor: View {
             PersonalAgentWebSurface(dark: colorScheme == .dark, reduceMotion: reduceMotion,
                                     active: active && scenePhase == .active, greeting: greeting,
                                     playful: playful, expression: expression, conversationID: conversationID,
-                                    lowPower: lowPower, availability: { loaded = $0 })
+                                    lowPower: lowPower || size <= 96, availability: { loaded = $0 })
                 // Extra transparent viewport lets the SVG jump without clipping its ears.
                 .frame(width: size * 1.5, height: size * 1.5)
                 .opacity(loaded ? 1 : 0)
@@ -188,21 +297,26 @@ struct PersonalAgentActor: View {
     }
 }
 
-/// GPU-accelerated monochrome orbital halo shown behind MoMo while establishing a Mac link.
+/// Render-Server monochrome orbital halo shown behind MoMo while establishing a Mac link.
 private struct ConnectingOrbitRing: View {
     let size: CGFloat
     let visible: Bool
     let animating: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    #if !os(iOS)
     @State private var spinning = false
+    #endif
 
     private var diameter: CGFloat { size * 0.90 }
     private var lineWidth: CGFloat { max(1.8, size * (2.1 / 84.0)) }
 
     var body: some View {
         ZStack {
-            // Render the animated track + sweep onto an offscreen Metal layer once and rotate on the Render Server.
             if visible {
+                #if os(iOS)
+                ConnectingOrbitLayerView(diameter: diameter, lineWidth: lineWidth, animating: animating)
+                    .transition(.opacity.combined(with: .scale(scale: 0.88)))
+                #else
                 ZStack {
                     Circle()
                         .stroke(MoMoPalette.ink.opacity(0.11), lineWidth: lineWidth)
@@ -225,17 +339,21 @@ private struct ConnectingOrbitRing: View {
                 .drawingGroup()
                 .rotationEffect(.degrees(spinning ? 360 : 0))
                 .transition(.opacity.combined(with: .scale(scale: 0.88)))
+                #endif
             }
         }
         .frame(width: diameter, height: diameter)
         .offset(y: -size * 0.06)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.28), value: visible)
+        #if !os(iOS)
         .onAppear { syncSpin(visible && animating) }
         .onChange(of: animating) { _, active in syncSpin(visible && active) }
         .onChange(of: visible) { _, shown in syncSpin(shown && animating) }
         .onDisappear { syncSpin(false) }
+        #endif
     }
 
+    #if !os(iOS)
     private func syncSpin(_ shouldSpin: Bool) {
         if shouldSpin {
             guard !spinning else { return }
@@ -248,7 +366,128 @@ private struct ConnectingOrbitRing: View {
             withTransaction(transaction) { spinning = false }
         }
     }
+    #endif
 }
+
+#if os(iOS)
+private struct ConnectingOrbitLayerView: UIViewRepresentable {
+    let diameter: CGFloat
+    let lineWidth: CGFloat
+    let animating: Bool
+
+    func makeUIView(context: Context) -> OrbitUIView {
+        OrbitUIView()
+    }
+
+    func updateUIView(_ view: OrbitUIView, context: Context) {
+        view.configure(lineWidth: lineWidth, animating: animating)
+    }
+
+    @MainActor
+    final class OrbitUIView: UIView {
+        private let trackLayer = CAShapeLayer()
+        private let sweepContainer = CALayer()
+        private let conicLayer = CAGradientLayer()
+        private let arcMaskLayer = CAShapeLayer()
+        private var currentLineWidth: CGFloat = 2
+        private var shouldAnimate = false
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            isUserInteractionEnabled = false
+            backgroundColor = .clear
+            trackLayer.fillColor = nil
+            layer.addSublayer(trackLayer)
+
+            conicLayer.type = .conic
+            conicLayer.startPoint = CGPoint(x: 0.5, y: 0.5)
+            conicLayer.endPoint = CGPoint(x: 1.0, y: 0.5)
+            conicLayer.locations = [0.0, 0.14, 0.26, 0.30, 0.31]
+
+            arcMaskLayer.fillColor = nil
+            arcMaskLayer.strokeColor = UIColor.white.cgColor
+            arcMaskLayer.lineCap = .round
+            arcMaskLayer.strokeStart = 0.0
+            arcMaskLayer.strokeEnd = 0.27
+            conicLayer.mask = arcMaskLayer
+
+            sweepContainer.addSublayer(conicLayer)
+            layer.addSublayer(sweepContainer)
+            applyColors()
+            registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: OrbitUIView, _) in
+                self.applyColors()
+            }
+        }
+
+        required init?(coder: NSCoder) { fatalError() }
+
+        func configure(lineWidth: CGFloat, animating: Bool) {
+            if abs(currentLineWidth - lineWidth) > 0.05 {
+                currentLineWidth = lineWidth
+                trackLayer.lineWidth = lineWidth
+                arcMaskLayer.lineWidth = lineWidth
+                setNeedsLayout()
+            }
+            if shouldAnimate != animating {
+                shouldAnimate = animating
+                syncSpin()
+            }
+        }
+
+        private func applyColors() {
+            let ink = (UIColor(named: "PhoneInk") ?? .label).resolvedColor(with: traitCollection)
+            trackLayer.strokeColor = ink.withAlphaComponent(0.11).cgColor
+            conicLayer.colors = [
+                ink.withAlphaComponent(0.0).cgColor,
+                ink.withAlphaComponent(0.20).cgColor,
+                ink.withAlphaComponent(0.68).cgColor,
+                ink.withAlphaComponent(0.68).cgColor,
+                ink.withAlphaComponent(0.0).cgColor,
+            ]
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            let rect = bounds.insetBy(dx: currentLineWidth / 2, dy: currentLineWidth / 2)
+            let center = CGPoint(x: bounds.midX, y: bounds.midY)
+            let radius = max(0, min(rect.width, rect.height) / 2)
+            let path = UIBezierPath(arcCenter: center, radius: radius, startAngle: 0, endAngle: .pi * 2, clockwise: true).cgPath
+            trackLayer.frame = bounds
+            trackLayer.path = path
+            trackLayer.lineWidth = currentLineWidth
+            sweepContainer.frame = bounds
+            conicLayer.frame = bounds
+            arcMaskLayer.frame = bounds
+            arcMaskLayer.path = path
+            arcMaskLayer.lineWidth = currentLineWidth
+            CATransaction.commit()
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            applyColors()
+            syncSpin()
+        }
+
+        private func syncSpin() {
+            if shouldAnimate && window != nil {
+                guard sweepContainer.animation(forKey: "orbitSpin") == nil else { return }
+                let anim = CABasicAnimation(keyPath: "transform.rotation.z")
+                anim.fromValue = 0
+                anim.toValue = CGFloat.pi * 2
+                anim.duration = 1.85
+                anim.repeatCount = .infinity
+                anim.isRemovedOnCompletion = false
+                sweepContainer.add(anim, forKey: "orbitSpin")
+            } else {
+                sweepContainer.removeAnimation(forKey: "orbitSpin")
+            }
+        }
+    }
+}
+#endif
 
 #if os(macOS)
 private typealias AgentWebRepresentable = NSViewRepresentable
@@ -267,6 +506,91 @@ private typealias AgentWebRepresentable = NSViewRepresentable
 }
 #else
 private typealias AgentWebRepresentable = UIViewRepresentable
+
+/// Hosts a `WKWebView` inside a lightweight container that parks the `WKWebView` invisibly at
+/// index 0 of the owning `UITabBarController.view` across tab switches (`willMove(toWindow: nil)`).
+/// Keeping `oldWindow === newWindow` during reparenting prevents UIKit from calling
+/// `-[WKWebView(WKViewInternalIOS) didMoveToWindow]` on tab switches, eliminating WebKit's
+/// synchronous `RemoteLayerTreeDrawingAreaProxy::waitForDidUpdateActivityState` (`__psynch_cvwait`)
+/// main-thread stall per `WKWebView` while keeping the parked view strictly scoped to the tab
+/// controller's view hierarchy (never leaking onto `UIWindow`).
+@MainActor
+final class TabSwitchPreservingWebContainer<WebView: WKWebView>: UIView {
+    let webView: WebView
+    private var parkedInTabContainer = false
+    private var dismantled = false
+
+    init(webView: WebView) {
+        self.webView = webView
+        super.init(frame: .zero)
+        backgroundColor = .clear
+        isOpaque = false
+        isUserInteractionEnabled = webView.isUserInteractionEnabled
+        webView.translatesAutoresizingMaskIntoConstraints = true
+        webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        addSubview(webView)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if !parkedInTabContainer, webView.superview === self, webView.frame != bounds {
+            webView.frame = bounds
+        }
+    }
+
+    override func willMove(toWindow newWindow: UIWindow?) {
+        if !dismantled,
+           newWindow == nil,
+           let currentWindow = window,
+           webView.superview === self,
+           let tabContainerView = owningTabBarContainerView(in: currentWindow) {
+            let preservedSize = bounds.size.width > 0 && bounds.size.height > 0 ? bounds.size : webView.bounds.size
+            webView.autoresizingMask = []
+            webView.frame = CGRect(origin: .zero, size: preservedSize)
+            webView.isHidden = true
+            webView.accessibilityElementsHidden = true
+            tabContainerView.insertSubview(webView, at: 0)
+            parkedInTabContainer = true
+        }
+        super.willMove(toWindow: newWindow)
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        guard !dismantled, window != nil else { return }
+        if parkedInTabContainer || webView.superview !== self {
+            parkedInTabContainer = false
+            addSubview(webView)
+            webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            webView.frame = bounds
+            webView.accessibilityElementsHidden = false
+            webView.isHidden = false
+        }
+    }
+
+    func dismantle() {
+        dismantled = true
+        parkedInTabContainer = false
+        webView.isHidden = false
+        webView.accessibilityElementsHidden = false
+        webView.removeFromSuperview()
+    }
+
+    private func owningTabBarContainerView(in currentWindow: UIWindow) -> UIView? {
+        var responder: UIResponder? = next
+        while let current = responder {
+            if let tbc = current as? UITabBarController,
+               let container = tbc.view,
+               container.window === currentWindow {
+                return container
+            }
+            responder = current.next
+        }
+        return nil
+    }
+}
 #endif
 
 private struct PersonalAgentWebSurface: AgentWebRepresentable {
@@ -294,9 +618,16 @@ private struct PersonalAgentWebSurface: AgentWebRepresentable {
     func updateNSView(_ web: WKWebView, context: Context) { updateWebView(web, context: context) }
     static func dismantleNSView(_ web: WKWebView, coordinator: Coordinator) { dismantleWebView(web, coordinator: coordinator) }
     #else
-    func makeUIView(context: Context) -> WKWebView { makeWebView(context: context) }
-    func updateUIView(_ web: WKWebView, context: Context) { updateWebView(web, context: context) }
-    static func dismantleUIView(_ web: WKWebView, coordinator: Coordinator) { dismantleWebView(web, coordinator: coordinator) }
+    func makeUIView(context: Context) -> TabSwitchPreservingWebContainer<WKWebView> {
+        TabSwitchPreservingWebContainer(webView: makeWebView(context: context))
+    }
+    func updateUIView(_ container: TabSwitchPreservingWebContainer<WKWebView>, context: Context) {
+        updateWebView(container.webView, context: context)
+    }
+    static func dismantleUIView(_ container: TabSwitchPreservingWebContainer<WKWebView>, coordinator: Coordinator) {
+        container.dismantle()
+        dismantleWebView(container.webView, coordinator: coordinator)
+    }
     #endif
     private func makeWebView(context: Context) -> WKWebView {
         #if os(macOS)
@@ -316,6 +647,7 @@ private struct PersonalAgentWebSurface: AgentWebRepresentable {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
+        configuration.preferences.isFraudulentWebsiteWarningEnabled = false
         let web = WKWebView(frame: .zero, configuration: configuration)
         #if os(iOS)
         web.isOpaque = false
@@ -472,8 +804,9 @@ private struct PersonalAgentWebSurface: AgentWebRepresentable {
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) { if (error as NSError).code != NSURLErrorCancelled { recover() } }
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: any Error) { if (error as NSError).code != NSURLErrorCancelled { recover() } }
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { recover() }
-        func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
-            action.request.url == resourceURL && action.targetFrame?.isMainFrame == true ? .allow : .cancel
+        func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                     decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
+            decisionHandler(action.request.url == resourceURL && action.targetFrame?.isMainFrame == true ? .allow : .cancel)
         }
     }
 }

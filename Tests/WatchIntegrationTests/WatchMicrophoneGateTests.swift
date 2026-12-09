@@ -1,3 +1,4 @@
+import AVFAudio
 import Foundation
 import XCTest
 import MoMoContracts
@@ -190,5 +191,36 @@ final class WatchMicrophoneGateTests: XCTestCase {
         XCTAssertEqual(cleanPending.first, deletion)
         XCTAssertEqual(cleanPending.dropFirst().first, identity)
         XCTAssertEqual(cleanPending.count, 8)
+    }
+
+    @MainActor
+    func testMicrophoneIsOccupiedRecognizesCannotInterruptOthersAndTransientAudioSessionRefusals() {
+        let retryableCodes: [AVAudioSession.ErrorCode] = [
+            .insufficientPriority,
+            .cannotInterruptOthers,
+            .siriIsRecording,
+            .isBusy,
+            .cannotStartRecording,
+            .resourceNotAvailable
+        ]
+        for code in retryableCodes {
+            let error = NSError(domain: NSOSStatusErrorDomain, code: Int(code.rawValue))
+            XCTAssertTrue(
+                WatchAudioSession.microphoneIsOccupied(error),
+                "Expected transient audio session code \(code.rawValue) to be treated as retryable."
+            )
+        }
+
+        let nonRetryableCodes: [AVAudioSession.ErrorCode] = [
+            .badParam,
+            .missingEntitlement,
+            .incompatibleCategory
+        ]
+        for code in nonRetryableCodes {
+            let error = NSError(domain: NSOSStatusErrorDomain, code: Int(code.rawValue))
+            XCTAssertFalse(WatchAudioSession.microphoneIsOccupied(error))
+        }
+        XCTAssertFalse(WatchAudioSession.microphoneIsOccupied(WatchAudioSessionError.permissionDenied))
+        XCTAssertFalse(WatchAudioSession.microphoneIsOccupied(WatchAudioSessionError.builtInMicrophoneUnavailable))
     }
 }

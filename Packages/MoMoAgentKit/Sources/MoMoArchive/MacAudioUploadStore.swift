@@ -80,26 +80,75 @@ extension ArchiveStore {
     /// - Any chunk explicitly queued/retrying in `mac_audio_uploads` (`pending` / `failed`)
     /// Skips legacy already-transcribed historical chunks (`j.state = 'complete'` with no upload row)
     /// so upgrading from on-device ASR never backfills tens of thousands of settled/silent old segments.
+    private func hasOrphanChunksWithoutJob(version: (dataVersion: Int64, revision: UInt64)) throws -> Bool {
+        if let cached = cachedHasOrphanChunksWithoutJob,
+           cached.dataVersion == version.dataVersion,
+           cached.revision == version.revision {
+            return cached.value
+        }
+        // `transcription_jobs.chunk_id` is UNIQUE NOT NULL REFERENCES chunks(id) with foreign_keys=ON,
+        // so equal counts guarantee every chunk has a transcription_jobs row (j.state IS NULL impossible).
+        let row = try database.rows("SELECT (SELECT COUNT(*) FROM chunks), (SELECT COUNT(*) FROM transcription_jobs)").first
+        let chunksCount = row?.integer(0) ?? 0
+        let jobsCount = row?.integer(1) ?? 0
+        let hasOrphans = jobsCount < chunksCount
+        cachedHasOrphanChunksWithoutJob = (version.dataVersion, version.revision, hasOrphans)
+        return hasOrphans
+    }
+
     public func pendingMacAudioUploads(limit: Int = 16, now: Date = Date()) throws -> [PendingMacAudioChunk] {
         guard (1...128).contains(limit) else { throw ArchiveError.invalidQuery }
-        let rows = try database.rows("""
-            SELECT c.id, c.session_id, c.manifest, c.relative_path, COALESCE(u.retry_count, 0)
-            FROM chunks c
-            JOIN sessions s ON s.id = c.session_id
-            LEFT JOIN mac_audio_uploads u ON u.chunk_id = c.id
-            LEFT JOIN transcription_jobs j ON j.chunk_id = c.id
-            WHERE s.deleted = 0
-              AND c.retention = 'present'
-              AND (
-                u.upload_state IN ('pending', 'failed')
-                OR (u.upload_state IS NULL AND (j.state IS NULL OR j.state != 'complete'))
-              )
-              AND (u.next_retry_at IS NULL OR u.next_retry_at <= ?)
-            ORDER BY CASE WHEN j.state IS NULL OR j.state != 'complete' THEN 0 ELSE 1 END ASC,
-                     c.sealed_at DESC,
-                     c.storage_sequence DESC
-            LIMIT ?
-            """, [.double(now.timeIntervalSince1970), .integer(Int64(limit))])
+        let version = try currentMacUploadVersion()
+        let nowTimestamp = now.timeIntervalSince1970
+        let rows: [SQLRow]
+        if try !hasOrphanChunksWithoutJob(version: version) {
+            rows = try database.rows("""
+                WITH candidates(chunk_id) AS MATERIALIZED (
+                    SELECT chunk_id FROM mac_audio_uploads
+                    WHERE upload_state IN ('pending', 'failed')
+                      AND (next_retry_at IS NULL OR next_retry_at <= ?)
+                    UNION
+                    SELECT chunk_id FROM transcription_jobs
+                    WHERE state != 'complete'
+                )
+                SELECT c.id, c.session_id, c.manifest, c.relative_path, COALESCE(u.retry_count, 0)
+                FROM candidates cand
+                CROSS JOIN chunks c ON c.id = cand.chunk_id
+                CROSS JOIN sessions s ON s.id = c.session_id
+                LEFT JOIN mac_audio_uploads u ON u.chunk_id = c.id
+                LEFT JOIN transcription_jobs j ON j.chunk_id = c.id
+                WHERE s.deleted = 0
+                  AND c.retention = 'present'
+                  AND (
+                    u.upload_state IN ('pending', 'failed')
+                    OR (u.upload_state IS NULL AND (j.state IS NULL OR j.state != 'complete'))
+                  )
+                  AND (u.next_retry_at IS NULL OR u.next_retry_at <= ?)
+                ORDER BY CASE WHEN j.state IS NULL OR j.state != 'complete' THEN 0 ELSE 1 END ASC,
+                         c.sealed_at DESC,
+                         c.storage_sequence DESC
+                LIMIT ?
+                """, [.double(nowTimestamp), .double(nowTimestamp), .integer(Int64(limit))])
+        } else {
+            rows = try database.rows("""
+                SELECT c.id, c.session_id, c.manifest, c.relative_path, COALESCE(u.retry_count, 0)
+                FROM chunks c
+                JOIN sessions s ON s.id = c.session_id
+                LEFT JOIN mac_audio_uploads u ON u.chunk_id = c.id
+                LEFT JOIN transcription_jobs j ON j.chunk_id = c.id
+                WHERE s.deleted = 0
+                  AND c.retention = 'present'
+                  AND (
+                    u.upload_state IN ('pending', 'failed')
+                    OR (u.upload_state IS NULL AND (j.state IS NULL OR j.state != 'complete'))
+                  )
+                  AND (u.next_retry_at IS NULL OR u.next_retry_at <= ?)
+                ORDER BY CASE WHEN j.state IS NULL OR j.state != 'complete' THEN 0 ELSE 1 END ASC,
+                         c.sealed_at DESC,
+                         c.storage_sequence DESC
+                LIMIT ?
+                """, [.double(nowTimestamp), .integer(Int64(limit))])
+        }
 
         var out: [PendingMacAudioChunk] = []
         out.reserveCapacity(rows.count)
@@ -278,13 +327,15 @@ extension ArchiveStore {
            cached.nextRecheckAt.map({ nowTimestamp < $0 }) ?? true {
             return []
         }
+        // Drive from `transcription_jobs WHERE state != 'complete'` (partial index `transcription_jobs_incomplete`)
+        // so 40k+ completed uploaded chunks are never scanned.
         let rows = try database.rows("""
             SELECT u.chunk_id, c.session_id, j.state
-            FROM mac_audio_uploads u
-            JOIN transcription_jobs j ON j.chunk_id = u.chunk_id
-            JOIN chunks c ON c.id = u.chunk_id
-            JOIN sessions s ON s.id = c.session_id
-            WHERE u.upload_state = 'uploaded' AND s.deleted = 0 AND j.state != 'complete'
+            FROM transcription_jobs j
+            CROSS JOIN mac_audio_uploads u ON u.chunk_id = j.chunk_id
+            CROSS JOIN chunks c ON c.id = j.chunk_id
+            CROSS JOIN sessions s ON s.id = c.session_id
+            WHERE j.state != 'complete' AND u.upload_state = 'uploaded' AND s.deleted = 0
               AND (j.state != 'failed' OR COALESCE(u.failed_status_recheck_at, 0) <= ?)
             ORDER BY (j.state = 'failed'), u.uploaded_at DESC, u.chunk_id ASC
             LIMIT ? OFFSET ?
@@ -293,12 +344,12 @@ extension ArchiveStore {
             if rows.isEmpty {
                 let nextRecheck = try database.rows("""
                     SELECT MIN(u.failed_status_recheck_at)
-                    FROM mac_audio_uploads u
-                    JOIN transcription_jobs j ON j.chunk_id = u.chunk_id
-                    JOIN chunks c ON c.id = u.chunk_id
-                    JOIN sessions s ON s.id = c.session_id
-                    WHERE u.upload_state = 'uploaded' AND s.deleted = 0
-                      AND j.state = 'failed' AND u.failed_status_recheck_at IS NOT NULL
+                    FROM transcription_jobs j
+                    CROSS JOIN mac_audio_uploads u ON u.chunk_id = j.chunk_id
+                    CROSS JOIN chunks c ON c.id = j.chunk_id
+                    CROSS JOIN sessions s ON s.id = c.session_id
+                    WHERE j.state = 'failed' AND u.upload_state = 'uploaded' AND s.deleted = 0
+                      AND u.failed_status_recheck_at IS NOT NULL
                     """).first?.double(0)
                 cachedUnsettledMacAudioEmpty = (version.dataVersion, version.revision, nextRecheck)
             } else {
@@ -428,17 +479,39 @@ extension ArchiveStore {
         #if DEBUG
         macAudioUploadCountsQueryCount += 1
         #endif
-        let pending = try database.rows("""
-            SELECT COUNT(*) FROM chunks c
-            JOIN sessions s ON s.id = c.session_id
-            LEFT JOIN mac_audio_uploads u ON u.chunk_id = c.id
-            LEFT JOIN transcription_jobs j ON j.chunk_id = c.id
-            WHERE c.retention = 'present' AND s.deleted = 0
-              AND (
-                u.upload_state = 'pending'
-                OR (u.upload_state IS NULL AND (j.state IS NULL OR j.state != 'complete'))
-              )
-            """).first?.integer(0) ?? 0
+        let pending: Int64
+        if try !hasOrphanChunksWithoutJob(version: version) {
+            pending = try database.rows("""
+                WITH pending_candidates(chunk_id) AS MATERIALIZED (
+                    SELECT chunk_id FROM mac_audio_uploads WHERE upload_state = 'pending'
+                    UNION
+                    SELECT chunk_id FROM transcription_jobs WHERE state != 'complete'
+                )
+                SELECT COUNT(*)
+                FROM pending_candidates cand
+                CROSS JOIN chunks c ON c.id = cand.chunk_id
+                CROSS JOIN sessions s ON s.id = c.session_id
+                LEFT JOIN mac_audio_uploads u ON u.chunk_id = c.id
+                LEFT JOIN transcription_jobs j ON j.chunk_id = c.id
+                WHERE c.retention = 'present' AND s.deleted = 0
+                  AND (
+                    u.upload_state = 'pending'
+                    OR (u.upload_state IS NULL AND (j.state IS NULL OR j.state != 'complete'))
+                  )
+                """).first?.integer(0) ?? 0
+        } else {
+            pending = try database.rows("""
+                SELECT COUNT(*) FROM chunks c
+                JOIN sessions s ON s.id = c.session_id
+                LEFT JOIN mac_audio_uploads u ON u.chunk_id = c.id
+                LEFT JOIN transcription_jobs j ON j.chunk_id = c.id
+                WHERE c.retention = 'present' AND s.deleted = 0
+                  AND (
+                    u.upload_state = 'pending'
+                    OR (u.upload_state IS NULL AND (j.state IS NULL OR j.state != 'complete'))
+                  )
+                """).first?.integer(0) ?? 0
+        }
         let uploaded = try database.rows(
             "SELECT COUNT(*) FROM mac_audio_uploads WHERE upload_state = 'uploaded'"
         ).first?.integer(0) ?? 0

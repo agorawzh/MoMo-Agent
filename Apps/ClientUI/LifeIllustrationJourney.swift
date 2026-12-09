@@ -591,8 +591,10 @@ final class JourneyRoadRouteCache: @unchecked Sendable {
     private let segmentResolver: SegmentResolver
     private var entries: [String: StoredEntry] = [:]
     private var decodedCache: [String: [CLLocationCoordinate2D]] = [:]
+    private var negativeCache: [String: TimeInterval] = [:]
     private var inFlight: [String: Task<[CLLocationCoordinate2D]?, Never>] = [:]
     private var persistTask: Task<Void, Never>?
+    private static let negativeCacheTTL: TimeInterval = 30 * 60
 
     init(
         storageURL: URL? = JourneyRoadRouteCache.defaultStorageURL(),
@@ -668,6 +670,25 @@ final class JourneyRoadRouteCache: @unchecked Sendable {
         return coords
     }
 
+    /// Returns true when this leg recently failed road-snapping across all transports
+    /// so repeated opens fall back instantaneously without re-querying MKDirections or stalling UI.
+    func isKnownUnsnappable(for leg: IllustrationJourneyLeg) -> Bool {
+        isKnownUnsnappable(coordinates: leg.coordinates)
+    }
+
+    func isKnownUnsnappable(coordinates: [CLLocationCoordinate2D]) -> Bool {
+        let key = JourneyRoadRoutePlanner.cacheKey(for: coordinates)
+        let now = Date().timeIntervalSince1970
+        lock.lock()
+        defer { lock.unlock() }
+        guard let expiry = negativeCache[key] else { return false }
+        if expiry > now {
+            return true
+        }
+        negativeCache.removeValue(forKey: key)
+        return false
+    }
+
     /// Resolves a single leg with in-flight deduplication and automatic transport fallback.
     func resolve(leg: IllustrationJourneyLeg) async -> [CLLocationCoordinate2D]? {
         await resolve(coordinates: leg.coordinates)
@@ -679,6 +700,9 @@ final class JourneyRoadRouteCache: @unchecked Sendable {
         let key = JourneyRoadRoutePlanner.cacheKey(for: anchors)
         if let hit = cached(coordinates: anchors) {
             return hit
+        }
+        if isKnownUnsnappable(coordinates: anchors) {
+            return nil
         }
 
         let sharedTask: Task<[CLLocationCoordinate2D]?, Never> = {
@@ -714,7 +738,7 @@ final class JourneyRoadRouteCache: @unchecked Sendable {
         for leg in legs {
             if let hit = cached(for: leg) {
                 resolved[leg.id] = hit
-            } else {
+            } else if !isKnownUnsnappable(for: leg) {
                 missing.append((leg.id, leg.coordinates))
             }
         }
@@ -760,7 +784,7 @@ final class JourneyRoadRouteCache: @unchecked Sendable {
     ) async {
         let legs = IllustrationJourneyLeg.make(items: items)
         guard !legs.isEmpty else { return }
-        let uncached = legs.prefix(maxLegs).filter { cached(for: $0) == nil }
+        let uncached = legs.prefix(maxLegs).filter { cached(for: $0) == nil && !isKnownUnsnappable(for: $0) }
         guard !uncached.isEmpty else { return }
         if debounce > .zero {
             do { try await Task.sleep(for: debounce) } catch { return }
@@ -812,8 +836,9 @@ final class JourneyRoadRouteCache: @unchecked Sendable {
     private func finishInFlight(key: String, coordinates: [CLLocationCoordinate2D]?) {
         lock.lock()
         inFlight.removeValue(forKey: key)
+        let now = Date().timeIntervalSince1970
         if let coordinates, coordinates.count >= 2 {
-            let now = Date().timeIntervalSince1970
+            negativeCache.removeValue(forKey: key)
             entries[key] = StoredEntry(coordinates: coordinates, lastUsed: now)
             decodedCache[key] = coordinates
             if entries.count > Self.maxEntries {
@@ -825,6 +850,8 @@ final class JourneyRoadRouteCache: @unchecked Sendable {
                 }
             }
             schedulePersistLocked()
+        } else {
+            negativeCache[key] = now + Self.negativeCacheTTL
         }
         lock.unlock()
     }

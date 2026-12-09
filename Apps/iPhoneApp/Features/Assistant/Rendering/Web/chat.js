@@ -36,7 +36,7 @@
   const jump = document.querySelector('#jump');
   let lastJumpHidden = jump.hidden, lastJumpText = jump.textContent, lastJumpHasNew = false, lastJumpAria = jump.getAttribute('aria-label') || '';
   let cachedScrollHeight = 0;
-  let bubbleSyncFrame = null, lastBubbleRegionsSig = null;
+  let bubbleSyncFrame = null, bubbleSyncTimer = null, lastBubbleRegionsSig = null;
   let referenceNowMs = Date.now(), previousTurnCount = -1;
   const choiceSpecs = new Map(), choiceStates = new Map();
   const post = (type, value) => window.webkit?.messageHandlers?.chat?.postMessage({ type, value });
@@ -939,6 +939,7 @@
     const sessionChanged = snapshot.sessionID !== session;
     if (sessionChanged) {
       jumpMotion = null;
+      if (bubbleSyncTimer !== null) { clearTimeout(bubbleSyncTimer); bubbleSyncTimer = null; }
       lastBubbleRegionsSig = null;
       saveReadingPosition();
       newMessageBelow = null; openingChat = false;
@@ -1050,7 +1051,15 @@
       post('bubbleRegions', regions);
     }
   }
-  function syncBubbleRegions() {
+  function syncBubbleRegions(delayMs = 0) {
+    if (delayMs > 0) {
+      if (bubbleSyncTimer !== null) clearTimeout(bubbleSyncTimer);
+      bubbleSyncTimer = setTimeout(() => {
+        bubbleSyncTimer = null;
+        syncBubbleRegions(0);
+      }, delayMs);
+      return;
+    }
     if (bubbleSyncFrame !== null) return;
     bubbleSyncFrame = requestAnimationFrame(() => {
       bubbleSyncFrame = null;
@@ -1275,10 +1284,27 @@
       renderTurns(false);
     }
   });
+  function handleViewportResize() {
+    cachedScrollHeight = 0;
+    if (frame === null) {
+      frame = requestAnimationFrame(() => {
+        frame = null;
+        cachedScrollHeight = document.documentElement.scrollHeight;
+        if (pin.pinned && !userScrolling && !restoring && !entryGuard) {
+          internalScrollTo(maximumScrollTop());
+          pin.top = window.scrollY;
+        }
+        updateJump();
+        scheduleReadingPosition();
+        // Coalesce bubble-region IPC until keyboard animation settles instead of posting every frame.
+        syncBubbleRegions(140);
+      });
+    }
+  }
   new ResizeObserver(() => { cachedScrollHeight = 0; follow(); }).observe(document.body);
   // A growing native composer/keyboard resizes the viewport, not necessarily the body.
-  window.addEventListener('resize', () => { cachedScrollHeight = 0; follow(); });
-  window.visualViewport?.addEventListener('resize', () => { cachedScrollHeight = 0; follow(); });
+  window.addEventListener('resize', handleViewportResize);
+  window.visualViewport?.addEventListener('resize', handleViewportResize);
   document.addEventListener('visibilitychange',() => {
     if (document.hidden) { jumpMotion = null; saveReadingPosition(); }
     syncActivityMotion();
@@ -1293,6 +1319,7 @@
   function suspend() {
     pageSuspended = true;
     jumpMotion = null;
+    if (bubbleSyncTimer !== null) { clearTimeout(bubbleSyncTimer); bubbleSyncTimer = null; }
     brandMotion.suspend();
     saveReadingPosition(); working.dataset.animating = 'false';
     document.documentElement.dataset.activityAnimating = 'false';

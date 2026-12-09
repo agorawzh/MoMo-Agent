@@ -49,10 +49,11 @@ public struct RemoteTask: Codable, Sendable, Identifiable, Equatable {
 /// Owns durable delivery and snapshots. Window/process lifetime never owns the Mac run.
 @MainActor @Observable
 public final class RemoteTaskStore {
-    public private(set) var tasks: [RemoteTask]
+    public private(set) var tasks: [RemoteTask] { didSet { tasksRevision &+= 1; syncIsEmpty() } }
     public private(set) var draft: String { didSet { syncHasDraftContent() } }
     public private(set) var draftAttachments: [AgentAttachment] = [] { didSet { syncHasDraftContent() } }
     public private(set) var hasDraftContent = false
+    public private(set) var isEmpty = true
     /// Incremented only when `draft` changes from an external source (send clear, todo prefill,
     /// supplement restore, voice append, or disk load) so iOS `NativeComposerTextView` never
     /// triggers SwiftUI `updateUIView` loops while the user is typing.
@@ -99,12 +100,15 @@ public final class RemoteTaskStore {
 
     public private(set) var isRefreshing = false
     public private(set) var conversation: SharedConversation?
-    public private(set) var messages: [ConversationMessage] = [] { didSet { displayMessagesRevision &+= 1 } }
+    public private(set) var messages: [ConversationMessage] = [] { didSet { displayMessagesRevision &+= 1; syncIsEmpty() } }
     public private(set) var sharedRuns: [AgentRun] = [] { didSet { displayMessagesRevision &+= 1 } }
     @ObservationIgnored public private(set) var displayMessagesRevision: UInt64 = 0
+    @ObservationIgnored private var tasksRevision: UInt64 = 0
+    @ObservationIgnored private var backgroundWorkRevision: UInt64 = 0
     @ObservationIgnored private var cachedDisplayMessages: (revision: UInt64, items: [ConversationMessage])?
+    @ObservationIgnored private var cachedTaskActivity: (tasksRev: UInt64, displayRev: UInt64, workRev: UInt64, waitingForReply: Bool, hasActiveTask: Bool)?
     public private(set) var sharedRunReplies: [String: RemoteReply] = [:]
-    public private(set) var backgroundWork: [ConversationWork] = []
+    public private(set) var backgroundWork: [ConversationWork] = [] { didSet { backgroundWorkRevision &+= 1 } }
     public private(set) var workOverview: ConversationWorkOverview?
     public private(set) var providerNotice: ProviderServiceNotice?
     private var dismissedProviderNoticeIDs: [String] = UserDefaults.standard.stringArray(forKey: "MoMoDismissedProviderNoticeIDs") ?? []
@@ -180,7 +184,6 @@ public final class RemoteTaskStore {
         do { try persist(tasks: updated, draft: current.content); tasks = updated; draft = current.content; draftExternalRevision &+= 1; return true }
         catch { recoveredSupplements.remove(current.id); steeringTarget = oldTarget; return false }
     }
-    public var isEmpty: Bool { tasks.isEmpty && messages.isEmpty }
     public var firstUnreadMessageID: String? {
         guard let lastSeenMessageSequence else { return nil }
         // Wait for older pages when the read boundary predates the loaded window.
@@ -244,34 +247,54 @@ public final class RemoteTaskStore {
     @ObservationIgnored private var loadingCapabilities: Task<AgentCapabilities, Error>?
     @ObservationIgnored private var draftSaveTask: Task<Void, Never>?
     @ObservationIgnored private var draftDirty = false
+    @ObservationIgnored private var draftRevision: UInt64 = 0
     @ObservationIgnored private var checkpointSaveTask: Task<Void, Never>?
     @ObservationIgnored private var journalDirty = false
     @ObservationIgnored private var persistGeneration: UInt64 = 0
     @ObservationIgnored private let journalWriter: JournalWriter
+    @ObservationIgnored private let draftWriter: DraftWriter
     @ObservationIgnored private var pendingMessagePost: (operation: UUID, task: Task<AgentRun, Error>)?
     @ObservationIgnored public var prepareSubmission: ((RemoteTask) async throws -> Void)?
     @ObservationIgnored private let now: () -> Date
+    #if DEBUG
+    @ObservationIgnored public var journalWriteCount: Int { journalWriter.writeCount }
+    @ObservationIgnored public var draftSidecarWriteCount: Int { draftWriter.writeCount }
+    #endif
 
-    private final class JournalWriter: @unchecked Sendable {
-        private let file: URL
-        /// Protects only tiny in-memory staging fields (<1us); NEVER held across JSON encoding or disk I/O
-        /// so `@MainActor` `stage()` can never priority-invert behind `.utility` flash fsyncs.
+    private struct DraftSidecar: Codable, Sendable {
+        let draft: String
+        let revision: UInt64
+    }
+
+    private final class DraftWriter: @unchecked Sendable {
+        let file: URL
         private let stateLock = NSLock()
-        /// Serializes disk writes off the main actor.
         private let ioLock = NSLock()
-        private let ioQueue = DispatchQueue(label: "app.momoagent.journal-writer", qos: .utility)
-        private var latestGeneration: UInt64 = 0
-        private var staged: (doc: Document, generation: UInt64)?
+        private let ioQueue = DispatchQueue(label: "app.momoagent.draft-writer", qos: .utility)
+        private var latestCommittedRevision: UInt64 = 0
+        private var staged: DraftSidecar?
         private var drainScheduled = false
         private var invalidated = false
+        #if DEBUG
+        private var writes = 0
+        var writeCount: Int { stateLock.withLock { writes } }
+        #endif
 
-        init(file: URL) { self.file = file }
+        init(journalFile: URL) {
+            self.file = journalFile.appendingPathExtension("draft")
+        }
 
-        func stage(_ doc: Document, generation: UInt64) {
+        func seedCommittedRevision(_ revision: UInt64) {
+            stateLock.withLock {
+                if revision > latestCommittedRevision { latestCommittedRevision = revision }
+            }
+        }
+
+        func stage(_ draft: String, revision: UInt64) {
             stateLock.withLock {
                 guard !invalidated else { return }
-                if generation > latestGeneration, (staged?.generation ?? 0) < generation {
-                    staged = (doc, generation)
+                if revision > latestCommittedRevision, (staged?.revision ?? 0) < revision {
+                    staged = DraftSidecar(draft: draft, revision: revision)
                 }
             }
         }
@@ -291,6 +314,135 @@ public final class RemoteTaskStore {
 
         private func drainLoop(onResult: @escaping @Sendable (Error?) -> Void) {
             while true {
+                let next: DraftSidecar? = stateLock.withLock {
+                    guard !invalidated, let s = staged, s.revision > latestCommittedRevision else {
+                        staged = nil
+                        drainScheduled = false
+                        return nil
+                    }
+                    return s
+                }
+                guard let next else { return }
+                do {
+                    try writeSidecar(next)
+                    onResult(nil)
+                } catch {
+                    stateLock.withLock { drainScheduled = false }
+                    onResult(error)
+                    return
+                }
+            }
+        }
+
+        func writeSync(_ draft: String, revision: UInt64) throws {
+            let sidecar = DraftSidecar(draft: draft, revision: revision)
+            stage(draft, revision: revision)
+            try writeSidecar(sidecar)
+        }
+
+        func flushStagedIfNeeded() throws {
+            let pending: DraftSidecar? = stateLock.withLock {
+                guard !invalidated, let s = staged, s.revision > latestCommittedRevision else {
+                    staged = nil
+                    return nil
+                }
+                return s
+            }
+            guard let pending else { return }
+            try writeSidecar(pending)
+        }
+
+        func clearIfNotNewer(than revision: UInt64) {
+            let shouldScheduleRemove = stateLock.withLock { () -> Bool in
+                if revision > latestCommittedRevision { latestCommittedRevision = revision }
+                if let s = staged, s.revision <= revision {
+                    staged = nil
+                }
+                return !invalidated && staged == nil
+            }
+            guard shouldScheduleRemove else { return }
+            ioQueue.async { [weak self] in
+                guard let self else { return }
+                self.ioLock.withLock {
+                    let stillClean = self.stateLock.withLock { !self.invalidated && self.staged == nil && self.latestCommittedRevision <= revision }
+                    guard stillClean else { return }
+                    try? FileManager.default.removeItem(at: self.file)
+                }
+            }
+        }
+
+        func invalidate() {
+            stateLock.withLock {
+                invalidated = true
+                staged = nil
+                drainScheduled = false
+            }
+        }
+
+        private func writeSidecar(_ sidecar: DraftSidecar) throws {
+            let data = try JSONEncoder().encode(sidecar)
+            try ioLock.withLock {
+                let shouldWrite = stateLock.withLock { !invalidated && sidecar.revision > latestCommittedRevision }
+                guard shouldWrite else { return }
+                try data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                stateLock.withLock {
+                    if sidecar.revision > latestCommittedRevision {
+                        latestCommittedRevision = sidecar.revision
+                    }
+                    if let s = staged, s.revision <= sidecar.revision {
+                        staged = nil
+                    }
+                    #if DEBUG
+                    writes += 1
+                    #endif
+                }
+            }
+        }
+    }
+
+    private final class JournalWriter: @unchecked Sendable {
+        private let file: URL
+        /// Protects only tiny in-memory staging fields (<1us); NEVER held across JSON encoding or disk I/O
+        /// so `@MainActor` `stage()` can never priority-invert behind `.utility` flash fsyncs.
+        private let stateLock = NSLock()
+        /// Serializes disk writes off the main actor.
+        private let ioLock = NSLock()
+        private let ioQueue = DispatchQueue(label: "app.momoagent.journal-writer", qos: .utility)
+        private var latestGeneration: UInt64 = 0
+        private var staged: (doc: Document, generation: UInt64)?
+        private var drainScheduled = false
+        private var invalidated = false
+        #if DEBUG
+        private var writes = 0
+        var writeCount: Int { stateLock.withLock { writes } }
+        #endif
+
+        init(file: URL) { self.file = file }
+
+        func stage(_ doc: Document, generation: UInt64) {
+            stateLock.withLock {
+                guard !invalidated else { return }
+                if generation > latestGeneration, (staged?.generation ?? 0) < generation {
+                    staged = (doc, generation)
+                }
+            }
+        }
+
+        func scheduleBackgroundDrain(onResult: @escaping @Sendable (UInt64, Error?) -> Void) {
+            let shouldStart = stateLock.withLock { () -> Bool in
+                guard !invalidated, !drainScheduled else { return false }
+                drainScheduled = true
+                return true
+            }
+            guard shouldStart else { return }
+            ioQueue.async { [weak self] in
+                guard let self else { return }
+                self.drainLoop(onResult: onResult)
+            }
+        }
+
+        private func drainLoop(onResult: @escaping @Sendable (UInt64, Error?) -> Void) {
+            while true {
                 let next: (doc: Document, generation: UInt64)? = stateLock.withLock {
                     guard !invalidated, let s = staged, s.generation > latestGeneration else {
                         staged = nil
@@ -302,13 +454,14 @@ public final class RemoteTaskStore {
                     return s
                 }
                 guard let next else { return }
+                let committedDraftRev = next.doc.draftRevision ?? 0
                 do {
                     let data = try JSONEncoder().encode(next.doc)
                     try writeData(data, generation: next.generation)
-                    onResult(nil)
+                    onResult(committedDraftRev, nil)
                 } catch {
                     stateLock.withLock { drainScheduled = false }
-                    onResult(error)
+                    onResult(committedDraftRev, error)
                     return
                 }
             }
@@ -347,6 +500,9 @@ public final class RemoteTaskStore {
                     if let s = staged, s.generation <= generation {
                         staged = nil
                     }
+                    #if DEBUG
+                    writes += 1
+                    #endif
                 }
             }
         }
@@ -357,6 +513,7 @@ public final class RemoteTaskStore {
         let connection: AgentConnection
         let sessionID: String
         let draft: String
+        var draftRevision: UInt64? = nil
         var draftAttachments: [AgentAttachment]? = nil
         let tasks: [RemoteTask]
         var conversation: SharedConversation? = nil
@@ -375,7 +532,10 @@ public final class RemoteTaskStore {
     }
 
     public init(file: URL, connection: AgentConnection, client: AgentClient, now: @escaping () -> Date = Date.init) throws {
-        self.file = file; self.journalWriter = JournalWriter(file: file); self.connection = connection; self.client = client; self.now = now
+        self.file = file
+        self.journalWriter = JournalWriter(file: file)
+        self.draftWriter = DraftWriter(journalFile: file)
+        self.connection = connection; self.client = client; self.now = now
         if FileManager.default.fileExists(atPath: file.path) {
             var raw = try Data(contentsOf: file)
             let migratedLegacyPrefix: Bool
@@ -398,7 +558,19 @@ public final class RemoteTaskStore {
                   saved.tasks.allSatisfy({ $0.sessionID == saved.sessionID || $0.sessionID == "momo-main-" + connection.assistantID.uuidString.lowercased() }) else {
                 throw StoreError.invalidJournal
             }
-            sessionID = saved.sessionID; tasks = saved.tasks; draft = saved.draft
+            let savedDraftRev = saved.draftRevision ?? 0
+            var resolvedDraft = saved.draft
+            var resolvedDraftRev = savedDraftRev
+            if FileManager.default.fileExists(atPath: draftWriter.file.path),
+               let sidecarData = try? Data(contentsOf: draftWriter.file),
+               let sidecar = try? JSONDecoder().decode(DraftSidecar.self, from: sidecarData),
+               sidecar.revision > savedDraftRev {
+                resolvedDraft = sidecar.draft
+                resolvedDraftRev = sidecar.revision
+            }
+            sessionID = saved.sessionID; tasks = saved.tasks; draft = resolvedDraft
+            draftRevision = resolvedDraftRev
+            draftWriter.seedCommittedRevision(resolvedDraftRev)
             // Journals from the first recording-reference release saved only this error text.
             for index in tasks.indices where tasks[index].deliveryFailure == nil && tasks[index].needsReview &&
                 tasks[index].firstAttemptAt == nil && tasks[index].lastError == "Mac 端尚不支持录音引用，请更新 Mac 上的 MoMo Agent 后重试。" {
@@ -422,6 +594,12 @@ public final class RemoteTaskStore {
             try persist(tasks: [], draft: "")
         }
         syncHasDraftContent()
+        syncIsEmpty()
+    }
+
+    private func syncIsEmpty() {
+        let next = tasks.isEmpty && messages.isEmpty
+        if isEmpty != next { isEmpty = next }
     }
 
     private func syncHasDraftContent() {
@@ -430,41 +608,128 @@ public final class RemoteTaskStore {
     }
 
     public var hasPendingTask: Bool { tasks.contains(where: \.isPending) }
-    public var waitingForReply: Bool {
-        if tasks.contains(where: { task in
-            guard !task.needsReview, !task.stopRequested, task.lastError == nil,
-                  task.steeringRecovered != true else { return false }
-            let runID = task.run?.runID ?? messages.first(where: { $0.operationID == task.id })?.runID
-            guard let runID else { return false }
-            if messages.contains(where: { $0.role == "assistant" && $0.runID == runID }) { return false }
-            let run = task.run?.isTerminal == true ? task.run : sharedRuns.first(where: { $0.runID == runID }) ?? task.run
-            guard run?.pendingControls?.isEmpty != false else { return false }
-            let usesSharedMessages = messages.contains { $0.operationID == task.id || $0.runID == runID }
-            if usesSharedMessages {
-                // A user echo hides this task's local reply in ChatRenderSnapshot.
-                // Completion can arrive before the shared answer; keep waiting until it is visible.
-                if run?.status == "completed" {
-                    return task.run?.status != "completed" || task.run?.output?.isEmpty == false || task.reply?.messages.isEmpty == false
+    public var waitingForReply: Bool { resolveTaskActivity().waitingForReply }
+    public var hasActiveTask: Bool { resolveTaskActivity().hasActiveTask }
+
+    private func resolveTaskActivity() -> (waitingForReply: Bool, hasActiveTask: Bool) {
+        // Register @Observable dependencies on every read even when hitting the revision cache.
+        _ = tasks.count
+        _ = messages.count
+        _ = sharedRuns.count
+        _ = backgroundWork.count
+        if let cached = cachedTaskActivity,
+           cached.tasksRev == tasksRevision,
+           cached.displayRev == displayMessagesRevision,
+           cached.workRev == backgroundWorkRevision {
+            return (cached.waitingForReply, cached.hasActiveTask)
+        }
+
+        // Single linear O(M + T + R + W) pass replaces the former O(T*M + R*M) nested scans.
+        var firstRunIDByOperationID: [UUID: String] = [:]
+        var operationIDsInMessages: Set<UUID> = []
+        var runIDsInMessages: Set<String> = []
+        var assistantRunIDs: Set<String> = []
+        var lastUserSeqByRunID: [String: Int] = [:]
+        var lastAssistantSeq = 0
+        for msg in messages {
+            if let opID = msg.operationID {
+                operationIDsInMessages.insert(opID)
+                if firstRunIDByOperationID[opID] == nil, let rid = msg.runID {
+                    firstRunIDByOperationID[opID] = rid
                 }
-                return run.map { ["started", "queued", "running"].contains($0.status) } ?? true
             }
-            return task.isAwaitingReply && (run.map { ["started", "queued", "running"].contains($0.status) } ?? true)
-        }) { return true }
-        return sharedRuns.contains { run in
-            ["queued", "running"].contains(run.status) && run.pendingControls?.isEmpty != false &&
-            !isSupersededHistoricalRun(run) &&
-            !tasks.contains { $0.run?.runID == run.runID } &&
-            !messages.contains { $0.role == "assistant" && $0.runID == run.runID }
+            if let rid = msg.runID {
+                runIDsInMessages.insert(rid)
+                if msg.role == "assistant" {
+                    assistantRunIDs.insert(rid)
+                } else if msg.role == "user" {
+                    lastUserSeqByRunID[rid] = msg.seq
+                }
+            }
+            if msg.role == "assistant" {
+                lastAssistantSeq = msg.seq
+            }
         }
-    }
-    public var hasActiveTask: Bool {
-        tasks.contains { task in
-            guard task.isPending, !task.needsReview, task.lastError == nil, task.run?.pendingControls?.isEmpty != false else { return false }
-            if let run = task.run, isSupersededHistoricalRun(run) { return false }
-            return true
-        } || sharedRuns.contains { run in
-            ["queued", "running"].contains(run.status) && run.pendingControls?.isEmpty != false && !isSupersededHistoricalRun(run)
+
+        var sharedRunsByID: [String: AgentRun] = [:]
+        sharedRunsByID.reserveCapacity(sharedRuns.count)
+        for run in sharedRuns where sharedRunsByID[run.runID] == nil {
+            sharedRunsByID[run.runID] = run
         }
+
+        var liveWorkIDs: Set<String> = []
+        var liveOriginRunIDs: Set<String> = []
+        for work in backgroundWork where work.isPending && !(work.state == "cancelled" && work.reportState == "cancelled") {
+            if let wid = work.workID { liveWorkIDs.insert(wid) }
+            if let origin = work.originRunID { liveOriginRunIDs.insert(origin) }
+        }
+
+        func isSuperseded(_ run: AgentRun) -> Bool {
+            guard run.pendingControls?.isEmpty != false,
+                  !["computer", "computer_human"].contains(run.waitReason ?? "") else { return false }
+            if let wid = run.workID, liveWorkIDs.contains(wid) { return false }
+            if liveOriginRunIDs.contains(run.runID) { return false }
+            if let userSeq = lastUserSeqByRunID[run.runID] {
+                return lastAssistantSeq > userSeq
+            }
+            return false
+        }
+
+        var taskRunIDs: Set<String> = []
+        taskRunIDs.reserveCapacity(tasks.count)
+        var waiting = false
+        var active = false
+
+        for task in tasks {
+            if let rid = task.run?.runID {
+                taskRunIDs.insert(rid)
+            }
+            if !active,
+               task.isPending, !task.needsReview, task.lastError == nil, task.run?.pendingControls?.isEmpty != false {
+                if let run = task.run {
+                    if !isSuperseded(run) { active = true }
+                } else {
+                    active = true
+                }
+            }
+            if !waiting,
+               !task.needsReview, !task.stopRequested, task.lastError == nil, task.steeringRecovered != true {
+                if let runID = task.run?.runID ?? firstRunIDByOperationID[task.id],
+                   !assistantRunIDs.contains(runID) {
+                    let run = task.run?.isTerminal == true ? task.run : (sharedRunsByID[runID] ?? task.run)
+                    if run?.pendingControls?.isEmpty != false {
+                        let usesSharedMessages = operationIDsInMessages.contains(task.id) || runIDsInMessages.contains(runID)
+                        if usesSharedMessages {
+                            if run?.status == "completed" {
+                                if task.run?.status != "completed" || task.run?.output?.isEmpty == false || task.reply?.messages.isEmpty == false {
+                                    waiting = true
+                                }
+                            } else if run.map({ ["started", "queued", "running"].contains($0.status) }) ?? true {
+                                waiting = true
+                            }
+                        } else if task.isAwaitingReply && (run.map({ ["started", "queued", "running"].contains($0.status) }) ?? true) {
+                            waiting = true
+                        }
+                    }
+                }
+            }
+        }
+
+        if !waiting || !active {
+            for run in sharedRuns {
+                guard ["queued", "running"].contains(run.status),
+                      run.pendingControls?.isEmpty != false,
+                      !isSuperseded(run) else { continue }
+                active = true
+                if !waiting && !taskRunIDs.contains(run.runID) && !assistantRunIDs.contains(run.runID) {
+                    waiting = true
+                }
+                if waiting && active { break }
+            }
+        }
+
+        cachedTaskActivity = (tasksRevision, displayMessagesRevision, backgroundWorkRevision, waiting, active)
+        return (waiting, active)
     }
 
     public func isSupersededHistoricalRun(_ run: AgentRun) -> Bool {
@@ -492,6 +757,9 @@ public final class RemoteTaskStore {
 
     public func setDraft(_ text: String, fromUserTyping: Bool = false) {
         guard draft != text || draftDirty else { return }
+        if draft != text {
+            draftRevision &+= 1
+        }
         draft = text
         if !fromUserTyping {
             draftExternalRevision &+= 1
@@ -503,20 +771,40 @@ public final class RemoteTaskStore {
             guard let self else { return }
             self.draftSaveTask = nil
             guard self.draftDirty else { return }
-            self.persistInBackground(tasksChanged: false)
+            self.persistDraftInBackground()
+        }
+    }
+
+    private func persistDraftInBackground() {
+        let currentDraft = draft
+        let rev = draftRevision
+        draftSaveTask?.cancel(); draftSaveTask = nil; draftDirty = false
+        draftWriter.stage(currentDraft, revision: rev)
+        draftWriter.scheduleBackgroundDrain { [weak self] error in
+            Task { @MainActor [weak self] in
+                if let error {
+                    self?.failures[.storage] = error.localizedDescription
+                } else if self?.failures[.storage] != nil {
+                    self?.failures[.storage] = nil
+                }
+            }
         }
     }
 
     public func flushDraft() {
         draftSaveTask?.cancel()
         draftSaveTask = nil
-        if !draftDirty {
-            do { try journalWriter.flushStagedIfNeeded() }
-            catch { failures[.storage] = error.localizedDescription }
-            return
+        do {
+            if draftDirty {
+                try draftWriter.writeSync(draft, revision: draftRevision)
+                draftDirty = false
+            } else {
+                try draftWriter.flushStagedIfNeeded()
+            }
+            if failures[.storage] != nil { failures[.storage] = nil }
+        } catch {
+            failures[.storage] = error.localizedDescription
         }
-        do { try persist(tasks: tasks, draft: draft) }
-        catch { failures[.storage] = error.localizedDescription }
     }
 
     private func scheduleCheckpointSave() {
@@ -526,7 +814,7 @@ public final class RemoteTaskStore {
             do { try await Task.sleep(for: .milliseconds(1500)) } catch { return }
             guard let self else { return }
             self.checkpointSaveTask = nil
-            guard self.journalDirty || self.draftDirty else { return }
+            guard self.journalDirty else { return }
             self.persistInBackground()
         }
     }
@@ -536,13 +824,21 @@ public final class RemoteTaskStore {
         draftSaveTask = nil
         checkpointSaveTask?.cancel()
         checkpointSaveTask = nil
-        if !draftDirty && !journalDirty {
-            do { try journalWriter.flushStagedIfNeeded() }
-            catch { failures[.storage] = error.localizedDescription }
-            return
+        do {
+            if journalDirty {
+                try persist(tasks: tasks, draft: draft)
+            } else {
+                try journalWriter.flushStagedIfNeeded()
+                if draftDirty {
+                    try draftWriter.writeSync(draft, revision: draftRevision)
+                    draftDirty = false
+                } else {
+                    try draftWriter.flushStagedIfNeeded()
+                }
+            }
+        } catch {
+            failures[.storage] = error.localizedDescription
         }
-        do { try persist(tasks: tasks, draft: draft) }
-        catch { failures[.storage] = error.localizedDescription }
     }
 
     public func addAttachments(_ additions: [AgentAttachment]) throws {
@@ -690,6 +986,7 @@ public final class RemoteTaskStore {
     public func retire() {
         background()
         journalWriter.invalidate()
+        draftWriter.invalidate()
     }
 
     /// Only the paired client's successful authenticated probe may reopen this gate.
@@ -1367,8 +1664,10 @@ public final class RemoteTaskStore {
                 guard let self, self.observationID == owner else { return }
                 // Never synchronously block MainActor encoding multi-MB tasks.json mid-typing when
                 // the stream disconnects; flushPendingPersistence() stays reserved for background()/retire().
-                if self.draftDirty || self.journalDirty {
-                    self.persistInBackground(tasksChanged: self.journalDirty)
+                if self.journalDirty {
+                    self.persistInBackground(tasksChanged: true)
+                } else if self.draftDirty {
+                    self.persistDraftInBackground()
                 }
                 if !self.confirmedInCurrentForeground, !self.absorbedInitialStreamSocketFailure,
                    self.connectionState == .ready, AgentTransportFailure.isTransient(error) {
@@ -1630,15 +1929,20 @@ public final class RemoteTaskStore {
         tasks = updated
     }
 
-    private func makeSnapshotDocument(tasks: [RemoteTask], draft: String, draftAttachments: [AgentAttachment]? = nil, tasksChanged: Bool = true) -> (Document, [RemoteTask], UInt64) {
+    private func makeSnapshotDocument(tasks: [RemoteTask], draft: String, draftAttachments: [AgentAttachment]? = nil, tasksChanged: Bool = true) -> (Document, [RemoteTask], UInt64, UInt64) {
         let currentAttachments = draftAttachments ?? self.draftAttachments
         let sanitizedTasks = tasksChanged ? stripConfirmedAttachmentPayloads(tasks) : tasks
+        if draft != self.draft {
+            draftRevision &+= 1
+        }
+        let docDraftRev = draftRevision
         persistGeneration &+= 1
         let gen = persistGeneration
         let doc = Document(
             connection: connection,
             sessionID: sessionID,
             draft: draft,
+            draftRevision: docDraftRev,
             draftAttachments: currentAttachments.isEmpty ? nil : currentAttachments,
             tasks: sanitizedTasks,
             conversation: conversation,
@@ -1655,18 +1959,22 @@ public final class RemoteTaskStore {
             pendingReports: pendingReports,
             recoveredSupplements: recoveredSupplements
         )
-        return (doc, sanitizedTasks, gen)
+        return (doc, sanitizedTasks, gen, docDraftRev)
     }
 
     private func persistInBackground(tasksChanged: Bool = true) {
-        let (doc, sanitizedTasks, gen) = makeSnapshotDocument(tasks: tasks, draft: draft, tasksChanged: tasksChanged)
+        let (doc, sanitizedTasks, gen, _) = makeSnapshotDocument(tasks: tasks, draft: draft, tasksChanged: tasksChanged)
         if tasksChanged && sanitizedTasks != self.tasks {
             self.tasks = sanitizedTasks
         }
         journalWriter.stage(doc, generation: gen)
         draftSaveTask?.cancel(); draftSaveTask = nil; draftDirty = false
         checkpointSaveTask?.cancel(); checkpointSaveTask = nil; journalDirty = false
-        journalWriter.scheduleBackgroundDrain { [weak self] error in
+        let draftWriter = self.draftWriter
+        journalWriter.scheduleBackgroundDrain { [weak self] committedDraftRev, error in
+            if error == nil {
+                draftWriter.clearIfNotNewer(than: committedDraftRev)
+            }
             Task { @MainActor [weak self] in
                 if let error {
                     self?.failures[.storage] = error.localizedDescription
@@ -1679,9 +1987,10 @@ public final class RemoteTaskStore {
 
     private func persist(tasks: [RemoteTask], draft: String, draftAttachments: [AgentAttachment]? = nil) throws {
         do {
-            let (doc, sanitizedTasks, gen) = makeSnapshotDocument(tasks: tasks, draft: draft, draftAttachments: draftAttachments)
+            let (doc, sanitizedTasks, gen, docDraftRev) = makeSnapshotDocument(tasks: tasks, draft: draft, draftAttachments: draftAttachments)
             let data = try JSONEncoder().encode(doc)
             try journalWriter.writeData(data, generation: gen)
+            draftWriter.clearIfNotNewer(than: docDraftRev)
             if sanitizedTasks != self.tasks, tasks == self.tasks {
                 self.tasks = sanitizedTasks
             }

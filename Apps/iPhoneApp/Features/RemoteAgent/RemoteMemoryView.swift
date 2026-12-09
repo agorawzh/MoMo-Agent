@@ -229,7 +229,7 @@ struct RemoteMemoryView: View {
             .padding(.top, 8)
             .padding(.bottom, 24)
         }
-        .scrollDismissesKeyboard(.interactively)
+        .scrollDismissesKeyboard(.immediately)
         .refreshable {
             await sync.refreshMemories()
         }
@@ -560,7 +560,7 @@ private struct RemoteMemoryDetail: View {
                     .padding(.bottom, 36)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .scrollDismissesKeyboard(.interactively)
+                .scrollDismissesKeyboard(.immediately)
             }
         }
         .navigationDestination(item: $pushedLinkedMemoryID) { targetID in

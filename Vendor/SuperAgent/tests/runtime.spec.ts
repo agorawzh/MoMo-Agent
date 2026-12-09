@@ -8,7 +8,14 @@ import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'v
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { renderContextSections, renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { Runtime } from '../src/app/runtime.ts'
-import { momoMemoryGuidanceBlock, momoMemoryPromptBlock, orchestratorContextCap, selectBalancedCompactionRange } from '../src/app/sessions.ts'
+import {
+  calibrateCompactionDensityScale,
+  estimateSurfaceDensityScale,
+  momoMemoryGuidanceBlock,
+  momoMemoryPromptBlock,
+  orchestratorContextCap,
+  selectBalancedCompactionRange,
+} from '../src/app/sessions.ts'
 import { jobRegistry } from './fixtures/host.ts'
 import { evalsHealth } from '../src/app/views/overview.ts'
 import { mandateInstructions } from '../src/executor/dsh.ts'
@@ -2011,18 +2018,18 @@ it('keeps static MoMo policy in byte-stable node 0, injects dynamic memory via t
 })
 
 it('enforces the orchestrator-only 120K context cap with strict env parsing, small-window safety, convergence latch, and failure backoff', async () => {
-  expect(orchestratorContextCap(1_000_000, {})).toEqual({ cap: 120_000, retainTokens: 24_000 })
-  expect(orchestratorContextCap(128_000, {})).toEqual({ cap: 89_600, retainTokens: 22_400 })
-  expect(orchestratorContextCap(1_000_000, { MOMO_ORCHESTRATOR_MAX_CONTEXT_TOKENS: '80000' })).toEqual({ cap: 80_000, retainTokens: 20_000 })
-  expect(orchestratorContextCap(1_000_000, { MOMO_ORCHESTRATOR_MAX_CONTEXT_TOKENS: '16000' })).toEqual({ cap: 16_000, retainTokens: 4_000 })
+  expect(orchestratorContextCap(1_000_000, {})).toEqual({ cap: 120_000, retainTokens: 16_000 })
+  expect(orchestratorContextCap(128_000, {})).toEqual({ cap: 89_600, retainTokens: 13_440 })
+  expect(orchestratorContextCap(1_000_000, { MOMO_ORCHESTRATOR_MAX_CONTEXT_TOKENS: '80000' })).toEqual({ cap: 80_000, retainTokens: 12_000 })
+  expect(orchestratorContextCap(1_000_000, { MOMO_ORCHESTRATOR_MAX_CONTEXT_TOKENS: '16000' })).toEqual({ cap: 16_000, retainTokens: 2_400 })
   // Unknown or zero contextWindow falls back to 120K; small windows (<= 64K) return null to defer to DSH's built-in threshold.
-  expect(orchestratorContextCap(undefined, {})).toEqual({ cap: 120_000, retainTokens: 24_000 })
-  expect(orchestratorContextCap(0, {})).toEqual({ cap: 120_000, retainTokens: 24_000 })
+  expect(orchestratorContextCap(undefined, {})).toEqual({ cap: 120_000, retainTokens: 16_000 })
+  expect(orchestratorContextCap(0, {})).toEqual({ cap: 120_000, retainTokens: 16_000 })
   expect(orchestratorContextCap(32_000, {})).toBeNull()
   expect(orchestratorContextCap(64_000, {})).toBeNull()
   // Malformed or sub-floor env overrides fall back safely to 120K.
   for (const bad of ['120k', '1e5', 'abc', '-5', '500', '15999', '120000.5']) {
-    expect(orchestratorContextCap(1_000_000, { MOMO_ORCHESTRATOR_MAX_CONTEXT_TOKENS: bad }), bad).toEqual({ cap: 120_000, retainTokens: 24_000 })
+    expect(orchestratorContextCap(1_000_000, { MOMO_ORCHESTRATOR_MAX_CONTEXT_TOKENS: bad }), bad).toEqual({ cap: 120_000, retainTokens: 16_000 })
   }
 
   // Tool-call/result pairs must never be split when selecting a compaction range.
@@ -2114,7 +2121,7 @@ it('enforces the orchestrator-only 120K context cap with strict env parsing, sma
     async () => ({ kind: 'enter', messages: [] }),
   )
 
-  // Step 1: measure stays >= 120K (130K -> 125K) after compaction -> latches high-water threshold at 125K + 24K = 149K.
+  // Step 1: measure stays >= 120K (130K -> 125K) after compaction -> latches high-water threshold at 125K + 16K = 141K.
   compactRegion.mockImplementationOnce(async () => {
     measuredTokens = 125_000
     return { compactionId: 'cmp-non-convergent' }
@@ -2123,15 +2130,15 @@ it('enforces the orchestrator-only 120K context cap with strict env parsing, sma
   expect(compactRegion).toHaveBeenCalledTimes(1)
   expect(compactRegion).toHaveBeenCalledWith(2, 2, master, stepSignal)
 
-  // Step 2 & 3 (below 149K): must NOT thrash / re-compact on every step.
+  // Step 2 & 3 (below 141K): must NOT thrash / re-compact on every step.
   measuredTokens = 132_000
   await firePreStep(master, 1, 2)
-  measuredTokens = 148_999
+  measuredTokens = 140_999
   await firePreStep(master, 2, 1)
   expect(compactRegion).toHaveBeenCalledTimes(1)
 
-  // Step 4: once context grows by >= retainTokens (149K), compaction resumes and converges down to 40K.
-  measuredTokens = 149_000
+  // Step 4: once context grows by >= retainTokens (141K), compaction resumes and converges down to 40K.
+  measuredTokens = 141_000
   compactRegion.mockImplementationOnce(async () => {
     measuredTokens = 40_000
     return { compactionId: 'cmp-converged' }
@@ -2203,4 +2210,433 @@ it('enforces the orchestrator-only 120K context cap with strict env parsing, sma
   worker.session.eventAt = (seq: number) => ({ type: seq === 1 ? 'system/message' : seq === 2 ? 'user/message' : 'assistant/message' })
   await firePreStep(worker, 1, 1)
   expect(compactRegion).not.toHaveBeenCalled()
+})
+
+it('calibrates compaction retention via usage density and cold-start UTF-8 density, and avoids mixed-unit false non-convergence on 128K CJK sessions', async () => {
+  // Cold-start UTF-8 byte density scales CJK/Cyrillic > 1.0 while keeping ASCII/empty at 1.0 without language regexes.
+  const makeTextSession = (texts: string[]) => ({
+    eventAt: (seq: number) => {
+      const text = texts[seq - 1]
+      if (text === undefined) return undefined
+      return seq === 1
+        ? { type: 'system/message', data: { message: { content: [{ type: 'text', text }] } } }
+        : seq % 2 === 0
+          ? { type: 'user/message', data: { content: [{ type: 'text', text }] } }
+          : { type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] } } }
+    },
+  })
+  const nodesFor = (count: number) => Array.from({ length: count }, (_, idx) => ({ seq: (idx + 1) as never, tokens: 1_000 }))
+  expect(estimateSurfaceDensityScale(makeTextSession(['Hello world architecture notes']) as never, nodesFor(1))).toBe(1.0)
+  expect(estimateSurfaceDensityScale(makeTextSession(['今天下午三点开会讨论架构方案']) as never, nodesFor(1))).toBe(3.0)
+  expect(estimateSurfaceDensityScale(makeTextSession(['Привет мир']) as never, nodesFor(1))).toBeCloseTo(19 / 10, 5)
+  expect(estimateSurfaceDensityScale(makeTextSession([]) as never, [])).toBe(1.0)
+  // Cold-start calibration falls back to UTF-8 surface density when no usage anchor exists or anchor is invalid.
+  expect(calibrateCompactionDensityScale(
+    makeTextSession(['今天下午三点开会讨论架构方案']) as never,
+    { totalTokens: 130_000, surfaceTokens: 40_000, surfaceDeltaTokens: 0, baseline: { kind: 'estimated', tokens: 130_000 }, nodes: nodesFor(1) },
+    4_000,
+  )).toBe(3.0)
+  expect(calibrateCompactionDensityScale(
+    makeTextSession(['Hello world']) as never,
+    { totalTokens: 130_000, surfaceTokens: 40_000, surfaceDeltaTokens: 0, baseline: { kind: 'usage', tokens: 104_000 }, nodes: nodesFor(1) },
+    4_000,
+  )).toBeCloseTo(2.5, 5)
+  // Usage anchor with positive surfaceDeltaTokens recovers anchorSurfaceTokens = surfaceTokens - surfaceDeltaTokens.
+  expect(calibrateCompactionDensityScale(
+    makeTextSession(['Hello world']) as never,
+    { totalTokens: 106_000, surfaceTokens: 42_000, surfaceDeltaTokens: 2_000, baseline: { kind: 'usage', tokens: 104_000 }, nodes: nodesFor(1) },
+    4_000,
+  )).toBeCloseTo(2.5, 5)
+  // Extreme ratios clamp cleanly into [1.0, 4.0].
+  expect(calibrateCompactionDensityScale(
+    makeTextSession(['Hello world']) as never,
+    { totalTokens: 250_000, surfaceTokens: 30_000, surfaceDeltaTokens: 0, baseline: { kind: 'usage', tokens: 250_000 }, nodes: nodesFor(1) },
+    4_000,
+  )).toBe(4.0)
+
+  const ctx = (runtime as unknown as { ctx: Context }).ctx
+  const compactRegion = vi.fn(async (): Promise<unknown> => ({ compactionId: 'cmp-1' }))
+  const mockTools = [{ name: 'read', description: 'x'.repeat(15_950) }]
+  const estTools = Math.ceil(JSON.stringify(mockTools).length / 4) + 4
+  expect(estTools).toBe(4_000)
+
+  type MockMeasurement = {
+    totalTokens: number
+    surfaceTokens: number
+    surfaceDeltaTokens: number
+    baseline: { kind: 'usage' | 'estimated'; tokens: number }
+    nodes: { seq: number; tokens: number }[]
+  }
+  let currentMeasurement: MockMeasurement = {
+    totalTokens: 0,
+    surfaceTokens: 0,
+    surfaceDeltaTokens: 0,
+    baseline: { kind: 'estimated', tokens: 0 },
+    nodes: [],
+  }
+  const measure = vi.fn(() => currentMeasurement)
+  const resolveModelInfo = vi.fn(async () => ({ context: { contextWindow: 1_000_000 } }))
+  ctx.reflect.provide('tokenMeter', { measure })
+  ctx.reflect.provide('agentPresets', { serviceFor: (_agent: unknown, name: string) => name === 'compaction' ? { compactRegion } : undefined })
+  ;(services.llm as Record<string, unknown>).resolveModelInfo = resolveModelInfo
+
+  const master = agents.get(runtime.masterId)! as unknown as {
+    ctx: Context
+    session: {
+      requestHeader: () => unknown
+      requestContext?: () => { provider?: string; model?: string; contextWindow?: number } | undefined
+      surface?: { nodes: number[] }
+      eventAt?: (seq: number) => { type: string; data?: unknown } | undefined
+    }
+  }
+  master.session.requestHeader = () => ({ config: { provider: 'momo-custom', model: 'deepseek-chat' }, tools: mockTools })
+  master.session.surface = { nodes: [1, 2, 3, 4, 5, 6, 7] }
+  master.session.eventAt = (seq: number) => ({
+    type: seq === 1 ? 'system/message' : seq % 2 === 0 ? 'user/message' : 'assistant/message',
+  })
+
+  const stepSignal = new AbortController().signal
+  const firePreStep = (turn: number, step: number) => master.ctx.waterfall(
+    'agent/pre-step',
+    { agent: master as never, messages: [], turn, step, signal: stepSignal, modelSelection: { provider: 'momo-custom', model: 'deepseek-chat' } },
+    async () => ({ kind: 'enter', messages: [] }),
+  )
+
+  // 1. CJK session on 1M model (cap = 120K, targetRealRetain = 16K): densityScale = 2.5 -> effectiveHeuristicRetain = 6,400.
+  // Tail seq 7 (3K) + seq 6 (4K) = 7K >= 6,400 -> compacts 2..5 (instead of unscaled 2..2).
+  const sevenNodes = [
+    { seq: 1, tokens: 5_000 },
+    { seq: 2, tokens: 15_000 },
+    { seq: 3, tokens: 10_000 },
+    { seq: 4, tokens: 8_000 },
+    { seq: 5, tokens: 8_000 },
+    { seq: 6, tokens: 4_000 },
+    { seq: 7, tokens: 3_000 },
+  ]
+  currentMeasurement = {
+    totalTokens: 136_500,
+    surfaceTokens: 53_000,
+    surfaceDeltaTokens: 0,
+    baseline: { kind: 'usage', tokens: 136_500 },
+    nodes: sevenNodes,
+  }
+  compactRegion.mockImplementationOnce(async () => {
+    currentMeasurement = {
+      totalTokens: 96_500,
+      surfaceTokens: 13_000,
+      surfaceDeltaTokens: -40_000,
+      baseline: { kind: 'usage', tokens: 136_500 },
+      nodes: [{ seq: 1, tokens: 5_000 }, { seq: 8, tokens: 1_000 }, { seq: 6, tokens: 4_000 }, { seq: 7, tokens: 3_000 }],
+    }
+    return { compactionId: 'cmp-cjk' }
+  })
+  await firePreStep(1, 1)
+  expect(compactRegion).toHaveBeenCalledTimes(1)
+  expect(compactRegion).toHaveBeenLastCalledWith(2, 5, master, stepSignal)
+
+  // 2. English session on 1M model (densityScale = 1.0 -> effectiveHeuristicRetain = 16,000):
+  // Tail seq 7 (3K) + seq 6 (4K) + seq 5 (8K) + seq 4 (8K) = 23K >= 16K -> compacts only 2..3 (no over-trimming).
+  master.session.surface = { nodes: [1, 2, 3, 4, 5, 6, 7] }
+  const englishNodes = [
+    { seq: 1, tokens: 10_000 },
+    { seq: 2, tokens: 50_000 },
+    { seq: 3, tokens: 40_000 },
+    { seq: 4, tokens: 8_000 },
+    { seq: 5, tokens: 8_000 },
+    { seq: 6, tokens: 4_000 },
+    { seq: 7, tokens: 3_000 },
+  ]
+  currentMeasurement = {
+    totalTokens: 127_000,
+    surfaceTokens: 123_000,
+    surfaceDeltaTokens: 0,
+    baseline: { kind: 'usage', tokens: 127_000 },
+    nodes: englishNodes,
+  }
+  compactRegion.mockImplementationOnce(async () => {
+    currentMeasurement = {
+      totalTokens: 39_000,
+      surfaceTokens: 35_000,
+      surfaceDeltaTokens: -88_000,
+      baseline: { kind: 'usage', tokens: 127_000 },
+      nodes: [{ seq: 1, tokens: 10_000 }, { seq: 8, tokens: 2_000 }, ...englishNodes.slice(3)],
+    }
+    return { compactionId: 'cmp-en' }
+  })
+  await firePreStep(2, 1)
+  expect(compactRegion).toHaveBeenCalledTimes(2)
+  expect(compactRegion).toHaveBeenLastCalledWith(2, 3, master, stepSignal)
+
+  // 3. Mixed-unit 128K CJK convergence (cap = 89,600, retainTokens = 13,440):
+  // densityScale = (120_000 - 4_000) / 40_000 = 2.9; after compaction, mixed-unit after.totalTokens = 97_000 >= 89_600,
+  // but scaled real tokens = Math.round(17_000 * 2.9) + 4_000 = 53_300 < 89_600 -> latch must NOT falsely trip.
+  resolveModelInfo.mockResolvedValue({ context: { contextWindow: 128_000 } })
+  master.session.surface = { nodes: [1, 2, 3, 4] }
+  currentMeasurement = {
+    totalTokens: 120_000,
+    surfaceTokens: 40_000,
+    surfaceDeltaTokens: 0,
+    baseline: { kind: 'usage', tokens: 120_000 },
+    nodes: [
+      { seq: 1, tokens: 6_000 },
+      { seq: 2, tokens: 24_000 },
+      { seq: 3, tokens: 5_000 },
+      { seq: 4, tokens: 5_000 },
+    ],
+  }
+  compactRegion.mockImplementationOnce(async () => {
+    currentMeasurement = {
+      totalTokens: 97_000,
+      surfaceTokens: 17_000,
+      surfaceDeltaTokens: -23_000,
+      baseline: { kind: 'usage', tokens: 120_000 },
+      nodes: [
+        { seq: 1, tokens: 6_000 },
+        { seq: 5, tokens: 1_000 },
+        { seq: 3, tokens: 5_000 },
+        { seq: 4, tokens: 5_000 },
+      ],
+    }
+    return { compactionId: 'cmp-128k-cjk' }
+  })
+  await firePreStep(3, 1)
+  expect(compactRegion).toHaveBeenCalledTimes(3)
+  expect(compactRegion).toHaveBeenLastCalledWith(2, 3, master, stepSignal)
+  // Immediate next step before any LLM response still sees mixed-unit 97K (scaled 53.3K < 89.6K) -> must NOT re-compact.
+  await firePreStep(3, 2)
+  expect(compactRegion).toHaveBeenCalledTimes(3)
+  // Once real usage later grows back to 92K (>= 89.6K, below old false latch 110.4K), compaction fires immediately.
+  master.session.surface = { nodes: [1, 2, 3, 4] }
+  currentMeasurement = {
+    totalTokens: 92_000,
+    surfaceTokens: 35_200,
+    surfaceDeltaTokens: 0,
+    baseline: { kind: 'usage', tokens: 92_000 },
+    nodes: [
+      { seq: 1, tokens: 6_000 },
+      { seq: 2, tokens: 19_200 },
+      { seq: 3, tokens: 5_000 },
+      { seq: 4, tokens: 5_000 },
+    ],
+  }
+  compactRegion.mockImplementationOnce(async () => {
+    currentMeasurement = {
+      totalTokens: 73_000,
+      surfaceTokens: 16_200,
+      surfaceDeltaTokens: -19_000,
+      baseline: { kind: 'usage', tokens: 92_000 },
+      nodes: [
+        { seq: 1, tokens: 6_000 },
+        { seq: 6, tokens: 200 },
+        { seq: 3, tokens: 5_000 },
+        { seq: 4, tokens: 5_000 },
+      ],
+    }
+    return { compactionId: 'cmp-128k-second' }
+  })
+  await firePreStep(4, 1)
+  expect(compactRegion).toHaveBeenCalledTimes(4)
+
+  // 4. Real non-convergence on 128K CJK (both scaled real 99K and mixed-unit 111.6K stay >= 89.6K):
+  // Latch MUST still protect against per-step compaction loops until real tokens grow by >= 13,440 (112,440).
+  master.session.surface = { nodes: [1, 2, 3] }
+  currentMeasurement = {
+    totalTokens: 120_000,
+    surfaceTokens: 46_400,
+    surfaceDeltaTokens: 0,
+    baseline: { kind: 'usage', tokens: 120_000 },
+    nodes: [
+      { seq: 1, tokens: 6_000 },
+      { seq: 2, tokens: 10_400 },
+      { seq: 3, tokens: 30_000 },
+    ],
+  }
+  compactRegion.mockImplementationOnce(async () => {
+    currentMeasurement = {
+      totalTokens: 111_600,
+      surfaceTokens: 38_000,
+      surfaceDeltaTokens: -8_400,
+      baseline: { kind: 'usage', tokens: 120_000 },
+      nodes: [
+        { seq: 1, tokens: 6_000 },
+        { seq: 7, tokens: 2_000 },
+        { seq: 3, tokens: 30_000 },
+      ],
+    }
+    return { compactionId: 'cmp-128k-non-convergent' }
+  })
+  await firePreStep(5, 1)
+  expect(compactRegion).toHaveBeenCalledTimes(5)
+
+  // Subsequent steps below 99,000 + 13,440 = 112,440 stay latched (both mixed-unit and fresh-usage paths).
+  currentMeasurement = {
+    totalTokens: 113_600,
+    surfaceTokens: 40_000,
+    surfaceDeltaTokens: -6_400,
+    baseline: { kind: 'usage', tokens: 120_000 },
+    nodes: [
+      { seq: 1, tokens: 6_000 },
+      { seq: 7, tokens: 4_000 },
+      { seq: 3, tokens: 30_000 },
+    ],
+  }
+  await firePreStep(5, 2)
+  currentMeasurement = {
+    totalTokens: 110_000,
+    surfaceTokens: 42_400,
+    surfaceDeltaTokens: 0,
+    baseline: { kind: 'usage', tokens: 110_000 },
+    nodes: [
+      { seq: 1, tokens: 6_000 },
+      { seq: 2, tokens: 6_400 },
+      { seq: 3, tokens: 30_000 },
+    ],
+  }
+  await firePreStep(6, 1)
+  expect(compactRegion).toHaveBeenCalledTimes(5)
+
+  // Crossing 112,440 unlocks the latch and retries compaction.
+  master.session.surface = { nodes: [1, 2, 3] }
+  currentMeasurement = {
+    totalTokens: 113_000,
+    surfaceTokens: 43_600,
+    surfaceDeltaTokens: 0,
+    baseline: { kind: 'usage', tokens: 113_000 },
+    nodes: [
+      { seq: 1, tokens: 6_000 },
+      { seq: 2, tokens: 32_000 },
+      { seq: 3, tokens: 5_600 },
+    ],
+  }
+  compactRegion.mockImplementationOnce(async () => {
+    currentMeasurement = {
+      totalTokens: 82_000,
+      surfaceTokens: 12_600,
+      surfaceDeltaTokens: -31_000,
+      baseline: { kind: 'usage', tokens: 113_000 },
+      nodes: [
+        { seq: 1, tokens: 6_000 },
+        { seq: 8, tokens: 1_000 },
+        { seq: 3, tokens: 5_600 },
+      ],
+    }
+    return { compactionId: 'cmp-128k-recovered' }
+  })
+  await firePreStep(6, 2)
+  expect(compactRegion).toHaveBeenCalledTimes(6)
+
+  // 5. Cold-start parity (`baseline.kind !== 'usage'` on pure CJK, UTF-8 densityScale = 3.0, 128K cap = 89,600, retain = 13,440):
+  // Tail selection still scales by 3.0 (effectiveHeuristicRetain = 4,480), while post-compaction convergence and retryAtTokens
+  // stay in the same unscaled unit as pre-compaction currentTokens (no 3x ~280K overshoot).
+  master.session.surface = { nodes: [1, 2, 3, 4, 5] }
+  master.session.eventAt = (seq: number) => seq === 1
+    ? { type: 'system/message', data: { message: { content: [{ type: 'text', text: '系统提示词中文内容' }] } } }
+    : seq % 2 === 0
+      ? { type: 'user/message', data: { content: [{ type: 'text', text: '今天下午三点开会讨论架构方案' }] } }
+      : { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '好的我来整理会议纪要' }] } } }
+  const coldNodes = [
+    { seq: 1, tokens: 6_000 },
+    { seq: 2, tokens: 70_000 },
+    { seq: 3, tokens: 5_000 },
+    { seq: 4, tokens: 4_000 },
+    { seq: 5, tokens: 5_000 },
+  ]
+  // 5a. Cold-start no-op (`compactRegion` returns null) at 94,000 latches at 94,000 + 13,440 = 107,440 (not ~287K).
+  currentMeasurement = {
+    totalTokens: 94_000,
+    surfaceTokens: 90_000,
+    surfaceDeltaTokens: 0,
+    baseline: { kind: 'estimated', tokens: 94_000 },
+    nodes: coldNodes,
+  }
+  compactRegion.mockResolvedValueOnce(null)
+  await firePreStep(7, 1)
+  expect(compactRegion).toHaveBeenCalledTimes(7)
+  // Tail seq 5 (5,000) >= 4,480 -> compacts 2..4 (UTF-8 density scaling active on cold start).
+  expect(compactRegion).toHaveBeenLastCalledWith(2, 4, master, stepSignal)
+
+  // Below 107,440 stays latched; crossing 107,440 retries cleanly and clears latch when dropping below 89,600.
+  currentMeasurement = {
+    totalTokens: 107_000,
+    surfaceTokens: 103_000,
+    surfaceDeltaTokens: 0,
+    baseline: { kind: 'estimated', tokens: 107_000 },
+    nodes: [{ seq: 1, tokens: 6_000 }, { seq: 2, tokens: 83_000 }, { seq: 3, tokens: 5_000 }, { seq: 4, tokens: 4_000 }, { seq: 5, tokens: 5_000 }],
+  }
+  await firePreStep(7, 2)
+  expect(compactRegion).toHaveBeenCalledTimes(7)
+
+  // 5b. Crossing 107,440 unlocks immediately; dropping to 36,000 (< 89,600) clears retryAtTokens even though 32K * 3 + 4K = 100K.
+  currentMeasurement = {
+    totalTokens: 108_000,
+    surfaceTokens: 104_000,
+    surfaceDeltaTokens: 0,
+    baseline: { kind: 'estimated', tokens: 108_000 },
+    nodes: [{ seq: 1, tokens: 6_000 }, { seq: 2, tokens: 84_000 }, { seq: 3, tokens: 5_000 }, { seq: 4, tokens: 4_000 }, { seq: 5, tokens: 5_000 }],
+  }
+  compactRegion.mockImplementationOnce(async () => {
+    currentMeasurement = {
+      totalTokens: 36_000,
+      surfaceTokens: 32_000,
+      surfaceDeltaTokens: 0,
+      baseline: { kind: 'estimated', tokens: 36_000 },
+      nodes: [{ seq: 1, tokens: 6_000 }, { seq: 9, tokens: 21_000 }, { seq: 5, tokens: 5_000 }],
+    }
+    return { compactionId: 'cmp-cold-converged' }
+  })
+  await firePreStep(8, 1)
+  expect(compactRegion).toHaveBeenCalledTimes(8)
+
+  // 5c. Cold-start non-convergence (94,000 -> 92,000 >= 89,600) latches at 92,000 + 13,440 = 105,440 (not ~281K).
+  master.session.surface = { nodes: [1, 2, 3, 4, 5] }
+  currentMeasurement = {
+    totalTokens: 94_000,
+    surfaceTokens: 90_000,
+    surfaceDeltaTokens: 0,
+    baseline: { kind: 'estimated', tokens: 94_000 },
+    nodes: coldNodes,
+  }
+  compactRegion.mockImplementationOnce(async () => {
+    currentMeasurement = {
+      totalTokens: 92_000,
+      surfaceTokens: 88_000,
+      surfaceDeltaTokens: 0,
+      baseline: { kind: 'estimated', tokens: 92_000 },
+      nodes: [{ seq: 1, tokens: 6_000 }, { seq: 2, tokens: 68_000 }, { seq: 3, tokens: 5_000 }, { seq: 4, tokens: 4_000 }, { seq: 5, tokens: 5_000 }],
+    }
+    return { compactionId: 'cmp-cold-non-convergent' }
+  })
+  await firePreStep(8, 2)
+  expect(compactRegion).toHaveBeenCalledTimes(9)
+
+  // Stays latched at 105,000 (< 105,440), then retries promptly once crossing 105,440 (e.g. 106,000).
+  currentMeasurement = {
+    totalTokens: 105_000,
+    surfaceTokens: 101_000,
+    surfaceDeltaTokens: 0,
+    baseline: { kind: 'estimated', tokens: 105_000 },
+    nodes: [{ seq: 1, tokens: 6_000 }, { seq: 2, tokens: 81_000 }, { seq: 3, tokens: 5_000 }, { seq: 4, tokens: 4_000 }, { seq: 5, tokens: 5_000 }],
+  }
+  await firePreStep(9, 1)
+  expect(compactRegion).toHaveBeenCalledTimes(9)
+
+  currentMeasurement = {
+    totalTokens: 106_000,
+    surfaceTokens: 102_000,
+    surfaceDeltaTokens: 0,
+    baseline: { kind: 'estimated', tokens: 106_000 },
+    nodes: [{ seq: 1, tokens: 6_000 }, { seq: 2, tokens: 82_000 }, { seq: 3, tokens: 5_000 }, { seq: 4, tokens: 4_000 }, { seq: 5, tokens: 5_000 }],
+  }
+  compactRegion.mockImplementationOnce(async () => {
+    currentMeasurement = {
+      totalTokens: 20_000,
+      surfaceTokens: 16_000,
+      surfaceDeltaTokens: 0,
+      baseline: { kind: 'estimated', tokens: 20_000 },
+      nodes: [{ seq: 1, tokens: 6_000 }, { seq: 10, tokens: 5_000 }, { seq: 5, tokens: 5_000 }],
+    }
+    return { compactionId: 'cmp-cold-recovered' }
+  })
+  await firePreStep(9, 2)
+  expect(compactRegion).toHaveBeenCalledTimes(10)
 })

@@ -277,6 +277,113 @@ class ResolveSuperAgentLLMTests(unittest.TestCase):
             self.assertEqual(provider_cfg["baseURL"], "https://api.openai.com/v1")
             self.assertNotIn("compat", provider_cfg)
 
+    def test_momo_custom_forwards_validated_context_length_and_preserves_builtin_catalogs(self) -> None:
+        # 1. Valid integer and digit-string context_length forward to momo-custom models[0].contextWindow & runtime patch.
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._init_profile(
+                tmp,
+                {
+                    "provider": "custom",
+                    "default": "deepseek-chat",
+                    "base_url": "https://api.deepseek.com/v1",
+                    "context_length": 128000,
+                },
+            )
+            llm = resolve_superagent_llm(data)
+            self.assertEqual(
+                llm["providers_config"]["momo-custom"]["models"],
+                [{"id": "deepseek-chat", "input": ["text", "image"], "contextWindow": 128000}],
+            )
+            instance = prepare_dsh_instance(data, python_executable=Path(sys.executable), dsh_port=19842)
+            patch_entries = json.loads((instance["state_dir"] / "momo-runtime.patch.yml").read_text(encoding="utf-8"))
+            pi_ai_cfg = next(e for e in patch_entries if e["id"] == "llm-pi-ai")["config"]
+            self.assertEqual(pi_ai_cfg["providers"]["momo-custom"]["models"][0]["contextWindow"], 128000)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._init_profile(
+                tmp,
+                {
+                    "provider": "custom",
+                    "default": "gpt-5.4",
+                    "base_url": "https://api.openai.com/v1",
+                    "context_length": "200000",
+                },
+            )
+            llm = resolve_superagent_llm(data)
+            self.assertEqual(llm["providers_config"]["momo-custom"]["models"][0]["contextWindow"], 200000)
+
+        # 2. Explicit deepseek provider defaults to 128000 when context_length is absent and honors valid overrides.
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._init_profile(tmp, {"provider": "deepseek", "default": "deepseek-chat"})
+            llm = resolve_superagent_llm(data)
+            self.assertEqual(llm["dsh_provider"], "momo-custom")
+            self.assertEqual(llm["providers_config"]["momo-custom"]["models"][0]["contextWindow"], 128000)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._init_profile(tmp, {"provider": "deepseek", "default": "deepseek-chat", "context_length": 65536})
+            llm = resolve_superagent_llm(data)
+            self.assertEqual(llm["providers_config"]["momo-custom"]["models"][0]["contextWindow"], 65536)
+
+        # 3. Malformed, boolean, non-positive, out-of-range, and non-finite context_length values are safely ignored.
+        from superagent_runtime import _parse_custom_context_window
+
+        for bad in (0, -1, 4095, 10_000_001, "128k", "1e5", True, False, 128000.5, "inf", "", "١٢٨٠٠٠"):
+            with self.subTest(bad=bad), tempfile.TemporaryDirectory() as tmp:
+                data = self._init_profile(
+                    tmp,
+                    {
+                        "provider": "custom",
+                        "default": "qwen3:32b",
+                        "base_url": "http://127.0.0.1:11434/v1",
+                        "context_length": bad,
+                    },
+                )
+                llm = resolve_superagent_llm(data)
+                self.assertNotIn("contextWindow", llm["providers_config"]["momo-custom"]["models"][0])
+        for non_finite in (float("inf"), float("-inf"), float("nan")):
+            self.assertIsNone(_parse_custom_context_window(non_finite))
+
+        # 4. Built-in catalog providers (google, openai-codex, anthropic) keep catalog contextWindow defaults untouched.
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._init_profile(
+                tmp,
+                {
+                    "provider": "custom",
+                    "default": "gemini-4-hydrogen",
+                    "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+                    "context_length": 128000,
+                },
+            )
+            google_llm = resolve_superagent_llm(data)
+            self.assertEqual(google_llm["dsh_provider"], "google")
+            self.assertNotIn("contextWindow", google_llm["providers_config"]["google"]["models"][0])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._init_profile(
+                tmp,
+                {"provider": "openai-codex", "default": "gpt-5.4", "context_length": 128000},
+                dotenv_text="",
+            )
+            with patch(
+                "model_setup.resolve_credentials",
+                return_value={"api_key": "codex-token", "base_url": "https://chatgpt.com/backend-api"},
+            ):
+                codex = resolve_superagent_llm(data)
+            self.assertNotIn("contextWindow", codex["providers_config"]["openai-codex"]["models"][0])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._init_profile(
+                tmp,
+                {"provider": "anthropic", "default": "claude-sonnet-4-6", "context_length": 128000},
+                dotenv_text="",
+            )
+            with patch(
+                "model_setup.resolve_credentials",
+                return_value={"api_key": "sk-ant-oat01-token", "base_url": "https://api.anthropic.com"},
+            ):
+                claude = resolve_superagent_llm(data)
+            self.assertNotIn("contextWindow", claude["providers_config"]["anthropic"]["models"][0])
+
     def test_codex_and_claude_providers_remain_unchanged(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             data = self._init_profile(tmp, {"provider": "openai-codex", "default": "gpt-5.4"}, dotenv_text="")
@@ -683,6 +790,74 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(status(), "completed")
                 messages = gateway.store.db.execute("SELECT content FROM messages WHERE run_id=? AND role='assistant'", (run_id,)).fetchall()
                 self.assertEqual([m[0] for m in messages], [answer["text"]])
+
+    async def test_attached_followup_ack_stays_started_until_verified_reply_and_idle_work_settles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "Agent"
+            gateway = SuperAgentGateway(data, momo_agent.initialize(data, 19831), python_executable=Path(sys.executable),
+                                        base_env=momo_agent.child_environment(data), manage_dsh=False)
+            async with TestClient(TestServer(gateway.create_app())) as client:
+                auth = {"Authorization": f"Bearer {gateway.api_key}"}
+                bridge = {"X-MoMo-Bridge": gateway.bridge_secret}
+                turn = await (await client.post("/momo/v1/conversation/messages", headers=auth, json={
+                    "operation_id": str(uuid.uuid4()), "content": "Alex 回复了吗？",
+                })).json()
+                run_id = turn["run_id"]
+                trigger = gateway.bridge.db.execute("SELECT * FROM triggers WHERE run_id=?", (run_id,)).fetchone()
+                channel = {"thread": trigger["thread_id"], "address": {"messageId": trigger["message_id"]}}
+                idle_health = {"state": "ready", "detail": "Nothing waiting"}
+                state = {"health": {"assessment": idle_health, "relay": idle_health}}
+
+                def run_row():
+                    return gateway.bridge.db.execute("SELECT status, ticket_id FROM chat_runs WHERE run_id=?", (run_id,)).fetchone()
+
+                # Attached follow-up receives kind=acknowledgement + ticket_id: MUST stay started, NOT completed!
+                ack = {"id": "attach-ack-1", "kind": "acknowledgement", "ticket_id": "ticket-review",
+                       "text": "我去查一下 Alex 有没有回复。", "channel": channel}
+                resp = await client.post("/momo/internal/superagent/outbound", headers=bridge, json=ack)
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(run_row()["status"], "started")
+                self.assertEqual(run_row()["ticket_id"], "ticket-review")
+
+                # Even when decision is kind=ignore (routed) and ticket is idle without a real reply yet,
+                # an acknowledgement-only run MUST NOT settle to completed!
+                decision = {"kind": "ignore", "triggerIds": [trigger["id"]], "reason": [{"code": "routed", "values": {"ticket": "ticket-review"}}]}
+                open_idle_ticket = [{"id": "ticket-review", "state": "idle", "strength": "explicit"}]
+                gateway._apply_dsh_projections(state, open_idle_ticket, [decision])
+                self.assertEqual(run_row()["status"], "started")
+                self.assertFalse(gateway._has_non_ack_reply(run_id))
+
+                # Once the worker's verified reply arrives, the follow-up completes cleanly.
+                final_reply = {"id": "attach-final-1", "kind": "reply", "ticket_id": "ticket-review",
+                               "text": "Alex 已回复确认周一 1-2 点，日历已同步。", "channel": channel}
+                resp2 = await client.post("/momo/internal/superagent/outbound", headers=bridge, json=final_reply)
+                self.assertEqual(resp2.status, 200)
+                self.assertEqual(run_row()["status"], "completed")
+                self.assertTrue(gateway._has_non_ack_reply(run_id))
+
+                # Also verify steered parent run settles when ticket goes idle after steer reply.
+                orig = await (await client.post("/momo/v1/conversation/messages", headers=auth, json={
+                    "operation_id": str(uuid.uuid4()), "content": "帮我改设计评审时间",
+                })).json()
+                orig_run = orig["run_id"]
+                gateway.bridge.db.execute(
+                    "UPDATE chat_runs SET status='waiting_for_input', ticket_id='ticket-2' WHERE run_id=?",
+                    (orig_run,),
+                )
+                steer = await (await client.post("/momo/v1/conversation/messages", headers=auth, json={
+                    "operation_id": str(uuid.uuid4()), "content": "1 点可以，发吧",
+                    "intent": "steer", "target_run_id": orig_run, "work_id": orig["work_id"],
+                })).json()
+                steer_trig = gateway.bridge.db.execute("SELECT * FROM triggers WHERE run_id=?", (steer["run_id"],)).fetchone()
+                steer_reply = {
+                    "id": "steer-answer-1", "kind": "reply", "ticket_id": "ticket-2",
+                    "text": "已发邮件提议 1-2 点，等他确认后再改日历。",
+                    "channel": {"thread": steer_trig["thread_id"], "address": {"messageId": steer_trig["message_id"]}},
+                }
+                self.assertEqual((await client.post("/momo/internal/superagent/outbound", headers=bridge, json=steer_reply)).status, 200)
+                gateway._apply_dsh_projections(state, [{"id": "ticket-2", "state": "idle", "strength": "explicit"}], [])
+                orig_status = gateway.bridge.db.execute("SELECT status FROM chat_runs WHERE run_id=?", (orig_run,)).fetchone()[0]
+                self.assertEqual(orig_status, "completed")
 
     async def test_gateway_preserves_shared_conversation_and_runs_explicit_plus_proactive_flows(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2869,6 +3044,43 @@ class ActionDisclosurePromptContractTests(unittest.TestCase):
         self.assertIn("绝不压缩成“把这件事加进了提醒”", orch_ov)
         self.assertIn("行动知会硬规则（通用，不限工具类型）", replies_ov)
         self.assertIn("绝对静默结案，不调用 `orchestrator_reply`", replies_ov)
+
+
+class BenchmarkContributeSkillContractTests(unittest.TestCase):
+    def test_prompt_config_registers_benchmark_contribute_skill_with_privacy_gate_and_confirmation(self) -> None:
+        from superagent_runtime import MOMO_PROMPT_CONFIG
+
+        skills = MOMO_PROMPT_CONFIG["skills"]
+        self.assertIn("benchmark-contribute", skills)
+        skill_text = skills["benchmark-contribute"]
+        momo_skill = skills["momo"]
+        orch_ov = MOMO_PROMPT_CONFIG["overrides"]["runtime/orchestrator"]["text"]
+
+        # Skill targets the public benchmark repo and supports universal PALE Runtime 1.6.0 apps.
+        self.assertIn("Miri-Labs/MoMo-Personal-Agent-Benchmark", skill_text)
+        self.assertIn("scripts/contribute_case.py", skill_text)
+        self.assertIn("pii_audit.py", skill_text)
+        self.assertIn("--blocklist-file", skill_text)
+        self.assertIn("--momo-memories-dir", skill_text)
+        self.assertIn("--confirm-reviewed", skill_text)
+        for app_name in ("notes", "tasks", "mail", "calendar", "messages", "contacts", "files"):
+            self.assertIn(app_name, skill_text)
+
+        # Mandatory pre-push human preview and confirmation gate via momo-choices.
+        self.assertIn("momo-choices", skill_text)
+        self.assertIn("严禁执行 `git push`、`gh repo fork` 或 `gh pr create`", skill_text)
+
+        # Strictly user-initiated only: never proactively triggered or suggested on background feeds.
+        self.assertIn("仅限用户主动触发", skill_text)
+        self.assertIn("绝不主动触发", skill_text)
+        self.assertIn("绝不主动触发或顺手建议", momo_skill)
+        self.assertIn("仅限用户主动明确提出", orch_ov)
+        self.assertIn("绝不主动发起或顺手建议提 PR", orch_ov)
+
+        # Wired into both MoMo skill index and Orchestrator explicit dispatch routing.
+        self.assertIn("benchmark-contribute", momo_skill)
+        self.assertIn("benchmark-contribute", orch_ov)
+        self.assertIn("momo-choices", orch_ov)
 
 
 if __name__ == "__main__":

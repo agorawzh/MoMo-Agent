@@ -1750,16 +1750,18 @@ class SuperAgentGateway:
             trig_id = row["trigger_id"]
             dec = decisions_by_trigger.get(trig_id) if trig_id else None
             ticket_id = row["ticket_id"] or (dec.get("ticketId") if dec else None)
+            if not ticket_id:
+                routed_tid = self._routed_ticket_id(dec)
+                if routed_tid and routed_tid in tickets_by_id:
+                    ticket_id = routed_tid
             ticket = tickets_by_id.get(ticket_id) if ticket_id else None
             new_status = row["status"]
             wait_reason = row["wait_reason"]
             err = row["error"]
             if dec and dec.get("kind") == "ignore" and not ticket_id:
-                # Routing and delivery are independent. A routing decision alone cannot settle a chat turn.
-                has_reply = self.store.db.execute(
-                    "SELECT 1 FROM messages WHERE run_id=? AND role='assistant' LIMIT 1",
-                    (row["run_id"],),
-                ).fetchone()
+                # Routing and delivery are independent. A routing decision alone cannot settle a chat turn,
+                # and an acknowledgement receipt alone must never prematurely settle a turn.
+                has_reply = self._has_non_ack_reply(row["run_id"])
                 if has_reply:
                     new_status = "completed"
                     wait_reason = None
@@ -1806,15 +1808,17 @@ class SuperAgentGateway:
                 elif bool(ended_info) or ended_outcome in ("completed", "merged") or t_state in ("ended", "completed", "merged"):
                     new_status = "completed"
                     wait_reason = None
+                elif t_state == "idle" and self._has_settled_non_ack_reply_for_work(row["run_id"], row["work_id"]):
+                    # Ticket finished its current turn without ending (e.g. waiting for external reply) and
+                    # already delivered a real non-acknowledgement answer after the user's latest message.
+                    new_status = "completed"
+                    wait_reason = None
                 elif row["status"] == "waiting_for_input":
                     # Clearing a question (including ready) ends the wait even before result delivery.
                     new_status = "started"
                     wait_reason = None
             elif row["status"] in ("queued", "started") and not ticket_id and trig_id:
-                has_reply = self.store.db.execute(
-                    "SELECT 1 FROM messages WHERE run_id=? AND role='assistant' LIMIT 1",
-                    (row["run_id"],),
-                ).fetchone()
+                has_reply = self._has_non_ack_reply(row["run_id"])
                 trig_row = self.bridge.db.execute(
                     "SELECT * FROM triggers WHERE id=?",
                     (trig_id,),
@@ -1889,6 +1893,71 @@ class SuperAgentGateway:
             except Exception:
                 # The durable ticket remains pending; retry next reconciliation without restarting DSH.
                 log.exception("Confirmation delivery failed for ticket %s", ticket["id"])
+
+    def _has_non_ack_reply(self, run_id: str) -> bool:
+        msg_rows = self.store.db.execute(
+            "SELECT id FROM messages WHERE run_id=? AND role='assistant'",
+            (run_id,),
+        ).fetchall()
+        if not msg_rows:
+            return False
+        msg_ids = [r["id"] for r in msg_rows]
+        placeholders = ",".join("?" for _ in msg_ids)
+        ack_ids = {
+            r[0]
+            for r in self.bridge.db.execute(
+                f"SELECT message_id FROM outbound_receipts WHERE kind='acknowledgement' AND message_id IN ({placeholders})",
+                msg_ids,
+            ).fetchall()
+        }
+        return any(mid not in ack_ids for mid in msg_ids)
+
+    def _has_settled_non_ack_reply_for_work(self, run_id: str, work_id: str | None) -> bool:
+        run_ids = [run_id]
+        if work_id:
+            rows = self.bridge.db.execute(
+                "SELECT run_id FROM chat_runs WHERE work_id=?",
+                (work_id,),
+            ).fetchall()
+            for r in rows:
+                if r["run_id"] not in run_ids:
+                    run_ids.append(r["run_id"])
+        placeholders = ",".join("?" for _ in run_ids)
+        latest_user = self.store.db.execute(
+            f"SELECT MAX(seq) FROM messages WHERE run_id IN ({placeholders}) AND role='user'",
+            run_ids,
+        ).fetchone()
+        latest_user_seq = int(latest_user[0]) if (latest_user and latest_user[0] is not None) else 0
+        msg_rows = self.store.db.execute(
+            f"SELECT id FROM messages WHERE run_id IN ({placeholders}) AND role='assistant' AND seq > ?",
+            (*run_ids, latest_user_seq),
+        ).fetchall()
+        if not msg_rows:
+            return False
+        msg_ids = [r["id"] for r in msg_rows]
+        ack_placeholders = ",".join("?" for _ in msg_ids)
+        ack_ids = {
+            r[0]
+            for r in self.bridge.db.execute(
+                f"SELECT message_id FROM outbound_receipts WHERE kind='acknowledgement' AND message_id IN ({ack_placeholders})",
+                msg_ids,
+            ).fetchall()
+        }
+        return any(mid not in ack_ids for mid in msg_ids)
+
+    @staticmethod
+    def _routed_ticket_id(dec: dict | None) -> str | None:
+        if not isinstance(dec, dict) or dec.get("kind") != "ignore":
+            return None
+        reasons = dec.get("reason")
+        if not isinstance(reasons, list):
+            return None
+        for item in reasons:
+            if isinstance(item, dict) and item.get("code") == "routed":
+                vals = item.get("values")
+                if isinstance(vals, dict) and vals.get("ticket"):
+                    return str(vals["ticket"])
+        return None
 
     def _sync_confirmation_episode(self, ticket: dict) -> int | None:
         attention = active_attention(ticket) if ticket_strength(ticket) != "inferred" else None

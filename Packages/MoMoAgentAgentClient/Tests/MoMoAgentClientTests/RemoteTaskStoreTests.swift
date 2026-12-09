@@ -386,6 +386,83 @@ final class RemoteTaskStoreTests: XCTestCase {
         let legacyDetail = try JSONDecoder().decode(ConversationWorkDetail.self, from: legacyDetailJSON)
         XCTAssertTrue(legacyDetail.attachments.isEmpty)
     }
+
+    func testDraftSidecarNeverRewritesJournalAndClearedByEnqueue() async throws {
+        let state = DeliveryScenario()
+        DeliveryProtocol.install(state)
+        let (file, connection, client, store) = try setup()
+        XCTAssertTrue(store.isEmpty)
+
+        // Persist a seeded journal once, then verify typing + flushDraft never touch tasks.json again.
+        store.setDraft("第一条消息")
+        _ = try store.enqueue()
+        XCTAssertFalse(store.isEmpty)
+        let journalWritesAfterFirstSend = store.journalWriteCount
+
+        for partial in ["你", "你好", "你好世界", "你好世界，今天怎么样"] {
+            store.setDraft(partial, fromUserTyping: true)
+        }
+        store.flushDraft()
+        XCTAssertEqual(store.journalWriteCount, journalWritesAfterFirstSend)
+        XCTAssertGreaterThanOrEqual(store.draftSidecarWriteCount, 1)
+
+        let reopenedWithDraft = try RemoteTaskStore(file: file, connection: connection, client: client)
+        XCTAssertEqual(reopenedWithDraft.draft, "你好世界，今天怎么样")
+        XCTAssertFalse(reopenedWithDraft.isEmpty)
+
+        // Enqueuing clears the draft with a strictly newer draftRevision so stale sidecar never resurrects it.
+        _ = try store.enqueue()
+        XCTAssertEqual(store.draft, "")
+        let reopenedAfterSend = try RemoteTaskStore(file: file, connection: connection, client: client)
+        XCTAssertEqual(reopenedAfterSend.draft, "")
+        XCTAssertEqual(reopenedAfterSend.tasks.count, 2)
+    }
+
+    func testWaitingForReplyAndHasActiveTaskScaleLinearlyOnLargeTranscripts() async throws {
+        let state = DeliveryScenario()
+        DeliveryProtocol.install(state)
+        let (file, connection, client, store) = try setup()
+
+        // Seed a realistic 600-message, 100-task, 100-run journal on disk to ensure O(N) cached evaluation.
+        let nowTs = Date().timeIntervalSince1970
+        var messages: [[String: Any]] = []
+        var runs: [[String: Any]] = []
+        for idx in 1...300 {
+            let runID = "run-\(idx)"
+            messages.append([
+                "id": "u-\(idx)", "seq": idx * 2 - 1, "role": "user",
+                "content": "问题 \(idx)", "created_at": nowTs - Double(700 - idx), "run_id": runID
+            ])
+            messages.append([
+                "id": "a-\(idx)", "seq": idx * 2, "role": "assistant",
+                "content": "回复 \(idx)", "created_at": nowTs - Double(699 - idx), "run_id": runID
+            ])
+            runs.append([
+                "run_id": runID, "session_id": "momo-main-\(connection.assistantID.uuidString.lowercased())",
+                "status": "completed", "created_at": nowTs - Double(700 - idx)
+            ])
+        }
+        var doc = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        doc["messages"] = messages
+        doc["sharedRuns"] = runs
+        doc["messageCursor"] = 600
+        try JSONSerialization.data(withJSONObject: doc).write(to: file)
+
+        let largeStore = try RemoteTaskStore(file: file, connection: connection, client: client)
+        XCTAssertFalse(largeStore.isEmpty)
+        XCTAssertFalse(largeStore.waitingForReply)
+        XCTAssertFalse(largeStore.hasActiveTask)
+
+        let clock = ContinuousClock()
+        let elapsed = clock.measure {
+            for _ in 0..<50 {
+                XCTAssertFalse(largeStore.waitingForReply)
+                XCTAssertFalse(largeStore.hasActiveTask)
+            }
+        }
+        XCTAssertLessThan(elapsed, .milliseconds(50), "Cached task activity lookup must stay sub-millisecond even on 600-message journals")
+        _ = store
+    }
 }
 
 private final class DeliveryScenario: @unchecked Sendable {

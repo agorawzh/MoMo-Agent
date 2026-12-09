@@ -44,8 +44,9 @@ class ExistingHTTPSTunnel:
 
 class TunnelLifecycle:
     """Remember user intent; recover transport without changing device or run identity."""
-    def __init__(self, directory, port, now=time.monotonic):
+    def __init__(self, directory, port, now=time.monotonic, native_relay=False):
         self.directory = Path(directory); self.port = port; self.now = now
+        self.native_relay = bool(native_relay)
         self.file = self.directory / 'provider.json'
         saved = json.loads(self.file.read_text()) if self.file.exists() else {}
         mode = saved.get('provider', 'embedded')
@@ -57,7 +58,8 @@ class TunnelLifecycle:
         if isinstance(backup, dict) and backup.get('endpoint'):
             try:
                 self.backup_relay = RelayTunnel(
-                    self.directory, self.port, backup['endpoint'], backup.get('registration_key', '')
+                    self.directory, self.port, backup['endpoint'], backup.get('registration_key', ''),
+                    native_managed=self.native_relay,
                 )
                 self.backup_relay_enabled = backup.get('enabled', True) is True
             except ValueError:
@@ -82,10 +84,51 @@ class TunnelLifecycle:
         return dict(self.backup_relay.state)
 
     def make_provider(self, mode, url=None, registration_key=''):
-        if mode == 'relay': return RelayTunnel(self.directory, self.port, url, registration_key)
+        if mode == 'relay':
+            return RelayTunnel(self.directory, self.port, url, registration_key, native_managed=self.native_relay)
         if mode == 'external': return ExistingHTTPSTunnel(url)
         if mode == 'tailscale': return TailscaleTunnel(self.port)
         return EmbeddedTailscale()
+
+    def relay_config(self):
+        """Return desired native relay targets for the authenticated local macOS host."""
+        primary = None
+        if self.enabled and isinstance(self.provider, RelayTunnel):
+            primary = {
+                'endpoint': self.provider.url,
+                'code': self.provider.code,
+                'registration_key': self.provider.registration_key,
+            }
+        backup = None
+        if self.enabled and self._backup_relay_active_allowed():
+            backup = {
+                'endpoint': self.backup_relay.url,
+                'code': self.backup_relay.code,
+                'registration_key': self.backup_relay.registration_key,
+            }
+        return {
+            'enabled': bool(self.enabled),
+            'native_relay': self.native_relay,
+            'access_port': self.port,
+            'primary': primary,
+            'backup': backup,
+        }
+
+    def report_relay(self, body):
+        role = body.get('role')
+        reported_ep = body.get('endpoint')
+        if role == 'primary':
+            target = self.provider if isinstance(self.provider, RelayTunnel) else None
+        elif role == 'backup':
+            target = self.backup_relay if self._backup_relay_active_allowed() else None
+        else:
+            raise ValueError('Invalid relay role')
+        if target is None or not self.enabled:
+            return
+        if reported_ep and reported_ep != target.url:
+            # Ignore stale asynchronous reports from a superseded relay configuration.
+            return
+        target.report(body)
 
     def persist(self):
         value = {'provider': self.provider.state['mode'], 'endpoint': getattr(self.provider, 'url', None), 'enabled': self.enabled}
@@ -112,7 +155,10 @@ class TunnelLifecycle:
             normalized = endpoint(url)
             if self.backup_relay and self.backup_relay.url == normalized and not registration_key:
                 registration_key = self.backup_relay.registration_key
-            relay = RelayTunnel(self.directory, self.port, normalized, registration_key)
+            relay = RelayTunnel(
+                self.directory, self.port, normalized, registration_key,
+                native_managed=self.native_relay,
+            )
             if self.backup_relay:
                 await self.backup_relay.stop()
             self.backup_relay = relay

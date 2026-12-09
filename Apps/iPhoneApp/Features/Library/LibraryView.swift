@@ -27,6 +27,7 @@ struct LibraryView: View {
     var requestWatchStatus: (() -> Void)? = nil
     var onSpeakersChanged: (() async -> Void)? = nil
     var resolveFiles: ((RecordingFileIssue, RecordingFileRecoveryAction) async throws -> Void)? = nil
+    var isTabSelected: Bool = true
     @State private var resolvingDayFiles = false
     @State private var fileResolutionFailure: String?
     @State private var query = ""
@@ -120,7 +121,10 @@ struct LibraryView: View {
         .alert("资料暂不可用", isPresented: Binding(get: { navigationFailure != nil }, set: { if !$0 { navigationFailure = nil } })) {
             Button("好", role: .cancel) { navigationFailure = nil }
         } message: { Text(navigationFailure ?? "") }
-        .task { page.scrollTo(id: timeline.selectedDay, anchor: .leading); await (onAppearRefresh ?? refresh)() }
+        .task {
+            syncPagerToSelectedDayIfNeeded()
+            await (onAppearRefresh ?? refresh)()
+        }
         .task(id: timeline.selectedDay) {
             await timeline.load(timeline.selectedDay)
             guard !Task.isCancelled else { return }
@@ -183,11 +187,8 @@ struct LibraryView: View {
     }
 
     private func illustrations(for day: TimelineDay) -> [LifeIllustration] {
-        guard !searching else { return [] }
-        let key = String(format: "%04d-%02d-%02d", day.year, day.month, day.day)
-        return (illustrations?.items ?? []).filter {
-            $0.belongs(to: key) && illustrations?.imageURL(for: $0) != nil
-        }.sorted { $0.windowStart < $1.windowStart }
+        guard !searching, let illustrations else { return [] }
+        return illustrations.readyItems(forDay: dayKey(day))
     }
 
     private func showIllustrationSource(_ source: LifeIllustration) {
@@ -413,31 +414,30 @@ struct LibraryView: View {
                 TimelinePagerSnapshot($0)
             } action: { old, snapshot in
                 readingStates.snapshot = snapshot
-                let layoutChanged = old.viewportWidth != snapshot.viewportWidth
-                    || old.contentWidth != snapshot.contentWidth
+                let layoutChanged = abs(old.viewportWidth - snapshot.viewportWidth) > 0.5
+                    || abs(old.contentWidth - snapshot.contentWidth) > 0.5
                 if layoutChanged, snapshot.viewportWidth > 0, snapshot.contentWidth >= snapshot.viewportWidth {
-                    if readingStates.isPagerSettled {
-                        readingStates.pendingDaysSync = false
-                        page.scrollTo(id: timeline.selectedDay, anchor: .leading)
-                    } else {
-                        readingStates.pendingDaysSync = true
-                    }
+                    syncPagerToSelectedDayIfNeeded()
                 }
                 updatePagerStuckState()
             }
             .onChange(of: timeline.days, initial: true) {
                 // Older dates can be inserted before the current page after the archive loads.
-                guard readingStates.isPagerSettled else {
-                    readingStates.pendingDaysSync = true
-                    return
+                syncPagerToSelectedDayIfNeeded()
+            }
+            .onChange(of: isTabSelected) { _, selected in
+                if selected {
+                    if readingStates.pendingDaysSync || !isPagerAligned(to: timeline.selectedDay) {
+                        syncPagerToSelectedDayIfNeeded()
+                    }
+                } else {
+                    isPagerStuck = false
                 }
-                readingStates.pendingDaysSync = false
-                page.scrollTo(id: timeline.selectedDay, anchor: .leading)
             }
             .task(id: isPagerStuck) {
-                guard isPagerStuck else { return }
+                guard isPagerStuck, isTabSelected else { return }
                 do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
-                guard readingStates.isMisalignedWhileIdle else {
+                guard isTabSelected, readingStates.isMisalignedWhileIdle else {
                     isPagerStuck = false
                     return
                 }
@@ -567,8 +567,29 @@ struct LibraryView: View {
         }
     }
 
+    private func isPagerAligned(to day: TimelineDay) -> Bool {
+        guard timeline.days.count > 1 else { return true }
+        return readingStates.snapshot.viewportWidth > 1
+            && readingStates.snapshot.isAligned
+            && readingStates.nearestDay(in: timeline.days) == day
+    }
+
+    private func syncPagerToSelectedDayIfNeeded() {
+        guard timeline.days.count > 1 else {
+            readingStates.pendingDaysSync = false
+            return
+        }
+        guard isTabSelected, readingStates.isPagerSettled else {
+            readingStates.pendingDaysSync = true
+            return
+        }
+        readingStates.pendingDaysSync = false
+        guard !isPagerAligned(to: timeline.selectedDay) else { return }
+        page.scrollTo(id: timeline.selectedDay, anchor: .leading)
+    }
+
     private func updatePagerStuckState() {
-        let stuck = readingStates.isMisalignedWhileIdle
+        let stuck = isTabSelected && readingStates.isMisalignedWhileIdle
         if isPagerStuck != stuck { isPagerStuck = stuck }
     }
 

@@ -76,15 +76,10 @@ struct RecordingSyncRecoveryTests {
         #expect(try await reopened.controlBatch(kind: .capture, after: 0).isEmpty)
         #expect(try await reopened.controlBatch(kind: .receipt, after: 0).isEmpty)
         #expect(try await reopened.pendingCaptureEvents() == [.captureMark(event)])
-        let audit = try #require(await reopened.nextReconciliationRequest(sourceDeviceID: manifest.sourceDeviceID, beginNewRound: true))
-        let auditResponse = try ReconcileResponse(requestID: audit.messageID, requestSHA256: audit.requestSHA256,
-            sourceDeviceID: audit.sourceDeviceID, receiverDeviceID: fixture.receiverID, libraryInstanceID: fixture.libraryID,
-            results: audit.items.map { try ReconcileResult(chunkID: $0.chunkID, state: .received(applied.receipt)) })
-        let auditOutcome = try await reopened.applyReconciliationResponse(auditResponse)
-        #expect(auditOutcome.receiptApplications == [applied])
-        #expect(auditOutcome.unconfirmedReceiptApplications.isEmpty)
-        #expect(try await reopened.controlBatch(kind: .receipt, after: 0).isEmpty)
+        // Already-acknowledged chunks are never re-audited over reconciliation.
+        #expect(try await reopened.nextReconciliationRequest(sourceDeviceID: manifest.sourceDeviceID, beginNewRound: true) == nil)
         try await reopened.saveControlPosition(5, kind: .receipt)
+        // A duplicate direct Receipt from the receiver still re-queues its stable ReceiptApplied.
         _ = try await reopened.applyReceipt(applied.receipt)
         #expect(try await reopened.controlPosition(kind: .receipt) == 0)
         #expect(try await reopened.controlBatch(kind: .receipt, after: 0).map(\.message) == [.receiptApplied(applied)])

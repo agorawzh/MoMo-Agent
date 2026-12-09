@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import WebKit
+import CoreMotion
 import Security
 import Network
 import XCTest
@@ -401,6 +402,13 @@ private final class ReproHTTPServer: @unchecked Sendable {
     var memoriesPayload: [[String: Any]] = []
     private var holdNextCapabilitiesFlag = false
     private var pendingCapabilities: [(@Sendable () -> Void)] = []
+    private var holdBriefingEditionFlag = false
+    private var pendingBriefingEditions: [(@Sendable () -> Void)] = []
+    var todayEditionDayCount = 1
+    var todayEditionTodoCount = 1
+    var todayEditionReadingCount = 0
+    var todayEditionIncludeImages = false
+    var briefingImagePayload: Data = Data()
     private var activeConnections: [NWConnection] = []
     private var _requestedPaths: [String] = []
     var requestedPaths: [String] { lock.withLock { _requestedPaths } }
@@ -472,8 +480,23 @@ private final class ReproHTTPServer: @unchecked Sendable {
         for w in waiters { w() }
     }
 
+    func setHoldBriefingEdition(_ hold: Bool) {
+        lock.withLock { holdBriefingEditionFlag = hold }
+    }
+
+    func releaseHeldBriefingEditions() {
+        let waiters = lock.withLock { () -> [(@Sendable () -> Void)] in
+            holdBriefingEditionFlag = false
+            let copy = pendingBriefingEditions
+            pendingBriefingEditions.removeAll()
+            return copy
+        }
+        for w in waiters { w() }
+    }
+
     func stop() {
         releaseHeldCapabilities()
+        releaseHeldBriefingEditions()
         listener.cancel()
         let conns = lock.withLock { () -> [NWConnection] in
             let copy = activeConnections
@@ -501,7 +524,9 @@ private final class ReproHTTPServer: @unchecked Sendable {
                 let firstLine = lines.first ?? ""
                 let parts = firstLine.split(separator: " ")
                 let pathWithQuery = parts.count >= 2 ? String(parts[1]) : "/"
-                let path = pathWithQuery.split(separator: "?").first.map(String.init) ?? "/"
+                let split = pathWithQuery.split(separator: "?", maxSplits: 1)
+                let path = split.first.map(String.init) ?? "/"
+                let query = split.count > 1 ? String(split[1]) : ""
                 let contentLength = lines.dropFirst().compactMap { line -> Int? in
                     let kv = line.split(separator: ":", maxSplits: 1)
                     guard kv.count == 2, kv[0].trimmingCharacters(in: .whitespaces).lowercased() == "content-length" else { return nil }
@@ -511,7 +536,7 @@ private final class ReproHTTPServer: @unchecked Sendable {
                 let neededEnd = bodyStart + contentLength
                 guard buf.count >= neededEnd else { break }
                 buf.removeSubrange(..<neededEnd)
-                self.route(path: path, on: conn)
+                self.route(path: path, query: query, on: conn)
                 if path.hasSuffix("/events") { return }
             }
             if isComplete || error != nil {
@@ -522,7 +547,7 @@ private final class ReproHTTPServer: @unchecked Sendable {
         }
     }
 
-    private func route(path: String, on conn: NWConnection) {
+    private func route(path: String, query: String = "", on conn: NWConnection) {
         lock.withLock { _requestedPaths.append(path) }
         if lock.withLock({ holdNextCapabilitiesFlag }),
            path == "/v1/capabilities"
@@ -623,30 +648,113 @@ private final class ReproHTTPServer: @unchecked Sendable {
             sendJSON(on: conn, status: 200, object: ["revision": 1, "items": [], "next_cursor": NSNull()])
             return
         }
+        if path.hasPrefix("/momo/v1/briefing/reading/image/") {
+            let body = lock.withLock { briefingImagePayload }
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: \(body.count)\r\n\r\n"
+            var payload = Data(header.utf8)
+            payload.append(body)
+            conn.send(content: payload, completion: .contentProcessed { _ in })
+            return
+        }
         if path == "/momo/v1/briefing/edition" {
-            let now = Int(Date().timeIntervalSince1970)
-            sendJSON(on: conn, status: 200, object: [
-                "day": "2026-12-07",
-                "briefing_markdown": "## 今日简报\n" + String(repeating: "测试内容用于验证今日页滚屏与切换。", count: 6),
-                "briefing_generated_at": now,
-                "todos_updated_at": now,
-                "updated_at": now,
-                "reading": [
-                    "day": "2026-12-07",
-                    "status": "empty",
-                    "generated_at": now,
-                    "items": [],
-                    "generating": false
-                ],
-                "todos": [
-                    ["id": "t1", "title": "测试待办", "detail": "确认详情", "category": "work", "status": "confirmed"]
-                ],
-                "todos_generating": false,
-                "available_days": ["2026-12-07"],
-                "edition_summaries": [
-                    ["day": "2026-12-07", "has_briefing": true, "reading_count": 0, "preview": "今日简报", "generated_at": now]
-                ]
-            ])
+            let requestedDay: String? = query
+                .split(separator: "&")
+                .compactMap { pair -> String? in
+                    let kv = pair.split(separator: "=", maxSplits: 1)
+                    guard kv.count == 2, kv[0] == "day" else { return nil }
+                    return String(kv[1]).removingPercentEncoding
+                }
+                .first
+            let respond: @Sendable () -> Void = { [weak self] in
+                guard let self else { return }
+                let (dayCount, todoCount, readingCount, includeImages) = self.lock.withLock {
+                    (self.todayEditionDayCount, self.todayEditionTodoCount, self.todayEditionReadingCount, self.todayEditionIncludeImages)
+                }
+                let now = Int(Date().timeIntervalSince1970)
+                let formatter = DateFormatter()
+                formatter.calendar = Calendar(identifier: .gregorian)
+                formatter.locale = Locale(identifier: "en_US_POSIX")
+                formatter.dateFormat = "yyyy-MM-dd"
+                let baseDate = formatter.date(from: "2026-12-08") ?? Date()
+                var days: [String] = []
+                var summaries: [[String: Any]] = []
+                for offset in 0..<max(1, dayCount) {
+                    let d = Calendar(identifier: .gregorian).date(byAdding: .day, value: -offset, to: baseDate) ?? baseDate
+                    let dayStr = formatter.string(from: d)
+                    days.append(dayStr)
+                    summaries.append([
+                        "day": dayStr,
+                        "has_briefing": true,
+                        "reading_count": readingCount,
+                        "preview": "今日简报 \(dayStr)",
+                        "generated_at": now - offset * 86400
+                    ])
+                }
+                let latestDay = requestedDay ?? days.first ?? "2026-12-08"
+                let todos: [[String: Any]] = (0..<max(1, todoCount)).map { idx in
+                    [
+                        "id": "t-\(latestDay)-\(idx)",
+                        "day": latestDay,
+                        "title": "待办事项 \(idx)：核对推进节奏与核心边界",
+                        "detail": "确认上下游依赖与验证指标，避免阻塞下一阶段发布。",
+                        "category": idx.isMultiple(of: 2) ? "work" : "life",
+                        "status": "confirmed",
+                        "completed": idx >= todoCount - 2
+                    ]
+                }
+                let readingItems: [[String: Any]] = (0..<max(0, readingCount)).map { idx in
+                    var dict: [String: Any] = [
+                        "id": "r-\(latestDay)-\(idx)",
+                        "day": latestDay,
+                        "title": "延伸阅读文章 \(idx)：深入理解移动系统性能与并发架构",
+                        "source": "Engineering Weekly",
+                        "url": "https://example.com/article-\(latestDay)-\(idx)",
+                        "hook": "为什么移动端的布局反馈环与主线程图片分类会导致滑动掉帧（\(latestDay) #\(idx)）",
+                        "reason": "与你近期关注的 iOS / watchOS 稳定性排查高度相关",
+                        "topic_slug": "systems-\(idx)",
+                        "minutes": 6,
+                        "opened": false
+                    ]
+                    if includeImages {
+                        dict["image_file"] = "cover-\(latestDay)-\(idx).jpg"
+                    }
+                    return dict
+                }
+                let markdown = """
+                # 晨间简报 · \(latestDay)
+
+                ## 状态与节律
+                今天整体推进节奏紧凑，重点围绕手表录音稳定性、iPhone 切换流畅度与真机验证展开。
+
+                ## 今日脉络
+                - **手表录音可靠性** · 已定位并修复后台音频中断与历史回执对账风暴两个根因。
+                - **移动端交互性能** · 正在核对今日刊与转录标签切换期间的布局与异步刷新路径。
+                - **发布与交付** · 保持正常提交历史，完成真机安装与自动化回归校验。
+                """
+                self.sendJSON(on: conn, status: 200, object: [
+                    "day": latestDay,
+                    "briefing_markdown": markdown,
+                    "briefing_generated_at": now,
+                    "todos_updated_at": now,
+                    "updated_at": now,
+                    "reading": [
+                        "day": latestDay,
+                        "status": readingItems.isEmpty ? "empty" : "ready",
+                        "generated_at": now,
+                        "items": readingItems,
+                        "generating": false
+                    ],
+                    "todos": todos,
+                    "todos_generating": false,
+                    "available_days": days,
+                    "edition_summaries": summaries
+                ])
+            }
+            if lock.withLock({ holdBriefingEditionFlag }) {
+                lock.withLock { pendingBriefingEditions.append(respond) }
+            } else {
+                respond()
+            }
             return
         }
         if path == "/momo/v1/briefing/editions" {
@@ -1256,8 +1364,8 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(600))
         let idleTodayStats = probe.stopAndReset()
         XCTAssertEqual(idleTodayStats.turns16, 0, "Idle Today tab while .checking should have 0 main-thread turns >16.7ms, got maxTurn=\(idleTodayStats.maxTurnMs)ms")
-        XCTAssertLessThan(warmSwitchStats.maxTurnMs, 200.0, "Warm tab switches while .checking exceeded main-thread responsiveness budget")
-        XCTAssertEqual(warmSwitchStats.drops100, 0, "Warm tab switches while .checking dropped >=100ms frame(s)")
+        XCTAssertLessThan(warmSwitchStats.maxTurnMs, 200.0, "Warm tab switches while .checking exceeded main-thread responsiveness budget (maxTurn=\(warmSwitchStats.maxTurnMs)ms maxFrame=\(warmSwitchStats.maxFrameMs)ms drops100=\(warmSwitchStats.drops100) cpu=\(warmSwitchStats.cpuMs)ms)")
+        XCTAssertEqual(warmSwitchStats.drops100, 0, "Warm tab switches while .checking dropped >=100ms frame(s) (maxFrame=\(warmSwitchStats.maxFrameMs)ms maxTurn=\(warmSwitchStats.maxTurnMs)ms drops33=\(warmSwitchStats.drops33) frames=\(warmSwitchStats.frameCount) cpu=\(warmSwitchStats.cpuMs)ms)")
 
         if #available(iOS 18.0, *), !tbc.tabs.isEmpty { tbc.selectedTab = tbc.tabs[0] }
         server.releaseHeldCapabilities()
@@ -1267,6 +1375,741 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(25))
         }
         XCTAssertEqual(runtime.remoteAgent.connectionManager.state, .ready)
+    }
+
+    func testChatKeyboardDismissAndConnectingFocusHygiene() async throws {
+        final class SyntheticPanGestureRecognizer: UIPanGestureRecognizer {
+            var simulatedState: UIGestureRecognizer.State = .possible
+            var simulatedTranslation: CGPoint = .zero
+            override var state: UIGestureRecognizer.State {
+                get { simulatedState }
+                set { simulatedState = newValue }
+            }
+            override func translation(in view: UIView?) -> CGPoint {
+                simulatedTranslation
+            }
+        }
+
+        func collectSubviews<T: UIView>(ofType type: T.Type, in root: UIView) -> [T] {
+            var result: [T] = []
+            if let match = root as? T { result.append(match) }
+            for sub in root.subviews {
+                result.append(contentsOf: collectSubviews(ofType: type, in: sub))
+            }
+            return result
+        }
+
+        func hasLayerAnimation(named key: String, in root: CALayer) -> Bool {
+            if root.animation(forKey: key) != nil { return true }
+            for sub in root.sublayers ?? [] {
+                if hasLayerAnimation(named: key, in: sub) { return true }
+            }
+            return false
+        }
+
+        var sampleMessages: [[String: Any]] = []
+        let now = Date().timeIntervalSince1970
+        for i in 1...24 {
+            sampleMessages.append([
+                "id": "m-\(i)",
+                "seq": i,
+                "role": i.isMultiple(of: 2) ? "assistant" : "user",
+                "content": "这是第 \(i) 条对话消息，用于验证聊天页键盘收起展开与连接态输入稳定性。",
+                "created_at": now - Double(30 - i) * 60
+            ])
+        }
+        let (root, runtime, server, instanceID) = try await makeFixtureRuntime(messages: sampleMessages)
+        let (window, origRoot) = try activeWindow()
+        defer {
+            window.endEditing(true)
+            window.rootViewController = origRoot
+            cleanup(root: root, server: server, instanceID: instanceID)
+        }
+
+        await runtime.start()
+        runtime.leavingForeground()
+        await runtime.background()
+        try await Task.sleep(for: .milliseconds(50))
+
+        let host = UIHostingController(rootView: PhoneRootView(runtime: runtime).environment(\.scenePhase, .active))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(450))
+
+        for _ in 0..<40 {
+            if runtime.remoteAgent.connectionManager.state == .ready,
+               (runtime.remoteAgent.store?.messages.count ?? 0) == sampleMessages.count {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        try await Task.sleep(for: .milliseconds(350))
+
+        let composer = try XCTUnwrap(findSubview(ofType: ComposerUITextView.self, in: host.view))
+        let chatWeb = try XCTUnwrap(
+            collectSubviews(ofType: WKWebView.self, in: host.view).first(where: \.isUserInteractionEnabled),
+            "Expected interactive ChatWKWebView"
+        )
+        // 1. WKWebView.scrollView must not use .interactive dismiss alongside custom downward pan dismissal.
+        XCTAssertEqual(chatWeb.scrollView.keyboardDismissMode, .none)
+
+        let pan = try XCTUnwrap(chatWeb.gestureRecognizers?.compactMap { $0 as? UIPanGestureRecognizer }.first)
+        let coordinator = try XCTUnwrap(pan.delegate as? ChatWebCoordinator)
+
+        // 2. Single-shot downward drag dismissal: ignores small jitter, fires once on .changed, never fires on .ended.
+        let syntheticPan = SyntheticPanGestureRecognizer()
+        XCTAssertTrue(composer.becomeFirstResponder())
+        XCTAssertTrue(composer.isFirstResponder)
+
+        syntheticPan.simulatedState = .began
+        syntheticPan.simulatedTranslation = .zero
+        coordinator.dismissKeyboardOnDrag(syntheticPan)
+        XCTAssertTrue(composer.isFirstResponder, ".began must not dismiss")
+
+        syntheticPan.simulatedState = .changed
+        syntheticPan.simulatedTranslation = CGPoint(x: 0, y: 10)
+        coordinator.dismissKeyboardOnDrag(syntheticPan)
+        XCTAssertTrue(composer.isFirstResponder, "Sub-threshold drag must not dismiss")
+
+        syntheticPan.simulatedTranslation = CGPoint(x: 2, y: 24)
+        coordinator.dismissKeyboardOnDrag(syntheticPan)
+        XCTAssertFalse(composer.isFirstResponder, "Downward drag past threshold must dismiss composer once")
+
+        // If user immediately re-focuses before the drag finishes, subsequent .changed / .ended must NOT kill focus!
+        XCTAssertTrue(composer.becomeFirstResponder())
+        XCTAssertTrue(composer.isFirstResponder)
+        syntheticPan.simulatedTranslation = CGPoint(x: 0, y: 48)
+        coordinator.dismissKeyboardOnDrag(syntheticPan)
+        XCTAssertTrue(composer.isFirstResponder, "Subsequent .changed frame in same drag must not dismiss again")
+
+        syntheticPan.simulatedState = .ended
+        syntheticPan.simulatedTranslation = CGPoint(x: 0, y: 80)
+        coordinator.dismissKeyboardOnDrag(syntheticPan)
+        XCTAssertTrue(composer.isFirstResponder, ".ended must never dismiss a newly focused composer")
+
+        // Next fresh drag resets cleanly and dismisses once again.
+        syntheticPan.simulatedState = .began
+        syntheticPan.simulatedTranslation = .zero
+        coordinator.dismissKeyboardOnDrag(syntheticPan)
+        syntheticPan.simulatedState = .changed
+        syntheticPan.simulatedTranslation = CGPoint(x: 0, y: 26)
+        coordinator.dismissKeyboardOnDrag(syntheticPan)
+        XCTAssertFalse(composer.isFirstResponder, "New drag gesture must dismiss again")
+        syntheticPan.simulatedState = .ended
+        coordinator.dismissKeyboardOnDrag(syntheticPan)
+
+        // 3. PhoneTabBarEdgeTouchOverlay yields while keyboard is visible and resumes when hidden.
+        let tabBar = try XCTUnwrap(findSubview(ofType: UITabBar.self, in: window))
+        let tabBarFrame = tabBar.convert(tabBar.bounds, to: window)
+        let bottomEdgePoint = CGPoint(x: 74, y: window.bounds.maxY - 6)
+        let edgeOverlay = try XCTUnwrap(
+            collectSubviews(ofType: UIView.self, in: window).first {
+                String(describing: type(of: $0)).contains("PhoneTabBarEdgeTouchView")
+            }
+        )
+        XCTAssertTrue(edgeOverlay.hitTest(edgeOverlay.convert(bottomEdgePoint, from: window), with: nil) === edgeOverlay)
+        XCTAssertTrue(composer.becomeFirstResponder())
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertNil(
+            edgeOverlay.hitTest(edgeOverlay.convert(bottomEdgePoint, from: window), with: nil),
+            "Tab-bar edge overlay must yield while keyboard is visible"
+        )
+        window.endEditing(true)
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertTrue(
+            edgeOverlay.hitTest(edgeOverlay.convert(bottomEdgePoint, from: window), with: nil) === edgeOverlay,
+            "Tab-bar edge overlay must resume after keyboard hides (tabBarFrame=\(tabBarFrame))"
+        )
+
+        // 4. Connecting state (.checking) mounts Render-Server CABasicAnimation layers and keeps focus/resign fast.
+        runtime.leavingForeground()
+        await runtime.background()
+        try await Task.sleep(for: .milliseconds(50))
+        server.setHoldNextCapabilities(true)
+        runtime.remoteAgent.connectionManager.reset()
+        runtime.remoteAgent.connectionManager.activeRouteKind = .tailnet
+        let fgTask = Task { await runtime.foreground() }
+        for _ in 0..<80 {
+            if runtime.remoteAgent.connectionManager.state == .checking { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(runtime.remoteAgent.connectionManager.state, .checking)
+        try await Task.sleep(for: .milliseconds(350))
+        defer {
+            window.endEditing(true)
+            server.releaseHeldCapabilities()
+            _ = fgTask
+        }
+
+        XCTAssertTrue(hasLayerAnimation(named: "orbitSpin", in: host.view.layer), "Expected Render-Server orbitSpin CAAnimation")
+        XCTAssertTrue(hasLayerAnimation(named: "shimmerSweep", in: host.view.layer), "Expected Render-Server shimmerSweep CAAnimation")
+        XCTAssertTrue(hasLayerAnimation(named: "wavePulse", in: host.view.layer), "Expected Render-Server wavePulse CAAnimation")
+
+        let probe = MainThreadFrameProbe()
+        var warmResignTurns: [Double] = []
+        for cycle in 1...4 {
+            XCTAssertTrue(composer.becomeFirstResponder())
+            XCTAssertTrue(composer.isFirstResponder)
+            try await Task.sleep(for: .milliseconds(350))
+
+            probe.start()
+            window.endEditing(true)
+            XCTAssertFalse(composer.isFirstResponder)
+            try await Task.sleep(for: .milliseconds(350))
+            let resignStats = probe.stopAndReset()
+            if cycle >= 2 {
+                warmResignTurns.append(resignStats.maxTurnMs)
+            }
+        }
+        let maxWarmResignTurn = warmResignTurns.max() ?? 0
+        XCTAssertLessThan(
+            maxWarmResignTurn,
+            45.0,
+            "Connecting-state keyboard resign should stay responsive without SwiftUI repeatForever churn (turns=\(warmResignTurns))"
+        )
+
+        window.endEditing(true)
+        server.releaseHeldCapabilities()
+        await fgTask.value
+    }
+
+    func testComposerEditingStatePausesAvatarDuringTypingAndResumesAfterBlurSettle() async throws {
+        let controller = NativeComposerController()
+        let editingState = ComposerEditingState()
+        controller.editingState = editingState
+        XCTAssertFalse(editingState.isEditing)
+
+        // Focus flips isEditing asynchronously (zero synchronous SwiftUI work inside textViewDidBeginEditing).
+        controller.handleFocusChange(true, onCompose: {})
+        XCTAssertFalse(editingState.isEditing)
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertTrue(editingState.isEditing, "Avatar WKWebView must pause while keyboard/IME is active")
+
+        // Rapid blur -> re-focus within 250ms keeps Avatar paused without waking WebKit DisplayLink.
+        controller.handleFocusChange(false, onCompose: {})
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertTrue(editingState.isEditing, "Rapid collapse/expand must not bounce Avatar active mid-transition")
+        controller.handleFocusChange(true, onCompose: {})
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertTrue(editingState.isEditing)
+
+        // Settled blur resumes Avatar cleanly after the 250ms settle window.
+        controller.handleFocusChange(false, onCompose: {})
+        try await Task.sleep(for: .milliseconds(320))
+        XCTAssertFalse(editingState.isEditing, "Avatar must resume once keyboard dismissal settles")
+    }
+
+    func testTodayLoadingAndRapidTabSwitchingNeverFreezesMainThread() async throws {
+        var sampleMessages: [[String: Any]] = []
+        let now = Date().timeIntervalSince1970
+        for i in 1...16 {
+            sampleMessages.append([
+                "id": "m-\(i)",
+                "seq": i,
+                "role": i.isMultiple(of: 2) ? "assistant" : "user",
+                "content": "消息 \(i) 用于模拟真实对话状态。",
+                "created_at": now - Double(20 - i) * 60
+            ])
+        }
+        let (root, runtime, server, instanceID) = try await makeFixtureRuntime(messages: sampleMessages)
+        server.todayEditionDayCount = 28
+        server.todayEditionTodoCount = 11
+        server.todayEditionReadingCount = 2
+        server.setHoldBriefingEdition(true)
+
+        let (window, origRoot) = try activeWindow()
+        defer {
+            window.rootViewController = origRoot
+            cleanup(root: root, server: server, instanceID: instanceID)
+        }
+
+        // Start runtime first so local archive & remote connection are ready before hosting tabs.
+        await runtime.start()
+        let host = UIHostingController(rootView: PhoneRootView(runtime: runtime).environment(\.scenePhase, .active))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(400))
+
+        for _ in 0..<40 {
+            if runtime.remoteAgent.connectionManager.state == .ready { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(runtime.remoteAgent.connectionManager.state, .ready)
+
+        let tbc = try XCTUnwrap(findViewController(ofType: UITabBarController.self, in: host), "Missing UITabBarController")
+        let tabBar = try XCTUnwrap(findSubview(ofType: UITabBar.self, in: window), "Missing UITabBar")
+
+        // Background watchdog checking main-thread responsiveness every 50ms
+        final class WatchdogState: @unchecked Sendable {
+            let lock = NSLock()
+            var running = true
+            var maxStallMs: Double = 0
+            var stallsOver300: [Double] = []
+            func resetMetrics() {
+                lock.withLock {
+                    maxStallMs = 0
+                    stallsOver300.removeAll()
+                }
+            }
+        }
+        let watchdog = WatchdogState()
+        let watchdogQueue = DispatchQueue(label: "repro.main.watchdog", qos: .userInteractive)
+        watchdogQueue.async {
+            while watchdog.lock.withLock({ watchdog.running }) {
+                let sem = DispatchSemaphore(value: 0)
+                let start = CFAbsoluteTimeGetCurrent()
+                DispatchQueue.main.async { sem.signal() }
+                let waitResult = sem.wait(timeout: .now() + .seconds(3))
+                let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+                watchdog.lock.withLock {
+                    if elapsedMs > watchdog.maxStallMs { watchdog.maxStallMs = elapsedMs }
+                    if elapsedMs > 300 { watchdog.stallsOver300.append(elapsedMs) }
+                }
+                if waitResult == .timedOut {
+                    fputs("[REPRO_WATCHDOG] MAIN THREAD FROZEN > 3000ms!\n", stderr)
+                }
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+        }
+        defer { watchdog.lock.withLock { watchdog.running = false } }
+
+        // Phase 1: Cold-mount Today while /momo/v1/briefing/edition is HELD, switch across all tabs,
+        // and release the 28-day edition mid-switch.
+        for (idx, target) in [1, 2, 1, 2, 3, 1].enumerated() {
+            if #available(iOS 18.0, *), target < tbc.tabs.count {
+                tbc.selectedTab = tbc.tabs[target]
+            }
+            if idx == 2 {
+                server.releaseHeldBriefingEditions()
+            }
+            try await Task.sleep(for: .milliseconds(120))
+        }
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertEqual(runtime.remoteAgent.interestReading.availableDays.count, 28)
+        XCTAssertEqual(runtime.remoteAgent.interestReading.editionSummaryByDay.count, 28)
+
+        // Phase 2A: Warm human-cadence tab switches across Today(1), Transcripts(2), Memory(3), and Chat(0)
+        // while a 28-day Today refresh is actively in-flight and finishes mid-sequence.
+        watchdog.resetMetrics()
+        let probe = MainThreadFrameProbe()
+        server.setHoldBriefingEdition(true)
+        runtime.remoteAgent.interestReading.markStale()
+        let refreshTaskA = Task { await runtime.remoteAgent.interestReading.refresh(minimumInterval: 0) }
+        try await Task.sleep(for: .milliseconds(30))
+        var stepCountA = 0
+        await switchTabs([2, 1, 2, 0, 1, 2, 3, 0], tbc: tbc, tabBar: tabBar, window: window, probe: probe) { target in
+            XCTAssertEqual(tbc.selectedIndex, target)
+            stepCountA += 1
+            if stepCountA == 3 {
+                server.releaseHeldBriefingEditions()
+            }
+        }
+        await refreshTaskA.value
+        let warmStats = probe.stopAndReset()
+        let (warmMaxStall, warmStallsOver300) = watchdog.lock.withLock { (watchdog.maxStallMs, watchdog.stallsOver300) }
+
+        // Verify Chat WKWebView returned intact and visible (not stranded hidden on UIWindow).
+        let chatWebViews = Self.findAllSubviews(ofType: WKWebView.self, in: host.view)
+        XCTAssertFalse(chatWebViews.isEmpty, "Expected Chat WKWebViews re-adopted into host hierarchy after returning to Chat tab")
+        XCTAssertTrue(chatWebViews.allSatisfy { !$0.isHidden }, "Expected re-adopted Chat WKWebViews to be visible")
+
+        // Phase 2B: Rapid burst tab switching (60ms cadence) while Today refreshes — must never freeze or trigger
+        // synchronous WKWebView didMoveToWindow IPC blocks (>150ms).
+        watchdog.resetMetrics()
+        server.setHoldBriefingEdition(true)
+        runtime.remoteAgent.interestReading.markStale()
+        let refreshTaskB = Task { await runtime.remoteAgent.interestReading.refresh(minimumInterval: 0) }
+        try await Task.sleep(for: .milliseconds(30))
+        for (idx, target) in [1, 2, 1, 2, 0, 1, 2, 3, 1, 2, 0].enumerated() {
+            if #available(iOS 18.0, *), target < tbc.tabs.count {
+                tbc.selectedTab = tbc.tabs[target]
+            }
+            if idx == 4 {
+                server.releaseHeldBriefingEditions()
+            }
+            try await Task.sleep(for: .milliseconds(60))
+        }
+        await refreshTaskB.value
+        try await Task.sleep(for: .milliseconds(200))
+        let (burstMaxStall, burstStallsOver300) = watchdog.lock.withLock { (watchdog.maxStallMs, watchdog.stallsOver300) }
+        watchdog.lock.withLock { watchdog.running = false }
+
+        // Switch away to Today before tearing down rootViewController, then confirm zero parked WKWebViews leak on window.
+        if #available(iOS 18.0, *), tbc.tabs.count > 1 {
+            tbc.selectedTab = tbc.tabs[1]
+        }
+        try await Task.sleep(for: .milliseconds(80))
+        runtime.leavingForeground()
+        await runtime.background()
+        window.rootViewController = origRoot
+        window.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(100))
+        let leakedWebViews = window.subviews.filter { $0 is WKWebView }
+        XCTAssertTrue(leakedWebViews.isEmpty, "Expected zero parked WKWebViews remaining directly on UIWindow after teardown")
+
+        fputs("[REPRO_WARM] maxWatchdogStallMs=\(warmMaxStall) stallsOver300=\(warmStallsOver300) maxFrameMs=\(warmStats.maxFrameMs) maxTurnMs=\(warmStats.maxTurnMs) drops100=\(warmStats.drops100) cpuMs=\(warmStats.cpuMs)\n", stderr)
+        fputs("[REPRO_BURST] maxWatchdogStallMs=\(burstMaxStall) stallsOver300=\(burstStallsOver300)\n", stderr)
+        XCTAssertTrue(warmStallsOver300.isEmpty, "Warm Today-loading tab switches had >300ms watchdog stalls: \(warmStallsOver300)")
+        XCTAssertLessThan(warmMaxStall, 150.0, "Warm Today-loading tab switches stalled main thread \(warmMaxStall)ms")
+        XCTAssertLessThan(warmStats.maxTurnMs, 200.0, "Warm Today-loading tab switches maxTurnMs=\(warmStats.maxTurnMs)ms")
+        XCTAssertEqual(warmStats.drops100, 0, "Warm Today-loading tab switches had \(warmStats.drops100) >100ms frame drops (maxFrame=\(warmStats.maxFrameMs)ms)")
+        XCTAssertTrue(burstStallsOver300.isEmpty, "Burst Today-loading tab switches had >300ms watchdog stalls: \(burstStallsOver300)")
+        XCTAssertLessThan(burstMaxStall, 150.0, "Burst Today-loading tab switches stalled main thread \(burstMaxStall)ms")
+    }
+
+    func testTodayVerticalScrollWhileLoadingStaysSmooth() async throws {
+        // Generate a realistic 1280x800 JPEG photograph (non-title-card) to exercise cover download,
+        // Vision OCR classification, downsampled decode, and vertical scrolling concurrently.
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 1280, height: 800))
+        let syntheticPhoto = renderer.image { ctx in
+            let colors = [UIColor(red: 0.18, green: 0.34, blue: 0.48, alpha: 1).cgColor,
+                          UIColor(red: 0.86, green: 0.54, blue: 0.32, alpha: 1).cgColor] as CFArray
+            if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0, 1]) {
+                ctx.cgContext.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: 1280, y: 800), options: [])
+            }
+            UIColor.white.withAlphaComponent(0.25).setFill()
+            ctx.cgContext.fillEllipse(in: CGRect(x: 240, y: 180, width: 420, height: 420))
+        }
+        let jpegData = try XCTUnwrap(syntheticPhoto.jpegData(compressionQuality: 0.85))
+
+        let (root, runtime, server, instanceID) = try await makeFixtureRuntime(messages: [])
+        server.todayEditionDayCount = 28
+        server.todayEditionTodoCount = 11
+        server.todayEditionReadingCount = 4
+        server.todayEditionIncludeImages = true
+        server.briefingImagePayload = jpegData
+
+        let (window, origRoot) = try activeWindow()
+        defer {
+            window.rootViewController = origRoot
+            cleanup(root: root, server: server, instanceID: instanceID)
+        }
+
+        await runtime.start()
+        let host = UIHostingController(rootView: PhoneRootView(runtime: runtime).environment(\.scenePhase, .active))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(350))
+
+        for _ in 0..<40 {
+            if runtime.remoteAgent.connectionManager.state == .ready { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(runtime.remoteAgent.connectionManager.state, .ready)
+
+        let tbc = try XCTUnwrap(findViewController(ofType: UITabBarController.self, in: host))
+        // Switch to Today tab first and wait for initial layout to populate the vertical ScrollView.
+        if #available(iOS 18.0, *), tbc.tabs.count > 1 {
+            tbc.selectedTab = tbc.tabs[1]
+        }
+        for _ in 0..<60 {
+            if !runtime.remoteAgent.interestReading.items.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        try await Task.sleep(for: .milliseconds(150))
+
+        // Trigger a fresh Today reload + adjacent-day prefetch + memory sync while actively scrolling vertically!
+        server.setHoldBriefingEdition(true)
+        runtime.remoteAgent.interestReading.markStale()
+        let reloadTask = Task {
+            async let today: Void = runtime.remoteAgent.interestReading.refresh(minimumInterval: 0)
+            async let mems: Void = runtime.remoteAgent.context?.refreshMemories(minimumInterval: 0) ?? ()
+            await today
+            await mems
+        }
+
+        let probe = MainThreadFrameProbe()
+        probe.start()
+
+        // Find the active Today vertical UIScrollView (tallest contentSize.height among visible scroll views)
+        let scrollViews = Self.findAllSubviews(ofType: UIScrollView.self, in: host.view)
+        let verticalScroll = try XCTUnwrap(
+            scrollViews
+                .filter { $0.window != nil && !$0.isHidden && $0.bounds.height > 200 && $0.contentSize.height > $0.bounds.height + 50 }
+                .max { $0.contentSize.height < $1.contentSize.height },
+            "Expected scrollable Today vertical UIScrollView (found=\(scrollViews.map { "\($0.bounds.size)/\($0.contentSize)" }))"
+        )
+
+        var maxHeightJump: CGFloat = 0
+        var prevContentHeight = verticalScroll.contentSize.height
+        // Programmatic setContentOffset does not synthesize UIScrollView gesture phases;
+        // mirror SwiftUI's onScrollPhaseChange(.interacting -> .idle) during the active drag window.
+        runtime.remoteAgent.interestReading.setVerticalScrolling(true)
+        defer { runtime.remoteAgent.interestReading.setVerticalScrolling(false) }
+        let totalSteps = 120 // ~1.9s of continuous 60Hz vertical dragging during active load + prefetch + OCR
+        for step in 0..<totalSteps {
+            if step == 12 {
+                server.releaseHeldBriefingEditions()
+            }
+            let maxY = max(0, verticalScroll.contentSize.height - verticalScroll.bounds.height)
+            let progress = Double(step) / Double(max(1, totalSteps - 1))
+            let wave = progress < 0.5 ? (progress * 2.0) : ((1.0 - progress) * 2.0)
+            let targetY = CGFloat(wave) * maxY
+            verticalScroll.setContentOffset(CGPoint(x: 0, y: targetY), animated: false)
+            verticalScroll.layoutIfNeeded()
+            let curHeight = verticalScroll.contentSize.height
+            let delta = abs(curHeight - prevContentHeight)
+            if delta > maxHeightJump { maxHeightJump = delta }
+            prevContentHeight = curHeight
+            try await Task.sleep(for: .milliseconds(16))
+        }
+        await reloadTask.value
+        let stats = probe.stopAndReset()
+        runtime.remoteAgent.interestReading.setVerticalScrolling(false)
+        // Confirm deferred neighbor-day prefetch still warms cleanly once scrolling settles.
+        try await Task.sleep(for: .milliseconds(350))
+        runtime.leavingForeground()
+        await runtime.background()
+
+        fputs("[REPRO_TODAY_SCROLL] maxFrameMs=\(stats.maxFrameMs) maxTurnMs=\(stats.maxTurnMs) drops33=\(stats.drops33) drops100=\(stats.drops100) cpuMs=\(stats.cpuMs) maxHeightJump=\(maxHeightJump) contentH=\(verticalScroll.contentSize.height)\n", stderr)
+        XCTAssertLessThan(maxHeightJump, 1.0, "Today vertical scroll content height jumped \(maxHeightJump)pt during refresh/image arrival")
+        XCTAssertEqual(stats.drops100, 0, "Today vertical scroll while loading dropped >100ms frames: maxFrameMs=\(stats.maxFrameMs) drops100=\(stats.drops100)")
+        XCTAssertLessThan(stats.maxTurnMs, 45.0, "Today vertical scroll while loading had main-thread turn stall \(stats.maxTurnMs)ms (maxFrameMs=\(stats.maxFrameMs), drops33=\(stats.drops33))")
+        XCTAssertLessThan(stats.drops33, 3, "Today vertical scroll while loading had \(stats.drops33) >33ms frame drops (maxFrameMs=\(stats.maxFrameMs))")
+    }
+
+    func testChatKeyboardDockedContainerEliminatesSafeAreaInsetAndRecoversZombieSessions() async throws {
+        var sampleMessages: [[String: Any]] = []
+        let now = Date().timeIntervalSince1970
+        for i in 1...16 {
+            sampleMessages.append([
+                "id": "m-\(i)",
+                "seq": i,
+                "role": i.isMultiple(of: 2) ? "assistant" : "user",
+                "content": "消息 \(i) 用于验证原生 UIKit composerBottomConstraint 聊天键盘架构。",
+                "created_at": now - Double(20 - i) * 60
+            ])
+        }
+        let (root, runtime, server, instanceID) = try await makeFixtureRuntime(messages: sampleMessages)
+        let (window, origRoot) = try activeWindow()
+        defer {
+            window.endEditing(true)
+            window.rootViewController = origRoot
+            cleanup(root: root, server: server, instanceID: instanceID)
+        }
+
+        await runtime.start()
+        let host = UIHostingController(rootView: PhoneRootView(runtime: runtime).environment(\.scenePhase, .active))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(450))
+
+        let tbc = try XCTUnwrap(findViewController(ofType: UITabBarController.self, in: host))
+        let composer = try XCTUnwrap(findSubview(ofType: ComposerUITextView.self, in: host.view))
+        let tabBar = try XCTUnwrap(findSubview(ofType: UITabBar.self, in: window))
+        let chatWeb = try XCTUnwrap(
+            Self.findAllSubviews(ofType: WKWebView.self, in: host.view).first(where: \.isUserInteractionEnabled)
+        )
+        XCTAssertFalse(chatWeb.canBecomeFirstResponder, "Read-only ChatWKWebView must never steal first responder from ComposerUITextView")
+
+        // 1. Verify responder chain routes directly through native UIKit ChatKeyboardDockedViewController
+        //    with ZERO dead NavigationStackHostingController / UIKitNavigationController wrappers.
+        let chainNames = sequence(first: composer as UIResponder) { $0.next }
+            .prefix(20)
+            .map { String(describing: type(of: $0)) }
+        XCTAssertTrue(
+            chainNames.contains { $0.contains("ChatKeyboardDockedViewController") },
+            "Expected ChatKeyboardDockedViewController in composer responder chain: \(chainNames)"
+        )
+        XCTAssertFalse(
+            chainNames.contains { $0.contains("NavigationStackHostingController") || $0.contains("UIKitNavigationController") },
+            "Chat tab must not wrap PhoneRemoteView in an empty NavigationStack: \(chainNames)"
+        )
+
+        // 2. Baseline geometry: composer sits cleanly above floating TabBar (no gap, no overlap).
+        let tabBarFrame = tabBar.convert(tabBar.bounds, to: window)
+        let baselineFrame = composer.convert(composer.bounds, to: window)
+        XCTAssertLessThanOrEqual(baselineFrame.maxY, tabBarFrame.minY, "Composer must rest above UITabBar at baseline")
+        XCTAssertGreaterThan(baselineFrame.maxY, tabBarFrame.minY - 40, "Baseline composer should sit snugly above UITabBar (composer=\(baselineFrame), tabBar=\(tabBarFrame))")
+
+        // 3. Focus lifts composer via UIKit composerBottomConstraint; tab switch resigns cleanly;
+        //    returning to Chat lands back at exact baseline (never stranded with a blank white gap).
+        XCTAssertTrue(composer.becomeFirstResponder())
+        try await Task.sleep(for: .milliseconds(500))
+        let focusedFrame = composer.convert(composer.bounds, to: window)
+        XCTAssertTrue(composer.isFirstResponder)
+        XCTAssertLessThan(focusedFrame.maxY, baselineFrame.maxY - 120, "Explicit composerBottomConstraint must lift composer above keyboard (focused=\(focusedFrame), baseline=\(baselineFrame))")
+
+        // Edge touch overlay must yield while composer is first responder.
+        let edgeOverlay = try XCTUnwrap(
+            Self.findAllSubviews(ofType: UIView.self, in: window).first {
+                String(describing: type(of: $0)).contains("PhoneTabBarEdgeTouchView")
+            }
+        )
+        let bottomEdge = CGPoint(x: 74, y: window.bounds.maxY - 6)
+        XCTAssertNil(edgeOverlay.hitTest(edgeOverlay.convert(bottomEdge, from: window), with: nil))
+
+        if #available(iOS 18.0, *), tbc.tabs.count > 1 { tbc.selectedTab = tbc.tabs[1] }
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertFalse(composer.isFirstResponder, "Leaving Chat tab must cleanly resign composer before detachment")
+
+        if #available(iOS 18.0, *), tbc.tabs.count > 0 { tbc.selectedTab = tbc.tabs[0] }
+        try await Task.sleep(for: .milliseconds(250))
+        let returnedFrame = composer.convert(composer.bounds, to: window)
+        XCTAssertEqual(returnedFrame.maxY, baselineFrame.maxY, accuracy: 2.0, "Returning to Chat must restore exact baseline without stale blank gap")
+
+        // Re-focus and verify IME commit works cleanly after tab round-trip.
+        XCTAssertTrue(composer.becomeFirstResponder())
+        try await Task.sleep(for: .milliseconds(200))
+        composer.setMarkedText("jiagou", selectedRange: NSRange(location: 6, length: 0))
+        composer.insertText("架构重构验证")
+        XCTAssertEqual(composer.text, "架构重构验证")
+        XCTAssertEqual(runtime.remoteAgent.store?.draft, "架构重构验证")
+
+        // Background notification cleanly resigns active first responder before another app claims 3rd-party IME.
+        NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertFalse(composer.isFirstResponder, "didEnterBackground must resign active composer cleanly")
+
+        runtime.leavingForeground()
+        await runtime.background()
+
+        // 4. Deterministic unit verification of NativeComposerController self-healing paths:
+        let isolatedTV = ComposerUITextView(frame: CGRect(x: 0, y: 0, width: 260, height: 44), textContainer: nil)
+        let testVC = UIViewController()
+        testVC.view.addSubview(isolatedTV)
+        window.rootViewController = testVC
+        window.makeKeyAndVisible()
+
+        let ctrl = NativeComposerController()
+        ctrl.hardwareKeyboardProvider = { false }
+        ctrl.activeAppStateProvider = { true }
+        ctrl.tapRecoveryMinFocusAge = .zero
+        ctrl.recoveryCooldown = .milliseconds(80)
+        ctrl.resetReFocusDelay = .milliseconds(30)
+        ctrl.autoRecoveryWatchdogDelay = .seconds(10)
+        ctrl.attach(isolatedTV)
+
+        XCTAssertTrue(isolatedTV.becomeFirstResponder())
+        ctrl.handleFocusChange(true, onCompose: {})
+        // Simulate 3rd-party IME collapsed to 73pt globe-only dock bar; tapping composer triggers bounded reset.
+        ctrl.handleKeyboardNotification(
+            name: "didShow",
+            endFrame: CGRect(x: 0, y: window.bounds.maxY - 73, width: window.bounds.width, height: 73),
+            isDidHide: false
+        )
+        XCTAssertFalse(ctrl.hasHealthySoftwareKeyboard)
+        ctrl.handleComposerTap(isolatedTV)
+        XCTAssertEqual(ctrl.recoveryAttemptCount, 1, "Tap while collapsed to 73pt dock bar must trigger session reset")
+        XCTAssertFalse(isolatedTV.isFirstResponder, "Session reset resigns stale responder first")
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertTrue(isolatedTV.isFirstResponder, "Session reset re-focuses composer cleanly")
+
+        // Cooldown prevents thrashing on rapid repeated taps.
+        ctrl.handleComposerTap(isolatedTV)
+        XCTAssertEqual(ctrl.recoveryAttemptCount, 1, "Cooldown must prevent rapid reset thrashing")
+
+        // Hardware keyboard suppresses software-height recovery.
+        try await Task.sleep(for: .milliseconds(100))
+        ctrl.hardwareKeyboardProvider = { true }
+        ctrl.handleComposerTap(isolatedTV)
+        XCTAssertEqual(ctrl.recoveryAttemptCount, 1, "Hardware keyboard must never trigger software-keyboard reset")
+
+        // Stale didHide from a prior resign before the keyboard presents in the current focus
+        // must NEVER prematurely resign a newly focused composer.
+        ctrl.hardwareKeyboardProvider = { false }
+        ctrl.handleFocusChange(true, onCompose: {})
+        ctrl.handleKeyboardNotification(
+            name: "didHide",
+            endFrame: CGRect(x: 0, y: window.bounds.maxY, width: window.bounds.width, height: 0),
+            isDidHide: true
+        )
+        XCTAssertEqual(ctrl.zombieResignCount, 0, "Stale didHide before presentation must not kill fresh focus")
+        XCTAssertTrue(isolatedTV.isFirstResponder)
+
+        // Silent keyboard vanish AFTER presentation (didHide while still first responder) resigns zombie responder.
+        ctrl.handleKeyboardNotification(
+            name: "didShow",
+            endFrame: CGRect(x: 0, y: window.bounds.maxY - 329, width: window.bounds.width, height: 329),
+            isDidHide: false
+        )
+        try await Task.sleep(for: .milliseconds(320))
+        ctrl.handleKeyboardNotification(
+            name: "didHide",
+            endFrame: CGRect(x: 0, y: window.bounds.maxY, width: window.bounds.width, height: 0),
+            isDidHide: true
+        )
+        XCTAssertEqual(ctrl.zombieResignCount, 1, "Silent keyboardDidHide after presentation must resign zombie first responder")
+        XCTAssertFalse(isolatedTV.isFirstResponder)
+        ctrl.detach(isolatedTV)
+
+        // 5. Watchdog auto-recovery must stay bounded to AT MOST 1 attempt per user focus even when
+        //    keyboard overlap remains < 120pt well past watchdog + confirm + reset + cooldown.
+        final class FocusBridgeDelegate: NSObject, UITextViewDelegate {
+            let onFocus: (Bool) -> Void
+            init(onFocus: @escaping (Bool) -> Void) { self.onFocus = onFocus }
+            func textViewDidBeginEditing(_ textView: UITextView) { onFocus(true) }
+            func textViewDidEndEditing(_ textView: UITextView) { onFocus(false) }
+        }
+        let watchdogTV = ComposerUITextView(frame: CGRect(x: 0, y: 0, width: 260, height: 44), textContainer: nil)
+        // Collapsed 1pt custom inputView keeps real UIKit keyboard overlap < 120pt natively across
+        // becomeFirstResponder() / resignFirstResponder() so the watchdog exercises the real reset path.
+        watchdogTV.inputView = UIView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
+        let watchdogVC = UIViewController()
+        watchdogVC.view.addSubview(watchdogTV)
+        window.rootViewController = watchdogVC
+        window.makeKeyAndVisible()
+
+        let watchdogCtrl = NativeComposerController()
+        watchdogCtrl.hardwareKeyboardProvider = { false }
+        watchdogCtrl.activeAppStateProvider = { true }
+        watchdogCtrl.autoRecoveryWatchdogDelay = .milliseconds(60)
+        watchdogCtrl.autoRecoveryConfirmDelay = .milliseconds(40)
+        watchdogCtrl.resetReFocusDelay = .milliseconds(25)
+        watchdogCtrl.recoveryCooldown = .milliseconds(80)
+        let bridge = FocusBridgeDelegate { focused in
+            watchdogCtrl.handleFocusChange(focused, onCompose: {})
+        }
+        watchdogTV.delegate = bridge
+        watchdogCtrl.attach(watchdogTV)
+
+        XCTAssertTrue(watchdogTV.becomeFirstResponder())
+        // Wait well past autoRecoveryWatchdogDelay + autoRecoveryConfirmDelay + resetReFocusDelay + recoveryCooldown
+        // (> 2 full cycles) while overlap stays < 120pt.
+        try await Task.sleep(for: .milliseconds(550))
+        XCTAssertEqual(
+            watchdogCtrl.recoveryAttemptCount,
+            1,
+            "Watchdog auto-recovery must fire at most once per user focus and never oscillate in a resign/re-focus loop"
+        )
+        XCTAssertTrue(watchdogTV.isFirstResponder, "Composer should remain focused after its single bounded watchdog reset")
+        watchdogCtrl.detach(watchdogTV)
+        watchdogTV.delegate = nil
+        _ = bridge
+    }
+
+    func testPhoneSourcesReaderOffMainMotionCallbackNeverTrapsSwift6Isolation() async throws {
+        final class BackgroundMotionManagerFake: CMMotionActivityManager, @unchecked Sendable {
+            override func queryActivityStarting(
+                from start: Date,
+                to end: Date,
+                to queue: OperationQueue,
+                withHandler handler: @escaping CMMotionActivityQueryHandler
+            ) {
+                queue.addOperation {
+                    XCTAssertFalse(Thread.isMainThread, "Motion query callback must execute on background utility OperationQueue")
+                    handler([], nil)
+                }
+            }
+        }
+        let bgQueue = OperationQueue()
+        bgQueue.name = "test.phone-sources.motion"
+        bgQueue.maxConcurrentOperationCount = 1
+        bgQueue.qualityOfService = .utility
+
+        let fake = BackgroundMotionManagerFake()
+        let now = Date()
+        let records = try await PhoneSourcesReader.queryMergedMotionRecords(
+            using: fake,
+            queue: bgQueue,
+            from: now.addingTimeInterval(-3600),
+            to: now
+        )
+        XCTAssertEqual(records.count, 0)
     }
 
     private func switchTabs(
@@ -1301,9 +2144,13 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
     }
 
     private static func findControls(in root: UIView) -> [UIControl] {
-        var found: [UIControl] = []
-        if let c = root as? UIControl { found.append(c) }
-        for child in root.subviews { found.append(contentsOf: findControls(in: child)) }
+        findAllSubviews(ofType: UIControl.self, in: root)
+    }
+
+    private static func findAllSubviews<T: UIView>(ofType type: T.Type, in root: UIView) -> [T] {
+        var found: [T] = []
+        if let v = root as? T { found.append(v) }
+        for child in root.subviews { found.append(contentsOf: findAllSubviews(ofType: type, in: child)) }
         return found
     }
 

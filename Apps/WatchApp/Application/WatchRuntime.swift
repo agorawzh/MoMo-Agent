@@ -54,7 +54,13 @@ final class WatchRuntime {
     private(set) var captureIntent = CaptureIntent.stopped
     private(set) var sessionID: UUID?
     private(set) var epochID: UUID?
-    private(set) var pendingChunkCount = 0
+    private(set) var pendingChunkCount = 0 {
+        didSet {
+            if pendingChunkCount == 0 {
+                pendingAudioSubmissionTimes.removeAll()
+            }
+        }
+    }
     private(set) var pendingDuration: TimeInterval = 0
     private(set) var queuedFileCount = 0
     private(set) var synchronizationState = WatchSynchronizationState.waitingForConnection
@@ -72,7 +78,6 @@ final class WatchRuntime {
     private(set) var inputLevel: Float = 0
     private(set) var diagnostic: CaptureDiagnostic?
     private(set) var continuityActive = false
-    private(set) var currentHeartRateBPM: Double?
     var elapsedSeconds: Double { completedSeconds + (epochID == nil ? 0 : Double(observedFrames) / 16_000) }
     private var observedFrames: Int64 {
         max(captureState.capturedFrames, progressDelivery?.latest?.frames ?? 0)
@@ -153,8 +158,13 @@ final class WatchRuntime {
     @ObservationIgnored private var localSyncRetryAt: TimeInterval = 0
     @ObservationIgnored private var localSyncBackoff = LinkRetryBackoff()
     @ObservationIgnored private var lastObservedLocalSyncEndpoint: LocalSyncEndpoint?
+    private static let reconciliationGraceInterval: TimeInterval = 90
+    private static let storageCompactionInterval: TimeInterval = 3_600
     @ObservationIgnored private var reconciliationRequested = true
     @ObservationIgnored private var lastReconciliationRoundAt: TimeInterval = -.infinity
+    @ObservationIgnored private var lastAdmittedAudioBatchPosition: Int64?
+    @ObservationIgnored private var pendingAudioSubmissionTimes: [UUID: TimeInterval] = [:]
+    @ObservationIgnored private var lastStorageCompactionAt: TimeInterval = -.infinity
     @ObservationIgnored private var inboxSyncFailure: String?
     @ObservationIgnored private var transportSyncFailure: String?
     @ObservationIgnored private var pendingReceiverControl: ControlMessage?
@@ -222,7 +232,6 @@ final class WatchRuntime {
         continuitySession.onUpdate = { [weak self] in
             guard let self else { return }
             self.continuityActive = self.continuitySession.isActive
-            self.currentHeartRateBPM = self.continuitySession.currentHeartRateBPM
         }
         let names: [Notification.Name] = [
             Notification.Name("WKInterfaceDeviceBatteryStateDidChangeNotification"),
@@ -718,6 +727,8 @@ final class WatchRuntime {
         fileCursor = 0
         fileCursorLoaded = true
         audioBlockCursor = 0
+        lastAdmittedAudioBatchPosition = nil
+        pendingAudioSubmissionTimes.removeAll()
         needsPostActivationWrap = false
         try await store.saveFileTransferPosition(0)
         reconciliationRequested = true
@@ -745,7 +756,7 @@ final class WatchRuntime {
                 transportSyncFailure = String(localized: "传输失败：\(error.diagnosticDescription)")
                 refreshSyncFailure()
             }
-        case .fileTransportFinished(let chunkID, let error):
+        case .fileTransportFinished(_, let error):
             energyCounters.fileCompletions += 1
             if let error {
                 energyCounters.transferFailures += 1
@@ -757,14 +768,8 @@ final class WatchRuntime {
                 transportSyncFailure = nil
                 refreshSyncFailure()
             }
-            do {
-                if error == nil, try await store.receiptRequiresReconciliation(chunkID: chunkID) { reconciliationRequested = true }
-            }
-            catch {
-                transportSyncFailure = String(localized: "待重传片段尚未读取：\(error.localizedDescription)")
-                refreshSyncFailure()
-            }
         case .audioBlockSourceInvalid(let chunkID):
+            pendingAudioSubmissionTimes.removeValue(forKey: chunkID)
             invalidAudioBlockSources.insert(chunkID)
             if let chunk = try? await store.chunk(id: chunkID) {
                 _ = try? await store.originalAvailableForTransferRetry(chunk.envelope, maximumValidationBytes: Int64.max)
@@ -946,7 +951,8 @@ final class WatchRuntime {
                 if deferredInterruptionResume == captureState.generation {
                     deferredInterruptionResume = nil
                     await recoverCapture(generation: captureState.generation,
-                                         recoverInterruptedSession: audioSession.microphoneGate.interruptionActive)
+                                         recoverInterruptedSession: audioSession.microphoneGate.interruptionActive,
+                                         preferImmediate: true)
                 }
                 throw CancellationError()
             }
@@ -989,7 +995,9 @@ final class WatchRuntime {
             inputLevel = progress.normalizedLevel
         }
         if hasSealedChunk {
-            requestReconciliation(flushAudio: true)
+            // Preserve the 5-minute unattended battery batching window; admitAudioBatch() still
+            // flushes immediately when screen-active, peer-viewed, charging, marked, or stopped.
+            requestReconciliation(flushAudio: false)
         }
         else { requestStatusPublication(force: previousActivity != captureState.activity) }
     }
@@ -1177,7 +1185,7 @@ final class WatchRuntime {
             // Only an ended interruption may get here; setActive still owns admission.
             if finalizing || startupFailureCleanup || startup != nil || worker != nil { return }
             deferredInterruptionResume = nil
-            await recoverCapture(generation: captureState.generation)
+            await recoverCapture(generation: captureState.generation, preferImmediate: true)
         case .routeChanged(let reason, let builtIn):
             // Activation/deactivation and headphone OUTPUT changes also emit notifications.
             // A still-valid built-in input must not cancel the first start or pause a live recording.
@@ -1228,7 +1236,8 @@ final class WatchRuntime {
             deferredInterruptionResume = nil
             if (recover || deferred), !audioInterruptionActive {
                 await recoverCapture(generation: generation,
-                                     recoverInterruptedSession: deferred && audioSession.microphoneGate.interruptionActive)
+                                     recoverInterruptedSession: deferred && audioSession.microphoneGate.interruptionActive,
+                                     preferImmediate: deferred)
             } else if !audioInterruptionActive {
                 failure = code == .encoderStalled ? String(localized: "录音处理未能继续，已保留封口原音。请重试录音。") : String(localized: "录音已中断，请继续录音。")
             }
@@ -1238,13 +1247,19 @@ final class WatchRuntime {
         }
     }
 
-    private func recoverCapture(generation: UInt64, recoverInterruptedSession: Bool = false) async {
+    private func recoverCapture(generation: UInt64, recoverInterruptedSession: Bool = false,
+                                preferImmediate: Bool = false) async {
         guard !requiresStartTap, captureState.generation == generation, captureState.intent == .recording,
               captureState.activity == .interrupted,
               !audioInterruptionActive, (recoverInterruptedSession || !audioSession.microphoneGate.interruptionActive),
               !finalizing, !startupFailureCleanup, startup == nil, worker == nil else { return }
-        await captureRecovery.request { [weak self] in
+        await captureRecovery.request(preferImmediate: preferImmediate) { [weak self] in
             guard let self, !self.requiresStartTap, self.captureState.generation == generation,
+                  self.captureState.intent == .recording, self.captureState.activity == .interrupted,
+                  !self.audioInterruptionActive, (recoverInterruptedSession || !self.audioSession.microphoneGate.interruptionActive),
+                  !self.finalizing, !self.startupFailureCleanup, self.startup == nil, self.worker == nil else { return }
+            if self.shouldUseContinuitySession { await self.continuitySession.ensureActive() }
+            guard !self.requiresStartTap, self.captureState.generation == generation,
                   self.captureState.intent == .recording, self.captureState.activity == .interrupted,
                   !self.audioInterruptionActive, (recoverInterruptedSession || !self.audioSession.microphoneGate.interruptionActive),
                   !self.finalizing, !self.startupFailureCleanup, self.startup == nil, self.worker == nil else { return }
@@ -1454,11 +1469,16 @@ final class WatchRuntime {
                             guard try await store.boundReceiver() != nil, pendingReceiver == nil else { continue }
                             do {
                                 let outcome = try await store.applyReconciliationResponse(response)
-                                if outcome.requiresFreshRequest { reconciliationRequested = true }
+                                if !outcome.retryChunkIDs.isEmpty {
+                                    transport.allowFileReplay(chunkIDs: outcome.retryChunkIDs)
+                                }
                                 for deletion in outcome.deletions { try await applyDeletion(deletion) }
                                 for applied in outcome.receiptApplications {
+                                    pendingAudioSubmissionTimes.removeValue(forKey: applied.receipt.chunkID)
                                     try transport.confirmFileDelivery(applied.receipt)
                                 }
+                                for chunkID in outcome.conflictingChunkIDs { pendingAudioSubmissionTimes.removeValue(forKey: chunkID) }
+                                for chunkID in outcome.unavailableChunkIDs { pendingAudioSubmissionTimes.removeValue(forKey: chunkID) }
                                 if !outcome.unconfirmedReceiptApplications.isEmpty {
                                     for applied in outcome.unconfirmedReceiptApplications {
                                         try transport.allowControlReplay(.receiptApplied(applied))
@@ -1539,6 +1559,20 @@ final class WatchRuntime {
                 } else {
                     for deletion in try await store.pendingDeletions() where deletion.libraryInstanceID != nil { try await applyDeletion(deletion) }
                     _ = try await store.cleanupAcknowledgedChunks()
+                    let compactionUptime = ProcessInfo.processInfo.systemUptime
+                    if archiveState == .ready, localBulkSyncTask == nil,
+                       worker == nil, startup == nil, !finalizing,
+                       captureState.activity != .recording, captureState.activity != .starting,
+                       compactionUptime - lastStorageCompactionAt >= Self.storageCompactionInterval {
+                        lastStorageCompactionAt = compactionUptime
+                        if (try? await store.compactStorageIfNeeded()) == true {
+                            fileCursorLoaded = false
+                            fileCursor = 0
+                            audioBlockCursor = 0
+                            controlCursors.removeAll()
+                            lastAdmittedAudioBatchPosition = nil
+                        }
+                    }
                     let summary = try await store.queueSummary(sessionID: sessionID)
                     if summary.pendingChunkCount < pendingChunkCount { resetAutomaticRecovery() }
                     pendingChunkCount = summary.pendingChunkCount
@@ -1556,30 +1590,6 @@ final class WatchRuntime {
                     if connectivityGrant { grantSubmitted = true }
                     if !connectivityGrant, transport.isReachable, phoneStatus == nil, pendingChunkCount > 0 {
                         transport.requestPeerStatus()
-                    }
-                    let replay = try await store.pendingFileReplays()
-                    transport.allowFileReplay(chunkIDs: replay)
-                    if !replay.isEmpty {
-                        try transport.refreshFileQueue()
-                        var scheduled: [UUID] = []
-                        for id in replay {
-                            guard grantID == startingGrant else { return }
-                            guard let chunk = try await store.chunk(id: id), chunk.state == .ready else {
-                                scheduled.append(id)
-                                continue
-                            }
-                            let result = try transport.transferFileResult(
-                                at: chunk.audioURL,
-                                envelope: chunk.envelope,
-                                refreshQueue: false)
-                            if result == .submitted || result == .alreadySubmitted {
-                                scheduled.append(id)
-                            }
-                            if result == .deferred { break }
-                        }
-                        if !scheduled.isEmpty {
-                            try await store.fileReplaysScheduled(scheduled)
-                        }
                     }
                     // Hand sealed files to the OS even if the interactive channel goes away.
                     var fileSubmissionError: Error?
@@ -1631,11 +1641,12 @@ final class WatchRuntime {
             guard try await store.chunk(id: receipt.chunkID) != nil else { continue }
             do {
                 let applied = try await store.applyReceipt(receipt)
+                pendingAudioSubmissionTimes.removeValue(forKey: receipt.chunkID)
                 invalidAudioBlockSources.remove(receipt.chunkID)
                 try transport.confirmFileDelivery(applied.receipt)
                 try transport.allowControlReplay(.receiptApplied(applied))
                 appliedItems.append(applied)
-            } catch RecordingError.receiptNeedsReconciliation, RecordingError.receiptMismatch {
+            } catch RecordingError.receiptMismatch {
                 reconciliationRequested = true
             } catch RecordingError.missingChunk, RecordingError.deletedSession, RecordingError.receiverMismatch {
                 continue
@@ -1656,23 +1667,30 @@ final class WatchRuntime {
         let receiver = try await store.boundReceiver()
         var channelDeferred = false
         var sentInteractiveControl = false
+        let admittedThrough = try await admitAudioBatch()
         let startingRound = try await store.reconciliationRoundIsComplete()
         let nowUptime = ProcessInfo.processInfo.systemUptime
-        let roundInterval: TimeInterval = transport.isReachable ? 30 : 120
-        if pendingChunkCount > 0, nowUptime - lastReconciliationRoundAt >= roundInterval {
+        let roundInterval: TimeInterval = transport.isReachable ? 90 : 300
+        let audioBatchGraceElapsed = pendingAudioSubmissionTimes.values.min().map {
+            nowUptime - $0 >= Self.reconciliationGraceInterval
+        } ?? true
+        if pendingChunkCount > 0, !waitingForAudioBatch, audioBatchGraceElapsed,
+           nowUptime - lastReconciliationRoundAt >= roundInterval {
             reconciliationRequested = true
             replayReconciliationRequest = true
             if !startingRound {
                 lastReconciliationRoundAt = nowUptime
             }
         }
-        let admittedThrough = try await admitAudioBatch()
-        if let request = try await store.nextReconciliationRequest(
+        // Only reconcile unresolved local chunks that have been admitted for transfer;
+        // never re-audit already-removed history or race freshly submitted files before their receipt returns.
+        let canStartOrContinueReconciliation = pendingChunkCount > 0
+            && !waitingForAudioBatch
+            && (!startingRound || reconciliationRequested)
+        if canStartOrContinueReconciliation, let request = try await store.nextReconciliationRequest(
             sourceDeviceID: sourceDeviceID,
             beginNewRound: reconciliationRequested,
-            through: admittedThrough,
-            preferPending: true,
-            allowHistoricalAudit: pendingChunkCount == 0) {
+            through: admittedThrough) {
             guard grantID == startingGrant else { return }
             if startingRound {
                 reconciliationRequested = false
@@ -1692,7 +1710,7 @@ final class WatchRuntime {
                     _ = try budget.include(message)
                 }
             }
-        } else if reconciliationRequested && !startingRound {
+        } else if canStartOrContinueReconciliation && reconciliationRequested && !startingRound {
             // Skipping deleted tail rows can finish the old round without starting the requested fresh one.
             reconcileAgain = true
         } else {
@@ -1790,17 +1808,32 @@ final class WatchRuntime {
     }
 
     private func admitAudioBatch() async throws -> Int64 {
-        let hasLocalSyncEndpoint: Bool = {
-            guard case .phone(let payload) = phoneStatus?.payload else { return false }
-            return payload.localSync != nil
-        }()
-        let interactiveFlush = !connectivityGrant
-            && (transport.isReachable || presentationActive || statusBudget.isPeerViewing(now: ProcessInfo.processInfo.systemUptime) || hasLocalSyncEndpoint)
+        let batteryState = WKInterfaceDevice.current().batteryState
+        let isChargingOrFull = batteryState == .charging || batteryState == .full
+        let interactive = presentationActive || statusBudget.isPeerViewing(now: ProcessInfo.processInfo.systemUptime)
+        // Unattended background recording on battery keeps the 5-minute batching window intact
+        // instead of waking Bluetooth every 60s merely because the paired iPhone is reachable.
+        let interactiveFlush = !connectivityGrant && (interactive || isChargingOrFull)
         let flush = flushAudioBatch || interactiveFlush
         flushAudioBatch = false
         do {
             let end = try await store.audioTransferBatchEnd(force: flush)
+            let previous = lastAdmittedAudioBatchPosition
+            lastAdmittedAudioBatchPosition = end
             let ready = try await store.pendingChunkBatch(after: 0, through: end, limit: 1)
+            if ready.isEmpty {
+                // Every admitted chunk is confirmed or removed; clear any lingering submission timestamps
+                // so the next admitted batch receives a full grace window even if a newer chunk sealed first.
+                pendingAudioSubmissionTimes.removeAll()
+            } else if let previous, end > previous {
+                let now = ProcessInfo.processInfo.systemUptime
+                for entry in try await store.pendingChunkPage(after: previous, through: end, limit: 64) {
+                    let id = entry.chunk.envelope.manifest.chunkID
+                    if pendingAudioSubmissionTimes[id] == nil {
+                        pendingAudioSubmissionTimes[id] = now
+                    }
+                }
+            }
             waitingForAudioBatch = pendingChunkCount > 0 && ready.isEmpty
             audioBatchRetryDelay = waitingForAudioBatch ? try await store.nextAudioBatchDelay() : nil
             return end
@@ -1844,7 +1877,7 @@ final class WatchRuntime {
                     envelope: entry.chunk.envelope,
                     refreshQueue: false)
                 if result == .submitted {
-                    try await self.store.fileReplaysScheduled([id])
+                    self.noteFreshAudioSubmission(chunkID: id)
                 }
                 return result
             }
@@ -1939,10 +1972,17 @@ final class WatchRuntime {
             if try transport.transferAudioBlocks(at: chunk.audioURL, envelope: chunk.envelope,
                 receiverDeviceID: receiver.deviceID, libraryInstanceID: receiver.libraryInstanceID,
                 binaryFraming: payload.binaryAudioBlocks == true) {
+                noteFreshAudioSubmission(chunkID: candidate.id)
                 if let sequence = candidate.sequence { audioBlockCursor = sequence }
                 return
             }
         }
+    }
+
+    /// Track per-chunk submission uptime so confirmed older chunks immediately release the
+    /// 90-second reconciliation grace anchor for newer chunks without starving lost receipts.
+    private func noteFreshAudioSubmission(chunkID: UUID) {
+        pendingAudioSubmissionTimes[chunkID] = ProcessInfo.processInfo.systemUptime
     }
 
     private func shouldTriggerLocalBulkSync() -> Bool {
@@ -2068,9 +2108,7 @@ final class WatchRuntime {
                 request = try await store.nextReconciliationRequest(
                     sourceDeviceID: sourceDeviceID,
                     beginNewRound: beginFreshRound,
-                    through: admittedThrough,
-                    preferPending: true,
-                    allowHistoricalAudit: false)
+                    through: admittedThrough)
                 beginFreshRound = false
             } catch {
                 break
@@ -2088,12 +2126,17 @@ final class WatchRuntime {
             }
             do {
                 let outcome = try await store.applyReconciliationResponse(response)
-                if outcome.requiresFreshRequest { beginFreshRound = true }
+                if !outcome.retryChunkIDs.isEmpty {
+                    transport.allowFileReplay(chunkIDs: outcome.retryChunkIDs)
+                }
                 for deletion in outcome.deletions { try? await applyDeletion(deletion) }
                 for applied in outcome.receiptApplications {
+                    pendingAudioSubmissionTimes.removeValue(forKey: applied.receipt.chunkID)
                     invalidAudioBlockSources.remove(applied.receipt.chunkID)
                     try? transport.confirmFileDelivery(applied.receipt)
                 }
+                for chunkID in outcome.conflictingChunkIDs { pendingAudioSubmissionTimes.removeValue(forKey: chunkID) }
+                for chunkID in outcome.unavailableChunkIDs { pendingAudioSubmissionTimes.removeValue(forKey: chunkID) }
                 if !outcome.receiptApplications.isEmpty {
                     reconciledAny = true
                     if (try? await client.sendReceiptsApplied(route: route, items: outcome.receiptApplications)) != nil {
@@ -2157,6 +2200,7 @@ final class WatchRuntime {
             }
             do {
                 let applied = try await store.applyReceipt(receipt)
+                pendingAudioSubmissionTimes.removeValue(forKey: chunkID)
                 invalidAudioBlockSources.remove(chunkID)
                 try? transport.confirmFileDelivery(applied.receipt)
                 appliedItems.append(applied)
@@ -2275,8 +2319,7 @@ final class WatchRuntime {
                prevStatus.sessionID == sessionID,
                prevStatus.epochID == epochID,
                prevStatus.activity == observedCaptureActivity,
-               prevStatus.pendingChunkCount == pendingChunkCount,
-               prevStatus.pendingBytes == pendingBytes,
+               (waitingForAudioBatch || (prevStatus.pendingChunkCount == pendingChunkCount && prevStatus.pendingBytes == pendingBytes)),
                prevStatus.batteryState == Self.currentWatchBatteryStateString(),
                loopUptime - lastPassiveRecordingStatusAt < 300 {
                 statusBudget.beganAttempt(now: loopUptime)
@@ -2452,6 +2495,12 @@ final class WatchRuntime {
     private func applyDeletion(_ deletion: DeleteSession) async throws {
         try await store.validateDeletionReceiver(deletion)
         try await store.prepareDeletion(deletion, deviceID: sourceDeviceID)
+        for chunkID in Array(pendingAudioSubmissionTimes.keys) {
+            if let chunk = try? await store.chunk(id: chunkID),
+               chunk.envelope.manifest.sessionID == deletion.sessionID || chunk.state != .ready {
+                pendingAudioSubmissionTimes.removeValue(forKey: chunkID)
+            }
+        }
         try transport.cancelTransfers(sessionID: deletion.sessionID)
         if sessionID == deletion.sessionID {
             captureState.stop()

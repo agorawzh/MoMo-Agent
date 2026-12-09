@@ -187,4 +187,109 @@ class AccessBoundaryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(config, service.tunnel.file.read_bytes())
             self.assertTrue(service.store.authorized(token))
 
+    async def test_native_relay_mode_config_state_reports_and_dual_relay_backup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data = Path(directory)
+            identity = dict(workspace_id='workspace', assistant_id='assistant', instance_id='instance')
+            connection = dict(identity, port=18886, base_url='http://127.0.0.1:18886')
+            (data / 'connection.json').write_text(json.dumps(connection))
+            (data / 'api-key').write_text('local-admin-only')
+            service = AccessService(data, native_relay=True)
+            self.addCleanup(service.store.db.close)
+
+            await service.tunnel.configure('relay', 'https://primary-relay.example', 'reg-1')
+            await service.tunnel.start()
+            await service.tunnel.configure_backup_relay('https://backup-relay.example', 'reg-2')
+            # Native mode must NOT spawn Python aiohttp workers.
+            self.assertIsNone(service.provider.worker)
+            self.assertIsNone(service.tunnel.backup_relay.worker)
+
+            cfg = service.tunnel.relay_config()
+            self.assertTrue(cfg['enabled'])
+            self.assertTrue(cfg['native_relay'])
+            self.assertEqual(cfg['access_port'], 18888)
+            self.assertEqual(cfg['primary']['endpoint'], 'https://primary-relay.example')
+            self.assertEqual(cfg['primary']['registration_key'], 'reg-1')
+            self.assertEqual(len(cfg['primary']['code']), 43)
+            self.assertEqual(cfg['backup']['endpoint'], 'https://backup-relay.example')
+            self.assertEqual(cfg['backup']['registration_key'], 'reg-2')
+
+            # Control endpoints return relay-config and accept relay-state reports.
+            from access_server import control_application
+            from aiohttp import ClientSession
+            control = control_application(service)
+            headers = {'Authorization': 'Bearer local-admin-only'}
+            async with ClientSession() as upstream_session:
+                service.session = upstream_session
+                async with TestClient(TestServer(control)) as client:
+                    async with client.get('/tunnel/relay-config', headers=headers) as resp:
+                        self.assertEqual(200, resp.status)
+                        body = await resp.json()
+                        self.assertEqual(body['primary']['endpoint'], 'https://primary-relay.example')
+
+                    async with client.post('/tunnel/relay-state', headers=headers, json={
+                        'role': 'primary',
+                        'endpoint': 'https://primary-relay.example',
+                        'state': 'connected',
+                        'reconnect_count': 1,
+                        'connected_since': 1700000000.0,
+                        'active_rooms': 2,
+                    }) as resp:
+                        self.assertEqual(200, resp.status)
+                        status = await resp.json()
+                        self.assertEqual(status['tunnel']['state'], 'connected')
+                        self.assertEqual(status['tunnel']['endpoint'], 'https://primary-relay.example')
+                        self.assertEqual(status['tunnel']['active_rooms'], 2)
+
+                    # Stale endpoint report from a superseded relay must be ignored.
+                    async with client.post('/tunnel/relay-state', headers=headers, json={
+                        'role': 'primary',
+                        'endpoint': 'https://old-relay.example',
+                        'state': 'needs_setup',
+                        'error': 'stale error',
+                    }) as resp:
+                        self.assertEqual(200, resp.status)
+                        status = await resp.json()
+                        self.assertEqual(status['tunnel']['state'], 'connected')
+                        self.assertIsNone(status['tunnel']['error'])
+
+                    # Backup relay report updates backup_relay state cleanly.
+                    async with client.post('/tunnel/relay-state', headers=headers, json={
+                        'role': 'backup',
+                        'endpoint': 'https://backup-relay.example',
+                        'state': 'connected',
+                        'reconnect_count': 0,
+                        'active_rooms': 1,
+                    }) as resp:
+                        self.assertEqual(200, resp.status)
+                        status = await resp.json()
+                        self.assertEqual(status['backup_relay']['state'], 'connected')
+
+                    # Explicit start() from needs_setup resets native_managed state to starting,
+                    # whereas background tick() stays paused in needs_setup (no preemption spin loop).
+                    async with client.post('/tunnel/relay-state', headers=headers, json={
+                        'role': 'primary',
+                        'endpoint': 'https://primary-relay.example',
+                        'state': 'needs_setup',
+                        'error': 'Invalid relay registration key',
+                    }) as resp:
+                        self.assertEqual(200, resp.status)
+                        status = await resp.json()
+                        self.assertEqual(status['tunnel']['state'], 'needs_setup')
+
+                    async def never_probe(_url):
+                        return False
+                    await service.tunnel.tick(never_probe)
+                    self.assertEqual(service.provider.state['state'], 'needs_setup')
+
+                    await service.tunnel.start()
+                    self.assertEqual(service.provider.state['state'], 'starting')
+                    self.assertIsNone(service.provider.state['error'])
+
+            meta = service.connection_metadata()
+            self.assertTrue(meta['backup_relay_enabled'])
+            advertised = {ep['base_url'] for ep in meta.get('direct_endpoints', [])}
+            self.assertIn('https://primary-relay.example', advertised)
+            self.assertIn('https://backup-relay.example', advertised)
+
 if __name__ == '__main__': unittest.main()

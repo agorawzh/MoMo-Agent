@@ -345,7 +345,7 @@ final class TailnetDiagnostics: @unchecked Sendable {
     private func scheduleWrite() {
         guard !scheduled else { return }
         scheduled = true
-        queue.asyncAfter(deadline: .now() + 5) {
+        queue.asyncAfter(deadline: .now() + 30) {
             self.scheduled = false
             self.write()
         }

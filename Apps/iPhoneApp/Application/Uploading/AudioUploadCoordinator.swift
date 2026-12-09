@@ -231,21 +231,23 @@ final class AudioUploadCoordinator {
                 }
                 // Only wake upload loop when a client is contactable, transcript sync is not actively
                 // occupying the link, counts report work, and at least one due chunk exists.
+                var hasDuePending = false
                 if !self.isUploading,
                    self.syncTask == nil,
                    (self.pendingCount > 0 || self.failedCount > 0),
                    self.speechStatusProvider() != nil,
                    let due = try? await self.archive.pendingMacAudioUploads(limit: 1),
                    !due.isEmpty {
+                    hasDuePending = true
                     self.requestUpload()
                 }
                 let sleepSeconds: Double
-                if !self.isUploading && (self.pendingCount > 0 || self.failedCount > 0) {
+                if !self.isUploading && hasDuePending {
                     sleepSeconds = 3
-                } else if busyUploading || hasUnsettledRemote {
-                    sleepSeconds = 8
+                } else if self.isUploading || self.pendingCount > 0 || hasUnsettledRemote {
+                    sleepSeconds = 10
                 } else {
-                    sleepSeconds = 15
+                    sleepSeconds = 20
                 }
                 try? await Task.sleep(for: .seconds(sleepSeconds))
             }

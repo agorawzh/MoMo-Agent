@@ -15,7 +15,6 @@ public struct RecordedChunk: Sendable {
 
 public enum RecordingError: Error, Equatable, LocalizedError {
     case missingChunk(UUID), contentConflict(UUID), deletedSession(UUID), invalidAudio(UUID)
-    case receiptNeedsReconciliation(UUID)
     case receiverNotBound, receiverMismatch, receiptMismatch, invalidDirectory(String)
     case unsupportedSchema(Int64)
 
@@ -25,7 +24,6 @@ public enum RecordingError: Error, Equatable, LocalizedError {
         case .contentConflict: String(localized: "录音片段的内容记录不一致，原音已保留。", bundle: AppLanguage.resourceBundle)
         case .deletedSession: String(localized: "这次录音已被删除，不能继续写入。", bundle: AppLanguage.resourceBundle)
         case .invalidAudio: String(localized: "录音片段未通过完整性检查，原音已保留。", bundle: AppLanguage.resourceBundle)
-        case .receiptNeedsReconciliation: String(localized: "需要先与手机核对片段，再确认接收。", bundle: AppLanguage.resourceBundle)
         case .receiverNotBound: String(localized: "正在等待手机资料库身份，原音已保留。", bundle: AppLanguage.resourceBundle)
         case .receiverMismatch: String(localized: "手机资料库身份已变化，请先确认接收方。", bundle: AppLanguage.resourceBundle)
         case .receiptMismatch: String(localized: "手机回执与录音片段不匹配，原音已保留。", bundle: AppLanguage.resourceBundle)
@@ -137,6 +135,25 @@ public actor RecordingStore {
         try db.execute("CREATE INDEX IF NOT EXISTS idx_receipts_application_id ON receipts(application_id)")
         try db.execute("CREATE INDEX IF NOT EXISTS idx_chunks_state ON chunks(state)")
         try db.execute("CREATE INDEX IF NOT EXISTS idx_chunks_session ON chunks(session_id)")
+        let hasLegacyReconciliationState = (try db.rows("""
+            SELECT EXISTS(SELECT 1 FROM reconciliation_receipt_holds)
+                OR EXISTS(SELECT 1 FROM reconciliation_file_actions WHERE action='retry')
+                OR EXISTS(SELECT 1 FROM control_positions WHERE kind IN ('history_audit_cursor','history_audit_high_water'))
+                OR EXISTS(SELECT 1 FROM reconciliation_round WHERE id=1 AND full_history!=0)
+            """) { sqlite3_column_int64($0, 0) != 0 }.first) == true
+        if hasLegacyReconciliationState {
+            try db.transaction {
+                try db.execute("DELETE FROM reconciliation_receipt_holds")
+                try db.execute("DELETE FROM reconciliation_file_actions WHERE action='retry'")
+                try db.execute("DELETE FROM control_positions WHERE kind IN ('history_audit_cursor','history_audit_high_water')")
+                try db.execute("""
+                    UPDATE reconciliation_round
+                    SET full_history=0,
+                        cursor=CASE WHEN request_id IS NULL THEN high_water ELSE cursor END
+                    WHERE id=1 AND full_history!=0
+                    """)
+            }
+        }
         self.database = db
     }
 
@@ -305,7 +322,16 @@ public actor RecordingStore {
         let query: String
         switch kind {
         case .capture: query = "SELECT rowid,payload FROM capture_events WHERE session_id NOT IN (SELECT session_id FROM deletions) AND id NOT IN (SELECT id FROM control_deliveries) AND rowid>? ORDER BY rowid LIMIT ?"
-        case .receipt: query = "SELECT rowid,application FROM receipts WHERE delivered=0 AND rowid>? AND chunk_id NOT IN (SELECT chunk_id FROM reconciliation_receipt_holds) AND COALESCE(application_id,json_extract(CAST(application AS TEXT),'$.messageID')) NOT IN (SELECT id FROM control_deliveries) ORDER BY rowid LIMIT ?"
+        case .receipt:
+            query = """
+                SELECT r.rowid,r.application FROM receipts r
+                JOIN chunks c ON c.id=r.chunk_id
+                WHERE r.delivered=0 AND r.rowid>?
+                  AND c.state IN ('acknowledged','removed')
+                  AND c.session_id NOT IN (SELECT session_id FROM deletions)
+                  AND COALESCE(r.application_id,json_extract(CAST(r.application AS TEXT),'$.messageID')) NOT IN (SELECT id FROM control_deliveries)
+                ORDER BY r.rowid LIMIT ?
+                """
         case .deletion: query = "SELECT rowid,application FROM deletion_applications WHERE completed=1 AND rowid>? AND json_extract(CAST(application AS TEXT),'$.messageID') NOT IN (SELECT id FROM control_deliveries) ORDER BY rowid LIMIT ?"
         }
         return try database.rows(query, [.integer(sequence), .integer(Int64(min(32, max(0, limit))))]) { row in
@@ -460,7 +486,7 @@ public actor RecordingStore {
     }
 
     public func pendingChunks(limit: Int? = nil) throws -> [RecordedChunk] {
-        try database.rows("SELECT envelope FROM chunks WHERE state = 'ready' AND id NOT IN (SELECT chunk_id FROM reconciliation_file_actions WHERE action!='retry') ORDER BY rowid LIMIT ?", [.integer(Int64(max(0, limit ?? Int.max)))]) { row in
+        try database.rows("SELECT envelope FROM chunks WHERE state = 'ready' AND id NOT IN (SELECT chunk_id FROM reconciliation_file_actions) ORDER BY rowid LIMIT ?", [.integer(Int64(max(0, limit ?? Int.max)))]) { row in
             let envelope = try decode(ManifestEnvelope.self, RecordingDatabase.data(row, 0))
             return RecordedChunk(envelope: envelope, audioURL: directory("CaptureReady", envelope.manifest.chunkID).appendingPathComponent("audio"), state: .ready)
         }
@@ -486,12 +512,6 @@ public actor RecordingStore {
             guard receipt.audioSHA256 == chunk.envelope.manifest.audioSHA256,
                   receipt.manifestSHA256 == chunk.envelope.manifestSHA256,
                   receipt.representation == chunk.envelope.manifest.representation else { throw RecordingError.receiptMismatch }
-            let existingHold = try database.rows("SELECT request_id FROM reconciliation_receipt_holds WHERE chunk_id=?", [.text(receipt.chunkID.uuidString)], read: { RecordingDatabase.text($0, 0) }).first
-            if let heldBy = existingHold {
-                guard let reconciliationRequestID, heldBy != reconciliationRequestID.uuidString else {
-                    throw RecordingError.receiptNeedsReconciliation(receipt.chunkID)
-                }
-            }
             let saved = try database.rows("SELECT payload, application FROM receipts WHERE receipt_id = ?", [.text(receipt.receiptID.uuidString)], read: { (RecordingDatabase.data($0, 0), RecordingDatabase.data($0, 1)) }).first
             let application: ReceiptApplied
             if let saved {
@@ -502,11 +522,10 @@ public actor RecordingStore {
                 try database.execute("INSERT INTO receipts(receipt_id, chunk_id, payload, application, application_id, delivered) VALUES (?, ?, ?, ?, ?, 0)", [.text(receipt.receiptID.uuidString), .text(receipt.chunkID.uuidString), .blob(try encode(receipt)), .blob(try encode(application)), .text(application.messageID.uuidString)])
             }
             try database.execute("DELETE FROM reconciliation_file_actions WHERE chunk_id=?", [.text(receipt.chunkID.uuidString)])
-            try database.execute("DELETE FROM reconciliation_receipt_holds WHERE chunk_id=?", [.text(receipt.chunkID.uuidString)])
             if chunk.state != .removed {
                 try database.execute("UPDATE chunks SET state='acknowledged' WHERE id=?", [.text(receipt.chunkID.uuidString)])
             }
-            let shouldRequeueDelivery = reconciliationRequestID == nil || saved == nil || existingHold != nil || (chunk.state != .acknowledged && chunk.state != .removed)
+            let shouldRequeueDelivery = reconciliationRequestID == nil || saved == nil || (chunk.state != .acknowledged && chunk.state != .removed)
             if shouldRequeueDelivery {
                 try database.execute("DELETE FROM control_deliveries WHERE id=?", [.text(application.messageID.uuidString)])
                 try database.execute("UPDATE receipts SET delivered=0 WHERE receipt_id=? AND delivered!=0", [.text(receipt.receiptID.uuidString)])
@@ -519,18 +538,22 @@ public actor RecordingStore {
         }
     }
 
-    /// Retained after transmission for reconciliation; this does not add another acknowledgment layer.
+    /// Retained after transmission for receipt-application replay; this does not add another acknowledgment layer.
     public func pendingReceiptApplications() throws -> [ReceiptApplied] {
-        try database.rows("SELECT application FROM receipts WHERE chunk_id NOT IN (SELECT chunk_id FROM reconciliation_receipt_holds) ORDER BY rowid") { try decode(ReceiptApplied.self, RecordingDatabase.data($0, 0)) }
+        try database.rows("""
+            SELECT r.application FROM receipts r
+            JOIN chunks c ON c.id=r.chunk_id
+            WHERE c.state IN ('acknowledged','removed')
+              AND c.session_id NOT IN (SELECT session_id FROM deletions)
+            ORDER BY r.rowid
+            """) { try decode(ReceiptApplied.self, RecordingDatabase.data($0, 0)) }
     }
 
-    /// Reuse only a durable, still-authoritative receipt. A missing/expired/conflicting
-    /// reconciliation result holds old receipts until a new result has been applied.
+    /// Reuse only a durable, still-authoritative receipt for an acknowledged or removed chunk.
     public func confirmedReceipt(chunkID: UUID) throws -> Receipt? {
         try database.rows("""
             SELECT r.payload FROM receipts r JOIN chunks c ON c.id=r.chunk_id
             WHERE r.chunk_id=? AND c.state IN ('acknowledged','removed')
-            AND r.chunk_id NOT IN (SELECT chunk_id FROM reconciliation_receipt_holds)
             AND c.session_id NOT IN (SELECT session_id FROM deletions)
             ORDER BY r.rowid DESC LIMIT 1
             """, [.text(chunkID.uuidString)]) { try decode(Receipt.self, RecordingDatabase.data($0, 0)) }.first
@@ -752,7 +775,7 @@ public actor RecordingStore {
             }
         }
         if !cleaned.isEmpty {
-            try pruneHistoricalLedger()
+            try pruneHistoricalLedger(batchLimit: max(1, min(limit, 64)))
         }
         return cleaned
     }

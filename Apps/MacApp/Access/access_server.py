@@ -30,14 +30,14 @@ UPLOAD_ERROR = web.RequestKey('audio-upload-error', str)
 
 
 class AccessService:
-    def __init__(self, data):
+    def __init__(self, data, *, native_relay=False):
         self.data = Path(data)
         self.connection = json.loads((self.data / 'connection.json').read_text())
         self.key = (self.data / 'api-key').read_text().strip()
         self.port = self.connection['port'] + 2
         if self.port + 1 > 65535: raise ValueError('Runtime port must leave three additional local ports')
         self.store = PairingStore(self.data / 'access')
-        self.tunnel = TunnelLifecycle(self.data / 'access', self.port)
+        self.tunnel = TunnelLifecycle(self.data / 'access', self.port, native_relay=native_relay)
         self.store.invalidate_invitations()
         self.invitation = None
         self.paired_device_id = None
@@ -73,7 +73,14 @@ class AccessService:
         if self.provider.state.get('state') != 'stopped' and ep:
             if isinstance(self.provider, EmbeddedTailscale) and is_tailnet_endpoint(ep):
                 endpoints.append({'base_url': ep, 'data_url': ep + '/context', 'network': 'tailscale'})
-            elif self.provider.state.get('state') in ('connected', 'reconnecting') and ep.startswith('https://') and not isinstance(self.provider, RelayTunnel):
+            elif isinstance(self.provider, RelayTunnel) and self.provider.url and self.provider.code:
+                endpoints.append({
+                    'base_url': self.provider.url,
+                    'data_url': self.provider.url + '/context',
+                    'network': 'relay',
+                    'relay_code': self.provider.code,
+                })
+            elif self.provider.state.get('state') in ('connected', 'reconnecting') and ep.startswith('https://'):
                 endpoints.append({'base_url': ep, 'data_url': ep + '/context'})
         backup = self.tunnel.backup_relay
         backup_enabled = bool(backup and self.tunnel.backup_relay_enabled)
@@ -314,6 +321,8 @@ class AccessService:
         if not hmac.compare_digest(self.token(request).encode(), self.key.encode()): raise web.HTTPUnauthorized()
         path = request.path
         if request.method == 'GET' and path == '/status': return web.json_response(await self.status())
+        if request.method == 'GET' and path == '/tunnel/relay-config':
+            return web.json_response(self.tunnel.relay_config())
         raw = await request.read() if request.can_read_body else b''
         limit = 49152 if path == '/desktop/rtc' else 16384
         if len(raw) > limit: raise web.HTTPRequestEntityTooLarge(max_size=limit, actual_size=len(raw))
@@ -338,6 +347,8 @@ class AccessService:
         elif path == '/tunnel/embedded':
             if not isinstance(self.provider, EmbeddedTailscale) or not self.tunnel.enabled: raise ValueError('Embedded access is not enabled')
             self.provider.report(body, self.tunnel.now())
+        elif path == '/tunnel/relay-state':
+            self.tunnel.report_relay(body)
         elif path == '/tunnel/backup-relay':
             if body.get('enabled') is False or not body.get('endpoint'):
                 await self.tunnel.configure_backup_relay(None)
@@ -393,7 +404,8 @@ async def errors(request, handler):
 def control_application(service):
     local = web.Application(middlewares=[errors], client_max_size=49152)
     local.router.add_get('/status', service.control)
-    for path in ['/tunnel/start', '/tunnel/stop', '/tunnel/configure', '/tunnel/embedded', '/tunnel/backup-relay', '/tunnel/wake', '/pair/invite', '/pair/decide', '/devices/revoke', '/webrtc/configure', '/desktop/rtc']:
+    local.router.add_get('/tunnel/relay-config', service.control)
+    for path in ['/tunnel/start', '/tunnel/stop', '/tunnel/configure', '/tunnel/embedded', '/tunnel/relay-state', '/tunnel/backup-relay', '/tunnel/wake', '/pair/invite', '/pair/decide', '/devices/revoke', '/webrtc/configure', '/desktop/rtc']:
         local.router.add_post(path, service.control)
     return local
 
@@ -448,8 +460,8 @@ def public_application(service):
     return public
 
 
-async def serve(data):
-    service = AccessService(data)
+async def serve(data, *, native_relay=False):
+    service = AccessService(data, native_relay=native_relay)
     # A lock prevents a second desktop window/process from taking over the same runtime.
     import fcntl
     lock = open(service.data / 'access/service.lock', 'w')
@@ -481,5 +493,8 @@ async def serve(data):
 
 
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser(); parser.add_argument('--data-dir', type=Path, required=True)
-    asyncio.run(serve(parser.parse_args().data_dir.resolve()))
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--data-dir', type=Path, required=True)
+    parser.add_argument('--native-relay', action='store_true')
+    parsed = parser.parse_args()
+    asyncio.run(serve(parsed.data_dir.resolve(), native_relay=parsed.native_relay))

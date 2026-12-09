@@ -19,7 +19,6 @@ public struct RecordingReconciliationOutcome: Sendable {
     public var conflictingChunkIDs: [UUID] = []
     public var deletions: [DeleteSession] = []
     public var ignored = false
-    public var requiresFreshRequest = false
 }
 
 extension RecordingStore {
@@ -28,12 +27,14 @@ extension RecordingStore {
         return round.requestID == nil && round.cursor >= round.highWater
     }
 
-    /// Routine sync checks unresolved chunks. A completed full audit remains fresh for one day.
-    /// The round's persisted scope and request survive interruption, even if the next caller changes modes.
-    public func nextReconciliationRequest(sourceDeviceID: UUID, beginNewRound: Bool = false, through: Int64 = .max,
-                                         preferPending: Bool = false, allowHistoricalAudit: Bool = true,
-                                         now: Date = Date()) throws -> ReconcileRequest? {
-        guard through >= 0, now.timeIntervalSince1970.isFinite else { throw RecordingReconciliationError.invalidCursor }
+    /// Reconciles only unresolved local chunks (`ready`, `missing`, `damaged`).
+    /// Confirmed (`acknowledged`, `removed`) and `deleted` chunks are terminal and never re-audited.
+    public func nextReconciliationRequest(
+        sourceDeviceID: UUID,
+        beginNewRound: Bool = false,
+        through: Int64 = .max
+    ) throws -> ReconcileRequest? {
+        guard through >= 0 else { throw RecordingReconciliationError.invalidCursor }
         guard let receiver = try boundReceiver() else { return nil }
         return try database.transaction {
             var round = try reconciliationRound()
@@ -41,28 +42,36 @@ extension RecordingStore {
                 guard value.source == sourceDeviceID, value.receiver == receiver.deviceID,
                       value.library == receiver.libraryInstanceID else { throw RecordingError.receiverMismatch }
                 if let requestID = value.requestID { return try reconciliationRequest(id: requestID).request }
-                if value.cursor >= value.highWater, !beginNewRound, !(preferPending && !allowHistoricalAudit && value.fullHistory) {
+                if value.cursor >= value.highWater, !beginNewRound {
                     return nil
                 }
             }
-            let preemptHistoricalForPending = round.map {
-                preferPending && !allowHistoricalAudit && $0.fullHistory && $0.requestID == nil
-            } ?? false
-            if preemptHistoricalForPending || (round.map({ $0.cursor >= $0.highWater && beginNewRound }) ?? true) {
+            if round == nil || (round.map({ $0.cursor >= $0.highWater && beginNewRound }) ?? false) {
                 let highWater = min(through, try database.rows("SELECT COALESCE(MAX(rowid),0) FROM chunks") { sqlite3_column_int64($0, 0) }.first ?? 0)
-                let auditAge = round?.historyAuditedAt.map { now.timeIntervalSince1970 - $0 }
-                let fullHistory = !preferPending || (allowHistoricalAudit && (auditAge.map { $0 < 0 || $0 >= 86_400 } ?? true))
-                try database.execute("INSERT INTO reconciliation_round(id,source_id,receiver_id,library_id,high_water,cursor,request_id,full_history) VALUES(1,?,?,?,?,0,NULL,?) ON CONFLICT(id) DO UPDATE SET source_id=excluded.source_id,receiver_id=excluded.receiver_id,library_id=excluded.library_id,high_water=excluded.high_water,cursor=0,request_id=NULL,full_history=excluded.full_history", [.text(sourceDeviceID.uuidString), .text(receiver.deviceID.uuidString), .text(receiver.libraryInstanceID.uuidString), .integer(highWater), .integer(fullHistory ? 1 : 0)])
+                try database.execute("""
+                    INSERT INTO reconciliation_round(id,source_id,receiver_id,library_id,high_water,cursor,request_id,full_history)
+                    VALUES(1,?,?,?,?,0,NULL,0)
+                    ON CONFLICT(id) DO UPDATE SET
+                        source_id=excluded.source_id,
+                        receiver_id=excluded.receiver_id,
+                        library_id=excluded.library_id,
+                        high_water=excluded.high_water,
+                        cursor=0,
+                        request_id=NULL,
+                        full_history=0
+                    """, [.text(sourceDeviceID.uuidString), .text(receiver.deviceID.uuidString), .text(receiver.libraryInstanceID.uuidString), .integer(highWater)])
                 round = try reconciliationRound()
             }
             guard let round else { throw RecordingReconciliationError.unknownRequest }
-            let scope = round.fullHistory ? "" : " AND (state NOT IN ('acknowledged','removed') OR id IN (SELECT chunk_id FROM reconciliation_receipt_holds))"
-            let entries = try database.rows("SELECT rowid,envelope FROM chunks WHERE rowid>? AND rowid<=? AND state!='deleted'\(scope) ORDER BY rowid LIMIT ?", [.integer(round.cursor), .integer(round.highWater), .integer(Int64(ReconciliationLimits.maximumItems))]) {
+            let entries = try database.rows("""
+                SELECT rowid,envelope FROM chunks
+                WHERE rowid>? AND rowid<=? AND state NOT IN ('acknowledged','removed','deleted')
+                ORDER BY rowid LIMIT ?
+                """, [.integer(round.cursor), .integer(round.highWater), .integer(Int64(ReconciliationLimits.maximumItems))]) {
                 (sqlite3_column_int64($0, 0), try WireJSON.decode(ManifestEnvelope.self, from: RecordingDatabase.data($0, 1)))
             }
             guard let last = entries.last else {
                 try database.execute("UPDATE reconciliation_round SET cursor=high_water WHERE id=1")
-                try finishHistoryAuditIfComplete(at: now)
                 return nil
             }
             for (_, envelope) in entries where envelope.manifest.sourceDeviceID != sourceDeviceID {
@@ -122,29 +131,36 @@ extension RecordingStore {
                         outcome.unconfirmedReceiptApplications.append(applied.application)
                     }
                 }
-                catch RecordingError.receiptNeedsReconciliation { outcome.requiresFreshRequest = true }
                 catch RecordingError.deletedSession, RecordingError.missingChunk { continue }
             case .unknown:
-                if try chunk.state != .ready || hasPersistedReceipt(chunkID: result.chunkID) {
-                    try holdReceipts(chunkID: result.chunkID, requestID: response.requestID)
+                // Already-removed or freshly acknowledged chunks won the race via a validated Receipt.
+                if chunk.state == .removed || chunk.state == .acknowledged { continue }
+                if try originalIsAvailable(chunk) {
+                    try prepareChunkForRetry(chunkID: result.chunkID, state: chunk.state)
+                    outcome.retryChunkIDs.append(result.chunkID)
+                } else {
+                    outcome.unavailableChunkIDs.append(result.chunkID)
                 }
-                if try originalIsAvailable(chunk) {
-                    try retainForReconciliation(chunkID: result.chunkID, action: "retry")
-                    outcome.retryChunkIDs.append(result.chunkID)
-                } else { outcome.unavailableChunkIDs.append(result.chunkID) }
             case .missing:
-                try holdReceipts(chunkID: result.chunkID, requestID: response.requestID)
+                if chunk.state == .removed { continue }
                 if try originalIsAvailable(chunk) {
-                    try retainForReconciliation(chunkID: result.chunkID, action: "retry")
+                    try prepareChunkForRetry(chunkID: result.chunkID, state: chunk.state)
                     outcome.retryChunkIDs.append(result.chunkID)
-                } else { outcome.unavailableChunkIDs.append(result.chunkID) }
+                } else {
+                    outcome.unavailableChunkIDs.append(result.chunkID)
+                }
             case .conflict:
-                try holdReceipts(chunkID: result.chunkID, requestID: response.requestID)
-                if chunk.state != .removed { try retainForReconciliation(chunkID: result.chunkID, action: "conflict") }
+                if chunk.state == .removed { continue }
+                if chunk.state == .ready || chunk.state == .acknowledged {
+                    try retainForReconciliation(chunkID: result.chunkID, action: "conflict")
+                }
                 outcome.conflictingChunkIDs.append(result.chunkID)
             case .expired:
-                try holdReceipts(chunkID: result.chunkID, requestID: response.requestID)
-                if chunk.state != .removed { try retainForReconciliation(chunkID: result.chunkID, action: "expired") }
+                // Already delivered and cleaned up on Watch; receiver expiration/Mac reclaim is terminal.
+                if chunk.state == .removed { continue }
+                if chunk.state == .ready || chunk.state == .acknowledged {
+                    try retainForReconciliation(chunkID: result.chunkID, action: "expired")
+                }
                 outcome.unavailableChunkIDs.append(result.chunkID)
             case .deleted: break
             }
@@ -152,7 +168,6 @@ extension RecordingStore {
         try database.transaction {
             try database.execute("UPDATE reconciliation_requests SET processed=1 WHERE id=?", [.text(response.requestID.uuidString)])
             try database.execute("UPDATE reconciliation_round SET cursor=?,request_id=NULL WHERE id=1 AND request_id=?", [.integer(saved.endSequence), .text(response.requestID.uuidString)])
-            try finishHistoryAuditIfComplete(at: now)
         }
         try pruneHistoricalLedger(now: now)
         return outcome
@@ -165,7 +180,7 @@ extension RecordingStore {
     }
 
     private static let transferableChunkCondition =
-        "state='ready' AND id NOT IN (SELECT chunk_id FROM reconciliation_file_actions WHERE action!='retry')"
+        "state='ready' AND id NOT IN (SELECT chunk_id FROM reconciliation_file_actions)"
 
     public func pendingChunkPage(after sequence: Int64, through: Int64 = .max, limit: Int = 32) throws -> [RecordingChunkEntry] {
         guard sequence >= 0, through >= 0, (1...64).contains(limit) else { throw RecordingReconciliationError.invalidCursor }
@@ -193,9 +208,17 @@ extension RecordingStore {
 
     /// Admission survives restart; a released batch keeps draining while newer chunks wait.
     public func audioTransferBatchEnd(now: Date = Date(), force: Bool = false) throws -> Int64 {
-        let admitted = try database.rows("SELECT position FROM control_positions WHERE kind='audio_batch'", read: {
+        let maxRowID = try database.rows("SELECT COALESCE(MAX(rowid),0) FROM chunks", read: { sqlite3_column_int64($0, 0) }).first ?? 0
+        var admitted = try database.rows("SELECT position FROM control_positions WHERE kind='audio_batch'", read: {
             sqlite3_column_int64($0, 0)
         }).first ?? 0
+        if admitted > maxRowID {
+            admitted = maxRowID
+            try database.execute(
+                "INSERT INTO control_positions(kind,position) VALUES('audio_batch',?) ON CONFLICT(kind) DO UPDATE SET position=excluded.position",
+                [.integer(admitted)]
+            )
+        }
         guard let first = try pendingChunkBatch(after: admitted, limit: 1).first else { return admitted }
         let manifest = first.chunk.envelope.manifest
         let duration = Double(manifest.frames.count) / manifest.timebaseHz
@@ -217,7 +240,7 @@ extension RecordingStore {
             }
         }
         guard force || ended || marked || now >= deadline || now.timeIntervalSince(manifest.sealedAt) < -5 else { return admitted }
-        let end = try database.rows("SELECT COALESCE(MAX(rowid),0) FROM chunks", read: { sqlite3_column_int64($0, 0) }).first ?? 0
+        let end = maxRowID
         try database.transaction {
             try database.execute("INSERT INTO control_positions(kind,position) VALUES('audio_batch',?) ON CONFLICT(kind) DO UPDATE SET position=excluded.position", [.integer(end)])
             if marked { try database.execute("DELETE FROM control_positions WHERE kind='audio_mark'") }
@@ -226,9 +249,11 @@ extension RecordingStore {
     }
 
     public func nextAudioBatchDelay(now: Date = Date()) throws -> TimeInterval? {
-        let admitted = try database.rows("SELECT position FROM control_positions WHERE kind='audio_batch'", read: {
+        let maxRowID = try database.rows("SELECT COALESCE(MAX(rowid),0) FROM chunks", read: { sqlite3_column_int64($0, 0) }).first ?? 0
+        let rawAdmitted = try database.rows("SELECT position FROM control_positions WHERE kind='audio_batch'", read: {
             sqlite3_column_int64($0, 0)
         }).first ?? 0
+        let admitted = min(rawAdmitted, maxRowID)
         guard let first = try pendingChunkBatch(after: admitted, limit: 1).first else { return nil }
         let manifest = first.chunk.envelope.manifest
         let duration = Double(manifest.frames.count) / manifest.timebaseHz
@@ -236,33 +261,17 @@ extension RecordingStore {
         return max(1, deadline.timeIntervalSince(now))
     }
 
-    public func pendingFileReplays(limit: Int = 16) throws -> [UUID] {
-        guard (1...ReconciliationLimits.maximumItems).contains(limit) else { throw RecordingReconciliationError.invalidCursor }
-        return try database.rows("SELECT chunk_id FROM reconciliation_file_actions WHERE action='retry' ORDER BY rowid LIMIT ?", [.integer(Int64(limit))]) {
-            guard let id = UUID(uuidString: RecordingDatabase.text($0, 0)) else { throw RecordingReconciliationError.responseMismatch }
-            return id
-        }
-    }
-
-    public func fileReplaysScheduled(_ ids: [UUID]) throws {
-        guard ids.count <= ReconciliationLimits.maximumItems else { throw RecordingReconciliationError.invalidCursor }
+    private func prepareChunkForRetry(chunkID: UUID, state: RecordedChunkState) throws {
+        let id = chunkID.uuidString
+        let hasAction = try !database.rows("SELECT 1 FROM reconciliation_file_actions WHERE chunk_id=? LIMIT 1", [.text(id)]) { _ in true }.isEmpty
+        guard state != .ready || hasAction else { return }
         try database.transaction {
-            for id in ids { try database.execute("DELETE FROM reconciliation_file_actions WHERE chunk_id=? AND action='retry'", [.text(id.uuidString)]) }
-        }
-    }
-
-    public func receiptRequiresReconciliation(chunkID: UUID) throws -> Bool {
-        try !database.rows("SELECT 1 FROM reconciliation_receipt_holds WHERE chunk_id=?", [.text(chunkID.uuidString)]) { _ in true }.isEmpty
-    }
-
-    private func hasPersistedReceipt(chunkID: UUID) throws -> Bool {
-        try !database.rows("SELECT 1 FROM receipts WHERE chunk_id=? LIMIT 1", [.text(chunkID.uuidString)]) { _ in true }.isEmpty
-    }
-
-    private func holdReceipts(chunkID: UUID, requestID: UUID) throws {
-        try database.transaction {
-            try database.execute("INSERT INTO reconciliation_receipt_holds(chunk_id,request_id) VALUES(?,?) ON CONFLICT(chunk_id) DO UPDATE SET request_id=excluded.request_id", [.text(chunkID.uuidString), .text(requestID.uuidString)])
-            try database.execute("UPDATE chunks SET state='ready' WHERE id=? AND state='acknowledged'", [.text(chunkID.uuidString)])
+            if state == .acknowledged {
+                try database.execute("UPDATE chunks SET state='ready' WHERE id=? AND state='acknowledged'", [.text(id)])
+            }
+            if hasAction {
+                try database.execute("DELETE FROM reconciliation_file_actions WHERE chunk_id=?", [.text(id)])
+            }
         }
     }
 
@@ -313,12 +322,8 @@ extension RecordingStore {
         return row
     }
 
-    private func finishHistoryAuditIfComplete(at date: Date) throws {
-        try database.execute("UPDATE reconciliation_round SET history_audited_at=? WHERE id=1 AND full_history=1 AND request_id IS NULL AND cursor>=high_water", [.real(date.timeIntervalSince1970)])
-    }
-
     private func reconciliationRound() throws -> ReconciliationRound? {
-        try database.rows("SELECT source_id,receiver_id,library_id,high_water,cursor,request_id,full_history,history_audited_at FROM reconciliation_round WHERE id=1") { row in
+        try database.rows("SELECT source_id,receiver_id,library_id,high_water,cursor,request_id FROM reconciliation_round WHERE id=1") { row in
             guard let source = UUID(uuidString: RecordingDatabase.text(row, 0)),
                   let receiver = UUID(uuidString: RecordingDatabase.text(row, 1)),
                   let library = UUID(uuidString: RecordingDatabase.text(row, 2)) else { throw RecordingReconciliationError.responseMismatch }
@@ -326,9 +331,7 @@ extension RecordingStore {
             let request = UUID(uuidString: rawRequest)
             guard rawRequest.isEmpty || request != nil else { throw RecordingReconciliationError.responseMismatch }
             return ReconciliationRound(source: source, receiver: receiver, library: library,
-                highWater: sqlite3_column_int64(row, 3), cursor: sqlite3_column_int64(row, 4), requestID: request,
-                fullHistory: sqlite3_column_int(row, 6) != 0,
-                historyAuditedAt: sqlite3_column_type(row, 7) == SQLITE_NULL ? nil : sqlite3_column_double(row, 7))
+                highWater: sqlite3_column_int64(row, 3), cursor: sqlite3_column_int64(row, 4), requestID: request)
         }.first
     }
 
@@ -336,16 +339,16 @@ extension RecordingStore {
     @discardableResult
     public func pruneHistoricalLedger(
         now: Date = Date(),
-        retentionInterval: TimeInterval = 14 * 86_400,
-        minimumRetainedChunks: Int = 512,
-        retainedProcessedRequests: Int = 128,
-        batchLimit: Int = 128
+        retentionInterval: TimeInterval = 86_400,
+        minimumRetainedChunks: Int = 128,
+        retainedProcessedRequests: Int = 32,
+        batchLimit: Int = 512
     ) throws -> Int {
         guard now.timeIntervalSince1970.isFinite, retentionInterval >= 0,
               minimumRetainedChunks >= 1, retainedProcessedRequests >= 0, batchLimit >= 1 else {
             throw RecordingReconciliationError.invalidCursor
         }
-        return try database.transaction {
+        let prunedChunks = try database.transaction {
             try database.execute("""
                 DELETE FROM reconciliation_requests
                 WHERE (processed = 1 AND rowid NOT IN (
@@ -374,14 +377,12 @@ extension RecordingStore {
                    [.integer(Int64(minimumRetainedChunks))],
                    read: { sqlite3_column_type($0, 0) == SQLITE_NULL ? nil : sqlite3_column_int64($0, 0) }
                ).first ?? nil {
-                let round = try reconciliationRound()
                 let candidates = try database.rows("""
                     SELECT c.rowid, c.id, c.session_id, c.envelope, c.state
                     FROM chunks c
                     WHERE c.rowid < ?
                       AND c.state IN ('removed', 'deleted')
                       AND c.id NOT IN (SELECT chunk_id FROM reconciliation_file_actions)
-                      AND c.id NOT IN (SELECT chunk_id FROM reconciliation_receipt_holds)
                       AND c.session_id NOT IN (SELECT id FROM sessions WHERE intent != 'stopped')
                       AND c.session_id NOT IN (SELECT session_id FROM capture_epochs WHERE ended = 0)
                     ORDER BY c.rowid ASC
@@ -402,7 +403,6 @@ extension RecordingStore {
                         continue
                     }
                     if candidate.state == "removed" {
-                        guard let round, candidate.rowID <= round.cursor else { continue }
                         let receiptApps = try database.rows(
                             "SELECT application FROM receipts WHERE chunk_id=?",
                             [.text(candidate.id)]
@@ -501,7 +501,194 @@ extension RecordingStore {
                   AND rowid NOT IN (SELECT rowid FROM capture_epochs ORDER BY rowid DESC LIMIT ?)
                 """, [.integer(Int64(min(minimumRetainedChunks, 8)))])
 
+            // Reclaim orphaned control_deliveries (such as completed ReceiptAppliedBatch envelopes).
+            try database.execute("""
+                DELETE FROM control_deliveries
+                WHERE id NOT IN (SELECT id FROM capture_events)
+                  AND id NOT IN (SELECT application_id FROM receipts WHERE application_id IS NOT NULL)
+                  AND id NOT IN (
+                      SELECT json_extract(CAST(application AS TEXT), '$.messageID')
+                      FROM deletion_applications
+                      WHERE json_extract(CAST(application AS TEXT), '$.messageID') IS NOT NULL
+                  )
+                  AND rowid NOT IN (SELECT rowid FROM control_deliveries ORDER BY rowid DESC LIMIT ?)
+                """, [.integer(Int64(retainedProcessedRequests))])
+
             return prunedChunks
+        }
+
+        if prunedChunks > 0 {
+            let autoVacuum = try database.rows("PRAGMA auto_vacuum") { sqlite3_column_int64($0, 0) }.first ?? 0
+            if autoVacuum == 2 {
+                try? database.execute("PRAGMA incremental_vacuum(256)")
+            }
+        }
+        return prunedChunks
+    }
+
+    /// Drains aged terminal history and reclaims freed SQLite pages + WAL growth.
+    /// Returns `true` only when a one-time legacy `VACUUM` compacted rowids (callers should reset cached cursors).
+    @discardableResult
+    public func compactStorageIfNeeded(now: Date = Date(), drainBacklog: Bool = true) throws -> Bool {
+        if drainBacklog {
+            for _ in 0..<16 {
+                let pruned = try pruneHistoricalLedger(now: now)
+                if pruned == 0 { break }
+            }
+        }
+        // Close any stranded round (whether cursor < high_water with request_id NULL, or an in-flight
+        // request_id whose chunks have all already reached terminal removed/deleted states via direct Receipts).
+        if let round = try reconciliationRound() {
+            if let requestID = round.requestID {
+                let hasNonTerminalInRound = try !database.rows("""
+                    SELECT 1 FROM chunks
+                    WHERE rowid>? AND rowid<=?
+                      AND state NOT IN ('removed','deleted')
+                    LIMIT 1
+                    """, [.integer(round.cursor), .integer(round.highWater)]) { _ in true }.isEmpty
+                if !hasNonTerminalInRound {
+                    try database.transaction {
+                        try database.execute("UPDATE reconciliation_requests SET processed=1 WHERE id=?", [.text(requestID.uuidString)])
+                        try database.execute(
+                            "UPDATE reconciliation_round SET cursor=high_water, request_id=NULL WHERE id=1 AND request_id=?",
+                            [.text(requestID.uuidString)]
+                        )
+                    }
+                }
+            } else if round.cursor < round.highWater {
+                let hasUnresolvedInRound = try !database.rows("""
+                    SELECT 1 FROM chunks
+                    WHERE rowid>? AND rowid<=?
+                      AND state NOT IN ('acknowledged','removed','deleted')
+                    LIMIT 1
+                    """, [.integer(round.cursor), .integer(round.highWater)]) { _ in true }.isEmpty
+                if !hasUnresolvedInRound {
+                    try database.transaction {
+                        try database.execute(
+                            "UPDATE reconciliation_round SET cursor=high_water WHERE id=1 AND request_id IS NULL AND cursor=? AND high_water=?",
+                            [.integer(round.cursor), .integer(round.highWater)]
+                        )
+                    }
+                }
+            }
+        }
+
+        let autoVacuum = try database.rows("PRAGMA auto_vacuum") { sqlite3_column_int64($0, 0) }.first ?? 0
+        let freelistCount = try database.rows("PRAGMA freelist_count") { sqlite3_column_int64($0, 0) }.first ?? 0
+        let pageSize = try database.rows("PRAGMA page_size") { sqlite3_column_int64($0, 0) }.first ?? 4096
+        let pageCount = try database.rows("PRAGMA page_count") { sqlite3_column_int64($0, 0) }.first ?? 0
+
+        if autoVacuum == 2 {
+            if freelistCount > 0 {
+                for _ in 0..<16 {
+                    try database.execute("PRAGMA incremental_vacuum(512)")
+                    let remaining = try database.rows("PRAGMA freelist_count") { sqlite3_column_int64($0, 0) }.first ?? 0
+                    if remaining == 0 { break }
+                }
+            }
+            try? database.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            return false
+        }
+
+        // Legacy auto_vacuum=NONE database: perform a single cursor-preserving VACUUM to switch
+        // permanently to INCREMENTAL once >=1 MB is reclaimable (or the DB is small) and no round is in flight.
+        let freelistBytes = freelistCount * pageSize
+        guard try reconciliationRoundIsComplete(),
+              freelistBytes >= 1_048_576 || pageCount <= 512 else {
+            try? database.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            return false
+        }
+
+        let positions = Dictionary(uniqueKeysWithValues: try database.rows("SELECT kind, position FROM control_positions") {
+            (RecordingDatabase.text($0, 0), sqlite3_column_int64($0, 1))
+        })
+        let audioBatchAnchor = try positions["audio_batch"].flatMap { pos in
+            try database.rows("SELECT id FROM chunks WHERE rowid<=? ORDER BY rowid DESC LIMIT 1", [.integer(pos)]) {
+                RecordingDatabase.text($0, 0)
+            }.first
+        }
+        let fileAnchor = try positions["file"].flatMap { pos in
+            try database.rows("SELECT id FROM chunks WHERE rowid<=? ORDER BY rowid DESC LIMIT 1", [.integer(pos)]) {
+                RecordingDatabase.text($0, 0)
+            }.first
+        }
+        let audioMarkAnchor = try positions["audio_mark"].flatMap { pos in
+            try database.rows("SELECT id FROM capture_events WHERE rowid=?", [.integer(pos)]) {
+                RecordingDatabase.text($0, 0)
+            }.first
+        }
+        let captureAnchor = try positions["capture"].flatMap { pos in
+            try database.rows("SELECT id FROM capture_events WHERE rowid<=? ORDER BY rowid DESC LIMIT 1", [.integer(pos)]) {
+                RecordingDatabase.text($0, 0)
+            }.first
+        }
+        let receiptAnchor = try positions["receipt"].flatMap { pos in
+            try database.rows("SELECT receipt_id FROM receipts WHERE rowid<=? ORDER BY rowid DESC LIMIT 1", [.integer(pos)]) {
+                RecordingDatabase.text($0, 0)
+            }.first
+        }
+        let deletionAnchor = try positions["deletion"].flatMap { pos in
+            try database.rows("SELECT deletion_id FROM deletion_applications WHERE rowid<=? ORDER BY rowid DESC LIMIT 1", [.integer(pos)]) {
+                RecordingDatabase.text($0, 0)
+            }.first
+        }
+        let existingRound = try reconciliationRound()
+        let roundAnchor = try existingRound.flatMap { round in
+            try database.rows("SELECT id FROM chunks WHERE rowid<=? ORDER BY rowid DESC LIMIT 1", [.integer(round.highWater)]) {
+                RecordingDatabase.text($0, 0)
+            }.first
+        }
+
+        try database.execute("PRAGMA auto_vacuum = INCREMENTAL")
+        try database.execute("VACUUM")
+        defer {
+            queueIndex = nil
+            queueDataVersion = nil
+            database.acknowledgeChunkChanges()
+        }
+
+        try database.transaction {
+            try remapControlCursor("audio_batch", table: "chunks", keyColumn: "id", anchor: audioBatchAnchor, present: positions["audio_batch"] != nil)
+            try remapControlCursor("file", table: "chunks", keyColumn: "id", anchor: fileAnchor, present: positions["file"] != nil)
+            try remapControlCursor("audio_mark", table: "capture_events", keyColumn: "id", anchor: audioMarkAnchor, present: positions["audio_mark"] != nil, deleteIfMissing: true)
+            try remapControlCursor("capture", table: "capture_events", keyColumn: "id", anchor: captureAnchor, present: positions["capture"] != nil)
+            try remapControlCursor("receipt", table: "receipts", keyColumn: "receipt_id", anchor: receiptAnchor, present: positions["receipt"] != nil)
+            try remapControlCursor("deletion", table: "deletion_applications", keyColumn: "deletion_id", anchor: deletionAnchor, present: positions["deletion"] != nil)
+
+            if existingRound != nil {
+                let newHighWater: Int64 = try roundAnchor.flatMap { id in
+                    try database.rows("SELECT rowid FROM chunks WHERE id=?", [.text(id)]) {
+                        sqlite3_column_int64($0, 0)
+                    }.first
+                } ?? 0
+                try database.execute("UPDATE reconciliation_round SET high_water=?, cursor=? WHERE id=1 AND request_id IS NULL", [.integer(newHighWater), .integer(newHighWater)])
+            }
+        }
+
+        try? database.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        return true
+    }
+
+    private func remapControlCursor(
+        _ kind: String,
+        table: String,
+        keyColumn: String,
+        anchor: String?,
+        present: Bool,
+        deleteIfMissing: Bool = false
+    ) throws {
+        guard present else { return }
+        let newPosition: Int64? = try anchor.flatMap { id in
+            try database.rows("SELECT rowid FROM \(table) WHERE \(keyColumn)=?", [.text(id)]) {
+                sqlite3_column_int64($0, 0)
+            }.first
+        }
+        if let newPosition {
+            try database.execute("UPDATE control_positions SET position=? WHERE kind=?", [.integer(newPosition), .text(kind)])
+        } else if deleteIfMissing {
+            try database.execute("DELETE FROM control_positions WHERE kind=?", [.text(kind)])
+        } else {
+            try database.execute("UPDATE control_positions SET position=0 WHERE kind=?", [.text(kind)])
         }
     }
 }
@@ -513,6 +700,4 @@ private struct ReconciliationRound {
     let highWater: Int64
     let cursor: Int64
     let requestID: UUID?
-    let fullHistory: Bool
-    let historyAuditedAt: TimeInterval?
 }

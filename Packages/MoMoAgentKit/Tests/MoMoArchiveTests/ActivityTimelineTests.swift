@@ -23,9 +23,11 @@ struct ActivityTimelineTests {
         let windows = try await store.timelineDay(day, configurationFingerprint: fingerprint)
         #expect(windows.count == 2)
         let before = await store.timelineDayBuildCount
+        let token0 = try await store.timelineRevisionToken()
         let valid = try await store.validTimelineSummaryRevisions(windows + windows)
         #expect(valid == Set(windows.map(\.summaryRevision)))
         #expect(await store.timelineDayBuildCount == before + 1)
+        #expect(try await store.timelineRevisionToken() == token0, "Read-only timeline validation must keep timelineRevisionToken stable")
 
         let document = try await store.readTranscript(sessionID: manifest.sessionID)
         var spans = document.spans
@@ -34,6 +36,7 @@ struct ActivityTimelineTests {
             text: "更正后的安排是周四核对设计，原来的总结已经不再有效。",
             speaker: old.speaker, sourceRanges: old.sourceRanges)
         _ = try await store.reviseTranscript(sessionID: manifest.sessionID, expectedVersion: document.version, spans: spans)
+        #expect(try await store.timelineRevisionToken() != token0, "Transcript mutation must advance timelineRevisionToken")
         let remaining = try await store.validTimelineSummaryRevisions(windows)
         // Both windows reference the revised session's transcript version.
         #expect(remaining.isEmpty)

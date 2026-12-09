@@ -78,6 +78,33 @@ import Testing
         await Task.yield()
     }
 
+    @Test func preferImmediateInterruptionEndSeizesWindowInsideLongCooldownWhileCoalescingStorms() async throws {
+        let scheduler = CaptureRecoveryScheduler(minimumInterval: 30, immediateMinimumInterval: Self.interval)
+        let attempts = Attempts()
+        // First interruption end runs immediately and starts the 30s retry cooldown.
+        await scheduler.request(preferImmediate: true) { attempts.times.append(ProcessInfo.processInfo.systemUptime) }
+        #expect(attempts.times.count == 1)
+
+        // A failed-retry request stays gated by the 30s cooldown.
+        await scheduler.request { attempts.times.append(ProcessInfo.processInfo.systemUptime) }
+        #expect(attempts.times.count == 1)
+
+        // After the short immediate guard elapses, a second interruption end seizes the OS reactivation window immediately.
+        try await Task.sleep(for: .milliseconds(70))
+        await scheduler.request(preferImmediate: true) { attempts.times.append(ProcessInfo.processInfo.systemUptime) }
+        #expect(attempts.times.count == 2)
+
+        // Rapid-fire immediate requests within the short guard still coalesce to a single delayed attempt.
+        for _ in 0..<5 {
+            await scheduler.request(preferImmediate: true) { attempts.times.append(ProcessInfo.processInfo.systemUptime) }
+        }
+        #expect(attempts.times.count == 2)
+        try await waitForCount(3, in: attempts)
+        #expect(attempts.times[2] - attempts.times[1] >= Self.interval - 0.002)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(attempts.times.count == 3)
+    }
+
     private func waitForCount(_ count: Int, in attempts: Attempts) async throws {
         let deadline = ContinuousClock.now + .seconds(2)
         while attempts.times.count < count, ContinuousClock.now < deadline {

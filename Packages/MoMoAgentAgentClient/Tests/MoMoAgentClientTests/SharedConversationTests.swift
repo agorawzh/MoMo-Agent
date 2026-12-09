@@ -791,26 +791,30 @@ import XCTest
     func testDraftPersistenceDebouncesKeystrokesAndFlushesOnDemandOrBackground() async throws {
         let (_, connection, client, folder) = try fixture()
         let file = folder.appendingPathComponent("debounced.json")
+        let sidecar = file.appendingPathExtension("draft")
         let store = try RemoteTaskStore(file: file, connection: connection, client: client)
         store.setDraft(""); store.flushDraft()
+        let journalWritesBeforeTyping = store.journalWriteCount
 
-        store.setDraft("h")
-        store.setDraft("he")
-        store.setDraft("hello")
+        store.setDraft("h", fromUserTyping: true)
+        store.setDraft("he", fromUserTyping: true)
+        store.setDraft("hello", fromUserTyping: true)
         XCTAssertEqual(store.draft, "hello")
-        if let existing = try? Data(contentsOf: file),
+        if let existing = try? Data(contentsOf: sidecar),
            let raw = try? JSONSerialization.jsonObject(with: existing) as? [String: Any] {
-            XCTAssertNotEqual(raw["draft"] as? String, "hello", "Rapid keystrokes must debounce synchronous disk writes")
+            XCTAssertNotEqual(raw["draft"] as? String, "hello", "Rapid keystrokes must debounce disk writes")
         }
 
-        try await Task.sleep(for: .milliseconds(360))
-        let afterDebounce = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
-        XCTAssertEqual(afterDebounce["draft"] as? String, "hello")
+        try await Task.sleep(for: .milliseconds(380))
+        XCTAssertEqual(store.journalWriteCount, journalWritesBeforeTyping, "Typing drafts must write only to the tiny sidecar, never rewriting multi-MB tasks.json")
+        let reopenedAfterDebounce = try RemoteTaskStore(file: file, connection: connection, client: client)
+        XCTAssertEqual(reopenedAfterDebounce.draft, "hello")
 
-        store.setDraft("hello world")
+        store.setDraft("hello world", fromUserTyping: true)
         store.background()
-        let afterBackground = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
-        XCTAssertEqual(afterBackground["draft"] as? String, "hello world")
+        XCTAssertEqual(store.journalWriteCount, journalWritesBeforeTyping, "Background draft flush must persist via sidecar without rewriting tasks.json")
+        let reopenedAfterBackground = try RemoteTaskStore(file: file, connection: connection, client: client)
+        XCTAssertEqual(reopenedAfterBackground.draft, "hello world")
     }
 
     func testUserTypingDraftDoesNotBumpExternalRevisionWhileExternalMutationsDo() async throws {

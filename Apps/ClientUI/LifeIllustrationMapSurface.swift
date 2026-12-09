@@ -31,21 +31,8 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
     private func makeMap(coordinator: Coordinator) -> JourneyMapView {
-        let map = JourneyMapView()
-        let configuration = MKStandardMapConfiguration(elevationStyle: .flat, emphasisStyle: .muted)
-        configuration.pointOfInterestFilter = .excludingAll
-        configuration.showsTraffic = false
-        map.preferredConfiguration = configuration
-        map.showsBuildings = true
-        map.showsCompass = false
-        map.showsScale = false
-        map.isZoomEnabled = true
-        map.isScrollEnabled = true
-        map.isRotateEnabled = false
-        map.isPitchEnabled = false
-        map.register(JourneyStickerAnnotationView.self, forAnnotationViewWithReuseIdentifier: JourneyStickerAnnotationView.reuseID)
+        let map = JourneyMapPool.shared.acquire()
         map.delegate = coordinator
-        map.setupDecorationOverlay()
         map.cameraDidInteract = { [weak coordinator] in coordinator?.cameraDidInteract() }
         map.didLayout = { [weak coordinator, weak map] in
             guard let coordinator, let map else { return }
@@ -60,16 +47,84 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
     static func dismantleUIView(_ view: JourneyMapView, coordinator: Coordinator) {
         view.stopDisplayLink()
         coordinator.cancel()
+        JourneyMapPool.shared.release(view)
     }
     #else
     func makeNSView(context: Context) -> JourneyMapView { makeMap(coordinator: context.coordinator) }
     func updateNSView(_ view: JourneyMapView, context: Context) { context.coordinator.update(self, map: view) }
-    static func dismantleNSView(_ view: JourneyMapView, coordinator: Coordinator) { coordinator.cancel() }
+    static func dismantleNSView(_ view: JourneyMapView, coordinator: Coordinator) {
+        coordinator.cancel()
+        JourneyMapPool.shared.release(view)
+    }
     #endif
+
+    /// Reuses a single warm MKMapView across viewer opens so VectorKit Metal pipelines
+    /// and cached vector tiles stay hot instead of cold-booting on every tap.
+    @MainActor final class JourneyMapPool {
+        static let shared = JourneyMapPool()
+        private var warmMap: JourneyMapView?
+        #if os(iOS)
+        private var memoryWarningObserver: NSObjectProtocol?
+        #endif
+
+        private init() {
+            #if os(iOS)
+            memoryWarningObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.didReceiveMemoryWarningNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    self?.warmMap = nil
+                }
+            }
+            #endif
+        }
+
+        func acquire() -> JourneyMapView {
+            if let existing = warmMap {
+                warmMap = nil
+                existing.removeOverlays(existing.overlays)
+                let removable = existing.annotations.filter { !($0 is MKUserLocation) }
+                if !removable.isEmpty { existing.removeAnnotations(removable) }
+                existing.decorationView.update(pinFrames: [], legBadges: [], isDark: false)
+                return existing
+            }
+            let map = JourneyMapView()
+            let configuration = MKStandardMapConfiguration(elevationStyle: .flat, emphasisStyle: .muted)
+            configuration.pointOfInterestFilter = .excludingAll
+            configuration.showsTraffic = false
+            map.preferredConfiguration = configuration
+            map.showsBuildings = true
+            map.showsCompass = false
+            map.showsScale = false
+            map.isZoomEnabled = true
+            map.isScrollEnabled = true
+            map.isRotateEnabled = false
+            map.isPitchEnabled = false
+            map.register(JourneyStickerAnnotationView.self, forAnnotationViewWithReuseIdentifier: JourneyStickerAnnotationView.reuseID)
+            map.setupDecorationOverlay()
+            return map
+        }
+
+        func release(_ map: JourneyMapView) {
+            map.delegate = nil
+            map.didLayout = nil
+            map.cameraDidInteract = nil
+            map.removeOverlays(map.overlays)
+            let removable = map.annotations.filter { !($0 is MKUserLocation) }
+            if !removable.isEmpty { map.removeAnnotations(removable) }
+            map.decorationView.update(pinFrames: [], legBadges: [], isDark: false)
+            if warmMap == nil {
+                warmMap = map
+            }
+        }
+    }
 
     final class JourneyMapView: MKMapView {
         var didLayout: (() -> Void)?
         var cameraDidInteract: (() -> Void)?
+        var lastRenderedGeometryKey: String?
         fileprivate let decorationView = JourneyScreenDecorationView()
         #if os(iOS)
         private var displayLink: CADisplayLink?
@@ -170,6 +225,7 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
         private var task: Task<Void, Never>?
         private var fallbackRevealTask: Task<Void, Never>?
         private var graceTask: Task<Void, Never>?
+        private var tilesGraceTask: Task<Void, Never>?
         private var projectionTask: Task<Void, Never>?
         private var tilesLoaded = false
         private var routesResolved = false
@@ -184,6 +240,7 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
             task?.cancel()
             fallbackRevealTask?.cancel()
             graceTask?.cancel()
+            tilesGraceTask?.cancel()
             projectionTask?.cancel()
         }
 
@@ -208,6 +265,19 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
                 self.stopGeometrySignature = nextStopGeometry
                 lastPublishedProjection = nil
                 size = .zero
+                // If reusing a warm MKMapView already showing this day's tiles, skip the spinner immediately.
+                if let journeyMap = map as? JourneyMapView, journeyMap.lastRenderedGeometryKey == nextStopGeometry {
+                    tilesLoaded = true
+                } else {
+                    tilesLoaded = false
+                    tilesGraceTask?.cancel()
+                    tilesGraceTask = Task { [weak self] in
+                        try? await Task.sleep(for: .milliseconds(1600))
+                        guard let self, !Task.isCancelled, !self.tilesLoaded else { return }
+                        self.tilesLoaded = true
+                        self.publishMapState()
+                    }
+                }
             }
 
             if routeChanged {
@@ -219,7 +289,7 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
                     size = .zero
                 }
 
-                // Synchronously hydrate already-snapped legs from memory/disk cache so frame 0 renders on roads.
+                // Synchronously hydrate already-snapped legs (and skip recently failed legs) so frame 0 renders immediately.
                 var nextFitted: [String: [CLLocationCoordinate2D]] = [:]
                 var unresolvedLegs: [IllustrationJourneyLeg] = []
                 for leg in parent.legs {
@@ -227,7 +297,7 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
                         nextFitted[leg.id] = cached
                     } else if let existing = fitted[leg.id] {
                         nextFitted[leg.id] = existing
-                    } else {
+                    } else if !JourneyRoadRouteCache.shared.isKnownUnsnappable(for: leg) {
                         unresolvedLegs.append(leg)
                     }
                 }
@@ -608,8 +678,22 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
             }
         }
 
+        func mapViewDidFinishLoadingMap(_ mapView: MKMapView) {
+            tilesGraceTask?.cancel()
+            tilesLoaded = true
+            mapFailed = false
+            (mapView as? JourneyMapView)?.lastRenderedGeometryKey = stopGeometrySignature
+            syncDecorations(on: mapView)
+            publishMapState()
+        }
+
         func mapViewDidFinishRenderingMap(_ mapView: MKMapView, fullyRendered: Bool) {
-            if fullyRendered { tilesLoaded = true; mapFailed = false }
+            if fullyRendered {
+                tilesGraceTask?.cancel()
+                tilesLoaded = true
+                mapFailed = false
+                (mapView as? JourneyMapView)?.lastRenderedGeometryKey = stopGeometrySignature
+            }
             syncDecorations(on: mapView)
             publishMapState()
         }
@@ -622,18 +706,25 @@ struct LifeIllustrationMapSurface: JourneyMapRepresentable {
         }
 
         func syncDecorations(on map: MKMapView) {
-            guard let journeyMap = map as? JourneyMapView, map.bounds.width > 0, map.bounds.height > 0 else { return }
+            guard let journeyMap = map as? JourneyMapView,
+                  map.bounds.width.isFinite, map.bounds.height.isFinite,
+                  map.bounds.width > 1, map.bounds.height > 1,
+                  map.window != nil else { return }
             let legBadges: [JourneyScreenDecorationView.LegBadgeSamples] = renderedLegs.compactMap { leg in
                 guard let caption = leg.timeCaption, !leg.badgeSamples.isEmpty else { return nil }
-                let samples = leg.badgeSamples.map { sample in
+                let samples: [(point: CGPoint, angle: CGFloat)] = leg.badgeSamples.compactMap { sample in
                     let screenPt = map.convert(sample.point.coordinate, toPointTo: journeyMap.decorationView)
+                    guard screenPt.x.isFinite, screenPt.y.isFinite, sample.angle.isFinite else { return nil }
                     return (point: screenPt, angle: CGFloat(sample.angle))
                 }
+                guard !samples.isEmpty else { return nil }
                 return JourneyScreenDecorationView.LegBadgeSamples(caption: caption, samples: samples)
             }
             let pinFrames: [CGRect] = legBadges.isEmpty ? [] : stopAnnotations.values.compactMap { stop in
                 guard let view = map.view(for: stop) else { return nil }
-                return view.convert(view.bounds, to: journeyMap.decorationView)
+                let rect = view.convert(view.bounds, to: journeyMap.decorationView)
+                guard rect.minX.isFinite, rect.minY.isFinite, rect.width.isFinite, rect.height.isFinite else { return nil }
+                return rect
             }
             journeyMap.decorationView.update(
                 pinFrames: pinFrames,
@@ -1113,40 +1204,47 @@ fileprivate final class JourneyScreenDecorationView: JourneyNativeView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
     #endif
 
-    func update(
-        pinFrames: [CGRect],
-        legBadges: [LegBadgeSamples],
-        isDark: Bool
-    ) {
-        if legBadges.isEmpty {
-            if !isHidden {
-                self.pinFrames = []
-                self.legBadges = []
-                self.lastRenderDigest = nil
-                isHidden = true
+        private static func quantize(_ value: CGFloat) -> Int {
+            guard value.isFinite else { return Int.min }
+            let scaled = (value * 2).rounded()
+            let clamped = max(-1_000_000, min(1_000_000, scaled))
+            return Int(clamped)
+        }
+
+        func update(
+            pinFrames: [CGRect],
+            legBadges: [LegBadgeSamples],
+            isDark: Bool
+        ) {
+            if legBadges.isEmpty || !bounds.width.isFinite || !bounds.height.isFinite {
+                if !isHidden {
+                    self.pinFrames = []
+                    self.legBadges = []
+                    self.lastRenderDigest = nil
+                    isHidden = true
+                }
+                return
             }
-            return
-        }
-        var hasher = Hasher()
-        hasher.combine(isDark)
-        hasher.combine(Int((bounds.width * 2).rounded()))
-        hasher.combine(Int((bounds.height * 2).rounded()))
-        hasher.combine(pinFrames.count)
-        for rect in pinFrames {
-            hasher.combine(Int((rect.minX * 2).rounded()))
-            hasher.combine(Int((rect.minY * 2).rounded()))
-            hasher.combine(Int((rect.width * 2).rounded()))
-            hasher.combine(Int((rect.height * 2).rounded()))
-        }
-        hasher.combine(legBadges.count)
-        for badge in legBadges {
-            hasher.combine(badge.caption)
-            hasher.combine(badge.samples.count)
-            for sample in badge.samples {
-                hasher.combine(Int((sample.point.x * 2).rounded()))
-                hasher.combine(Int((sample.point.y * 2).rounded()))
+            var hasher = Hasher()
+            hasher.combine(isDark)
+            hasher.combine(Self.quantize(bounds.width))
+            hasher.combine(Self.quantize(bounds.height))
+            hasher.combine(pinFrames.count)
+            for rect in pinFrames {
+                hasher.combine(Self.quantize(rect.minX))
+                hasher.combine(Self.quantize(rect.minY))
+                hasher.combine(Self.quantize(rect.width))
+                hasher.combine(Self.quantize(rect.height))
             }
-        }
+            hasher.combine(legBadges.count)
+            for badge in legBadges {
+                hasher.combine(badge.caption)
+                hasher.combine(badge.samples.count)
+                for sample in badge.samples {
+                    hasher.combine(Self.quantize(sample.point.x))
+                    hasher.combine(Self.quantize(sample.point.y))
+                }
+            }
         let digest = hasher.finalize()
         if !isHidden && digest == lastRenderDigest {
             return

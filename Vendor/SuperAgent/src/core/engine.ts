@@ -117,8 +117,8 @@ export class Engine {
       this.tickets.attach(ticketId, trigger, note)
       this.evals.routed(triggerId, ticketId)
       if (replyToSender && trigger.human && trigger.channel) {
-        // This reply settles the follow-up turn. The ticket still reports its outcome on its original channel.
-        this.options.outbox.send({ id: key('attach-reply', triggerId), channel: trigger.channel, text: replyToSender, kind: 'reply' })
+        // Acknowledge the attached follow-up on its own channel and bind it to the ticket; the worker's verified answer or result settles the turn.
+        this.options.outbox.send({ id: key('ack', triggerId), channel: trigger.channel, text: replyToSender, kind: 'acknowledgement', ticketId })
       }
       this.tickets.wake(ticketId)
       return this.repo.tickets.get(ticketId)!

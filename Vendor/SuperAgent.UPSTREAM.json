@@ -92,6 +92,16 @@
       "file": "src/app/tools/momo-pim.ts, tests/momo-pim.spec.ts, lib/",
       "reason": "Expose native MoMo Today Todo List maintenance tools (list_today_todos, create_today_todo, update_today_todo, complete_today_todo, dismiss_today_todo, renew_today_todo, refresh_today_todos) to MoMo Worker sessions through /momo/internal/superagent/pim with strict Zod validation and ticket-assignment authority checks, and rebuild compiled lib/ bundle.",
       "validation": "LC_ALL=C pnpm --dir Vendor/SuperAgent check (momo-pim.spec.ts, full suite + typecheck + tsdown build) and Tests/AgentRuntime/test_interest_reading.py + Tests/AgentRuntime/test_superagent_runtime.py."
+    },
+    {
+      "file": "src/core/engine.ts, src/core/replies.ts, src/app/store.ts, src/app/tools/main.ts, src/executor/dsh.ts, tests/tools.spec.ts, tests/runtime-concurrency.spec.ts, lib/",
+      "reason": "Fix premature chat run completion on MoMo chat attach follow-ups: emit attach acknowledgements as kind='acknowledgement' with ticketId under key('ack', triggerId) (deduplicating with worker orchestrator_ack), route closing purpose='result' replies for cross-thread attached MoMo chat follow-ups to the active follow-up channel, and authorize/relay waiting-turn answers for unanswered MoMo chat triggers so users are never stranded with only an 'I will check...' acknowledgement.",
+      "validation": "LC_ALL=C pnpm --dir Vendor/SuperAgent check (62/62 test files, 1232 tests + typecheck + tsdown build), Tests/AgentRuntime/test_superagent_runtime.py (27/27), and PALE pass^3 concurrent verification (shed 3/3 100%, reschedule 3/3 100%, pass^3=1.00)."
+    },
+    {
+      "file": "src/app/sessions.ts, tests/runtime.spec.ts, lib/",
+      "reason": "Calibrate orchestrator compaction retention to live provider usage density (clamped [1.0, 4.0], with regex-free UTF-8 byte-density cold-start fallback), lower real-token retention target to min(16K, floor(cap * 0.15)) scaled into heuristic units (floor 2K) for CJK/non-ASCII parity across all tokenizers, and evaluate post-compaction convergence in consistent scaled real tokens for usage-anchored sessions (while keeping unanchored cold-start convergence/retryAtTokens in the same unit as currentTokens) so 128K CJK sessions neither falsely latch retryAtTokens on mixed-unit after.totalTokens nor overshoot cold-start retryAtTokens (#264).",
+      "validation": "LC_ALL=C pnpm --dir Vendor/SuperAgent check (runtime.spec.ts covering CJK/English density calibration, UTF-8 cold start + cold-start retryAtTokens parity, 128K mixed-unit convergence, real non-convergence latch, full suite + typecheck + tsdown build)."
     }
   ]
 }
