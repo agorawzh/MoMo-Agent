@@ -200,7 +200,7 @@ class Handler(BaseHTTPRequestHandler):
                         "audio_params": {
                             "format": "pcm",
                             "sample_rate": TTS_SAMPLE_RATE_HZ,
-                            "speech_rate": -25,
+                            "speech_rate": 0,
                         },
                     },
                 }
