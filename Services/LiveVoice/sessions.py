@@ -15,6 +15,7 @@ from urllib.parse import urlencode
 from urllib.request import ProxyHandler, Request, build_opener
 
 from agora_agent.agentkit.token import generate_client_token, generate_convo_ai_token
+from diagnostics import CallJournal
 
 HTTP = build_opener(ProxyHandler({}))
 TTS_SAMPLE_RATE_HZ = 16_000
@@ -34,6 +35,8 @@ class Calls:
             db.execute("""CREATE TABLE IF NOT EXISTS calls(
                 id TEXT PRIMARY KEY, agent TEXT, state TEXT NOT NULL, created REAL NOT NULL,
                 pending_history TEXT, history_hash TEXT)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS audio_capture(
+                call_id TEXT PRIMARY KEY REFERENCES calls(id) ON DELETE CASCADE)""")
             db.execute("""CREATE TABLE IF NOT EXISTS history_outbox(
                 call_id TEXT, signature TEXT, payload TEXT NOT NULL,
                 PRIMARY KEY(call_id,signature))""")
@@ -55,6 +58,7 @@ class Calls:
 
     def db(self):
         db = sqlite3.connect(self.path, isolation_level=None, timeout=5)
+        db.execute("PRAGMA foreign_keys=ON")
         db.row_factory = sqlite3.Row
         return db
 
@@ -63,6 +67,13 @@ class Calls:
             self.env["MOMO_LLM_API_KEY"].encode(), call_id.encode(), hashlib.sha256
         ).hexdigest()
         return call_id + "." + signature
+
+    def journal(self, call_id):
+        return CallJournal(self.path.parent, call_id)
+
+    def retains_audio(self, call_id):
+        with closing(self.db()) as db:
+            return db.execute("SELECT 1 FROM audio_capture WHERE call_id=?", (call_id,)).fetchone() is not None
 
     def authorize_callback(self, bearer):
         call_id = bearer.partition(".")[0]
@@ -120,7 +131,7 @@ class Calls:
                 return items[0]["agent_id"]
         return None
 
-    def start(self, call_id):
+    def start(self, call_id, retain_audio=False):
         app, certificate = self.env["AGORA_APP_ID"], self.env["AGORA_APP_CERTIFICATE"]
         user, agent = int(self.env["AGORA_USER_UID"]), int(self.env["AGORA_AGENT_UID"])
         room = self.channel(call_id)
@@ -138,10 +149,13 @@ class Calls:
                     (call_id,),
                 ).fetchone():
                     raise CallError(409, "call_in_progress")
-                db.execute(
-                    "INSERT OR IGNORE INTO calls VALUES(?,NULL,'starting',?,NULL,NULL)",
-                    (call_id, time.time()),
-                )
+                if not row:
+                    with db:
+                        db.execute("BEGIN IMMEDIATE")
+                        db.execute("INSERT INTO calls(id,state,created) VALUES(?,'starting',?)", (call_id, time.time()))
+                        if retain_audio:
+                            db.execute("INSERT INTO audio_capture VALUES(?)", (call_id,))
+                    self.journal(call_id).event("session_start", retain_audio=retain_audio)
                 existing = self.discover(call_id) if row else None
                 secret = self.callback_key(call_id)
                 if not existing:
@@ -215,6 +229,7 @@ class Calls:
                     app, certificate, room, user, token_expire=expires
                 ),
                 "expiresAt": time.time() + expires - 5,
+                "retainAudio": self.retains_audio(call_id),
             }
 
     def collect(self, db, row):
@@ -223,6 +238,13 @@ class Calls:
             payload = json.dumps(history, ensure_ascii=False)
             signature = hashlib.sha256(payload.encode()).hexdigest()
             if signature != row["history_hash"]:
+                self.journal(row["id"]).event(
+                    "transcript_snapshot",
+                    messages=[
+                        {k: item[k] for k in ("role", "content", "speech_start_ms", "speech_end_ms") if k in item}
+                        for item in history if isinstance(item, dict) and item.get("role") in ("user", "assistant")
+                    ],
+                )
                 db.execute(
                     "INSERT OR IGNORE INTO history_outbox VALUES(?,?,?)",
                     (row["id"], signature, payload),
@@ -255,7 +277,7 @@ class Calls:
     def stop(self, call_id):
         with self.lock, closing(self.db()) as db:
             db.execute(
-                "INSERT OR IGNORE INTO calls VALUES(?,NULL,'stopped',?,NULL,NULL)",
+                "INSERT OR IGNORE INTO calls(id,state,created) VALUES(?,'stopped',?)",
                 (call_id, time.time()),
             )
             row = db.execute("SELECT * FROM calls WHERE id=?", (call_id,)).fetchone()
@@ -274,6 +296,7 @@ class Calls:
                         if error.code != 404:
                             raise
                 db.execute("UPDATE calls SET state='stopped' WHERE id=?", (call_id,))
+                self.journal(call_id).event("session_stop")
             try:
                 self.deliver(db, call_id)
             except (OSError, ValueError):

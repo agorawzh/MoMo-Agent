@@ -4,6 +4,7 @@ import json
 from tempfile import TemporaryDirectory
 import unittest
 import uuid
+import wave
 from unittest.mock import Mock, patch
 
 from callback import Handler
@@ -63,10 +64,12 @@ class VoiceCallTests(unittest.TestCase):
         self.assertEqual((tts["sample_rate"], tts["response_format"]), (16_000, "pcm"))
 
         handler = Mock()
+        handler.server.calls = self.calls
+        handler.stream_speech.side_effect = lambda text, segment: Handler.stream_speech(handler, text, segment)
         handler.server.config = {"tts_voice": "voice", "tts_key": "fixture", "tts_resource": "tts"}
         provider = BytesIO(b'{"code":0,"data":"AQI="}\n{"code":20000000}\n')
         with patch("callback.HTTP.open", return_value=provider) as opened:
-            Handler.speech(handler, {"input": "你好"})
+            Handler.speech(handler, {"input": "你好"}, self.call)
         body = json.loads(opened.call_args.args[0].data)
         self.assertEqual(
             body["req_params"]["audio_params"],
@@ -88,6 +91,32 @@ class VoiceCallTests(unittest.TestCase):
             },
         })
 
+    def test_diagnostics_save_exact_pcm_only_when_requested_and_keep_first_choice(self):
+        for keep in (False, True):
+            call = str(uuid.uuid4())
+            self.assertEqual(self.calls.start(call, keep)["retainAudio"], keep)
+            self.assertEqual(self.calls.start(call, not keep)["retainAudio"], keep)
+            journal = self.calls.journal(call)
+            audio = b"\x01\x02\x03\x04"
+            with journal.segment("一句话", 16000, self.calls.retains_audio(call)) as segment:
+                segment.write(audio[:2])
+                segment.write(audio[2:])
+                segment.provider_complete = True
+            self.calls.stop(call)
+            events = [json.loads(line) for line in (journal.directory / "gateway.jsonl").read_text().splitlines()]
+            self.assertEqual([e["event"] for e in events], [
+                "session_start", "tts_request", "tts_first_pcm", "tts_end", "session_stop",
+            ])
+            self.assertTrue(all(e["call_id"] == call and e["ts_ms"] > 0 for e in events))
+            self.assertEqual(events[1]["text"], "一句话")
+            self.assertEqual(events[3]["pcm_bytes"], len(audio))
+            files = list(journal.directory.glob("*.wav"))
+            self.assertEqual(len(files), int(keep))
+            if keep:
+                with wave.open(str(files[0])) as wav:
+                    self.assertEqual((wav.getframerate(), wav.getsampwidth(), wav.getnchannels()), (16000, 2, 1))
+                    self.assertEqual(wav.readframes(wav.getnframes()), audio)
+
     def test_stop_arriving_before_start_prevents_creation(self):
         self.calls.stop(self.call)
         with self.assertRaises(CallError):
@@ -97,7 +126,7 @@ class VoiceCallTests(unittest.TestCase):
     def test_recover_lost_join_receipt_uses_channel_filtered_row(self):
         with closing(self.calls.db()) as db:
             db.execute(
-                "INSERT INTO calls VALUES(?,NULL,'starting',1,NULL,NULL)", (self.call,)
+                "INSERT INTO calls(id,state,created) VALUES(?,'starting',1)", (self.call,)
             )
         self.calls.api.return_value = {
             "data": {"list": [{"agent_id": "already-joined", "status": "RUNNING"}]}

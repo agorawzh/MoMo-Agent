@@ -1,5 +1,6 @@
 import AVFAudio
 import Observation
+import OSLog
 @preconcurrency import AgoraRtcKit
 
 @MainActor @Observable
@@ -22,6 +23,7 @@ final class LiveVoiceSession {
     @ObservationIgnored private var call: (access: LiveVoiceAccess, id: UUID)?
     @ObservationIgnored private var closing: Task<Void, Never>?
     @ObservationIgnored private var deadline: Task<Void, Never>?
+    @ObservationIgnored private var journal: PhoneVoiceJournal?
 
     func start(earphone: EarphoneCaptureRuntime?, stopPlayback: @escaping () async -> Void) {
         end()
@@ -52,8 +54,14 @@ final class LiveVoiceSession {
             case .room(let existing): credentials = existing
             case .session(let access):
                 call = (access, id)
+                journal = PhoneVoiceJournal(id: id)
+                let retainAudio = UserDefaults.standard.bool(forKey: LiveVoiceCredentials.retainAudioPreference)
+                journal?.event("session_requested", ["retain_audio": retainAudio])
                 do {
-                    credentials = try await access.start(id)
+                    credentials = try await access.start(id, retainAudio: retainAudio)
+                    if generation == id {
+                        journal?.wantsAudio = retainAudio && credentials.retainAudio == true
+                    }
                 } catch {
                     guard generation == id else { return }
                     end()
@@ -133,6 +141,7 @@ final class LiveVoiceSession {
             }
         }
         if let engine {
+            journal?.finishRecording(engine)
             engine.leaveChannel(nil)
             self.engine = nil
             let reclaim = releaseAudio
@@ -147,6 +156,8 @@ final class LiveVoiceSession {
             }
         }
         delegate = nil
+        journal?.event("session_closed")
+        journal = nil
         releaseAudio?()
         releaseAudio = nil
         agentPresent = false
@@ -168,6 +179,11 @@ final class LiveVoiceSession {
         switch event {
         case .joined:
             phase = agentPresent ? .connected : .waiting
+        case .didJoinChannel:
+            journal?.event("rtc_joined")
+            if let engine { journal?.startRecording(engine) }
+        case let .remoteAudio(state, reason, elapsed):
+            journal?.event("remote_audio", ["state": state, "reason": reason, "rtc_elapsed_ms": elapsed])
         case .agent(let present):
             agentPresent = present
             agentSpeaking = false
@@ -186,6 +202,7 @@ final class LiveVoiceSession {
         case .expired:
             fail(code: 109)
         case .error(let code):
+            journal?.event("rtc_error", ["code": code])
             fail(code: code)
         }
     }
@@ -193,6 +210,7 @@ final class LiveVoiceSession {
 
 private enum VoiceEvent: Sendable {
     case joined, agent(Bool), speaking(Bool), reconnecting, expired, error(Int)
+    case didJoinChannel, remoteAudio(UInt, UInt, Int)
 }
 
 private final class VoiceDelegate: NSObject, AgoraRtcEngineDelegate {
@@ -223,6 +241,15 @@ private final class VoiceDelegate: NSObject, AgoraRtcEngineDelegate {
         if uid == agentUID { deliver(.agent(true)) }
     }
 
+    func rtcEngine(_ engine: AgoraRtcEngineKit, didJoinChannel channel: String, withUid uid: UInt, elapsed: Int) {
+        deliver(.didJoinChannel)
+    }
+
+    func rtcEngine(_ engine: AgoraRtcEngineKit, remoteAudioStateChangedOfUid uid: UInt,
+                   state: AgoraAudioRemoteState, reason: AgoraAudioRemoteReason, elapsed: Int) {
+        if uid == agentUID { deliver(.remoteAudio(state.rawValue, reason.rawValue, elapsed)) }
+    }
+
     func rtcEngine(_ engine: AgoraRtcEngineKit, didOfflineOfUid uid: UInt, reason: AgoraUserOfflineReason) {
         if uid == agentUID { deliver(.agent(false)) }
     }
@@ -238,5 +265,66 @@ private final class VoiceDelegate: NSObject, AgoraRtcEngineDelegate {
 
     func rtcEngine(_ engine: AgoraRtcEngineKit, didOccurError code: AgoraErrorCode) {
         deliver(.error(code.rawValue))
+    }
+}
+
+/// The gateway writes its side of the same call using the same UUID and Unix milliseconds.
+private final class PhoneVoiceJournal {
+    private static let logger = Logger(subsystem: "MoMoAgent", category: "LiveVoiceDiagnostics")
+    private let folder: URL
+    private let handle: FileHandle
+    var wantsAudio = false
+    private var recording = false
+
+    init?(id: UUID) {
+        do {
+            var folder = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                                     appropriateFor: nil, create: true)
+                .appendingPathComponent("MoMoAgent/LiveVoice/diagnostics/\(id.uuidString.lowercased())", isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
+                                                    attributes: [.protectionKey: FileProtectionType.complete])
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try folder.setResourceValues(values)
+            let file = folder.appendingPathComponent("iphone.jsonl")
+            try Data().write(to: file, options: [.withoutOverwriting, .completeFileProtection])
+            self.folder = folder
+            handle = try FileHandle(forWritingTo: file)
+        } catch {
+            Self.logger.error("Could not open call diagnostics: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    func event(_ name: String, _ fields: [String: Any] = [:]) {
+        var row = fields
+        row["ts_ms"] = Int64(Date().timeIntervalSince1970 * 1000)
+        row["event"] = name
+        row["call_id"] = folder.lastPathComponent
+        do {
+            var line = try JSONSerialization.data(withJSONObject: row)
+            line.append(0x0A)
+            try handle.write(contentsOf: line)
+        } catch {
+            Self.logger.error("Could not write call diagnostics: \(error.localizedDescription)")
+        }
+    }
+
+    func startRecording(_ engine: AgoraRtcEngineKit) {
+        guard wantsAudio, !recording else { return }
+        let config = AgoraAudioRecordingConfiguration()
+        config.filePath = folder.appendingPathComponent("iphone-received.wav").path
+        config.fileRecordOption = .playback
+        config.sampleRate = 48_000
+        config.recordingChannel = 1
+        let code = engine.startAudioRecording(withConfig: config)
+        recording = code == 0
+        event("playback_record_start", ["sdk_code": code, "sample_rate_hz": 48_000])
+    }
+
+    func finishRecording(_ engine: AgoraRtcEngineKit) {
+        guard recording else { return }
+        event("playback_record_stop", ["sdk_code": engine.stopAudioRecording()])
+        recording = false
     }
 }

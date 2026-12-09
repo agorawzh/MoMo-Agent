@@ -8,6 +8,9 @@ struct LiveVoiceCredentials: Codable {
     let agentUID: UInt
     let token: String
     let expiresAt: TimeInterval
+    var retainAudio: Bool?
+
+    static let retainAudioPreference = "liveVoice.retainDiagnosticAudio"
 
     enum Problem: LocalizedError {
         case missing, invalid, expired
@@ -92,7 +95,7 @@ struct LiveVoiceAccess: Codable, Sendable {
         }
     }
 
-    private func request(_ action: String, id: UUID) async throws -> Data {
+    private func request(_ action: String, id: UUID, retainAudio: Bool? = nil) async throws -> Data {
         var req = URLRequest(url: sessionURL.appendingPathComponent(action))
         req.httpMethod = "POST"
         req.timeoutInterval = 22
@@ -100,7 +103,9 @@ struct LiveVoiceAccess: Codable, Sendable {
         req.setValue("Bearer " + deviceToken, forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(id.uuidString.lowercased(), forHTTPHeaderField: "Idempotency-Key")
-        req.httpBody = try JSONEncoder().encode(["call_id": id.uuidString.lowercased()])
+        var body: [String: Any] = ["call_id": id.uuidString.lowercased()]
+        if let retainAudio { body["retain_audio"] = retainAudio }
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
         let (data, response) = try await URLSession.shared.data(for: req, delegate: Transport())
         guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
         if http.statusCode == 401 || http.statusCode == 403 { throw LiveVoiceCredentials.Problem.invalid }
@@ -112,8 +117,8 @@ struct LiveVoiceAccess: Codable, Sendable {
         return data
     }
 
-    func start(_ id: UUID) async throws -> LiveVoiceCredentials {
-        try await LiveVoiceCredentials.decode(request("start", id: id))
+    func start(_ id: UUID, retainAudio: Bool) async throws -> LiveVoiceCredentials {
+        try await LiveVoiceCredentials.decode(request("start", id: id, retainAudio: retainAudio))
     }
 
     func stop(_ id: UUID) async throws { _ = try await request("stop", id: id) }

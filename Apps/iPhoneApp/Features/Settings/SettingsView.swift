@@ -13,6 +13,7 @@ struct SettingsView: View {
     var onSpeakersChanged: (() async -> Void)? = nil
     @State private var versionTapCount = 0
     @State private var previewingWelcome = false
+    @AppStorage(LiveVoiceCredentials.retainAudioPreference) private var retainVoiceAudio = false
 
     private var macSpeechRowValue: String {
         if remoteAgent.speechDataClient == nil { return String(localized: "未连接") }
@@ -117,6 +118,13 @@ struct SettingsView: View {
         Form {
             if let store = remoteAgent.store {
                 Section("对话模式") { ChatModeSettings(store: store) }
+            }
+            Section {
+                Toggle("保留通话诊断音频", isOn: $retainVoiceAudio)
+            } header: {
+                Text("实时语音")
+            } footer: {
+                Text("从下一通起，保存服务端合成音频和 iPhone 接收到的 MoMo 声音，供对比播放问题。")
             }
             Section {
                 settingsLink("凌晨记录默认折叠至", symbol: "clock", value: speechSettings.dayStartHourLabel, id: "settings.advanced.dayStartHour") {

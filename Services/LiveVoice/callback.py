@@ -66,9 +66,12 @@ class Handler(BaseHTTPRequestHandler):
                 call_id = str(uuid.UUID(body["call_id"]))
                 if call_id != self.headers.get("Idempotency-Key"):
                     raise ValueError
+                retain_audio = body.get("retain_audio", False)
+                if not isinstance(retain_audio, bool):
+                    raise ValueError
                 try:
                     result = (
-                        calls.start(call_id)
+                        calls.start(call_id, retain_audio)
                         if self.path.endswith("/start")
                         else calls.stop(call_id)
                     )
@@ -78,7 +81,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(502, {"error": "voice_provider_unavailable"})
                 return self.reply(200, result)
             if self.path == "/v1/audio/speech":
-                return self.speech(body)
+                return self.speech(body, call_id)
             if body.get("stream") is not True:
                 raise ValueError
             items = body["messages"]
@@ -111,6 +114,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(400, {"error": "invalid_stream_request"})
 
         start = time.monotonic()
+        journal = calls.journal(call_id)
+        journal.event("user_input", text=questions[-1])
         try:
             context = calls.mac("/context", {"id": call_id, "queries": questions[-3:]})
             sources = context["sources"]
@@ -171,13 +176,18 @@ class Handler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError, TimeoutError):
                 return
 
-    def speech(self, body):
+    def speech(self, body, call_id):
         text = body.get("input")
         if not isinstance(text, str) or not text.strip() or len(text) > 4000:
             return self.reply(400, {"error": "invalid_speech_input"})
         text = re.sub(r"\[E\d+\]|\*\*", "", text).strip()
         if not text:
             return self.empty_audio()
+        calls = self.server.calls
+        with calls.journal(call_id).segment(text, TTS_SAMPLE_RATE_HZ, calls.retains_audio(call_id)) as segment:
+            return self.stream_speech(text, segment)
+
+    def stream_speech(self, text, segment):
         config = self.server.config
         request = Request(
             "https://openspeech.bytedance.com/api/v3/tts/unidirectional",
@@ -216,6 +226,7 @@ class Handler(BaseHTTPRequestHandler):
                     event = json.loads(line)
                     code = str(event.get("code"))
                     if code == "20000000":
+                        segment.provider_complete = True
                         if audio_bytes:
                             print(
                                 json.dumps(
@@ -232,6 +243,7 @@ class Handler(BaseHTTPRequestHandler):
                     chunk = base64.b64decode(event["data"], validate=True)
                     if not chunk:
                         continue
+                    segment.write(chunk)
                     if not audio_bytes:
                         self.send_response(200)
                         self.send_header("Content-Type", "application/octet-stream")

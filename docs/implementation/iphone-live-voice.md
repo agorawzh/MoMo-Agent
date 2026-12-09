@@ -35,3 +35,17 @@
 正式网关在建会时将 `turn_detection.config.start_of_speech.mode` 和 `end_of_speech.mode` 都设为 `semantic`。公开文档列出了语义 EOS；本项目对语义 SOS 的依据是在同一声网项目中实际建会成功，并用无效模式复核得到 HTTP 400。[声网建会 API](https://docs.shengwang.cn/api-reference/api-ref/conversational-ai/join)
 
 EOS 配置为最短静音 1440 毫秒、语义判定最长等待 3000 毫秒，并开启 `pause_state_enabled`。用默认的 240 毫秒联调时，中文条件句在停顿处被拆开。调到 1440 毫秒后，RTC 测试客户端从正式入口发出同一段问题，中间停 1.2 秒，Mac 聊天中保存了包含前后两段的一条用户消息。MoMo 回答时继续追问，声网记录了由新语音触发的打断，追问也作为一条完整用户消息保存。
+
+## 通话日志和 WAV
+
+托管通话按通话 UUID 分目录保存。网关的 `gateway.jsonl` 记录已识别的用户提问、声网返回的对话历史快照、每个 TTS 请求的播报文本和首段 PCM 时间。每个合成片段有独立标识，结束事件记录已收到的 PCM 字节数和是否读到火山完成事件。iPhone 的 `iphone.jsonl` 记录加入、退出、SDK 远端音轨状态及原因。两端的 `ts_ms` 使用各自设备的 Unix 毫秒时钟，`rtc_elapsed_ms` 使用 SDK 的入会相对时间。历史快照可重复包含早先发言。
+
+在 iPhone「设置 → 通用 → 实时语音」打开「保留通话诊断音频」，对下一通生效，默认关闭。开启后，网关按请求把实际收到的单声道 16 kHz PCM 写入 `tts-*.wav`。iPhone 通过声网 SDK 的 playback 录制选项保存 `iphone-received.wav`，单声道 48 kHz，从入会持续到挂断，包含通话里的静音。该文件测量 SDK 播放链路，扬声器的物理输出需另行实录。
+
+网关文件位于服务的 `STATE_DIRECTORY/diagnostics/<call-id>`。iPhone 文件位于私有容器的 `Library/Application Support/MoMoAgent/LiveVoice/diagnostics/<call-id>`，排除系统备份。文件保留到手动删除。可用网关目录名取得通话 ID。挂断后在配对的 Mac 运行以下命令，填入当前设备、SSH 主机及通话 ID。导出目录含两端原件以及按时间排序的 `timeline.jsonl`。
+
+```sh
+uv run --no-project python -B Services/LiveVoice/collect_diagnostics.py "$CALL_ID" \
+  --gateway "$VOICE_HOST" --identity "$VOICE_SSH_KEY" \
+  --device "$IPHONE_ID" --bundle-id "$PHONE_BUNDLE_ID" --output "$DIAGNOSTICS_DIR"
+```
