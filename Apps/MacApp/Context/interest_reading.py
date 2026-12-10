@@ -3178,10 +3178,12 @@ def _run_llm_curator_loop(
     stop: threading.Event | None = None,
 ) -> str:
     """Run a bounded multi-turn tool loop using MoMo's configured LLM provider."""
+    from provider_notice import require_background_provider
     from superagent_runtime import resolve_superagent_llm
 
     llm = resolve_superagent_llm(data_dir)
     provider = llm["dsh_provider"]
+    require_background_provider(data_dir, provider)
     model_id = llm["model_id"]
 
     messages: list[dict[str, Any]] = [
@@ -3267,6 +3269,7 @@ def _run_llm_curator_loop(
         return [x for x in ordered if x is not None]
 
     def check_stop() -> None:
+        require_background_provider(data_dir, provider)
         if stop is not None and stop.is_set():
             raise RuntimeError("interest reading generation cancelled")
 
@@ -3326,14 +3329,14 @@ def _run_llm_curator_loop(
         from agent.process_bootstrap import build_keepalive_http_client
 
         token = llm["env"]["MOMO_LLM_API_KEY"]
-        client_kwargs: dict[str, Any] = dict(api_key=token, base_url=llm["base_url"], timeout=90, max_retries=1)
+        client_kwargs: dict[str, Any] = dict(api_key=token, base_url=llm["base_url"], timeout=90, max_retries=0)
         transport = build_keepalive_http_client(base_url=llm["base_url"])
         if transport is not None:
             client_kwargs["http_client"] = transport
         apply_required_codex_headers(client_kwargs, access_token=token, base_url=llm["base_url"])
         client_ctx = OpenAI(**client_kwargs)
     else:
-        client_ctx = OpenAI(api_key=llm["env"]["MOMO_LLM_API_KEY"], base_url=llm["base_url"], timeout=90)
+        client_ctx = OpenAI(api_key=llm["env"]["MOMO_LLM_API_KEY"], base_url=llm["base_url"], timeout=90, max_retries=0)
 
     use_responses_api = (
         provider == "openai-codex"
@@ -3627,10 +3630,12 @@ def build_today_todos_prompt(
 
 def _call_configured_llm_oneshot(data_dir: Path, prompt: str) -> str:
     """Single-turn LLM completion reusing MoMo's configured provider."""
+    from provider_notice import check_stream_failure, require_background_provider
     from superagent_runtime import resolve_superagent_llm
 
     llm = resolve_superagent_llm(data_dir)
     provider = llm["dsh_provider"]
+    require_background_provider(data_dir, provider)
     model_id = llm["model_id"]
 
     if provider == "openai-codex":
@@ -3639,7 +3644,7 @@ def _call_configured_llm_oneshot(data_dir: Path, prompt: str) -> str:
         from agent.process_bootstrap import build_keepalive_http_client
 
         token = llm["env"]["MOMO_LLM_API_KEY"]
-        kwargs: dict[str, Any] = dict(api_key=token, base_url=llm["base_url"], timeout=60, max_retries=1)
+        kwargs: dict[str, Any] = dict(api_key=token, base_url=llm["base_url"], timeout=60, max_retries=0)
         transport = build_keepalive_http_client(base_url=llm["base_url"])
         if transport is not None:
             kwargs["http_client"] = transport
@@ -3654,6 +3659,7 @@ def _call_configured_llm_oneshot(data_dir: Path, prompt: str) -> str:
             ) as stream:
                 chunks: list[str] = []
                 for event in stream:
+                    check_stream_failure(event)
                     if event.type == "response.output_text.delta":
                         chunks.append(event.delta)
                 return "".join(chunks).strip()
@@ -3678,7 +3684,7 @@ def _call_configured_llm_oneshot(data_dir: Path, prompt: str) -> str:
 
     from openai import OpenAI
 
-    with OpenAI(api_key=llm["env"]["MOMO_LLM_API_KEY"], base_url=llm["base_url"], timeout=60) as client:
+    with OpenAI(api_key=llm["env"]["MOMO_LLM_API_KEY"], base_url=llm["base_url"], timeout=60, max_retries=0) as client:
         resp = client.chat.completions.create(
             model=model_id,
             messages=[{"role": "user", "content": prompt}],
