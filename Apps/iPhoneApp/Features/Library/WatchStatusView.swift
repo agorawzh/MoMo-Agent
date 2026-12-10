@@ -86,6 +86,7 @@ struct WatchStatusPresentation {
 struct WatchStatusPopover: View {
     let observation: WatchStatusObservation?
     var accessibilityPrefix = "assistant"
+    var requestWatchStatus: ((Bool) -> Void)? = nil
     var openLibrary: (() -> Void)? = nil
 
     var body: some View {
@@ -144,6 +145,7 @@ struct WatchStatusPopover: View {
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("\(accessibilityPrefix).watchStatus.popover")
         }
+        .watchStatusRefresh(requestWatchStatus, initialViewing: true, continuousViewing: true, intervalSeconds: 5)
         .presentationBackground(MoMoPalette.paper)
     }
 
@@ -209,21 +211,42 @@ struct WatchStatusPopover: View {
 }
 
 extension View {
-    func watchStatusRefresh(_ request: (() -> Void)?) -> some View {
-        modifier(WatchStatusRefresh(request: request))
+    func watchStatusRefresh(
+        _ request: ((Bool) -> Void)?,
+        active: Bool = true,
+        initialViewing: Bool = false,
+        continuousViewing: Bool = false,
+        intervalSeconds: Double = 6
+    ) -> some View {
+        modifier(WatchStatusRefresh(
+            request: request,
+            active: active,
+            initialViewing: initialViewing,
+            continuousViewing: continuousViewing,
+            intervalSeconds: intervalSeconds
+        ))
     }
 }
 
 private struct WatchStatusRefresh: ViewModifier {
-    let request: (() -> Void)?
+    let request: ((Bool) -> Void)?
+    let active: Bool
+    let initialViewing: Bool
+    let continuousViewing: Bool
+    let intervalSeconds: Double
     @Environment(\.scenePhase) private var scenePhase
 
+    private var refreshKey: String { "\(scenePhase == .active):\(active)" }
+
     func body(content: Content) -> some View {
-        content.task(id: scenePhase) {
-            guard scenePhase == .active, let request else { return }
+        content.task(id: refreshKey) {
+            guard scenePhase == .active, active, let request else { return }
+            var firstTick = true
             while !Task.isCancelled {
-                request()
-                do { try await Task.sleep(for: .seconds(5)) }
+                let viewing = continuousViewing || (firstTick && initialViewing)
+                firstTick = false
+                request(viewing)
+                do { try await Task.sleep(for: .seconds(intervalSeconds)) }
                 catch { return }
             }
         }

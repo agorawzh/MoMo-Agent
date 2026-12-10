@@ -11,7 +11,7 @@ struct RecordingDetailView: View {
     let discuss: (SourceReference) -> Void
     var onSpeakersChanged: (() async -> Void)? = nil
     var resolveFiles: ((RecordingFileIssue, RecordingFileRecoveryAction) async throws -> Void)? = nil
-    var requestWatchStatus: (() -> Void)? = nil
+    var requestWatchStatus: ((Bool) -> Void)? = nil
     #if DEBUG
     var readingPositionObserver: (@MainActor (RecordingReadingDiagnostic) -> Void)? = nil
     #endif
@@ -235,7 +235,7 @@ struct RecordingDetailView: View {
         }
         .accessibilityIdentifier("transcript.scroll")
         .phonePageSurface()
-        .watchStatusRefresh(requestWatchStatus)
+        .watchStatusRefresh(requestWatchStatus, initialViewing: false, continuousViewing: false, intervalSeconds: 20)
         .navigationTitle("录音")
         .navigationBarTitleDisplayMode(.inline)
         .safeAreaInset(edge: .bottom) {

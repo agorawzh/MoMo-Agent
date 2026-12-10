@@ -429,8 +429,12 @@ final class AudioUploadCoordinator {
         guard uploadTaskToken == token, !Task.isCancelled else { return nil }
         guard let client = speechStatusProvider()?.client else {
             if pendingCount > 0 || failedCount > 0 {
-                lastError = String(localized: "正在等待连接 Mac…")
-                return UploadError.transientDeliveryIncomplete("尚未连接 Mac")
+                // During normal foreground startup/resume, wait quietly for `onConnectionConfirmed`
+                // instead of flashing a false "正在等待连接 Mac…" error string in Transcripts/Settings;
+                // background delivery passes still return a transient error so BGProcessingTask reschedules.
+                if !ownsBackgroundGrant {
+                    return UploadError.transientDeliveryIncomplete("尚未连接 Mac")
+                }
             }
             return nil
         }

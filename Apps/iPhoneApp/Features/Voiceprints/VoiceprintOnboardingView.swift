@@ -213,7 +213,7 @@ struct VoiceprintOnboardingView: View {
         recordingURL = nil
         defer { try? FileManager.default.removeItem(at: url) }
 
-        guard let client = remoteAgent.speechDataClient else {
+        guard let client = remoteAgent.backendDataClient else {
             error = "未连接到 Mac。"
             return
         }

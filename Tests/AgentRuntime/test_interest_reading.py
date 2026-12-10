@@ -830,6 +830,7 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
         self.assertIn("准备季度复盘材料", fb_block)
 
     async def test_momo_internal_pim_bridge_and_cli_maintain_today_todos_end_to_end(self) -> None:
+        import datetime as _dt
         import momo_cli
         from unittest.mock import patch
 
@@ -840,9 +841,14 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
         bridge_headers = {"x-momo-bridge": "test-bridge-secret"}
         api_headers = {"Authorization": f"Bearer {self.gateway.api_key}"}
 
+        today = ir.logical_today_day(self.data_dir)
+        today_date = _dt.date.fromisoformat(today)
+        yesterday = (today_date - _dt.timedelta(days=1)).isoformat()
+        aging_day = (today_date - _dt.timedelta(days=7)).isoformat()
+
         # Seed a yesterday briefing so we also prove today's todo-only edition surfaces first!
         store = ir.InterestReadingStore(self.data_dir)
-        store.save_briefing_edition("2026-12-07", "# 晨间简报 · 2026-12-07\n\n昨日内容", now=1_796_500_000.0)
+        store.save_briefing_edition(yesterday, f"# 晨间简报 · {yesterday}\n\n昨日内容", now=time.time() - 86_400.0)
 
         # 1. Create a work todo via internal SuperAgent PIM bridge
         create_resp = await self.client.post(
@@ -851,7 +857,7 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
             json={
                 "op": "create_today_todo",
                 "args": {
-                    "day": "2026-12-08",
+                    "day": today,
                     "category": "work",
                     "title": "向 Haoyu 确认发布窗口",
                     "detail": "先核对测试报告结论",
@@ -869,7 +875,7 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
         self.assertEqual(created["item"]["status"], "confirmed")
         self.assertEqual(created["item"]["origin"], "momo")
         # Creating a todo must NOT populate todo_editions (which would suppress scheduled morning extraction)
-        self.assertFalse(store.has_todos_for_day("2026-12-08"))
+        self.assertFalse(store.has_todos_for_day(today))
 
         # 2. Normalized-title deduplication against open items
         dup_resp = await self.client.post(
@@ -878,7 +884,7 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
             json={
                 "op": "create_today_todo",
                 "args": {
-                    "day": "2026-12-08",
+                    "day": today,
                     "category": "work",
                     "title": "向Haoyu确认发布窗口！",
                 },
@@ -895,8 +901,8 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
         edition_resp = await self.client.get("/momo/v1/briefing/edition", headers=api_headers)
         self.assertEqual(edition_resp.status, 200)
         edition = await edition_resp.json()
-        self.assertEqual(edition["day"], "2026-12-08")
-        self.assertIn("2026-12-08", edition["available_days"])
+        self.assertEqual(edition["day"], today)
+        self.assertIn(today, edition["available_days"])
         self.assertEqual([t["id"] for t in edition["todos"]], [todo_id])
 
         # 4. Update title, due, category, and gentle completion_hint via bridge
@@ -923,7 +929,7 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
         comp_resp = await self.client.post(
             "/momo/internal/superagent/pim",
             headers=bridge_headers,
-            json={"op": "complete_today_todo", "args": {"day": "2026-12-08", "todo_id": todo_id, "completed": True}},
+            json={"op": "complete_today_todo", "args": {"day": today, "todo_id": todo_id, "completed": True}},
         )
         self.assertEqual(comp_resp.status, 200)
         comp_body = await comp_resp.json()
@@ -932,11 +938,11 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
         self.assertEqual(comp_body["item"]["completion_hint"], "")
 
         # 6. Aging backlog item can be renewed via bridge & listed with is_aging_backlog flag
-        old_item = store.add_manual_todo("2026-12-01", "life", "预约宠物年度体检", now=1_796_000_000.0)
+        old_item = store.add_manual_todo(aging_day, "life", "预约宠物年度体检", now=time.time() - 7 * 86_400.0)
         list_resp = await self.client.post(
             "/momo/internal/superagent/pim",
             headers=bridge_headers,
-            json={"op": "list_today_todos", "args": {"day": "2026-12-08", "include_completed": True}},
+            json={"op": "list_today_todos", "args": {"day": today, "include_completed": True}},
         )
         self.assertEqual(list_resp.status, 200)
         listed = await list_resp.json()
@@ -949,7 +955,7 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
         renew_resp = await self.client.post(
             "/momo/internal/superagent/pim",
             headers=bridge_headers,
-            json={"op": "renew_today_todo", "args": {"day": "2026-12-08", "todo_id": old_item["id"]}},
+            json={"op": "renew_today_todo", "args": {"day": today, "todo_id": old_item["id"]}},
         )
         self.assertEqual(renew_resp.status, 200)
         renewed = await renew_resp.json()
@@ -961,7 +967,7 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
         dis_resp = await self.client.post(
             "/momo/internal/superagent/pim",
             headers=bridge_headers,
-            json={"op": "dismiss_today_todo", "args": {"day": "2026-12-08", "todo_id": old_item["id"]}},
+            json={"op": "dismiss_today_todo", "args": {"day": today, "todo_id": old_item["id"]}},
         )
         self.assertEqual(dis_resp.status, 200)
         self.assertTrue((await dis_resp.json())["dismissed"])
@@ -980,10 +986,10 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
         ref_resp = await self.client.post(
             "/momo/internal/superagent/pim",
             headers=bridge_headers,
-            json={"op": "refresh_today_todos", "args": {"day": "2026-12-08", "wait": False}},
+            json={"op": "refresh_today_todos", "args": {"day": today, "wait": False}},
         )
         self.assertEqual(ref_resp.status, 200)
-        self.assertEqual(scheduled_days, ["2026-12-08:True"])
+        self.assertEqual(scheduled_days, [f"{today}:True"])
 
         # 9. Isolated Dream memory sessions remain barred from mutating Today todos
         dream_resp = await self.client.post(
@@ -1003,7 +1009,7 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
         cli_add = momo_cli._cmd_today_todos(
             self.data_dir,
             argparse.Namespace(
-                action="add", day="2026-12-08", category="life", title="晚上去取快递",
+                action="add", day=today, category="life", title="晚上去取快递",
                 detail="丰巢柜", due="今晚", source="MoMo", status="confirmed",
             ),
         )
@@ -1020,13 +1026,13 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
         self.assertEqual(cli_upd["item"]["detail"], "南门丰巢柜")
         cli_list = momo_cli._cmd_today_todos(
             self.data_dir,
-            argparse.Namespace(action="list", day="2026-12-08", category="life", open_only=False, include_dismissed=False),
+            argparse.Namespace(action="list", day=today, category="life", open_only=False, include_dismissed=False),
         )
         self.assertIn(cli_id, [t["id"] for t in cli_list["todos"]])
 
         # 11. Editing an unconfirmed auto suggestion promotes it to confirmed so save_auto_todos preserves it
         autos = store.save_auto_todos(
-            "2026-12-08",
+            today,
             [{"category": "work", "title": "梳理季度复盘提纲", "source": "项目笔记"}],
             now=time.time(),
         )
@@ -1035,7 +1041,7 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
         promoted = store.update_today_todo(auto_item["id"], due="周五前")
         self.assertIsNotNone(promoted)
         self.assertEqual(promoted["status"], "confirmed")
-        after_auto = store.save_auto_todos("2026-12-08", [], now=time.time())
+        after_auto = store.save_auto_todos(today, [], now=time.time())
         self.assertIn(auto_item["id"], [t["id"] for t in after_auto])
 
 

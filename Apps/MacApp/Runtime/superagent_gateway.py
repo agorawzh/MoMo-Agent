@@ -79,8 +79,13 @@ CAPABILITIES = dict(
     system_push=False,
     message_streaming=True,
     conversation_events=True,
+    domain_events=True,
     recording_references=True,
     proactive_agent=True,
+)
+
+ALLOWED_INVALIDATION_RESOURCES = frozenset(
+    {"illustrations", "memories", "summaries", "transcripts", "today", "voiceprints"}
 )
 
 
@@ -621,6 +626,9 @@ class SuperAgentGateway:
         self._today_todos_last_attempt: dict[str, float] = {}
         self._today_dynamic_refresh_task: asyncio.Task | None = None
         self._today_dynamic_refresh_last_attempt: dict[str, float] = {}
+        self._weekly_wrapped_task: asyncio.Task | None = None
+        self._weekly_wrapped_stop: threading.Event | None = None
+        self._weekly_wrapped_last_attempt: dict[str, float] = {}
         self._pending_transcript_sources: dict[str, dict[str, object]] = {}
         self._pending_transcript_event = asyncio.Event()
         self._stopping = False
@@ -652,6 +660,10 @@ class SuperAgentGateway:
         app.router.add_post("/momo/v1/briefing/reading/refresh", self.handle_refresh_interest_reading)
         app.router.add_post("/momo/v1/briefing/reading/feedback", self.handle_interest_reading_feedback)
         app.router.add_get("/momo/v1/briefing/reading/image/{filename}", self.handle_interest_reading_image)
+        app.router.add_get("/momo/v1/weekly-wrapped/editions", self.handle_list_weekly_wrapped)
+        app.router.add_post("/momo/v1/weekly-wrapped/generate", self.handle_generate_weekly_wrapped)
+        app.router.add_get("/momo/v1/weekly-wrapped/config", self.handle_get_weekly_wrapped_config)
+        app.router.add_post("/momo/v1/weekly-wrapped/config", self.handle_post_weekly_wrapped_config)
         app.router.add_route("*", "/momo/v1/conversation{tail:.*}", self.handle_conversation)
         app.router.add_get("/momo/internal/superagent/triggers", self.handle_internal_triggers)
         app.router.add_get("/momo/internal/superagent/context", self.handle_internal_context)
@@ -732,6 +744,12 @@ class SuperAgentGateway:
             self._today_dynamic_refresh_task.cancel()
             with suppress(asyncio.CancelledError, Exception):
                 await self._today_dynamic_refresh_task
+        if self._weekly_wrapped_stop is not None:
+            self._weekly_wrapped_stop.set()
+        if self._weekly_wrapped_task is not None and not self._weekly_wrapped_task.done():
+            self._weekly_wrapped_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await self._weekly_wrapped_task
         for task in self._tasks:
             task.cancel()
         if self._tasks:
@@ -2026,6 +2044,7 @@ class SuperAgentGateway:
                 await self._deliver_morning_briefing()
                 self._maybe_ensure_today_interest_reading()
                 self._maybe_dynamic_refresh_today()
+                self._maybe_schedule_weekly_wrapped()
             except Exception:
                 log.exception("Morning briefing delivery failed")
             await asyncio.sleep(60)
@@ -2143,9 +2162,13 @@ class SuperAgentGateway:
 
         if force or silent or due_day() == day:
             now_ts = time.time()
+            saved_edition = False
             with suppress(Exception):
                 import interest_reading
                 interest_reading.InterestReadingStore(self.data).save_briefing_edition(day, markdown, now=now_ts)
+                saved_edition = True
+            if saved_edition:
+                self._notify_today_changed()
             if silent:
                 log.info("Silently refreshed Today edition for %s at %s", day, now_dt.strftime("%H:%M"))
                 return {
@@ -2186,7 +2209,279 @@ class SuperAgentGateway:
             return web.json_response({"ok": False, "error": "no_evidence_available"}, status=409)
         return web.json_response({"ok": True, **result})
 
+    # ── Weekly Wrapped Story Generation & Delivery ──────────────────────────────
+
+    def _is_weekly_wrapped_running(self) -> bool:
+        return self._weekly_wrapped_task is not None and not self._weekly_wrapped_task.done()
+
+    def _maybe_schedule_weekly_wrapped(self) -> asyncio.Task | None:
+        if self._stopping or self._is_weekly_wrapped_running():
+            return None
+        import weekly_wrapped
+
+        due = weekly_wrapped.due_weekly_window(self.data)
+        if due is None:
+            return None
+        edition_id, start_day, end_day = due
+        source_key = f"weekly-wrapped:{edition_id}"
+        if weekly_wrapped.edition_exists(self.data, edition_id):
+            return None
+        if self.store.db.execute(
+            "SELECT 1 FROM messages WHERE role='assistant' AND source_key=?",
+            (source_key,),
+        ).fetchone():
+            return None
+        last_attempt = self._weekly_wrapped_last_attempt.get(edition_id, 0.0)
+        if (time.time() - last_attempt) < 1800.0:
+            return None
+        self._weekly_wrapped_last_attempt[edition_id] = time.time()
+        stop = threading.Event()
+        self._weekly_wrapped_stop = stop
+        task = asyncio.create_task(
+            self._deliver_weekly_wrapped(
+                start_day=start_day,
+                end_day=end_day,
+                edition_id=edition_id,
+                force=False,
+                deliver=True,
+                stop=stop,
+            )
+        )
+        self._weekly_wrapped_task = task
+        return task
+
+    async def _deliver_weekly_wrapped(
+        self,
+        *,
+        start_day: str | None = None,
+        end_day: str | None = None,
+        edition_id: str | None = None,
+        force: bool = False,
+        deliver: bool = True,
+        stop: threading.Event | None = None,
+    ) -> dict | None:
+        import weekly_wrapped
+
+        if start_day and end_day:
+            try:
+                end_date = datetime.fromisoformat(end_day).date()
+                datetime.fromisoformat(start_day).date()
+            except ValueError:
+                return {"ok": False, "error": "invalid_date_range"}
+            resolved_edition = edition_id or weekly_wrapped.iso_week_edition_id(end_date)
+        else:
+            resolved_edition, start_day, end_day = weekly_wrapped.default_manual_window()
+
+        base_source_key = f"weekly-wrapped:{resolved_edition}"
+        if not force:
+            if weekly_wrapped.edition_exists(self.data, resolved_edition):
+                return None
+            if self.store.db.execute(
+                "SELECT 1 FROM messages WHERE role='assistant' AND source_key=?",
+                (base_source_key,),
+            ).fetchone():
+                return None
+
+        try:
+            facts, clip_map, sticker_map = await asyncio.to_thread(
+                weekly_wrapped.extract_weekly_facts,
+                self.data,
+                start_day,
+                end_day,
+            )
+        except Exception:
+            log.exception("Weekly wrapped facts extraction failed for %s (%s..%s)", resolved_edition, start_day, end_day)
+            return {"ok": False, "error": "extraction_failed"}
+
+        if not force and not weekly_wrapped.has_sufficient_evidence(facts):
+            log.info("Skipping weekly wrapped %s: insufficient evidence", resolved_edition)
+            return None
+
+        recent_ledgers = weekly_wrapped.load_recent_ledgers(
+            self.data,
+            limit=3,
+            exclude_edition_id=resolved_edition,
+        )
+        prompt = weekly_wrapped.build_weekly_wrapped_prompt(facts, recent_ledgers)
+
+        try:
+            raw_output = await asyncio.wait_for(
+                asyncio.to_thread(
+                    self._call_configured_llm_oneshot,
+                    prompt,
+                    stop,
+                    timeout=320.0,
+                    reasoning_effort="low",
+                    max_tokens=16384,
+                    instructions=(
+                        "Strictly honor MoMo's flat high-contrast visual design kit while crafting a genuinely "
+                        "distinct, non-repetitive editorial narrative tailored to this specific week's real data "
+                        "and anti-repetition ledger."
+                    ),
+                ),
+                timeout=360.0,
+            )
+        except Exception as exc:
+            log.warning("Weekly wrapped LLM generation failed for %s: %s", resolved_edition, type(exc).__name__)
+            return {"ok": False, "error": f"llm_failed:{type(exc).__name__}"}
+
+        chat_intro, ledger, raw_html = weekly_wrapped.parse_weekly_llm_output(raw_output)
+        final_html, checks = await asyncio.to_thread(
+            weekly_wrapped.hydrate_and_validate_html,
+            raw_html,
+            clip_map,
+            sticker_map,
+        )
+        if not checks.get("valid"):
+            log.warning("Weekly wrapped %s failed validation gate: %s", resolved_edition, checks)
+            return {"ok": False, "error": "validation_failed", "checks": checks}
+
+        now_ts = time.time()
+        intro_text = chat_intro or f"你的 {facts['window']['label']} 周记做好了，点开翻翻这周的高光吧。"
+        message_id: str | None = None
+        if deliver:
+            source_key = f"{base_source_key}:r{int(now_ts * 1000)}" if force else base_source_key
+            attachment = weekly_wrapped.build_chat_attachment(
+                resolved_edition,
+                facts["window"],
+                final_html,
+                source_key=source_key,
+            )
+            message_id = self.store.append_assistant(
+                source_key,
+                intro_text,
+                now_ts,
+                attachments=[attachment],
+            )
+            if self.push.briefing_alerts_enabled():
+                row = self.store.db.execute("SELECT * FROM messages WHERE id=?", (message_id,)).fetchone()
+                if row is not None:
+                    self.push.emit("terminal:" + source_key, "final", run_id=None, message=self.store._format_message(row))
+
+        html_path, _ = weekly_wrapped.archive_edition(
+            self.data,
+            edition_id=resolved_edition,
+            window=facts["window"],
+            chat_intro=intro_text,
+            ledger=ledger,
+            html=final_html,
+            message_id=message_id,
+            checks=checks,
+            now_ts=now_ts,
+        )
+        log.info(
+            "Delivered weekly wrapped %s (%s, %d bytes, slides=%s)",
+            resolved_edition,
+            facts["window"]["label"],
+            checks.get("byte_size", 0),
+            checks.get("slide_count"),
+        )
+        return {
+            "ok": True,
+            "edition_id": resolved_edition,
+            "window": facts["window"],
+            "chat_intro": intro_text,
+            "ledger": ledger,
+            "message_id": message_id,
+            "html_path": str(html_path),
+            "checks": checks,
+        }
+
+    async def handle_list_weekly_wrapped(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        import weekly_wrapped
+
+        return web.json_response(
+            {
+                "ok": True,
+                "running": self._is_weekly_wrapped_running(),
+                "config": weekly_wrapped.read_weekly_config(self.data),
+                "editions": weekly_wrapped.list_archived_editions(self.data),
+            }
+        )
+
+    async def handle_get_weekly_wrapped_config(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        import weekly_wrapped
+
+        return web.json_response({"ok": True, "config": weekly_wrapped.read_weekly_config(self.data)})
+
+    async def handle_post_weekly_wrapped_config(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        import weekly_wrapped
+
+        body = await request.json()
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "json_object_required"}, status=400)
+        cfg = weekly_wrapped.write_weekly_config(self.data, body)
+        return web.json_response({"ok": True, "config": cfg})
+
+    async def handle_generate_weekly_wrapped(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        body: dict = {}
+        if request.can_read_body:
+            raw = await request.read()
+            if raw:
+                with suppress(Exception):
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict):
+                        body = parsed
+        start_day = str(body["start"]).strip() if body.get("start") else None
+        end_day = str(body["end"]).strip() if body.get("end") else None
+        force = bool(body.get("force", True))
+        deliver = bool(body.get("deliver", True))
+        wait = bool(body.get("wait", False))
+
+        if self._is_weekly_wrapped_running():
+            return web.json_response({"ok": True, "status": "already_running"}, status=202)
+
+        if wait:
+            stop = threading.Event()
+            self._weekly_wrapped_stop = stop
+            result = await self._deliver_weekly_wrapped(
+                start_day=start_day,
+                end_day=end_day,
+                force=force,
+                deliver=deliver,
+                stop=stop,
+            )
+            if not result or not result.get("ok"):
+                return web.json_response(result or {"ok": False, "error": "no_evidence_available"}, status=409)
+            return web.json_response(result)
+
+        stop = threading.Event()
+        self._weekly_wrapped_stop = stop
+        self._weekly_wrapped_task = asyncio.create_task(
+            self._deliver_weekly_wrapped(
+                start_day=start_day,
+                end_day=end_day,
+                force=force,
+                deliver=deliver,
+                stop=stop,
+            )
+        )
+        return web.json_response(
+            {
+                "ok": True,
+                "status": "started",
+                "start": start_day,
+                "end": end_day,
+                "deliver": deliver,
+            },
+            status=202,
+        )
+
     # ── Morning Briefing 'Related to Your Interests' Discovery ──────────────────
+
+    def _notify_today_changed(self) -> None:
+        store = getattr(self, "store", None)
+        events = getattr(store, "events", None)
+        if events is not None:
+            events.publish_ephemeral("resource.changed", {"resource": "today"})
 
     def _is_interest_reading_running(self) -> bool:
         return self._interest_reading_task is not None and not self._interest_reading_task.done()
@@ -2275,10 +2570,13 @@ class SuperAgentGateway:
 
         async def _runner() -> list | None:
             try:
-                return await asyncio.wait_for(
+                result = await asyncio.wait_for(
                     asyncio.to_thread(interest_reading.generate_today_todos, self.data, day=day),
                     timeout=90,
                 )
+                if result is not None:
+                    self._notify_today_changed()
+                return result
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -2305,7 +2603,7 @@ class SuperAgentGateway:
 
         async def _runner() -> dict | None:
             try:
-                return await asyncio.wait_for(
+                result = await asyncio.wait_for(
                     asyncio.to_thread(
                         interest_reading.generate_interest_reading,
                         self.data,
@@ -2314,6 +2612,9 @@ class SuperAgentGateway:
                     ),
                     timeout=240,
                 )
+                if result is not None:
+                    self._notify_today_changed()
+                return result
             except asyncio.CancelledError:
                 stop_evt.set()
                 raise
@@ -2350,6 +2651,7 @@ class SuperAgentGateway:
                 )
                 if filled:
                     log.info("Backfilled %d generated reading cover(s) for %s", filled, day)
+                    self._notify_today_changed()
                 return filled
             except asyncio.CancelledError:
                 stop_evt.set()
@@ -2428,6 +2730,7 @@ class SuperAgentGateway:
         updated = await asyncio.to_thread(store.confirm_todo, day, item_id)
         if updated is None:
             return web.json_response({"error": {"code": "not_found", "message": "Todo not found"}}, status=404)
+        self._notify_today_changed()
         return web.json_response({"ok": True, "item": updated})
 
     async def handle_delegate_today_todo(self, request: web.Request) -> web.Response:
@@ -2449,6 +2752,7 @@ class SuperAgentGateway:
         updated = await asyncio.to_thread(store.delegate_todo, day, item_id)
         if updated is None:
             return web.json_response({"error": {"code": "not_found", "message": "Todo not found"}}, status=404)
+        self._notify_today_changed()
         return web.json_response({"ok": True, "item": updated})
 
     async def handle_toggle_today_todo(self, request: web.Request) -> web.Response:
@@ -2471,6 +2775,7 @@ class SuperAgentGateway:
         updated = await asyncio.to_thread(store.toggle_todo, day, item_id, completed)
         if updated is None:
             return web.json_response({"error": {"code": "not_found", "message": "Todo not found"}}, status=404)
+        self._notify_today_changed()
         return web.json_response({"ok": True, "item": updated})
 
     async def handle_renew_today_todo(self, request: web.Request) -> web.Response:
@@ -2492,6 +2797,7 @@ class SuperAgentGateway:
         updated = await asyncio.to_thread(store.renew_todo, day, item_id)
         if updated is None:
             return web.json_response({"error": {"code": "not_found", "message": "Todo not found"}}, status=404)
+        self._notify_today_changed()
         return web.json_response({"ok": True, "item": updated})
 
     async def handle_add_today_todo(self, request: web.Request) -> web.Response:
@@ -2519,6 +2825,7 @@ class SuperAgentGateway:
             detail=str(payload.get("detail") or ""),
             due=str(payload.get("due") or ""),
         )
+        self._notify_today_changed()
         return web.json_response({"ok": True, "item": created})
 
     async def handle_dismiss_today_todo(self, request: web.Request) -> web.Response:
@@ -2538,6 +2845,8 @@ class SuperAgentGateway:
             return web.json_response({"error": {"code": "invalid_request", "message": "Invalid day or id"}}, status=400)
         store = interest_reading.InterestReadingStore(self.data)
         ok = await asyncio.to_thread(store.dismiss_todo, day, item_id)
+        if ok:
+            self._notify_today_changed()
         return web.json_response({"ok": ok})
 
     async def handle_refresh_today_todos(self, request: web.Request) -> web.Response:
@@ -4255,7 +4564,16 @@ class SuperAgentGateway:
                         }
                     )
 
-    def _call_configured_llm_oneshot(self, prompt: str, stop: threading.Event | None = None) -> str:
+    def _call_configured_llm_oneshot(
+        self,
+        prompt: str,
+        stop: threading.Event | None = None,
+        *,
+        timeout: float = 60.0,
+        reasoning_effort: str | None = None,
+        max_tokens: int = 4096,
+        instructions: str = "Follow the user prompt accurately.",
+    ) -> str:
         llm = resolve_superagent_llm(self.data)
         provider = llm["dsh_provider"]
         model_id = llm["model_id"]
@@ -4265,21 +4583,26 @@ class SuperAgentGateway:
             from agent.process_bootstrap import build_keepalive_http_client
 
             token = llm["env"]["MOMO_LLM_API_KEY"]
-            kwargs: dict = dict(api_key=token, base_url=llm["base_url"], timeout=60, max_retries=1)
+            kwargs: dict = dict(api_key=token, base_url=llm["base_url"], timeout=timeout, max_retries=1)
             transport = build_keepalive_http_client(base_url=llm["base_url"])
             if transport is not None:
                 kwargs["http_client"] = transport
             apply_required_codex_headers(kwargs, access_token=token, base_url=llm["base_url"])
+            create_kwargs: dict = dict(
+                model=model_id,
+                instructions=instructions,
+                input=[{"role": "user", "content": prompt}],
+                store=False,
+                stream=True,
+            )
+            if reasoning_effort:
+                create_kwargs["reasoning"] = {"effort": reasoning_effort}
             with OpenAI(**kwargs) as client:
-                with client.responses.create(
-                    model=model_id,
-                    instructions="Follow the user prompt accurately.",
-                    input=[{"role": "user", "content": prompt}],
-                    store=False,
-                    stream=True,
-                ) as stream:
+                with client.responses.create(**create_kwargs) as stream:
                     chunks: list[str] = []
                     for event in stream:
+                        if stop is not None and stop.is_set():
+                            raise InterruptedError("cancelled")
                         if event.type == "response.output_text.delta":
                             chunks.append(event.delta)
                     return "".join(chunks).strip()
@@ -4293,18 +4616,18 @@ class SuperAgentGateway:
                 model=model_id,
                 messages=[{"role": "user", "content": prompt}],
                 tools=None,
-                max_tokens=4096,
+                max_tokens=max_tokens,
                 reasoning_config={"enabled": False},
                 is_oauth=_is_oauth_token(token),
                 base_url=llm["base_url"],
             )
-            with build_anthropic_client(token, llm["base_url"], timeout=60) as client:
+            with build_anthropic_client(token, llm["base_url"], timeout=timeout) as client:
                 resp = client.messages.create(**kwargs)
             return "".join(getattr(block, "text", "") for block in resp.content).strip()
 
         from openai import OpenAI
 
-        with OpenAI(api_key=llm["env"]["MOMO_LLM_API_KEY"], base_url=llm["base_url"], timeout=60) as client:
+        with OpenAI(api_key=llm["env"]["MOMO_LLM_API_KEY"], base_url=llm["base_url"], timeout=timeout) as client:
             resp = client.chat.completions.create(
                 model=model_id,
                 messages=[{"role": "user", "content": prompt}],
@@ -5353,7 +5676,7 @@ class SuperAgentGateway:
         return {
             "conversation_id": self.store.identity["id"],
             "cursor": self.store.events.cursor,
-            "messages": self.store.page(before=top + 1),
+            "messages": self.store.page(before=top + 1, limit=50),
             **state,
         }
 
@@ -5455,6 +5778,13 @@ class SuperAgentGateway:
                 return await self._handle_cancel_work(ident, await request.json())
             if request.method == "POST" and suffix == "/adopt":
                 return web.json_response({"adopted": False})
+            if request.method == "POST" and suffix == "/invalidate":
+                body = await request.json()
+                resource = body.get("resource") if isinstance(body, dict) else None
+                if not isinstance(resource, str) or resource not in ALLOWED_INVALIDATION_RESOURCES:
+                    raise ValueError("Invalid resource domain")
+                self.store.events.publish_ephemeral("resource.changed", {"resource": resource})
+                return web.json_response({"ok": True})
             if suffix in ("/push", "/push/revoke", "/push/visible"):
                 device = request.headers.get("X-MoMo-Device")
                 if not device or not self.push.paired(device):

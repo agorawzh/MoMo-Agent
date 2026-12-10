@@ -59,10 +59,14 @@ final class PhoneSourcesSync {
     @ObservationIgnored private var pendingRefresh: Set<PhoneSourceKind> = []
 
     init(directory: URL, deviceID: UUID, connection: AgentConnection, key: String,
-         transport: (any AgentTransport)?, reader: any PhoneSourcesReading) throws {
-        guard let endpoint = connection.dataURL else { throw AgentClientError.invalidEndpoint }
+         transport: (any AgentTransport)?, reader: any PhoneSourcesReading, sharedClient: AgentClient? = nil) throws {
         file = directory.appendingPathComponent("phone-sources.json"); self.deviceID = deviceID; self.reader = reader
-        client = try AgentClient(baseURL: endpoint, credential: key, assistantID: connection.assistantID, transport: transport)
+        if let sharedClient {
+            client = sharedClient
+        } else {
+            guard let endpoint = connection.dataURL else { throw AgentClientError.invalidEndpoint }
+            client = try AgentClient(baseURL: endpoint, credential: key, assistantID: connection.assistantID, transport: transport)
+        }
         if FileManager.default.fileExists(atPath: file.path) {
             state = try JSONDecoder().decode(State.self, from: Data(contentsOf: file))
             guard state.workspaceID == connection.workspaceID else { throw AgentClientError.invalidInput }
@@ -308,15 +312,20 @@ final class PhoneDeviceTelemetrySync {
         key: String,
         transport: (any AgentTransport)?,
         expectedLibraryID: UUID? = nil,
-        initialWatchStatus: WatchStatusObservation? = nil
+        initialWatchStatus: WatchStatusObservation? = nil,
+        sharedClient: AgentClient? = nil
     ) throws {
-        guard let endpoint = connection.dataURL else { throw AgentClientError.invalidEndpoint }
         self.directory = directory
         self.file = directory.appendingPathComponent("device-telemetry.json")
         self.deviceID = deviceID
         self.expectedLibraryID = expectedLibraryID
         self.latestWatchStatus = initialWatchStatus
-        self.client = try AgentClient(baseURL: endpoint, credential: key, assistantID: connection.assistantID, transport: transport)
+        if let sharedClient {
+            self.client = sharedClient
+        } else {
+            guard let endpoint = connection.dataURL else { throw AgentClientError.invalidEndpoint }
+            self.client = try AgentClient(baseURL: endpoint, credential: key, assistantID: connection.assistantID, transport: transport)
+        }
         if FileManager.default.fileExists(atPath: file.path) {
             state = try JSONDecoder().decode(State.self, from: Data(contentsOf: file))
             guard state.workspaceID == connection.workspaceID else { throw AgentClientError.invalidInput }

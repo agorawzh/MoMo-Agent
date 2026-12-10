@@ -179,7 +179,7 @@ import XCTest
         let (_, connection, client, folder) = try fixture()
         let file = folder.appendingPathComponent("gap.json")
         let seed = try RemoteTaskStore(file: file, connection: connection, client: client)
-        await seed.refresh(); seed.setDraft("Hello"); let id = try seed.enqueue()
+        await seed.refresh(); seed.setDraft("Hello"); let id = try seed.enqueue(); seed.background()
         var journal = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
         var tasks = journal["tasks"] as! [[String: Any]]
         let session = tasks[0]["sessionID"] as! String
@@ -229,7 +229,7 @@ import XCTest
         let (wire, connection, client, folder) = try fixture()
         let file = folder.appendingPathComponent("old.json")
         let seed = try RemoteTaskStore(file: file, connection: connection, client: client)
-        seed.setDraft("Old message"); try seed.enqueue(); await seed.refresh()
+        seed.setDraft("Old message"); try seed.enqueue(); await seed.refresh(); seed.background()
         var journal = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
         var tasks = journal["tasks"] as! [[String: Any]]
         tasks[0]["sessionID"] = journal["sessionID"]
@@ -576,7 +576,7 @@ import XCTest
         let (_, connection, client, folder) = try fixture()
         let file = folder.appendingPathComponent("old.json")
         let store = try RemoteTaskStore(file: file, connection: connection, client: client)
-        store.setDraft("Old request"); let id = try store.enqueue(); store.setDraft("Unsent draft"); store.flushDraft()
+        store.setDraft("Old request"); let id = try store.enqueue(); store.setDraft("Unsent draft"); store.background()
         var object = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
         let legacy = "momo-legacy-session"
         object["schemaVersion"] = 1; object["sessionID"] = legacy
@@ -596,7 +596,7 @@ import XCTest
             let (wire, connection, client, folder) = try fixture()
             let file = folder.appendingPathComponent("old.json")
             let first = try RemoteTaskStore(file: file, connection: connection, client: client)
-            first.setDraft("Old unsent request"); let operation = try first.enqueue(); first.setDraft("Keep my draft"); first.flushDraft()
+            first.setDraft("Old unsent request"); let operation = try first.enqueue(); first.setDraft("Keep my draft"); first.background()
             var object = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
             object["schemaVersion"] = 1; object["sessionID"] = "momo-old-session"
             var tasks = object["tasks"] as! [[String: Any]]
@@ -914,6 +914,166 @@ import XCTest
         XCTAssertEqual(detail.activities.count, 1)
         XCTAssertEqual(detail.activities.first?.kind, "subagent")
     }
+
+    func testRebindConnectionPreservesIdentityDraftAndSwitchesTransport() async throws {
+        let (wire1, connection1, client1, folder) = try fixture()
+        let store = try RemoteTaskStore(file: folder.appendingPathComponent("rebind.json"), connection: connection1, client: client1)
+        let originalID = ObjectIdentifier(store)
+
+        // Seed live typing draft + an external revision so we verify neither is reset.
+        store.setDraft("来自今日的待办")
+        let revisionBefore = store.draftExternalRevision
+        store.setDraft("来自今日的待办 + 正在粘贴的补充", fromUserTyping: true)
+        let attachment = AgentAttachment(name: "note.txt", kind: .document, mediaType: "text/plain", byteCount: 5, text: "hello")
+        try store.addAttachments([attachment])
+
+        // Rebind to an alternate route (e.g. Tailscale -> Relay) for the SAME paired Mac identity.
+        let connection2 = AgentConnection(
+            workspaceID: connection1.workspaceID,
+            assistantID: connection1.assistantID,
+            instanceID: connection1.instanceID,
+            baseURL: URL(string: "https://relay.example.invalid")!,
+            dataURL: URL(string: "https://relay.example.invalid/context")!,
+            network: "relay",
+            relayCode: "ABCDEFGH"
+        )
+        let wire2 = SharedWire(connection2)
+        let client2 = try AgentClient(baseURL: connection2.baseURL, credential: "fixture", assistantID: connection2.assistantID, transport: wire2)
+        try store.rebindConnection(connection2, client: client2)
+
+        XCTAssertEqual(ObjectIdentifier(store), originalID)
+        XCTAssertEqual(store.connection.baseURL, connection2.baseURL)
+        XCTAssertEqual(store.connection.network, "relay")
+        XCTAssertEqual(store.draft, "来自今日的待办 + 正在粘贴的补充")
+        XCTAssertEqual(store.draftAttachments.map(\.name), ["note.txt"])
+        XCTAssertEqual(store.draftExternalRevision, revisionBefore)
+
+        // Subsequent network requests must flow exclusively through the rebound client/wire2.
+        _ = try await store.fetchWorkOverview(limit: 5)
+        let wire1Count = await wire1.requests
+        let wire2Count = await wire2.requests
+        XCTAssertEqual(wire1Count, 0)
+        XCTAssertEqual(wire2Count, 1)
+
+        // Rebinding to a different Mac identity must be rejected without mutating state.
+        let foreignConnection = AgentConnection(
+            workspaceID: UUID(),
+            assistantID: UUID(),
+            instanceID: UUID(),
+            baseURL: URL(string: "https://foreign.example.invalid")!
+        )
+        let foreignClient = try AgentClient(baseURL: foreignConnection.baseURL, credential: "fixture", assistantID: foreignConnection.assistantID)
+        XCTAssertThrowsError(try store.rebindConnection(foreignConnection, client: foreignClient))
+        XCTAssertEqual(store.connection.baseURL, connection2.baseURL)
+        XCTAssertEqual(store.draft, "来自今日的待办 + 正在粘贴的补充")
+    }
+
+    func testConcurrentPlainTextSendsAvoidHeadOfLineBlockingAndDomainEventsDispatchWithoutCursorDrift() async throws {
+        let (wire, connection, client, folder) = try fixture()
+        await wire.enableDomainEvents()
+        let store = try RemoteTaskStore(file: folder.appendingPathComponent("concurrent.json"), connection: connection, client: client)
+        await store.refresh()
+
+        // Hold message #1's POST on the wire and verify message #2 completes immediately in parallel.
+        await wire.holdFirstPost()
+        store.setDraft("First slow message")
+        let firstID = try store.enqueue()
+        let firstSend = Task { await store.refresh(userInitiated: true) }
+        let holdDeadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while !(await wire.firstPostHeld), ContinuousClock.now < holdDeadline { await Task.yield() }
+        let held = await wire.firstPostHeld
+        XCTAssertTrue(held)
+
+        store.setDraft("Second fast message")
+        let secondID = try store.enqueue()
+        await store.refresh(userInitiated: true)
+        XCTAssertNotNil(store.tasks.first(where: { $0.id == secondID })?.admittedAt,
+                        "Second independent plain-text message must complete while first POST is still in flight")
+        XCTAssertNil(store.tasks.first(where: { $0.id == firstID })?.admittedAt)
+
+        await wire.releaseFirstPost()
+        await firstSend.value
+        XCTAssertNotNil(store.tasks.first(where: { $0.id == firstID })?.admittedAt)
+
+        // Verify opt-in SSE `domains=1` dispatches ephemeral `resource.changed` without advancing eventCursor.
+        var invalidated: [ConversationDomainResource] = []
+        store.onResourceInvalidated = { invalidated.append($0) }
+        store.foreground()
+        defer { store.background() }
+        let eventDeadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while invalidated.count < 2, ContinuousClock.now < eventDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(invalidated, [.illustrations, .transcripts])
+        let sawDomains = await wire.sawDomainsOptIn
+        XCTAssertTrue(sawDomains)
+        XCTAssertEqual(store.eventCursor, 0, "Ephemeral resource.changed hints must never mutate durable eventCursor")
+    }
+
+    func testUpgradedJournalActivatesDomainEventsAndOfflineBacklogStaysFIFOAndStopsOnDeadLink() async throws {
+        // 1. Upgraded journal: cached conversation has domainEvents == nil -> foreground() MUST refresh contract and subscribe with domains=1.
+        let (wire, connection, client, folder) = try fixture()
+        await wire.setMessageContract(retention: 86400)
+        await wire.enableConversationEventsWithoutDomains()
+        let journal = folder.appendingPathComponent("upgraded.json")
+        let oldStore = try RemoteTaskStore(file: journal, connection: connection, client: client)
+        await oldStore.refresh()
+        XCTAssertEqual(oldStore.conversation?.capabilities.conversationEvents, true)
+        XCTAssertNil(oldStore.conversation?.capabilities.domainEvents)
+        oldStore.retire()
+
+        // Mac upgrades to advertise domain_events = true; reopened store discovers it on foreground().
+        await wire.enableDomainEvents()
+        let upgraded = try RemoteTaskStore(file: journal, connection: connection, client: client)
+        upgraded.foreground()
+        let upgradeDeadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while !(await wire.sawDomainsOptIn), ContinuousClock.now < upgradeDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let sawDomainsAfterUpgrade = await wire.sawDomainsOptIn
+        XCTAssertTrue(sawDomainsAfterUpgrade, "Upgraded iPhones with cached journals must re-fetch contract and opt into domains=1")
+        XCTAssertEqual(upgraded.conversation?.capabilities.domainEvents, true)
+        upgraded.background()
+
+        // 2. Dead link stops after the first task fails (including its single idempotent repair retry)
+        //    instead of hammering subsequent pending tasks in the outbox.
+        await wire.loseNextReceipts(10)
+        upgraded.setDraft("Offline #1"); let m1 = try upgraded.enqueue()
+        upgraded.setDraft("Offline #2"); let m2 = try upgraded.enqueue()
+        upgraded.setDraft("Offline #3"); let m3 = try upgraded.enqueue()
+        await upgraded.refresh(userInitiated: true)
+        XCTAssertNotNil(upgraded.tasks.first(where: { $0.id == m1 })?.firstAttemptAt)
+        XCTAssertNil(upgraded.tasks.first(where: { $0.id == m2 })?.firstAttemptAt,
+                     "A dead link must stop after the first failed task rather than hammering subsequent outbox tasks")
+        XCTAssertNil(upgraded.tasks.first(where: { $0.id == m3 })?.firstAttemptAt,
+                     "A dead link must stop after the first failed task rather than hammering subsequent outbox tasks")
+
+        // 3. Reconnect (`retryConnection(ifNeeded: true)`) while foreground() is draining offline M1
+        //    must preserve strict FIFO (never dispatch M2 ahead of M1).
+        await wire.loseNextReceipts(0)
+        await wire.holdFirstPost()
+        upgraded.foreground()
+        defer { upgraded.background() }
+        let holdDeadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while !(await wire.firstPostHeld), ContinuousClock.now < holdDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let held = await wire.firstPostHeld
+        XCTAssertTrue(held)
+        let sendsWhileHeld = await wire.sends
+        await upgraded.retryConnection(ifNeeded: true)
+        let sendsAfterReconnectProbe = await wire.sends
+        XCTAssertEqual(sendsAfterReconnectProbe, sendsWhileHeld,
+                       "Reconnect sweep must stay single-lane FIFO while an offline backlog message is in flight")
+        XCTAssertNil(upgraded.tasks.first(where: { $0.id == m2 })?.admittedAt)
+        await wire.releaseFirstPost()
+        let finishDeadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while upgraded.tasks.first(where: { $0.id == m2 })?.admittedAt == nil, ContinuousClock.now < finishDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertNotNil(upgraded.tasks.first(where: { $0.id == m1 })?.admittedAt)
+        XCTAssertNotNil(upgraded.tasks.first(where: { $0.id == m2 })?.admittedAt)
+    }
 }
 
 private actor SharedWire: AgentTransport {
@@ -927,6 +1087,15 @@ private actor SharedWire: AgentTransport {
     var readContinuation: CheckedContinuation<Void,Never>?
     func holdRead() { hold = true }
     func releaseRead() { readContinuation?.resume(); readContinuation = nil; hold = false }
+    var shouldHoldFirstPost = false, firstPostHeld = false
+    var firstPostContinuation: CheckedContinuation<Void, Never>?
+    func holdFirstPost() { shouldHoldFirstPost = true; firstPostHeld = false }
+    func releaseFirstPost() { shouldHoldFirstPost = false; firstPostContinuation?.resume(); firstPostContinuation = nil }
+    var conversationEventsEnabled = false
+    var domainEventsEnabled = false
+    var sawDomainsOptIn = false
+    func enableConversationEventsWithoutDomains() { conversationEventsEnabled = true; domainEventsEnabled = false; messageRetention = 86400 }
+    func enableDomainEvents() { conversationEventsEnabled = true; domainEventsEnabled = true; messageRetention = 86400 }
     var requests = 0
     var textEvents = false
     func enableTextEvents() { textEvents = true }
@@ -1003,8 +1172,35 @@ private actor SharedWire: AgentTransport {
                 var capabilities = value["capabilities"] as! [String: Any]
                 capabilities["message_idempotency"] = ["supported": true, "durable": true, "retention_seconds": messageRetention]
                 capabilities["message_streaming"] = submissionStream
+                if conversationEventsEnabled {
+                    capabilities["conversation_events"] = true
+                }
+                if domainEventsEnabled {
+                    capabilities["domain_events"] = true
+                }
                 value["capabilities"] = capabilities
             }
+        } else if path == "/momo/v1/conversation/snapshot" {
+            value = ["conversation_id": "shared", "cursor": 0, "messages": ["data": [], "next_cursor": 0, "has_more": false],
+                     "runs": [], "background_work": [], "message_states": [:]]
+        } else if path == "/momo/v1/conversation/subscribe" {
+            let items = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            if items.contains(where: { $0.name == "domains" && $0.value == "1" }) {
+                sawDomainsOptIn = true
+            }
+            let (chunks, cont) = AsyncThrowingStream<Data, Error>.makeStream()
+            submissionContinuations.append(cont)
+            var bytes = Data()
+            let frames: [[String: Any]] = [
+                ["conversation_id": "shared", "kind": "ready", "head_cursor": 0],
+                ["conversation_id": "shared", "kind": "resource.changed", "resource": "illustrations"],
+                ["conversation_id": "shared", "kind": "resource.changed", "resource": "transcripts"],
+            ]
+            for frame in frames {
+                bytes += Data("data: ".utf8) + (try JSONSerialization.data(withJSONObject: frame)) + Data("\n\n".utf8)
+            }
+            cont.yield(bytes)
+            return AgentByteStream(status: 200, contentType: "text/event-stream", chunks: chunks)
         } else if path.hasSuffix("/report-retry") {
             reportBodies.append(request.httpBody!)
             if reportBodies.count == 1 { throw URLError(.networkConnectionLost) }
@@ -1054,6 +1250,10 @@ private actor SharedWire: AgentTransport {
         } else if path == "/momo/v1/conversation/messages" {
             sends += 1; bodies.append(request.httpBody!)
             let submitted = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
+            if shouldHoldFirstPost && !firstPostHeld {
+                firstPostHeld = true
+                await withCheckedContinuation { firstPostContinuation = $0 }
+            }
             if receiptsToLose > 0 { receiptsToLose -= 1; throw URLError(.timedOut) }
             if terminalScenario { terminalOperation = submitted["operation_id"] as? String; value = ["run_id":"run-failed", "session_id":root, "status":"failed", "error":"Synthetic failure"] }
             else { value = run("run-" + (submitted["operation_id"] as! String)); if unappliedSteering { value["status"] = "not_applied"; value["delivery_state"] = "not_applied" } }

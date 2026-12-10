@@ -52,6 +52,16 @@ public struct RelayTransport: AgentTransport, Sendable {
         await pool.suspend()
     }
 
+    /// Proactively establishes the persistent E2E WebSocket session ahead of the first request
+    /// (e.g., on launch, foreground return, or composer focus) so sending skips the 3-4 RTT ECDH handshake.
+    public func prewarm() {
+        Task { await pool.prewarm() }
+    }
+
+    var hasWarmSession: Bool {
+        get async { await pool.hasWarmSession }
+    }
+
     /// Probes the relay connection liveness or forces a fresh generation when a zombie socket is detected.
     public func resetConnection() async {
         await pool.suspend()
@@ -226,6 +236,22 @@ private actor RelaySessionPool {
         resumeAllConnectWaiters(with: .failure(CancellationError()))
         if let current = active {
             fence(current, error: CancellationError())
+        }
+    }
+
+    var hasWarmSession: Bool {
+        if let current = active, !current.fenced { return true }
+        return false
+    }
+
+    func prewarm() async {
+        if let current = active, !current.fenced { return }
+        if connecting != nil { return }
+        do {
+            let conn = try await ensureSession()
+            scheduleIdleCloseIfEmpty(conn)
+        } catch {
+            // Best-effort prewarm; real requests surface errors through normal recovery.
         }
     }
 

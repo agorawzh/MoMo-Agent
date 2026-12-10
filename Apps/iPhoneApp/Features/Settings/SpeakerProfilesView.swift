@@ -35,7 +35,7 @@ struct SpeakerProfilesView: View {
     @State private var listPlayer: AVAudioPlayer?
     @State private var listPlayerDelegate = SampleClipPlayerDelegate()
 
-    private var isConnectedToMac: Bool { remoteAgent?.speechDataClient != nil }
+    private var isConnectedToMac: Bool { remoteAgent?.backendDataClient != nil }
     private var ownerProfile: VoiceprintProfile? { macProfiles.first(where: \.isOwner) }
     private var sortedProfiles: [VoiceprintProfile] {
         macProfiles.sorted { ($0.isOwner ? 0 : 1) < ($1.isOwner ? 0 : 1) }
@@ -120,7 +120,7 @@ struct SpeakerProfilesView: View {
             }
         }
         .sheet(isPresented: $showingNewPerson) {
-            if let client = remoteAgent?.speechDataClient {
+            if let client = remoteAgent?.backendDataClient {
                 MacNewVoiceprintPersonSheet(client: client) { created in
                     showingNewPerson = false
                     Task {
@@ -131,7 +131,7 @@ struct SpeakerProfilesView: View {
             }
         }
         .sheet(item: $selectedProfile) { profile in
-            if let remoteAgent, let client = remoteAgent.speechDataClient {
+            if let remoteAgent, let client = remoteAgent.backendDataClient {
                 MacVoiceprintPersonDetailSheet(
                     remoteAgent: remoteAgent,
                     client: client,
@@ -305,7 +305,7 @@ struct SpeakerProfilesView: View {
     }
 
     private func toggleListPlay(profile: VoiceprintProfile, sample: VoiceprintSample) async {
-        guard let client = remoteAgent?.speechDataClient else { return }
+        guard let client = remoteAgent?.backendDataClient else { return }
         if playingProfileID == profile.id {
             stopListPlayback()
             return
@@ -346,7 +346,7 @@ struct SpeakerProfilesView: View {
     }
 
     private func reload() async {
-        if let client = remoteAgent?.speechDataClient {
+        if let client = remoteAgent?.backendDataClient {
             do {
                 macProfiles = try await client.voiceprintProfiles()
                 loaded = true
@@ -365,7 +365,7 @@ struct SpeakerProfilesView: View {
     }
 
     private func deleteMacProfile(_ profile: VoiceprintProfile) async {
-        guard let client = remoteAgent?.speechDataClient else { return }
+        guard let client = remoteAgent?.backendDataClient else { return }
         stopListPlayback()
         do {
             try await client.deleteVoiceprintProfile(id: profile.id)
@@ -378,7 +378,7 @@ struct SpeakerProfilesView: View {
     }
 
     private func runGlobalRematch() async {
-        guard let client = remoteAgent?.speechDataClient else { return }
+        guard let client = remoteAgent?.backendDataClient else { return }
         rematching = true
         rematchMessage = nil
         defer { rematching = false }

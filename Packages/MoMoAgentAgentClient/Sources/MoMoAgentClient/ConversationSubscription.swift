@@ -26,9 +26,10 @@ struct ConversationEvent: Decodable, Sendable {
     let backgroundWork: [ConversationWork]?
     let messageStates: [String: String]?
     let providerNotice: ProviderServiceNotice?
+    let resource: String?
     enum CodingKeys: String, CodingKey {
         case headCursor = "head_cursor"
-        case cursor, kind, message, run
+        case cursor, kind, message, run, resource
         case conversationID = "conversation_id", runEvent = "run_event"
         case backgroundWork = "background_work", messageStates = "message_states"
         case providerNotice = "provider_notice"
@@ -48,7 +49,7 @@ extension AgentClient {
     private(set) var isRunning = true
     private(set) var isBackingOff = false
     private(set) var isConnected = false
-    init(client: AgentClient, cursor: @escaping @MainActor () -> Int?,
+    init(client: AgentClient, includeDomains: Bool = false, cursor: @escaping @MainActor () -> Int?,
          snapshot: @escaping @MainActor (ConversationSnapshot) throws -> Void,
          event: @escaping @MainActor (ConversationEvent) throws -> Void,
          failed: @escaping @MainActor (Error) -> Void) {
@@ -73,7 +74,7 @@ extension AgentClient {
                     }
                     guard let after = cursor() else { throw RemoteTaskStore.StoreError.invalidResponse }
                     attemptedStream = true
-                    for try await value in try client.conversationEvents(after: after) {
+                    for try await value in try client.conversationEvents(after: after, includeDomains: includeDomains) {
                         try Task.checkCancellation(); try event(value)
                         self?.isConnected = true
                         if value.kind != "ready" { backoff = 0.25 }

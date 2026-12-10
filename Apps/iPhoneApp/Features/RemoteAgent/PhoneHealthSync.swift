@@ -35,10 +35,14 @@ final class PhoneHealthSync {
     var hasReadableData: Bool { state.hasReadableData }
     var available: Bool { reader.available }
 
-    init(directory: URL, deviceID: UUID, connection: AgentConnection, key: String, transport: (any AgentTransport)?, reader: any PhoneHealthReading = PhoneHealthReader()) throws {
-        guard let endpoint = connection.dataURL else { throw AgentClientError.invalidEndpoint }
+    init(directory: URL, deviceID: UUID, connection: AgentConnection, key: String, transport: (any AgentTransport)?, reader: any PhoneHealthReading = PhoneHealthReader(), sharedClient: AgentClient? = nil) throws {
         file = directory.appendingPathComponent("health.json"); self.deviceID = deviceID; self.reader = reader
-        client = try AgentClient(baseURL: endpoint, credential: key, assistantID: connection.assistantID, transport: transport)
+        if let sharedClient {
+            client = sharedClient
+        } else {
+            guard let endpoint = connection.dataURL else { throw AgentClientError.invalidEndpoint }
+            client = try AgentClient(baseURL: endpoint, credential: key, assistantID: connection.assistantID, transport: transport)
+        }
         if FileManager.default.fileExists(atPath: file.path) {
             state = try JSONDecoder().decode(State.self, from: Data(contentsOf: file))
             guard state.workspaceID == connection.workspaceID else { throw AgentClientError.invalidInput }

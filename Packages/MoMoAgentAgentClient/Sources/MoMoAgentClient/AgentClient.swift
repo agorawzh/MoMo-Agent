@@ -1,19 +1,82 @@
 import Foundation
 
+/// Hot-swappable Mac Backend route endpoint (LAN / Tailscale / E2EE Relay).
+/// All feature stores share `AgentClient` instances backed by this single router so route
+/// failover or promotion atomically updates `baseURL` + `transport` in-place with zero
+/// store destruction or disk re-decode.
+public final class RoutedBackendEndpoint: @unchecked Sendable {
+    public struct Route: Sendable {
+        public let baseURL: URL
+        public let transport: (any AgentTransport)?
+
+        public init(baseURL: URL, transport: (any AgentTransport)?) throws {
+            try AgentClient.validateEndpoint(baseURL, transport: transport)
+            self.baseURL = baseURL
+            self.transport = transport
+        }
+    }
+
+    private let lock = NSLock()
+    private var current: Route
+
+    public init(baseURL: URL, transport: (any AgentTransport)? = nil) throws {
+        self.current = try Route(baseURL: baseURL, transport: transport)
+    }
+
+    public var route: Route {
+        lock.withLock { current }
+    }
+
+    public var baseURL: URL { route.baseURL }
+    public var transport: (any AgentTransport)? { route.transport }
+
+    /// Atomically swaps `(baseURL, transport)` for every bound `AgentClient`.
+    public func update(baseURL: URL, transport: (any AgentTransport)?) throws {
+        let next = try Route(baseURL: baseURL, transport: transport)
+        lock.withLock { current = next }
+    }
+}
+
 /// Transport only. The caller persists operation/session IDs before submitting.
 /// Cancelling a local Task detaches that request; stopping remote work is explicit.
 public struct AgentClient: Sendable {
-    private let baseURL: URL
+    private let endpoint: RoutedBackendEndpoint
     private let credential: String
     private let assistantID: UUID
     private let managedSession: ManagedURLSession
     private var session: URLSession { managedSession.session }
-    private let transport: (any AgentTransport)?
 
     /// True when the active transport supports multi-megabyte batch payloads (Tailscale / direct HTTPS),
     /// false when bounded by Relay's 512 KB per-frame cap.
     public var supportsLargePayloads: Bool {
-        !(transport is RelayTransport)
+        !(endpoint.transport is RelayTransport)
+    }
+
+    static func validateEndpoint(_ baseURL: URL, transport: (any AgentTransport)?) throws {
+        let host = baseURL.host?.lowercased() ?? ""
+        let loopback = ["localhost", "127.0.0.1", "[::1]", "::1"].contains(host)
+        let privateRoute = transport?.requiresExclusiveRouting == true && TailnetEndpoint.accepts(baseURL)
+        guard baseURL.scheme == "https" || (baseURL.scheme == "http" && loopback) || privateRoute,
+              !host.isEmpty, baseURL.user == nil, baseURL.password == nil,
+              baseURL.query == nil, baseURL.fragment == nil else {
+            throw AgentClientError.invalidEndpoint
+        }
+    }
+
+    public init(
+        endpoint: RoutedBackendEndpoint,
+        credential: String,
+        assistantID: UUID,
+        configuration: URLSessionConfiguration? = nil
+    ) throws {
+        guard !credential.isEmpty,
+              !credential.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+            throw AgentClientError.invalidCredential
+        }
+        self.endpoint = endpoint
+        self.credential = credential
+        self.assistantID = assistantID
+        self.managedSession = ManagedURLSession(configuration: configuration)
     }
 
     public init(
@@ -23,23 +86,8 @@ public struct AgentClient: Sendable {
         configuration: URLSessionConfiguration? = nil,
         transport: (any AgentTransport)? = nil
     ) throws {
-        let host = baseURL.host?.lowercased() ?? ""
-        let loopback = ["localhost", "127.0.0.1", "[::1]", "::1"].contains(host)
-        let privateRoute = transport?.requiresExclusiveRouting == true && TailnetEndpoint.accepts(baseURL)
-        guard baseURL.scheme == "https" || (baseURL.scheme == "http" && loopback) || privateRoute,
-              !host.isEmpty, baseURL.user == nil, baseURL.password == nil,
-              baseURL.query == nil, baseURL.fragment == nil else {
-            throw AgentClientError.invalidEndpoint
-        }
-        guard !credential.isEmpty,
-              !credential.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
-            throw AgentClientError.invalidCredential
-        }
-        self.baseURL = baseURL
-        self.credential = credential
-        self.assistantID = assistantID
-        self.transport = transport
-        self.managedSession = ManagedURLSession(configuration: configuration)
+        let routed = try RoutedBackendEndpoint(baseURL: baseURL, transport: transport)
+        try self.init(endpoint: routed, credential: credential, assistantID: assistantID, configuration: configuration)
     }
 
     public func capabilities() async throws -> AgentCapabilities {
@@ -50,12 +98,13 @@ public struct AgentClient: Sendable {
         AsyncThrowingStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
             let worker = Task {
                 do {
-                    var request = try makeRequest(path: ["desktop", "v1", "frames"])
+                    let activeRoute = endpoint.route
+                    var request = try makeRequest(baseURL: activeRoute.baseURL, path: ["desktop", "v1", "frames"])
                     request.setValue("multipart/x-mixed-replace", forHTTPHeaderField: "Accept")
                     let stream: AgentByteStream
-                    if let routed = try await transport?.open(request) { stream = routed }
+                    if let routed = try await activeRoute.transport?.open(request) { stream = routed }
                     else {
-                        guard transport?.requiresExclusiveRouting != true else { throw URLError(.notConnectedToInternet) }
+                        guard activeRoute.transport?.requiresExclusiveRouting != true else { throw URLError(.notConnectedToInternet) }
                         stream = try await AgentHTTPStream.open(request, configuration: session.configuration)
                     }
                     defer { stream.cancel() }
@@ -74,17 +123,18 @@ public struct AgentClient: Sendable {
     }
 
     func warmSubmission() async throws {
-        var request = try makeRequest(path: ["v1", "capabilities"])
+        let activeRoute = endpoint.route
+        var request = try makeRequest(baseURL: activeRoute.baseURL, path: ["v1", "capabilities"])
         request.networkServiceType = .responsiveData
         request.timeoutInterval = 5
-        if let stream = try await transport?.open(request) {
+        if let stream = try await activeRoute.transport?.open(request) {
             var size = 0
             for try await chunk in stream.chunks {
                 try Task.checkCancellation(); size += chunk.count
                 guard size <= 256 * 1024 else { throw AgentClientError.responseTooLarge }
             }
         } else {
-            guard transport?.requiresExclusiveRouting != true else { throw URLError(.notConnectedToInternet) }
+            guard activeRoute.transport?.requiresExclusiveRouting != true else { throw URLError(.notConnectedToInternet) }
             _ = try await session.data(for: request, delegate: NoRedirects.shared)
         }
     }
@@ -112,7 +162,8 @@ public struct AgentClient: Sendable {
         path: [String], method: String = "GET", body: Data? = nil, operationID: UUID? = nil,
         query: [URLQueryItem] = [], timeout: TimeInterval? = nil, extraHeaders: [String: String] = [:]
     ) async throws -> Data {
-        var request = try makeRequest(path: path, method: method, body: body, operationID: operationID, query: query)
+        let activeRoute = endpoint.route
+        var request = try makeRequest(baseURL: activeRoute.baseURL, path: path, method: method, body: body, operationID: operationID, query: query)
         for (key, value) in extraHeaders {
             request.setValue(value, forHTTPHeaderField: key)
         }
@@ -120,7 +171,7 @@ public struct AgentClient: Sendable {
         let data: Data
         let status: Int
         let retryAfter: String?
-        if let stream = try await transport?.open(request) {
+        if let stream = try await activeRoute.transport?.open(request) {
             var received = Data()
             for try await chunk in stream.chunks {
                 try Task.checkCancellation()
@@ -129,7 +180,7 @@ public struct AgentClient: Sendable {
             }
             data = received; status = stream.status; retryAfter = stream.retryAfter
         } else {
-            guard transport?.requiresExclusiveRouting != true else { throw URLError(.notConnectedToInternet) }
+            guard activeRoute.transport?.requiresExclusiveRouting != true else { throw URLError(.notConnectedToInternet) }
             defer { _ = managedSession }
             let result = try await session.data(for: request, delegate: NoRedirects.shared)
             guard let response = result.1 as? HTTPURLResponse else { throw AgentClientError.invalidResponse }
@@ -156,15 +207,16 @@ public struct AgentClient: Sendable {
         timeout: TimeInterval = 90,
         bypassDataChannel: Bool = false
     ) async throws -> Data {
-        var req = try makeRequest(path: path, method: method, body: body, query: query)
+        let activeRoute = endpoint.route
+        var req = try makeRequest(baseURL: activeRoute.baseURL, path: path, method: method, body: body, query: query)
         req.timeoutInterval = timeout
         req.setValue(contentType, forHTTPHeaderField: "Content-Type")
         for (k, v) in extraHeaders {
             req.setValue(v, forHTTPHeaderField: k)
         }
         let useTransport: Bool
-        if let transport {
-            if transport.requiresExclusiveRouting {
+        if let activeTransport = activeRoute.transport {
+            if activeTransport.requiresExclusiveRouting {
                 useTransport = true
             } else {
                 useTransport = !bypassDataChannel && (body?.count ?? 0) <= 24 * 1024
@@ -175,7 +227,7 @@ public struct AgentClient: Sendable {
         let data: Data
         let status: Int
         let retryAfter: String?
-        if useTransport, let stream = try await transport?.open(req) {
+        if useTransport, let stream = try await activeRoute.transport?.open(req) {
             var received = Data()
             for try await chunk in stream.chunks {
                 try Task.checkCancellation()
@@ -184,7 +236,7 @@ public struct AgentClient: Sendable {
             }
             data = received; status = stream.status; retryAfter = stream.retryAfter
         } else {
-            guard transport?.requiresExclusiveRouting != true else { throw URLError(.notConnectedToInternet) }
+            guard activeRoute.transport?.requiresExclusiveRouting != true else { throw URLError(.notConnectedToInternet) }
             defer { _ = managedSession }
             let result = try await session.data(for: req, delegate: NoRedirects.shared)
             guard let response = result.1 as? HTTPURLResponse else { throw AgentClientError.invalidResponse }
@@ -199,7 +251,7 @@ public struct AgentClient: Sendable {
     }
 
     public func authorizedURLRequest(path: [String], query: [URLQueryItem] = []) throws -> URLRequest {
-        try makeRequest(path: path, method: "GET", query: query)
+        try makeRequest(baseURL: endpoint.baseURL, path: path, method: "GET", query: query)
     }
 
     struct SubmissionFeed: Sendable {
@@ -208,9 +260,10 @@ public struct AgentClient: Sendable {
     }
 
     func submitMessageFeed(input: String, operationID: UUID, targetRunID: String?, generation: Int?, workID: String?, attachments: [AgentAttachment]? = nil) async throws -> SubmissionFeed {
+        let activeRoute = endpoint.route
         let body = try messageBody(input: input, operationID: operationID, targetRunID: targetRunID, generation: generation, workID: workID, attachments: attachments)
-        let request = try makeRequest(path: ["momo", "v1", "conversation", "messages"], method: "POST", body: body)
-        let feed = events(for: request)
+        let request = try makeRequest(baseURL: activeRoute.baseURL, path: ["momo", "v1", "conversation", "messages"], method: "POST", body: body)
+        let feed = events(for: request, transport: activeRoute.transport)
         // Consume only the receipt. The same bounded feed retains subsequent frames,
         // including a reply coalesced with the receipt in one network read.
         for try await event in feed {
@@ -222,26 +275,30 @@ public struct AgentClient: Sendable {
     }
 
     public func observe(runID: String, after sequence: Int?, receive: @Sendable (AgentRunEvent) async throws -> Void) async throws {
-        var request = try makeRequest(path: ["v1", "runs", runID, "events"])
+        let activeRoute = endpoint.route
+        var request = try makeRequest(baseURL: activeRoute.baseURL, path: ["v1", "runs", runID, "events"])
         if let sequence { request.setValue(String(sequence), forHTTPHeaderField: "Last-Event-ID") }
-        for try await event in events(for: request) {
+        for try await event in events(for: request, transport: activeRoute.transport) {
             guard event.runID == runID else { throw AgentClientError.invalidResponse }
             try await receive(event)
         }
     }
 
-    func conversationEvents(after cursor: Int, idleTimeout: TimeInterval = 45) throws -> AsyncThrowingStream<ConversationEvent, Error> {
-        var request = try makeRequest(path: ["momo", "v1", "conversation", "subscribe"], query: [.init(name: "after", value: String(cursor))])
+    func conversationEvents(after cursor: Int, includeDomains: Bool = false, idleTimeout: TimeInterval = 45) throws -> AsyncThrowingStream<ConversationEvent, Error> {
+        let activeRoute = endpoint.route
+        var query = [URLQueryItem(name: "after", value: String(cursor))]
+        if includeDomains { query.append(.init(name: "domains", value: "1")) }
+        var request = try makeRequest(baseURL: activeRoute.baseURL, path: ["momo", "v1", "conversation", "subscribe"], query: query)
         request.networkServiceType = .responsiveData
         request.timeoutInterval = idleTimeout
-        return decodedEvents(for: request, idleTimeout: idleTimeout, frameLimit: 8 * 1024 * 1024)
+        return decodedEvents(for: request, transport: activeRoute.transport, idleTimeout: idleTimeout, frameLimit: 8 * 1024 * 1024)
     }
 
-    private func events(for request: URLRequest) -> AsyncThrowingStream<AgentRunEvent, Error> {
-        decodedEvents(for: request)
+    private func events(for request: URLRequest, transport: (any AgentTransport)?) -> AsyncThrowingStream<AgentRunEvent, Error> {
+        decodedEvents(for: request, transport: transport)
     }
 
-    private func decodedEvents<Event: Decodable & Sendable>(for original: URLRequest, idleTimeout: TimeInterval = 45, frameLimit: Int = 512 * 1024) -> AsyncThrowingStream<Event, Error> {
+    private func decodedEvents<Event: Decodable & Sendable>(for original: URLRequest, transport: (any AgentTransport)?, idleTimeout: TimeInterval = 45, frameLimit: Int = 512 * 1024) -> AsyncThrowingStream<Event, Error> {
         var request = original
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         let eventRequest = request
@@ -307,7 +364,7 @@ public struct AgentClient: Sendable {
         return format.date(from: value).map { min(3600, max(0, $0.timeIntervalSince(now))) }
     }
 
-    private func makeRequest(path: [String], method: String = "GET", body: Data? = nil,
+    private func makeRequest(baseURL: URL, path: [String], method: String = "GET", body: Data? = nil,
                              operationID: UUID? = nil, query: [URLQueryItem] = []) throws -> URLRequest {
         let safe = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
         guard path.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else {

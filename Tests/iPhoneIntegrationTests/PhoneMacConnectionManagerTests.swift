@@ -729,4 +729,83 @@ final class PhoneMacConnectionManagerTests: XCTestCase {
             "probe:betterRoute",
         ])
     }
+
+    func testRecoveryBannerShowsOnlyActionableOutagesInBackendMode() {
+        // Calm initial connecting & first silent retry stay completely invisible in Mac-as-Backend mode.
+        let initialConnecting = RemoteTaskRecoveryView.ConnectionStatus(
+            isConnecting: true,
+            suppressCalmConnectingBanner: true,
+            isWaitingForNetwork: false,
+            isRetrying: false,
+            isUnavailable: false,
+            isAuthenticationRequired: false,
+            isSilentRecovering: false
+        )
+        XCTAssertFalse(initialConnecting.showsActionableBanner)
+
+        let silentRetry = RemoteTaskRecoveryView.ConnectionStatus(
+            isConnecting: false,
+            suppressCalmConnectingBanner: true,
+            isWaitingForNetwork: false,
+            isRetrying: true,
+            isUnavailable: false,
+            isAuthenticationRequired: false,
+            isSilentRecovering: true
+        )
+        XCTAssertFalse(silentRetry.showsActionableBanner)
+
+        // Background auto-retry stays silent in Mac-as-Backend chat (no "正在恢复同步" banner churn).
+        let retrying = RemoteTaskRecoveryView.ConnectionStatus(
+            isConnecting: false,
+            suppressCalmConnectingBanner: true,
+            isWaitingForNetwork: false,
+            isRetrying: true,
+            isUnavailable: false,
+            isAuthenticationRequired: false,
+            isSilentRecovering: false
+        )
+        XCTAssertFalse(retrying.showsActionableBanner)
+
+        // Definite outages (offline network, unavailable, 401 auth) DO surface cleanly.
+        let offline = RemoteTaskRecoveryView.ConnectionStatus(
+            isConnecting: false,
+            suppressCalmConnectingBanner: true,
+            isWaitingForNetwork: true,
+            isRetrying: false,
+            isUnavailable: false,
+            isAuthenticationRequired: false
+        )
+        XCTAssertTrue(offline.showsActionableBanner)
+
+        let unavailable = RemoteTaskRecoveryView.ConnectionStatus(
+            isConnecting: false,
+            suppressCalmConnectingBanner: true,
+            isWaitingForNetwork: false,
+            isRetrying: false,
+            isUnavailable: true,
+            isAuthenticationRequired: false
+        )
+        XCTAssertTrue(unavailable.showsActionableBanner)
+
+        let authExpired = RemoteTaskRecoveryView.ConnectionStatus(
+            isConnecting: false,
+            suppressCalmConnectingBanner: true,
+            isWaitingForNetwork: false,
+            isRetrying: false,
+            isUnavailable: false,
+            isAuthenticationRequired: true
+        )
+        XCTAssertTrue(authExpired.showsActionableBanner)
+
+        // Mac Desktop (connectionStatus == nil) and iPhone both stay silent during .retrying
+        // while always surfacing store-level definite outages (.unavailable / .authenticationRequired).
+        XCTAssertFalse(RemoteTaskRecoveryView.shouldShowBanner(storeConnectionState: .retrying, connectionStatus: nil))
+        XCTAssertTrue(RemoteTaskRecoveryView.shouldShowBanner(storeConnectionState: .unavailable, connectionStatus: nil))
+        XCTAssertTrue(RemoteTaskRecoveryView.shouldShowBanner(storeConnectionState: .authenticationRequired, connectionStatus: nil))
+        XCTAssertFalse(RemoteTaskRecoveryView.shouldShowBanner(storeConnectionState: .ready, connectionStatus: initialConnecting))
+        XCTAssertFalse(RemoteTaskRecoveryView.shouldShowBanner(storeConnectionState: .retrying, connectionStatus: silentRetry))
+        XCTAssertFalse(RemoteTaskRecoveryView.shouldShowBanner(storeConnectionState: .retrying, connectionStatus: retrying))
+        XCTAssertTrue(RemoteTaskRecoveryView.shouldShowBanner(storeConnectionState: .unavailable, connectionStatus: initialConnecting))
+        XCTAssertTrue(RemoteTaskRecoveryView.shouldShowBanner(storeConnectionState: .authenticationRequired, connectionStatus: initialConnecting))
+    }
 }

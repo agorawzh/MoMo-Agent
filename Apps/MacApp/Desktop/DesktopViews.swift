@@ -1598,7 +1598,7 @@ struct DesktopChat: View {
                 await model.loadContextIfStale(maxAge: 15)
             }
         }
-        .sheet(item: $previewAttachment) { ClientAttachmentPreview(attachment: $0) }
+        .clientAttachmentPreviewPresenter($previewAttachment)
         .animation(reduced ? nil : .spring(response: 0.5, dampingFraction: 0.86), value: model.taskStore?.isEmpty)
     }
 }
@@ -1754,7 +1754,10 @@ private struct DesktopChatTranscriptStage: View {
     let onError: (String) -> Void
 
     var body: some View {
-        let snapshot = ChatRenderSnapshot(store: store, readingPosition: readingPosition)
+        let snapshot = ChatRenderSnapshot(
+            store: store,
+            readingPosition: readingPosition
+        )
         ChatRendererView(
             snapshot: snapshot,
             composerScroll: composerScroll,
@@ -1784,6 +1787,9 @@ private struct DesktopChatTranscriptStage: View {
                 } catch {
                     onError(error.localizedDescription)
                 }
+            },
+            onLoadOlder: {
+                Task { await store.loadOlderPage() }
             }
         )
         .frame(maxWidth: 760)

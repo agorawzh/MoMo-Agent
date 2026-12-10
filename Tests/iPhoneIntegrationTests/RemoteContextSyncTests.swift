@@ -531,6 +531,61 @@ final class RemoteContextSyncTests: XCTestCase {
                        "Already-compacted >256 KB recording-summaries.json must not be rewritten on cold start")
         XCTAssertEqual(summaries.cachedSummaries(for: ["rev-0"])["rev-0"], longText)
     }
+
+    func testPrepareSubmissionShortCircuitsPlainTextWithoutNetworkOrErrors() async throws {
+        let (sync, _, _, _) = try fixture()
+        MemoryResponse.state.rejectSources = true
+        MemoryResponse.state.rejectStatus = true
+        let requestsBefore = MemoryResponse.state.requests
+        try await sync.prepareSubmission(input: "帮我查一下今天的日程安排", attachments: [])
+        XCTAssertEqual(MemoryResponse.state.requests, requestsBefore,
+                       "Plain text submission without recording attachments or source links must make zero network calls")
+    }
+
+    func testDeferredHeavyDiskLoadSkipsMainThreadDecodeAndHydratesOnDemand() async throws {
+        let (sync, root, archive, connection) = try fixture()
+        let window = try await summaryWindow(archive: archive, root: root)
+        try await sync.synchronize(includeMemories: true)
+        let summaries = try XCTUnwrap(sync.recordingSummaries)
+        _ = try await summaries.summaries(for: [window])
+        let doneReceived = expectation(description: "Recording summary saved to disk")
+        summaries.onChanged = { doneReceived.fulfill() }
+        summaries.foreground()
+        await fulfillment(of: [doneReceived], timeout: 8)
+        summaries.background()
+        sync.background()
+
+        let deferred = try PhoneContextSync(
+            directory: root,
+            archive: archive,
+            deviceID: UUID(),
+            connection: connection,
+            key: "fixture",
+            configuration: configuration(),
+            deferHeavyDiskLoad: true
+        )
+        defer { deferred.background() }
+        XCTAssertNotNil(deferred.lastSourcesSent, "context-meta.json sidecar must populate metadata immediately")
+        XCTAssertEqual(deferred.pendingSources, 0, "Deferred init must not synchronously decode context.json sources on MainActor")
+
+        // Plain-text prepareSubmission must skip hydrating context.json entirely.
+        try await deferred.prepareSubmission(input: "今天晚上吃什么", attachments: [])
+        XCTAssertTrue(deferred.sources.isEmpty, "Plain-text chat send must never trigger heavy context.json hydration")
+
+        // Background hydration restores memories and recording summaries off MainActor.
+        await deferred.ensureMemoriesHydrated()
+        XCTAssertEqual(deferred.memories.count, 1)
+        try await deferred.recordingSummaries?.ensureHydrated()
+        XCTAssertEqual(
+            deferred.recordingSummaries?.cachedSummaries(for: [window.summaryRevision])[window.summaryRevision],
+            "团队决定周五交付。"
+        )
+
+        // Source hydration loads historical sources on demand without losing metadata.
+        try await deferred.ensureSourcesHydrated()
+        XCTAssertFalse(deferred.sources.isEmpty)
+        XCTAssertFalse(deferred.needsDelivery)
+    }
     private func configuration() -> URLSessionConfiguration {
         let config = URLSessionConfiguration.ephemeral; config.protocolClasses = [MemoryResponse.self]; return config
     }

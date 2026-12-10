@@ -377,40 +377,47 @@ def main() -> int:
                     f"{rel}: method updating sources.revision near offset {match.start()} must atomically supersede stale unadmitted jobs",
                 )
 
-    # 17. iOS native UIKit UITextView chat composer, non-blocking JournalWriter, and keyboard-safe layout
+    # 17. iOS pure UIKit chat composer (zero UIHostingController / TextKit 1 / markedTextRange isolation) and non-blocking JournalWriter
     client_controls = read("Apps/ClientUI/ClientControls.swift")
     composer_surface = read("Apps/ClientUI/ComposerSurface.swift")
+    personal_agent_brand = read("Apps/ClientUI/PersonalAgentBrand.swift")
     check(".onChange(of: text) { if focused { onCompose() } }" not in client_controls
           and "@State private var nativeFocused" not in client_controls
-          and "NativeComposerTextView(" in client_controls
+          and "NativeChatComposerBarRepresentable(" in client_controls
           and "store?.hasDraftContent" in client_controls,
-          "ClientControls.swift: must use NativeComposerTextView on iOS, avoid @State nativeFocused rebuilds inside becomeFirstResponder, check store?.hasDraftContent in outer body, and never fire onCompose() on every keystroke")
-    check("struct NativeComposerTextView: UIViewRepresentable" in composer_surface
+          "ClientControls.swift: must delegate iOS ClientComposer to NativeChatComposerBarRepresentable, avoid @State nativeFocused rebuilds, check store?.hasDraftContent on macOS, and never fire onCompose() on every keystroke")
+    check("final class NativeChatComposerBarView: UIView" in composer_surface
           and "final class ComposerUITextView: UITextView" in composer_surface
-          and "markedTextRange == nil" in composer_surface
-          and "draftScopeID" in composer_surface
-          and "func closestPosition(to point: CGPoint)" in composer_surface
-          and "recalculateHeightIfNeeded" in composer_surface
-          and "func sizeThatFits(_ proposal: ProposedViewSize, uiView: ComposerUITextView" in composer_surface
+          and "makeTextKit1Stack()" in composer_surface
+          and "NSLayoutManager()" in composer_surface
+          and "let composerBar: NativeChatComposerBarView" in composer_surface
+          and "composerHost" not in composer_surface
+          and "sizingOptions = [.intrinsicContentSize]" not in composer_surface
+          and "struct NativeComposerTextView: UIViewRepresentable" not in composer_surface
+          and "func closestPosition(to point: CGPoint)" not in composer_surface
+          and "recalculateHeightIfNeeded" not in composer_surface
           and "override var intrinsicContentSize: CGSize" in composer_surface
           and "UIView.noIntrinsicMetric" in composer_surface
           and "setContentCompressionResistancePriority(.defaultLow, for: .horizontal)" in composer_surface
           and "isScrollEnabled = true" in composer_surface
           and "isScrollEnabled = shouldScroll" not in composer_surface
           and "supportsAdaptiveImageGlyph = false" in composer_surface
+          and "guard !isMarked else { return }" in composer_surface
           and "private func scheduleFocus(" in composer_surface,
-          "ComposerSurface.swift: iOS composer must keep isScrollEnabled=true without TextKit 2 mode flips, disable adaptive image glyphs, defer programmatic focus off SwiftUI transactions, guard Chinese IME markedTextRange/draftScopeID, clamp vertical taps, and bound horizontal sizeThatFits/intrinsicContentSize")
+          "ComposerSurface.swift: iOS composer must be pure UIKit NativeChatComposerBarView with TextKit 1 NSLayoutManager, zero composerHost UIHostingController/sizingOptions, zero closestPosition override or layoutSubviews height loop, strict markedTextRange isolation, permanent isScrollEnabled=true, disabled adaptive image glyphs, and deferred programmatic focus")
+    check("NonFocusableAvatarWKWebView" in personal_agent_brand
+          and "override var canBecomeFirstResponder: Bool { false }" in personal_agent_brand,
+          "PersonalAgentBrand.swift: iOS Avatar WKWebView must refuse firstResponder so it never competes with ComposerUITextView")
     check("draftExternalRevision" in remote_store
           and "private let stateLock = NSLock()" in remote_store
           and "private let ioLock = NSLock()" in remote_store
           and "func scheduleBackgroundDrain(" in remote_store,
           "RemoteTaskStore.swift: must track draftExternalRevision separately from user typing and separate JournalWriter stateLock from disk ioLock to avoid MainActor priority inversion")
-    check("struct PhoneComposerHost" in phone_remote_view
-          and "struct PhoneTranscriptHost" in phone_remote_view
+    check("struct PhoneTranscriptHost" in phone_remote_view
           and "struct PhoneHomeSuggestionsHost" in phone_remote_view
           and "final class ConversationViewportState" in phone_remote_view
           and "@State private var viewport = CGRect.zero" not in phone_remote_view,
-          "PhoneRemoteView.swift: must isolate draft/transcript/suggestions/viewport hosts so typing and keyboard animations never rebuild the conversation or WKWebView")
+          "PhoneRemoteView.swift: must isolate transcript/suggestions/viewport hosts so typing and keyboard animations never rebuild the conversation or WKWebView")
     page_surface = read("Apps/ClientUI/ClientPageSurface.swift")
     check("onGeometryChange(for: CGFloat.self)" in page_surface and "visibleMinY" in page_surface,
           "ClientPageSurface.swift: PhoneHeaderViewport must track minY via onGeometryChange instead of GeometryReader height rebuilds during keyboard animation")
@@ -527,16 +534,16 @@ def main() -> int:
     phone_root = read("Apps/iPhoneApp/Bootstrap/PhoneRootView.swift")
     check("var isConnecting: Bool = false" in recovery_view
           and "var suppressCalmConnectingBanner: Bool = false" in recovery_view
-          and '"正在连接中"' in recovery_view
-          and "isConnecting: agent.connectionManager.state == .checking" in phone_remote_view
+          and "var showsActionableBanner: Bool" in recovery_view
           and "suppressCalmConnectingBanner: true" in phone_remote_view
           and "private struct RemoteIdentityHeader: View" in phone_remote_view
-          and '"正在连接 Mac"' in phone_remote_view
+          and '"正在连接 Mac"' not in phone_remote_view
+          and "ConnectingHeaderSublabel" not in phone_remote_view
+          and "PhoneTabConnectingOverlay" not in phone_root
           and "private struct ConnectingOrbitRing: View" in personal_brand
           and "private struct WordmarkShimmerSweep: View" in personal_brand
-          and "case present, listening, thinking, working, speaking, settled, concerned, greeting, connecting" in personal_brand
-          and '"正在连接中"' in phone_root,
-          "PersonalAgentBrand, RemoteTaskRecoveryView & PhoneRemoteView/PhoneRootView: must display header MoMo connecting motion (orbit ring, solid shimmer, sub-label) without duplicating bottom banner, and keep non-chat tab connecting pill")
+          and "case present, listening, thinking, working, speaking, settled, concerned, greeting, connecting" in personal_brand,
+          "Mac-as-Backend UI contract: Chat & Local-First tabs must stay calm without transient '正在连接 Mac'/'正在连接中' overlays while keeping actionable outage recovery in RemoteTaskRecoveryView")
     check("breakDERP: Bool = false" in embedded_tailnet
           and "breakDERP: trigger == .longForeground || trigger == .manual" in phone_remote
           and "!Task.isCancelled && AgentTransportFailure.isCancelled(mapped)" in embedded_tailnet
@@ -588,9 +595,8 @@ def main() -> int:
           "PhoneHealthSync, PhoneSourcesSync & PhoneRemoteAgent: must encode and write JSON state caches off MainActor")
     check("private struct RemoteWatchBadgeHost: View" in phone_remote_view
           and "private struct PhoneTodayTabHost: View" in phone_root
-          and "private struct PhoneTabConnectingOverlay: View" in phone_root
           and "private struct PhoneTabBarEdgeTouchOverlay: UIViewRepresentable" in phone_root,
-          "PhoneRootView & PhoneRemoteView: must isolate watchStatus, memories, and connectionManager.state into leaf hosts and cover floating TabBar edge margins")
+          "PhoneRootView & PhoneRemoteView: must isolate watchStatus and memories into leaf hosts and cover floating TabBar edge margins")
 
     # 24. Unified DSH forked/isolated recursive Dream Agent (minimal harness, read-only recursive subagents, newest-first time-windowed tools, voiceprint auto-linking)
     context_store_py = read("Apps/MacApp/Context/context_store.py")
@@ -697,12 +703,10 @@ def main() -> int:
         and "RemoteWatchBadgeHost(active: active" in remote_view_swift
         and "agent.context?.cachedFallbackBriefing" in remote_view_swift
         and "DreamBriefingDocument.resolve(" not in remote_view_swift
-        and "ConnectingHeaderSublabel" in remote_view_swift
-        and "ConnectingWaveDotsLayerView(" in remote_view_swift
-        and "if visible {" in remote_view_swift[remote_view_swift.find("ConnectingHeaderSublabel"):]
+        and "ConnectingHeaderSublabel" not in remote_view_swift
         and ".scrollDismissesKeyboard(.interactively)" not in remote_view_swift
         and "PhoneConversationViewportObserver(" in remote_view_swift,
-        "PhoneRemoteView.swift: must isolate PhoneTaskRecoveryHost, gate avatar/watch activity on active, drive wave dots via CALayer, isolate viewport geometry observer, and avoid competing .scrollDismissesKeyboard(.interactively)",
+        "PhoneRemoteView.swift: must isolate PhoneTaskRecoveryHost, gate avatar/watch activity on active, keep header free of transient connecting overlays, isolate viewport geometry observer, and avoid competing .scrollDismissesKeyboard(.interactively)",
     )
 
     # 27. iOS keyboard expand/collapse & 3rd-party IME stability invariants
@@ -722,23 +726,19 @@ def main() -> int:
     client_controls_swift = read("Apps/ClientUI/ClientControls.swift")
     check(
         "func handleFocusChange(" in composer_surface_swift
-        and "nativeController.handleFocusChange(isFocused, onCompose: onCompose)" in client_controls_swift
+        and "controller?.handleFocusChange(" in composer_surface_swift
         and "@State private var nativeFocused" not in client_controls_swift
         and "@State private var focusComposeTask" not in client_controls_swift,
         "ComposerSurface & ClientControls: must own focus/scroll timer in NativeComposerController without mutating SwiftUI @State during textViewDidBeginEditing/EndEditing",
     )
 
     root_view_swift = read("Apps/iPhoneApp/Bootstrap/PhoneRootView.swift")
-    overlay_idx = root_view_swift.find("private struct PhoneTabConnectingOverlay:")
-    overlay_block = root_view_swift[overlay_idx:overlay_idx + 1200] if overlay_idx != -1 else ""
     check(
-        "PhoneTabConnectingOverlay(agent: runtime.remoteAgent, isVisible: selectedTab != .chat)" in root_view_swift
-        and overlay_idx != -1
-        and ".glassEffect(" not in overlay_block
+        "PhoneTabConnectingOverlay" not in root_view_swift
         and "agent.context?.cachedFallbackBriefing" in root_view_swift
         and root_view_swift.count("allowsAutoRefresh:") >= 2
         and "!isKeyboardVisible" in root_view_swift,
-        "PhoneRootView.swift: must stably mount PhoneTabConnectingOverlay without root .glassEffect(, reuse cachedFallbackBriefing, pass allowsAutoRefresh to Today/Memory, and yield tab-bar edge overlay when keyboard is visible",
+        "PhoneRootView.swift: must omit transient PhoneTabConnectingOverlay, reuse cachedFallbackBriefing, pass allowsAutoRefresh to Today/Memory, and yield tab-bar edge overlay when keyboard is visible",
     )
 
     today_view_swift = read("Apps/ClientUI/TodayMagazineView.swift")
@@ -948,6 +948,30 @@ def main() -> int:
         and "captureState.activity != .recording" in compact_context,
         "WatchRuntime.swift: must preserve 5-minute unattended battery batching (hasSealedChunk flushAudio: false), guard periodic reconcileRequest with per-chunk submission grace timestamps, eliminate historical audit polling, and run SQLite compaction strictly while capture is idle",
     )
+    wc_transport_swift = (ROOT / "Packages/MoMoAgentKit/Sources/MoMoLink/WatchConnectivity/WatchConnectivityTransport.swift").read_text()
+    watch_status_view_swift = (ROOT / "Apps/iPhoneApp/Features/Library/WatchStatusView.swift").read_text()
+    reconcile_section_idx = watch_runtime_swift.find("if linkActivated, pendingReceiver == nil")
+    reconcile_section = watch_runtime_swift[reconcile_section_idx:reconcile_section_idx + 1500] if reconcile_section_idx != -1 else ""
+    reconcile_bulk_idx = reconcile_section.find("startLocalBulkSyncIfPossible()")
+    reconcile_file_idx = reconcile_section.find("try await submitFileBatch(")
+    check(
+        "fallbackCandidates" not in watch_runtime_swift
+        and "transport.isReachable ? 90 : 300" not in watch_runtime_swift
+        and "saveControlPosition(0, kind: .receipt)" not in watch_runtime_swift
+        and "WatchTransportPolicy" in watch_runtime_swift
+        and "shouldAllowInteractiveReceiptBatch(" in watch_runtime_swift
+        and "hasPendingControlMessages(afterSavedPositions: true" in watch_runtime_swift
+        and "if localBulkSyncTask == nil {" in reconcile_section
+        and reconcile_bulk_idx != -1
+        and reconcile_file_idx != -1
+        and reconcile_bulk_idx < reconcile_file_idx
+        and "statusRequestBudget.reachabilityRestored(" in wc_transport_swift
+        and "pendingReceiptBucket(" in wc_transport_swift
+        and "guard self.session.activationState == .activated, self.session.isReachable else {" in wc_transport_swift
+        and "initialViewing: false, continuousViewing: false" in remote_view_swift
+        and "initialViewing: true, continuousViewing: true, intervalSeconds: 5" in watch_status_view_swift,
+        "Watch transport power invariants: must enforce single-channel localBulkSync vs BLE transferFile ordering, remove AudioBlock fallbackCandidates overlay, pace unattended reconciliation/receiptApplied with monotonic cursors, bucket phone receipt counts, suppress idle reachability status_request flaps, and avoid continuous viewing:true polling on Chat",
+    )
     check(
         "actor VisionTitleCardClassifier" in interest_store_swift
         and "kCGImageSourceThumbnailMaxPixelSize: 512" in interest_store_swift
@@ -976,26 +1000,38 @@ def main() -> int:
         "EmbeddedTailnet.swift: must monitor Home DERP silent brownouts on macOS with anti-thrashing HomeDERPHealthPolicy and wake(breakDERP: true)",
     )
 
-    # 30. Native UIKit ChatKeyboardDockedContainer, 3rd-party IME recovery, off-main Swift 6 callbacks, and WC cancel hygiene
+    # 30. Pure UIKit ChatKeyboardDockedContainer, zero toxic IME watchdogs, off-main Swift 6 callbacks, and WC cancel hygiene
     desktop_kb_swift = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneDesktopKeyboard.swift")
     wc_transport_swift = read("Packages/MoMoAgentKit/Sources/MoMoLink/WatchConnectivity/WatchConnectivityTransport.swift")
     check(
         "final class ChatKeyboardDockedViewController<" in composer_surface_swift
+        and "let composerBar: NativeChatComposerBarView" in composer_surface_swift
         and "view.safeAreaLayoutGuide.bottomAnchor" in composer_surface_swift
         and "keyboardWillChangeFrameNotification" in composer_surface_swift
         and "contentHost.safeAreaRegions = [.container]" in composer_surface_swift
-        and "composerHost.safeAreaRegions = []" in composer_surface_swift
         and "override func viewWillDisappear(" in composer_surface_swift
         and "didEnterBackgroundNotification" in composer_surface_swift
-        and "func handleComposerTap(" in composer_surface_swift
-        and "sawKeyboardPresentInCurrentFocus" in composer_surface_swift
-        and "zombieResign" in composer_surface_swift,
-        "ComposerSurface.swift: must dock iOS chat composer via native UIKit ChatKeyboardDockedViewController + explicit bottom constraint, resign on viewWillDisappear/didEnterBackground, and self-heal zombie/collapsed IME sessions",
+        and "final class ComposerHostBridge" in composer_surface_swift
+        and '"markedBegin"' in composer_surface_swift
+        and '"markedCommit"' in composer_surface_swift
+        and "zombieResign" not in composer_surface_swift
+        and "watchdogReload" not in composer_surface_swift
+        and "reloadInputViews(" not in composer_surface_swift
+        and "performBoundedSessionReset" not in composer_surface_swift
+        and "focusedTapProbe" not in composer_surface_swift
+        and "UIGestureRecognizerDelegate" not in composer_surface_swift,
+        "ComposerSurface.swift: must dock pure-UIKit NativeChatComposerBarView directly inside ChatKeyboardDockedViewController, resign cleanly on viewWillDisappear/didEnterBackground, record privacy-safe UITextInput milestones, and never run zombieResign/watchdogReload/reloadInputViews/session-reset/custom tap probes",
     )
     check(
-        "ChatKeyboardDockedContainer(composerController: composerController)" in phone_remote_view
+        "ChatKeyboardDockedContainer(\n            store: store,\n            composerController: composerController," in phone_remote_view
         and ".safeAreaInset(edge: .bottom)" not in phone_remote_view,
-        "PhoneRemoteView.swift: must host chat transcript + composer in ChatKeyboardDockedContainer instead of SwiftUI .safeAreaInset(edge: .bottom)",
+        "PhoneRemoteView.swift: must host chat transcript + pure-UIKit composer in ChatKeyboardDockedContainer instead of SwiftUI .safeAreaInset(edge: .bottom)",
+    )
+    phone_remote_agent_swift = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneRemoteAgent.swift")
+    check(
+        "public func rebindConnection(" in remote_store
+        and "existingStore.rebindConnection(" in phone_remote_agent_swift,
+        "RemoteTaskStore.swift + PhoneRemoteAgent.swift: route failover/promotion must rebind transport in-place via rebindConnection() instead of destroying/re-decoding RemoteTaskStore on MainActor",
     )
     check(
         "override var canBecomeFirstResponder: Bool { false }" in chat_renderer_swift
@@ -1022,6 +1058,123 @@ def main() -> int:
     check(
         "Self.cancelQueue.async" in wc_transport_swift,
         "WatchConnectivityTransport.swift: confirmControlDelivery must cancel outstandingUserInfoTransfers off MainActor to avoid 0x8BADF00D watchdog stalls",
+    )
+
+    # 31. Mac-as-Backend full refactor invariants: hot-swappable RoutedBackendEndpoint (zero-rebuild route switch),
+    #     concurrent plain-text sends, Relay prewarm/reuse, compose prewarm, opt-in SSE domain invalidation,
+    #     calm backend UI (zero magic-number suppression patches), plain-text prepareSubmission short-circuit,
+    #     and deferred diagnostic persists
+    phone_context_sync = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneContextSync.swift")
+    rtc_transport_py = read("Apps/MacApp/Access/rtc_transport.py")
+    check(
+        "public final class RoutedBackendEndpoint" in agent_client
+        and "func update(baseURL: URL, transport: (any AgentTransport)?) throws" in agent_client
+        and "mainEndpoint.update(baseURL: promoted.baseURL" in phone_remote_agent_swift
+        and "private(set) var backendDataClient: AgentClient?" in phone_remote_agent_swift,
+        "AgentClient.swift + PhoneRemoteAgent.swift: must hot-swap (baseURL, transport) in-place via RoutedBackendEndpoint without reconstructing ancillary stores on route switch",
+    )
+    check(
+        "defaultShortBackgroundResumeThreshold" not in conn_mgr
+        and "PendingOutboxBannerPolicy" not in recovery_view
+        and "var showsActionableBanner: Bool" in recovery_view
+        and '"正在恢复同步"' not in recovery_view
+        and '"正在连接中"' not in recovery_view
+        and '"正在恢复连接…"' not in recovery_view,
+        "PhoneMacConnectionManager + RemoteTaskRecoveryView: must rely on single-source-of-truth showsActionableBanner without 15s/3s magic-number suppression patches or transient retry/connecting banner strings",
+    )
+    check(
+        "private var inFlightSubmissions: Set<UUID>" in remote_store
+        and "private var pendingMessagePosts: [UUID: Task<AgentRun, Error>]" in remote_store
+        and "func canSubmitConcurrently(" in remote_store
+        and "isSubmitting" not in remote_store,
+        "RemoteTaskStore.swift: must allow independent plain-text shared messages to submit concurrently without single-slot isSubmitting head-of-line blocking",
+    )
+    check(
+        "public func prewarm()" in relay_transport
+        and "func prewarm() async" in relay_transport,
+        "RelayTransport.swift: must expose single-flight prewarm() so launch/foreground/compose can warm E2EE WebSocket ahead of send",
+    )
+    check(
+        "func prewarmForCompose()" in phone_remote_agent_swift
+        and "reusedTransport: (any AgentTransport)? = nil" in phone_remote_agent_swift
+        and "relayTransport?.prewarm()" in phone_remote_agent_swift
+        and "agent.prewarmForCompose()" in phone_remote_view,
+        "PhoneRemoteAgent.swift + PhoneRemoteView.swift: must prewarm Relay/Tailnet on launch/compose, start store.foreground() in parallel, and reuse verified transports across switchRoute/connect",
+    )
+    check(
+        "def publish_ephemeral(" in conv_events
+        and "domain_events=True" in gateway_py
+        and 'suffix == "/invalidate"' in gateway_py
+        and "def notify_domain_changed(" in ctx
+        and "{'after', 'domains'}" in rtc_transport_py
+        and "onResourceInvalidated" in remote_store
+        and "func handleResourceInvalidated(" in phone_remote_agent_swift,
+        "Mac + iOS SSE domain invalidation: must support opt-in domains=1 ephemeral resource.changed wakeups without mutating conversation cursor",
+    )
+    check(
+        "guard hasRecordingAttachments || hasSourceLinks else { return }" in phone_context_sync,
+        "PhoneContextSync.swift: prepareSubmission must short-circuit plain-text messages before querying archive or running regex",
+    )
+    check(
+        "try update(id, persistImmediately: false) { $0.deliveryStartedAt = now() }" in remote_store
+        and "try update(id, persistImmediately: false) { $0.sourcesPreparedAt = now() }" in remote_store,
+        "RemoteTaskStore.swift: diagnostic timestamps deliveryStartedAt/sourcesPreparedAt must piggyback on firstAttemptAt persist instead of writing full tasks.json synchronously",
+    )
+
+    # 32. Chat cold-launch & WeType fast-typing decoupling invariants:
+    #     - Off-main/lazy hydration for context.json (15+ MB), memories-cache.json, and recording-summaries.json
+    #     - Tiny WAL OutboxWriter (`tasks.json.outbox`) on send/submit/SSE instead of synchronous multi-MB tasks.json rewrites
+    #     - Chat-first cold start (deferred non-Chat library/ancillary sync storm, 25-row placeholder transcript, deferred Avatar WKWebView)
+    #     - WeType 75pt dock-only boot guard + prefix-preserving send clear
+    check(
+        "deferHeavyDiskLoad: Bool = false" in phone_context_sync
+        and "func ensureSourcesHydrated() async throws" in phone_context_sync
+        and "func ensureMemoriesHydrated() async" in phone_context_sync
+        and "deferHeavyDiskLoad: true" in phone_remote_agent_swift
+        and "deferDiskLoad: Bool = false" in rec_summaries
+        and "func ensureHydrated() async throws" in rec_summaries,
+        "PhoneContextSync + PhoneRecordingSummaries + PhoneRemoteAgent: must defer multi-MB context.json/memories-cache/recording-summaries disk decoding off MainActor on cold launch",
+    )
+    check(
+        "private final class OutboxWriter:" in remote_store
+        and "private func persistOutbox(" in remote_store
+        and "outboxCursorBlockedGeneration" in remote_store
+        and 'journalFile.appendingPathExtension("outbox")' in remote_store,
+        "RemoteTaskStore.swift: must persist send/submit/SSE mutations via tiny OutboxWriter WAL sidecar with cursor-safety barrier instead of synchronously re-encoding multi-MB tasks.json on MainActor",
+    )
+    check(
+        "func setActiveTabIsChat(_ active: Bool)" in phone_runtime
+        and "scheduleDeferredForegroundLibraryWork()" in phone_runtime
+        and "scheduleDeferredAncillaryStart()" in phone_remote_agent_swift
+        and "func ensureAncillaryServicesStarted()" in phone_remote_agent_swift
+        and "snapshot.messages.suffix(25)" in chat_renderer
+        and "PersonalAgentActorColdMountGate" in brand_swift,
+        "Cold-launch Chat isolation: must defer non-Chat Library/ancillary sync storms, slice transient plainTranscript to 25 tail messages, and defer cold Avatar WKWebView mount behind MoMoStill",
+    )
+    chat_snapshot = read("Apps/ClientUI/ChatRenderSnapshot.swift")
+    desktop_views = read("Apps/MacApp/Desktop/DesktopViews.swift")
+    chat_html = read("Apps/iPhoneApp/Features/Assistant/Rendering/Web/index.html")
+    check(
+        "public static let persistedHotTailLimit = 50" in remote_store
+        and "public func loadOlderPage(" in remote_store
+        and "private static func trimToHotTail(" in remote_store
+        and "self.store.page(before=top + 1, limit=50)" in gateway_py
+        and "var hasOlderMessages = false" in chat_snapshot
+        and "var loadingOlderMessages = false" in chat_snapshot
+        and "await store.loadOlderPage()" in phone_remote_view
+        and "await store.loadOlderPage()" in desktop_views
+        and 'case "loadOlder":' in chat_renderer
+        and "function scheduleLoadOlderIfNeeded()" in chat_js
+        and 'id="history-loader"' in chat_html,
+        "Dots-style end-to-end cursor chat pagination: Mac live_snapshot (50) + RemoteTaskStore hot-tail disk cache (50) + on-demand loadOlderPage() wired into iPhone/Mac ChatRendererView and chat.js (scrollY<=200 debounce + auto-fill + zero-jump anchor + #history-loader)",
+    )
+    check(
+        "isMidDockOnlyKeyboardBoot" in composer_surface_swift
+        and "dockBootMaxWait" in composer_surface_swift
+        and "isDidSettle" in composer_surface_swift
+        and "liveText.hasPrefix(finalText)" in composer_surface_swift
+        and "lastHasStoreForAttachmentButton" in composer_surface_swift,
+        "ComposerSurface.swift: must hold onCompose/Avatar pause during WeType 75pt dock-only boot (releasing on didShow/didChangeFrame >= 120 or dockBootMaxWait), keep attachment constraint updates idempotent, and preserve trailing text arriving during Send",
     )
 
     if FAILURES:

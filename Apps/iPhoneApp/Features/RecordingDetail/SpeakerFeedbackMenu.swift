@@ -86,7 +86,7 @@ private struct SpeakerPicker: View {
     @State private var saving = false
     @State private var failure: String?
 
-    private var macClient: AgentClient? { remoteAgent?.speechDataClient }
+    private var macClient: AgentClient? { remoteAgent?.backendDataClient }
     private var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private var filteredMacOthers: [VoiceprintProfile] {
@@ -138,7 +138,7 @@ private struct SpeakerPicker: View {
         _people = State(initialValue: initialPeople)
         _macProfiles = State(initialValue: remoteAgent?.cachedVoiceprintProfiles ?? [])
         _wholeGroup = State(initialValue: attribution?.confirmed != true)
-        _loaded = State(initialValue: remoteAgent?.speechDataClient != nil || enqueueFeedback != nil || !initialPeople.isEmpty)
+        _loaded = State(initialValue: remoteAgent?.backendDataClient != nil || enqueueFeedback != nil || !initialPeople.isEmpty)
     }
 
     var body: some View {

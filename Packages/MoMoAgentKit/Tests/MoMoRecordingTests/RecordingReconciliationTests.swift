@@ -847,6 +847,54 @@ import MoMoContracts
         #expect(try await store.controlBatch(kind: .receipt, after: 0, limit: 32).isEmpty)
     }
 
+    @Test func savedReceiptCursorTracksUnsubmittedItemsWithoutReplayingSubmittedOnes() async throws {
+        let fixture = try RecordingFixture()
+        defer { fixture.clean() }
+        let store = try await boundStore(fixture)
+        let chunks = try await addChunks(6, fixture: fixture, store: store)
+        var firstReceipt: Receipt?
+        for (index, chunk) in chunks.prefix(5).enumerated() {
+            let receipt = try Receipt(
+                receiverDeviceID: fixture.receiverID,
+                libraryInstanceID: fixture.libraryID,
+                chunkID: chunk.envelope.manifest.chunkID,
+                audioSHA256: chunk.envelope.manifest.audioSHA256,
+                manifestSHA256: chunk.envelope.manifestSHA256
+            )
+            if index == 0 { firstReceipt = receipt }
+            _ = try await store.applyReceipt(receipt)
+        }
+        let firstBatch = try await store.controlBatch(kind: .receipt, after: 0, limit: 12)
+        #expect(firstBatch.count == 5)
+        let savedPosition = try #require(firstBatch.last?.sequence)
+        try await store.saveControlPosition(savedPosition, kind: .receipt)
+
+        // After advancing the saved cursor without interactive delivery confirmation yet,
+        // unsubmitted checks report idle while full undelivered checks still see the 5 rows.
+        #expect(try await !store.hasPendingReceiptControls(afterSavedPosition: true))
+        #expect(try await store.hasPendingReceiptControls(afterSavedPosition: false))
+        #expect(try await !store.hasPendingControlMessages(afterSavedPositions: true))
+
+        // Arriving receipt #6 only reads [6], never re-packing [1..5].
+        let sixth = chunks[5]
+        let sixthReceipt = try Receipt(
+            receiverDeviceID: fixture.receiverID,
+            libraryInstanceID: fixture.libraryID,
+            chunkID: sixth.envelope.manifest.chunkID,
+            audioSHA256: sixth.envelope.manifest.audioSHA256,
+            manifestSHA256: sixth.envelope.manifestSHA256
+        )
+        _ = try await store.applyReceipt(sixthReceipt)
+        #expect(try await store.hasPendingReceiptControls(afterSavedPosition: true))
+        let nextBatch = try await store.controlBatch(kind: .receipt, after: savedPosition, limit: 12)
+        #expect(nextBatch.count == 1)
+
+        // Re-receiving the exact same Receipt (same receiptID) rewinds SQLite's saved position to 0.
+        let resentFirst = try #require(firstReceipt)
+        _ = try await store.applyReceipt(resentFirst)
+        #expect(try await store.controlPosition(kind: .receipt) == 0)
+    }
+
     private func response(_ request: ReconcileRequest, state: (ReconcileChunkIdentity) throws -> ReconcileItemState) throws -> ReconcileResponse {
         try ReconcileResponse(requestID: request.messageID, requestSHA256: request.requestSHA256,
             sourceDeviceID: request.sourceDeviceID, receiverDeviceID: request.receiverDeviceID, libraryInstanceID: request.libraryInstanceID,

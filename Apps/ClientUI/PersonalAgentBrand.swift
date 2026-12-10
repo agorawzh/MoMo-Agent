@@ -220,6 +220,7 @@ struct PersonalAgentSlot: View {
     var playful = false
     var expression: PersonalAgentExpression = .present
     var conversationID: UUID?
+    var deferColdMount = false
     var action: () -> Void = {}
     @State private var greeting = 0
     @State private var greetingPulse = false
@@ -230,7 +231,7 @@ struct PersonalAgentSlot: View {
         ZStack {
             // UIKit-backed live content must not be rendered as a Button label snapshot.
             PersonalAgentActor(size: size, active: (active || greetingPulse) && visible, greeting: greeting, playful: playful,
-                               expression: expression, conversationID: conversationID)
+                               expression: expression, conversationID: conversationID, deferColdMount: deferColdMount)
                 .allowsHitTesting(false)
             Button {
                 greeting += 1
@@ -254,6 +255,14 @@ struct PersonalAgentSlot: View {
     }
 }
 
+#if os(iOS)
+/// Coordinates one-time cold-launch deferral for the decorative Avatar `WKWebView` so it never
+/// spawns a second WebContent/GPU XPC process while `ChatWKWebView` and 3rd-party IMEs cold-boot.
+@MainActor private enum PersonalAgentActorColdMountGate {
+    static var didInitialSettle = false
+}
+#endif
+
 struct PersonalAgentActor: View {
     let size: CGFloat
     let active: Bool
@@ -261,11 +270,15 @@ struct PersonalAgentActor: View {
     var playful = false
     var expression: PersonalAgentExpression = .present
     var conversationID: UUID?
+    var deferColdMount = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
     @State private var loaded = PersonalAgentWebSurface.hasWarmView
     @State private var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+    #if os(iOS)
+    @State private var didColdMountSettle = PersonalAgentWebSurface.hasWarmView || PersonalAgentActorColdMountGate.didInitialSettle
+    #endif
 
     var body: some View {
         ZStack {
@@ -277,6 +290,17 @@ struct PersonalAgentActor: View {
             Image("MoMoStill").renderingMode(.template).resizable().scaledToFit()
                 .foregroundStyle(MoMoPalette.ink).frame(width: size, height: size)
                 .opacity(loaded ? 0 : 1)
+            #if os(iOS)
+            if !deferColdMount || didColdMountSettle {
+                PersonalAgentWebSurface(dark: colorScheme == .dark, reduceMotion: reduceMotion,
+                                        active: active && scenePhase == .active, greeting: greeting,
+                                        playful: playful, expression: expression, conversationID: conversationID,
+                                        lowPower: lowPower || size <= 96, availability: { loaded = $0 })
+                    // Extra transparent viewport lets the SVG jump without clipping its ears.
+                    .frame(width: size * 1.5, height: size * 1.5)
+                    .opacity(loaded ? 1 : 0)
+            }
+            #else
             PersonalAgentWebSurface(dark: colorScheme == .dark, reduceMotion: reduceMotion,
                                     active: active && scenePhase == .active, greeting: greeting,
                                     playful: playful, expression: expression, conversationID: conversationID,
@@ -284,10 +308,22 @@ struct PersonalAgentActor: View {
                 // Extra transparent viewport lets the SVG jump without clipping its ears.
                 .frame(width: size * 1.5, height: size * 1.5)
                 .opacity(loaded ? 1 : 0)
+            #endif
         }
         .frame(width: size, height: size)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
+        #if os(iOS)
+        .task(id: active && scenePhase == .active) {
+            guard deferColdMount, !didColdMountSettle, active, scenePhase == .active else { return }
+            if !PersonalAgentActorColdMountGate.didInitialSettle {
+                do { try await Task.sleep(for: .milliseconds(700)) } catch { return }
+                guard !Task.isCancelled, active, scenePhase == .active else { return }
+                PersonalAgentActorColdMountGate.didInitialSettle = true
+            }
+            didColdMountSettle = true
+        }
+        #endif
         .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange).receive(on: RunLoop.main)) { _ in
             lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
         }
@@ -507,6 +543,12 @@ private typealias AgentWebRepresentable = NSViewRepresentable
 #else
 private typealias AgentWebRepresentable = UIViewRepresentable
 
+/// Read-only Avatar `WKWebView` that explicitly refuses UIKit first-responder status so it can
+/// never compete with `ComposerUITextView` or 3rd-party IME sessions.
+@MainActor private final class NonFocusableAvatarWKWebView: WKWebView {
+    override var canBecomeFirstResponder: Bool { false }
+}
+
 /// Hosts a `WKWebView` inside a lightweight container that parks the `WKWebView` invisibly at
 /// index 0 of the owning `UITabBarController.view` across tab switches (`willMove(toWindow: nil)`).
 /// Keeping `oldWindow === newWindow` during reparenting prevents UIKit from calling
@@ -648,7 +690,11 @@ private struct PersonalAgentWebSurface: AgentWebRepresentable {
         configuration.websiteDataStore = .nonPersistent()
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
         configuration.preferences.isFraudulentWebsiteWarningEnabled = false
+        #if os(iOS)
+        let web: WKWebView = NonFocusableAvatarWKWebView(frame: .zero, configuration: configuration)
+        #else
         let web = WKWebView(frame: .zero, configuration: configuration)
+        #endif
         #if os(iOS)
         web.isOpaque = false
         web.backgroundColor = .clear

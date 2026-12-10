@@ -12,6 +12,7 @@ class ConversationEvents:
     def __init__(self, db, conversation_id):
         self.db, self.conversation_id = db, conversation_id
         self.listeners = set()
+        self.ephemeral_listeners = {}
         db.executescript('''
         CREATE TABLE IF NOT EXISTS conversation_events(cursor INTEGER PRIMARY KEY AUTOINCREMENT,
             kind TEXT NOT NULL, payload TEXT NOT NULL);
@@ -54,14 +55,34 @@ class ConversationEvents:
             result.append(value)
         return result
 
+    def publish_ephemeral(self, kind, payload):
+        """Broadcast a lightweight non-durable invalidation signal to opted-in live SSE subscribers."""
+        event = dict(conversation_id=self.conversation_id, kind=kind, **payload)
+        for wake, queue in list(self.ephemeral_listeners.items()):
+            if len(queue) < 64:
+                queue.append(event)
+            wake.set()
+
     async def subscribe(self, request, authorized, heartbeat=10):
-        if set(request.query) != {'after'} or len(request.query.getall('after')) != 1:
+        keys = set(request.query)
+        if 'after' not in keys or not keys <= {'after', 'domains'}:
             raise web.HTTPBadRequest(reason='Invalid event cursor')
+        if len(request.query.getall('after')) != 1:
+            raise web.HTTPBadRequest(reason='Invalid event cursor')
+        include_domains = False
+        if 'domains' in keys:
+            domains_vals = request.query.getall('domains')
+            if domains_vals != ['1']:
+                raise web.HTTPBadRequest(reason='Invalid domains option')
+            include_domains = True
         try: cursor = int(request.query['after'])
         except ValueError: raise web.HTTPBadRequest(reason='Invalid event cursor')
         if not 0 <= cursor <= self.cursor: raise web.HTTPConflict(reason='event_cursor_invalid')
         response = web.StreamResponse(headers={'Content-Type':'text/event-stream', 'Cache-Control':'no-store', 'X-Accel-Buffering':'no'})
         wake = asyncio.Event(); self.listeners.add(wake)
+        ephemeral_queue = []
+        if include_domains:
+            self.ephemeral_listeners[wake] = ephemeral_queue
 
         async def send(value):
             if not authorized(): raise ConnectionError('Subscription revoked')
@@ -79,9 +100,17 @@ class ConversationEvents:
                     for value in batch:
                         await send(value); cursor = value['cursor']
                     continue
+                if ephemeral_queue:
+                    pending = list(ephemeral_queue)
+                    ephemeral_queue.clear()
+                    for value in pending:
+                        await send(value)
+                    continue
                 try: await asyncio.wait_for(wake.wait(), heartbeat)
                 except TimeoutError:
                     await send(dict(conversation_id=self.conversation_id, kind='heartbeat'))
         except (ConnectionError, TimeoutError): response.force_close()
-        finally: self.listeners.discard(wake)
+        finally:
+            self.listeners.discard(wake)
+            self.ephemeral_listeners.pop(wake, None)
         return response

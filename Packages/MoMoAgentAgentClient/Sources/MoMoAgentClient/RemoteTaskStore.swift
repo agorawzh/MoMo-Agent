@@ -59,13 +59,23 @@ public final class RemoteTaskStore {
     /// triggers SwiftUI `updateUIView` loops while the user is typing.
     public private(set) var draftExternalRevision: UInt64 = 0
     private enum FailureSource { case storage, control, delivery, adoption, discovery, synchronization }
-    private var failures: [FailureSource: String] = [:]
+    private var failures: [FailureSource: String] = [:] {
+        didSet { syncInteractionFailure() }
+    }
     public var failure: String? {
         let sources: [FailureSource] = connectionState == .ready ? [.storage, .control, .delivery, .adoption, .discovery, .synchronization] : [.storage, .control, .delivery]
         return sources.compactMap { failures[$0] }.first
     }
     /// Background reconciliation remains diagnostic state, not a chat banner.
-    public var interactionFailure: String? { [FailureSource.storage, .control].compactMap { failures[$0] }.first }
+    /// Stored separately and updated only on value changes so discovery/sync failures during
+    /// connection recovery never invalidate chat or composer views.
+    public private(set) var interactionFailure: String?
+    private func syncInteractionFailure() {
+        let next = [FailureSource.storage, .control].compactMap { failures[$0] }.first
+        if interactionFailure != next {
+            interactionFailure = next
+        }
+    }
     public enum ConnectionState: String, Sendable { case ready, retrying, authenticationRequired, unavailable }
     public private(set) var connectionState: ConnectionState = .ready
     public private(set) var nextConnectionAttempt: Date?
@@ -151,14 +161,19 @@ public final class RemoteTaskStore {
         guard draft.isEmpty, draftAttachments.isEmpty,
               let current = tasks.first(where: { $0.id == task.id }), current.deliveryFailed else { return false }
         let oldTarget = steeringTarget
-        steeringTarget = nil
         var updated = tasks
-        if let index = updated.firstIndex(where: { $0.id == task.id }) { updated[index].steeringRecovered = true; updated[index].needsReview = false }
+        var dirtyIDs: [UUID] = []
+        if let index = updated.firstIndex(where: { $0.id == task.id }) {
+            updated[index].steeringRecovered = true
+            updated[index].needsReview = false
+            dirtyIDs.append(updated[index].id)
+        }
         let attachments = (current.attachments ?? []).filter {
             current.deliveryFailure != .recordingReferenceChanged || $0.recording == nil
         }
         do {
-            try persist(tasks: updated, draft: current.input, draftAttachments: attachments)
+            try persistOutbox(tasks: updated, draft: current.input, draftAttachments: attachments, steeringTarget: nil, dirtyTaskIDs: dirtyIDs)
+            steeringTarget = nil
             tasks = updated; draft = current.input; draftAttachments = attachments; draftExternalRevision &+= 1
             return true
         }
@@ -186,14 +201,11 @@ public final class RemoteTaskStore {
     }
     public var firstUnreadMessageID: String? {
         guard let lastSeenMessageSequence else { return nil }
-        // Wait for older pages when the read boundary predates the loaded window.
-        if let olderMessagesBefore, olderMessagesBefore - 1 > lastSeenMessageSequence { return nil }
         return messages.first { $0.seq > lastSeenMessageSequence && $0.sourceSession == nil && $0.role == "assistant" }?.id
     }
 
     public var chatEntryReady: Bool {
-        guard let lastSeenMessageSequence, initialMessagesSynced else { return false }
-        return olderMessagesBefore.map { $0 - 1 <= lastSeenMessageSequence } ?? true
+        lastSeenMessageSequence != nil && initialMessagesSynced
     }
 
     /// Server facts rendered as system notices, never persisted as model messages or cursors.
@@ -229,37 +241,162 @@ public final class RemoteTaskStore {
         return result
     }
     private var sharedSessionID: String { "momo-main-" + connection.assistantID.uuidString.lowercased() }
-    public let connection: AgentConnection
-    @ObservationIgnored private let client: AgentClient
+    @ObservationIgnored public private(set) var connection: AgentConnection
+    @ObservationIgnored private var client: AgentClient
     @ObservationIgnored private let file: URL
     @ObservationIgnored private let sessionID: String
     @ObservationIgnored private var observing: Task<Void, Never>?
     @ObservationIgnored private var observationID: UUID?
     @ObservationIgnored private var eventTasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var subscription: ConversationSubscription?
-    @ObservationIgnored private var loadingOlderMessages: Task<Void, Never>?
+    public static let persistedHotTailLimit = 50
+    public static let historyPageSize = 50
+
+    private var supportsCursorPagination: Bool {
+        conversation?.capabilities.conversationEvents == true
+    }
+
+    @ObservationIgnored private var loadingOlderMessages: Task<Bool, Never>?
     public private(set) var eventCursor: Int?
     private var olderMessagesBefore: Int?
+    public var hasOlderMessages: Bool { olderMessagesBefore != nil }
+    public private(set) var isLoadingOlderMessages = false
+    public private(set) var olderMessagesError: String?
     @ObservationIgnored private var warming: Task<Void, Never>?
     @ObservationIgnored private var eventTaskIDs: [UUID: UUID] = [:]
-    @ObservationIgnored private var isSubmitting = false
+    @ObservationIgnored private var inFlightSubmissions: Set<UUID> = []
+    @ObservationIgnored private var freshUserTaskIDs: Set<UUID> = []
+    @ObservationIgnored private var serialSubmissionInFlight = false
     @ObservationIgnored private var cachedCapabilities: (value: AgentCapabilities, until: Date)?
     @ObservationIgnored private var loadingCapabilities: Task<AgentCapabilities, Error>?
     @ObservationIgnored private var draftSaveTask: Task<Void, Never>?
     @ObservationIgnored private var draftDirty = false
     @ObservationIgnored private var draftRevision: UInt64 = 0
+    @ObservationIgnored private var outboxRevision: UInt64 = 0
+    @ObservationIgnored private var dirtyTaskRevisions: [UUID: UInt64] = [:]
+    @ObservationIgnored private var dirtyMessageRevisions: [String: UInt64] = [:]
+    @ObservationIgnored private var dirtySharedRunsOutboxRev: UInt64 = 0
+    @ObservationIgnored private var outboxCursorBlockedGeneration: UInt64 = 0
+    @ObservationIgnored private var lastCommittedJournalGeneration: UInt64 = 0
     @ObservationIgnored private var checkpointSaveTask: Task<Void, Never>?
     @ObservationIgnored private var journalDirty = false
     @ObservationIgnored private var persistGeneration: UInt64 = 0
     @ObservationIgnored private let journalWriter: JournalWriter
     @ObservationIgnored private let draftWriter: DraftWriter
-    @ObservationIgnored private var pendingMessagePost: (operation: UUID, task: Task<AgentRun, Error>)?
+    @ObservationIgnored private let outboxWriter: OutboxWriter
+    @ObservationIgnored private var pendingMessagePosts: [UUID: Task<AgentRun, Error>] = [:]
     @ObservationIgnored public var prepareSubmission: ((RemoteTask) async throws -> Void)?
+    /// Invoked when the Mac SSE stream pushes an ephemeral domain invalidation (`resource.changed`)
+    /// so illustrations, memories, summaries, Today, transcripts, and voiceprints refresh immediately.
+    @ObservationIgnored public var onResourceInvalidated: ((ConversationDomainResource) -> Void)?
     @ObservationIgnored private let now: () -> Date
     #if DEBUG
     @ObservationIgnored public var journalWriteCount: Int { journalWriter.writeCount }
     @ObservationIgnored public var draftSidecarWriteCount: Int { draftWriter.writeCount }
+    @ObservationIgnored public var outboxSidecarWriteCount: Int { outboxWriter.writeCount }
     #endif
+
+    private struct OutboxSidecar: Codable, Sendable {
+        let revision: UInt64
+        let draft: String
+        let draftRevision: UInt64
+        let draftAttachments: [AgentAttachment]
+        let steeringTarget: AgentRun?
+        let tasks: [RemoteTask]
+        var deltaMessages: [ConversationMessage] = []
+        var hasEventCursor: Bool = false
+        var eventCursor: Int? = nil
+        var hasMessageCursor: Bool = false
+        var messageCursor: Int? = nil
+        var sharedRuns: [AgentRun]? = nil
+    }
+
+    /// Tiny write-ahead sidecar (`tasks.json.outbox`) for crash-before-wire durability on
+    /// client-authored outbox mutations and live SSE delta commits. Holds only the 1-N dirty
+    /// tasks/messages since the last full `tasks.json` consolidation (~500 B vs multi-MB
+    /// `tasks.json`) on its own `ioLock` so `@MainActor` send/submit/SSE paths never stall
+    /// encoding 900+ historical messages or priority-inverting behind `.utility` `JournalWriter` fsyncs.
+    private final class OutboxWriter: @unchecked Sendable {
+        let file: URL
+        private let journalFile: URL
+        private let stateLock = NSLock()
+        private let ioLock = NSLock()
+        private let ioQueue = DispatchQueue(label: "app.momoagent.outbox-writer", qos: .utility)
+        private var latestCommittedRevision: UInt64 = 0
+        private var invalidated = false
+        #if DEBUG
+        private var writes = 0
+        var writeCount: Int { stateLock.withLock { writes } }
+        #endif
+
+        init(journalFile: URL) {
+            self.journalFile = journalFile
+            self.file = journalFile.appendingPathExtension("outbox")
+        }
+
+        func seedCommittedRevision(_ revision: UInt64) {
+            stateLock.withLock {
+                if revision > latestCommittedRevision { latestCommittedRevision = revision }
+            }
+        }
+
+        func writeSync(_ sidecar: OutboxSidecar) throws {
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: journalFile.path, isDirectory: &isDirectory),
+                  !isDirectory.boolValue else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            let data = try JSONEncoder().encode(sidecar)
+            try ioLock.withLock {
+                let shouldWrite = stateLock.withLock { !invalidated && sidecar.revision > latestCommittedRevision }
+                guard shouldWrite else { return }
+                try data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                stateLock.withLock {
+                    if sidecar.revision > latestCommittedRevision {
+                        latestCommittedRevision = sidecar.revision
+                    }
+                    #if DEBUG
+                    writes += 1
+                    #endif
+                }
+            }
+        }
+
+        func clearSyncIfNotNewer(than revision: UInt64) {
+            let shouldRemove = stateLock.withLock { () -> Bool in
+                if revision > latestCommittedRevision { latestCommittedRevision = revision }
+                return !invalidated && latestCommittedRevision <= revision
+            }
+            guard shouldRemove else { return }
+            ioLock.withLock {
+                let stillClean = stateLock.withLock { !invalidated && latestCommittedRevision <= revision }
+                guard stillClean else { return }
+                try? FileManager.default.removeItem(at: file)
+            }
+        }
+
+        func clearIfNotNewer(than revision: UInt64) {
+            let shouldScheduleRemove = stateLock.withLock { () -> Bool in
+                if revision > latestCommittedRevision { latestCommittedRevision = revision }
+                return !invalidated && latestCommittedRevision <= revision
+            }
+            guard shouldScheduleRemove else { return }
+            ioQueue.async { [weak self] in
+                guard let self else { return }
+                self.ioLock.withLock {
+                    let stillClean = self.stateLock.withLock { !self.invalidated && self.latestCommittedRevision <= revision }
+                    guard stillClean else { return }
+                    try? FileManager.default.removeItem(at: self.file)
+                }
+            }
+        }
+
+        func invalidate() {
+            stateLock.withLock {
+                invalidated = true
+            }
+        }
+    }
 
     private struct DraftSidecar: Codable, Sendable {
         let draft: String
@@ -428,7 +565,7 @@ public final class RemoteTaskStore {
             }
         }
 
-        func scheduleBackgroundDrain(onResult: @escaping @Sendable (UInt64, Error?) -> Void) {
+        func scheduleBackgroundDrain(onResult: @escaping @Sendable (UInt64, UInt64, UInt64, Error?) -> Void) {
             let shouldStart = stateLock.withLock { () -> Bool in
                 guard !invalidated, !drainScheduled else { return false }
                 drainScheduled = true
@@ -441,7 +578,7 @@ public final class RemoteTaskStore {
             }
         }
 
-        private func drainLoop(onResult: @escaping @Sendable (UInt64, Error?) -> Void) {
+        private func drainLoop(onResult: @escaping @Sendable (UInt64, UInt64, UInt64, Error?) -> Void) {
             while true {
                 let next: (doc: Document, generation: UInt64)? = stateLock.withLock {
                     guard !invalidated, let s = staged, s.generation > latestGeneration else {
@@ -455,13 +592,14 @@ public final class RemoteTaskStore {
                 }
                 guard let next else { return }
                 let committedDraftRev = next.doc.draftRevision ?? 0
+                let committedOutboxRev = next.doc.outboxRevision ?? 0
                 do {
                     let data = try JSONEncoder().encode(next.doc)
                     try writeData(data, generation: next.generation)
-                    onResult(committedDraftRev, nil)
+                    onResult(next.generation, committedDraftRev, committedOutboxRev, nil)
                 } catch {
                     stateLock.withLock { drainScheduled = false }
-                    onResult(committedDraftRev, error)
+                    onResult(next.generation, committedDraftRev, committedOutboxRev, error)
                     return
                 }
             }
@@ -514,6 +652,7 @@ public final class RemoteTaskStore {
         let sessionID: String
         let draft: String
         var draftRevision: UInt64? = nil
+        var outboxRevision: UInt64? = nil
         var draftAttachments: [AgentAttachment]? = nil
         let tasks: [RemoteTask]
         var conversation: SharedConversation? = nil
@@ -535,6 +674,7 @@ public final class RemoteTaskStore {
         self.file = file
         self.journalWriter = JournalWriter(file: file)
         self.draftWriter = DraftWriter(journalFile: file)
+        self.outboxWriter = OutboxWriter(journalFile: file)
         self.connection = connection; self.client = client; self.now = now
         if FileManager.default.fileExists(atPath: file.path) {
             var raw = try Data(contentsOf: file)
@@ -558,34 +698,124 @@ public final class RemoteTaskStore {
                   saved.tasks.allSatisfy({ $0.sessionID == saved.sessionID || $0.sessionID == "momo-main-" + connection.assistantID.uuidString.lowercased() }) else {
                 throw StoreError.invalidJournal
             }
-            let savedDraftRev = saved.draftRevision ?? 0
+            var resolvedTasks = saved.tasks
             var resolvedDraft = saved.draft
-            var resolvedDraftRev = savedDraftRev
+            var resolvedDraftRev = saved.draftRevision ?? 0
+            var resolvedDraftAttachments = saved.draftAttachments ?? []
+            var resolvedSteeringTarget = saved.steeringTarget
+            var resolvedMessages = saved.messages ?? []
+            var resolvedMessageCursor = saved.messageCursor ?? 0
+            var resolvedEventCursor = saved.eventCursor
+            var resolvedSharedRuns = saved.sharedRuns ?? []
+            var resolvedOutboxRev = saved.outboxRevision ?? 0
+            var restoredDirtyTasks: [UUID: UInt64] = [:]
+            var restoredDirtyMessages: [String: UInt64] = [:]
+            var restoredDirtySharedRunsRev: UInt64 = 0
+            var needsConsolidation = false
+            if FileManager.default.fileExists(atPath: outboxWriter.file.path),
+               let outboxData = try? Data(contentsOf: outboxWriter.file),
+               let outbox = try? JSONDecoder().decode(OutboxSidecar.self, from: outboxData),
+               outbox.revision > resolvedOutboxRev {
+                let allowedMainSession = "momo-main-" + connection.assistantID.uuidString.lowercased()
+                let validOutboxTasks = outbox.tasks.allSatisfy { $0.sessionID == saved.sessionID || $0.sessionID == allowedMainSession }
+                if validOutboxTasks {
+                    var indexByID = Dictionary(resolvedTasks.enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: { first, _ in first })
+                    for task in outbox.tasks {
+                        if let existingIndex = indexByID[task.id] {
+                            resolvedTasks[existingIndex] = task
+                        } else {
+                            indexByID[task.id] = resolvedTasks.count
+                            resolvedTasks.append(task)
+                        }
+                        restoredDirtyTasks[task.id] = outbox.revision
+                    }
+                    if !outbox.deltaMessages.isEmpty {
+                        var msgIndexByID = Dictionary(resolvedMessages.enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: { first, _ in first })
+                        for msg in outbox.deltaMessages {
+                            if let existingIndex = msgIndexByID[msg.id] {
+                                resolvedMessages[existingIndex] = msg
+                            } else {
+                                msgIndexByID[msg.id] = resolvedMessages.count
+                                resolvedMessages.append(msg)
+                            }
+                            restoredDirtyMessages[msg.id] = outbox.revision
+                        }
+                        resolvedMessages.sort { $0.seq < $1.seq }
+                    }
+                    if outbox.hasEventCursor {
+                        resolvedEventCursor = outbox.eventCursor
+                    }
+                    if outbox.hasMessageCursor, let cursor = outbox.messageCursor {
+                        resolvedMessageCursor = max(resolvedMessageCursor, cursor)
+                    }
+                    if let runs = outbox.sharedRuns {
+                        resolvedSharedRuns = runs
+                        restoredDirtySharedRunsRev = outbox.revision
+                    }
+                    if outbox.draftRevision >= resolvedDraftRev {
+                        resolvedDraft = outbox.draft
+                        resolvedDraftRev = outbox.draftRevision
+                        resolvedDraftAttachments = outbox.draftAttachments
+                        resolvedSteeringTarget = outbox.steeringTarget
+                    }
+                    resolvedOutboxRev = outbox.revision
+                    needsConsolidation = true
+                }
+            }
             if FileManager.default.fileExists(atPath: draftWriter.file.path),
                let sidecarData = try? Data(contentsOf: draftWriter.file),
                let sidecar = try? JSONDecoder().decode(DraftSidecar.self, from: sidecarData),
-               sidecar.revision > savedDraftRev {
+               sidecar.revision > resolvedDraftRev {
                 resolvedDraft = sidecar.draft
                 resolvedDraftRev = sidecar.revision
             }
-            sessionID = saved.sessionID; tasks = saved.tasks; draft = resolvedDraft
+            sessionID = saved.sessionID; tasks = resolvedTasks; draft = resolvedDraft
             draftRevision = resolvedDraftRev
             draftWriter.seedCommittedRevision(resolvedDraftRev)
+            outboxRevision = resolvedOutboxRev
+            outboxWriter.seedCommittedRevision(resolvedOutboxRev)
+            dirtyTaskRevisions = restoredDirtyTasks
+            dirtyMessageRevisions = restoredDirtyMessages
+            dirtySharedRunsOutboxRev = restoredDirtySharedRunsRev
+            if needsConsolidation { journalDirty = true }
             // Journals from the first recording-reference release saved only this error text.
             for index in tasks.indices where tasks[index].deliveryFailure == nil && tasks[index].needsReview &&
                 tasks[index].firstAttemptAt == nil && tasks[index].lastError == "Mac 端尚不支持录音引用，请更新 Mac 上的 MoMo Agent 后重试。" {
                 tasks[index].deliveryFailure = .macUpgradeRequired
             }
-            draftAttachments = saved.draftAttachments ?? []
+            draftAttachments = resolvedDraftAttachments
+            steeringTarget = (resolvedDraft.isEmpty && resolvedDraftAttachments.isEmpty) ? nil : resolvedSteeringTarget
             pendingCancellations = saved.pendingCancellations ?? [:]
-            pendingReports = saved.pendingReports ?? [:]; recoveredSupplements = saved.recoveredSupplements ?? []
-            conversation = saved.conversation; messages = saved.messages ?? []; messageCursor = saved.messageCursor ?? 0
+            pendingReports = saved.pendingReports ?? [:]
+            var resolvedRecoveredSupplements = saved.recoveredSupplements ?? []
+            var resolvedOlderBefore = saved.olderMessagesBefore
+            var compactedOnInit = false
+            if saved.conversation?.capabilities.conversationEvents == true,
+               resolvedMessages.count > Self.persistedHotTailLimit {
+                let trimmed = Self.trimToHotTail(
+                    messages: resolvedMessages,
+                    tasks: tasks,
+                    recoveredSupplements: &resolvedRecoveredSupplements,
+                    existingOlderBefore: resolvedOlderBefore,
+                    limit: Self.persistedHotTailLimit
+                )
+                if trimmed.messages.count < resolvedMessages.count {
+                    resolvedMessages = trimmed.messages
+                    tasks = trimmed.tasks
+                    resolvedOlderBefore = trimmed.olderMessagesBefore
+                    compactedOnInit = true
+                    journalDirty = true
+                }
+            }
+            recoveredSupplements = resolvedRecoveredSupplements
+            conversation = saved.conversation; messages = resolvedMessages; messageCursor = resolvedMessageCursor
             lastSeenMessageSequence = saved.lastSeenMessageSequence
-            eventCursor = saved.eventCursor; olderMessagesBefore = saved.olderMessagesBefore
-            sharedRuns = saved.sharedRuns ?? []; backgroundWork = saved.backgroundWork ?? []
+            eventCursor = resolvedEventCursor; olderMessagesBefore = resolvedOlderBefore
+            sharedRuns = resolvedSharedRuns; backgroundWork = saved.backgroundWork ?? []
             workOverview = saved.workOverview
             guard eventCursor.map({ $0 >= 0 }) ?? true else { throw StoreError.invalidJournal }
             if migratedLegacyPrefix { try persist(tasks: tasks, draft: draft) }
+            else if compactedOnInit { scheduleCheckpointSave() }
             // The composer no longer has a task-selection mode. Preserve the draft,
             // but never restore an invisible destination from an older app version.
         } else {
@@ -751,8 +981,10 @@ public final class RemoteTaskStore {
     }
 
     public func setSteeringTarget(_ run: AgentRun?) {
-        steeringTarget = run
-        do { try persist(tasks: tasks, draft: draft) } catch { failures[.storage] = error.localizedDescription }
+        do {
+            try persistOutbox(tasks: tasks, draft: draft, steeringTarget: run)
+            steeringTarget = run
+        } catch { failures[.storage] = error.localizedDescription }
     }
 
     public func setDraft(_ text: String, fromUserTyping: Bool = false) {
@@ -844,7 +1076,7 @@ public final class RemoteTaskStore {
     public func addAttachments(_ additions: [AgentAttachment]) throws {
         let combined = draftAttachments + additions
         try AgentAttachment.validate(combined)
-        try persist(tasks: tasks, draft: draft, draftAttachments: combined)
+        try persistOutbox(tasks: tasks, draft: draft, draftAttachments: combined)
         draftAttachments = combined
         failures[.storage] = nil
     }
@@ -854,7 +1086,7 @@ public final class RemoteTaskStore {
         let updated = draftAttachments.filter { $0.recording == nil } + [attachment]
         let text = replacingDraft ?? draft
         try AgentAttachment.validate(updated)
-        try persist(tasks: tasks, draft: text, draftAttachments: updated)
+        try persistOutbox(tasks: tasks, draft: text, draftAttachments: updated)
         draft = text
         draftExternalRevision &+= 1
         draftAttachments = updated
@@ -863,7 +1095,7 @@ public final class RemoteTaskStore {
     public func removeAttachment(_ id: UUID) {
         let updated = draftAttachments.filter { $0.id != id }
         do {
-            try persist(tasks: tasks, draft: draft, draftAttachments: updated)
+            try persistOutbox(tasks: tasks, draft: draft, draftAttachments: updated)
             draftAttachments = updated
         } catch { failures[.storage] = error.localizedDescription }
     }
@@ -900,11 +1132,21 @@ public final class RemoteTaskStore {
             task.targetRunID = steeringTarget?.runID; task.targetGeneration = steeringTarget?.executionGeneration
         }
         let updated = tasks + [task]
-        // Commit intent and immutable payload before the first network request or clearing input.
-        try persist(tasks: updated, draft: consumingDraft ? "" : draft, draftAttachments: consumingDraft ? [] : draftAttachments)
+        // Commit intent and immutable payload to tiny crash-before-wire outbox sidecar (<1ms)
+        // before the first network request or clearing input, never blocking MainActor on multi-MB tasks.json.
+        try persistOutbox(
+            tasks: updated,
+            draft: consumingDraft ? "" : draft,
+            draftAttachments: consumingDraft ? [] : draftAttachments,
+            steeringTarget: consumingDraft ? nil : steeringTarget,
+            dirtyTaskIDs: [task.id]
+        )
         tasks = updated
         if consumingDraft {
             draft = ""; draftAttachments = []; steeringTarget = nil; draftExternalRevision &+= 1
+        }
+        if connectionState == .ready, canSubmitConcurrently(task) {
+            freshUserTaskIDs.insert(task.id)
         }
         return task.id
     }
@@ -927,7 +1169,7 @@ public final class RemoteTaskStore {
         observing = Task { [weak self] in
             // Upgrade older journals on entry. The durable shared inbox contract is
             // bound to the verified server identity, not a 60-second send preflight.
-            await self?.discoverConversation(refreshContract: self?.lastSeenMessageSequence == nil || self?.conversation?.capabilities.messageIdempotency == nil || self?.conversation?.capabilities.conversationEvents == nil)
+            await self?.discoverConversation(refreshContract: self?.lastSeenMessageSequence == nil || self?.conversation?.capabilities.messageIdempotency == nil || self?.conversation?.capabilities.conversationEvents == nil || self?.conversation?.capabilities.domainEvents == nil)
             // The live subscription opens the interactive route. A separate short-lived
             // preflight can time out and retire that same pool while the stream connects.
             if let self, !Task.isCancelled, !self.serverIsThrottling, let conversation = self.conversation,
@@ -960,25 +1202,61 @@ public final class RemoteTaskStore {
         let previous = eventCursor
         let snapshot = try await request { try await client.conversationSnapshot() }
         guard observing == nil, previous == eventCursor else { return false }
-        try applyConversationSnapshot(snapshot)
+        try applyConversationSnapshot(snapshot, persistImmediately: true)
         return eventCursor != previous
     }
 
     public func background() {
         flushPendingPersistence()
+        stopActiveNetworkTasks(cancelInFlightPost: false)
+        // No remote stop: an interrupted HTTP response is reconciled with the same identity.
+    }
+
+    private func stopActiveNetworkTasks(cancelInFlightPost: Bool) {
         absorbedInitialStreamSocketFailure = false
         confirmedInCurrentForeground = false
         subscription?.stop(); subscription = nil
         loadingOlderMessages?.cancel(); loadingOlderMessages = nil
+        isLoadingOlderMessages = false
         warming?.cancel(); warming = nil
         lifetime = UUID()
         observationID = nil
         observing?.cancel(); observing = nil
         loadingCapabilities?.cancel()
+        loadingCapabilities = nil
+        if cancelInFlightPost {
+            for post in pendingMessagePosts.values { post.cancel() }
+        }
+        freshUserTaskIDs.removeAll()
         eventTaskIDs.removeAll()
         for task in eventTasks.values { task.cancel() }
         eventTasks.removeAll()
-        // No remote stop: an interrupted HTTP response is reconciled with the same identity.
+    }
+
+    /// Rebinds the transport connection and HTTP client in-place when failing over or promoting
+    /// routes (e.g. Tailscale <-> Relay) for the same paired Mac identity, preserving store object
+    /// identity, in-memory draft/attachments/messages, and UI responder state with zero main-thread
+    /// disk re-decode.
+    public func rebindConnection(_ updated: AgentConnection, client updatedClient: AgentClient) throws {
+        guard connection.hasSameIdentity(as: updated) else { throw StoreError.invalidJournal }
+        let wasObserving = observing != nil
+        stopActiveNetworkTasks(cancelInFlightPost: true)
+        connection = updated
+        client = updatedClient
+        cachedCapabilities = nil
+        if failures[.discovery] != nil { failures[.discovery] = nil }
+        if failures[.synchronization] != nil { failures[.synchronization] = nil }
+        if !serverIsThrottling {
+            connectionFailures = 0
+            nextConnectionAttempt = nil
+            if connectionState == .retrying || connectionState == .unavailable {
+                connectionState = .ready
+            }
+        }
+        scheduleCheckpointSave()
+        if wasObserving, canContactServer {
+            foreground()
+        }
     }
 
     /// Permanently flushes and retires this store before replacing it on the same journal file,
@@ -987,6 +1265,7 @@ public final class RemoteTaskStore {
         background()
         journalWriter.invalidate()
         draftWriter.invalidate()
+        outboxWriter.invalidate()
     }
 
     /// Only the paired client's successful authenticated probe may reopen this gate.
@@ -1000,7 +1279,8 @@ public final class RemoteTaskStore {
         guard canContactServer, !serverIsThrottling else { return }
         // Path changes can arrive during the handshake or while the peer is sending.
         if ifNeeded, connectionState != .unavailable, let subscription, subscription.isRunning, !subscription.isBackingOff {
-            await refresh(userInitiated: true)
+            nextConnectionAttempt = nil
+            await refresh()
             return
         }
         subscription?.stop(); subscription = nil
@@ -1029,7 +1309,8 @@ public final class RemoteTaskStore {
         // Keep recovery visible until a response actually confirms connectivity.
         // Delivery has its own lane: a slow status/SSE read never holds the next message.
         await discoverConversation(refreshContract: !userInitiated && refreshConversationOnRecovery)
-        guard connectionState != .authenticationRequired, connectionState != .unavailable, nextConnectionAttempt == nil else { return }
+        guard connectionState != .authenticationRequired, connectionState != .unavailable,
+              (userInitiated || nextConnectionAttempt == nil) else { return }
         // Only a legacy outbox needs adoption before its original submission.
         // Importing old history must never hold a newly composed shared message.
         let hasLegacySubmission = tasks.contains(where: { $0.sessionID == sessionID && $0.run == nil })
@@ -1037,7 +1318,7 @@ public final class RemoteTaskStore {
             await adoptLegacyConversationIfNeeded()
         }
         guard canContactServer else { return }
-        await deliverPending()
+        await deliverPending(userInitiated: userInitiated)
         await deliverCancellations()
         await deliverReports()
         guard canContactServer else { return }
@@ -1371,15 +1652,52 @@ public final class RemoteTaskStore {
         } catch { record(error, id: id) }
     }
 
-    private func deliverPending() async {
-        guard !isSubmitting, canContactServer, nextConnectionAttempt == nil else { return }
-        isSubmitting = true
-        defer { isSubmitting = false }
+    private func canSubmitConcurrently(_ task: RemoteTask) -> Bool {
+        task.sessionID == sharedSessionID
+            && task.targetRunID == nil
+            && task.targetWorkID == nil
+            && (task.attachments?.isEmpty ?? true)
+            && task.backgroundMessageIDs == nil
+    }
+
+    private func deliverPending(userInitiated: Bool = false) async {
+        guard canContactServer, !serverIsThrottling else { return }
+        if nextConnectionAttempt != nil {
+            freshUserTaskIDs.removeAll()
+            return
+        }
+        // Background & reconnect sweeps stay single-lane so offline backlogs drain in strict FIFO order.
+        // Freshly enqueued plain-text user sends bypass already-in-flight independent submissions via
+        // `inFlightSubmissions` so a hung socket or attachment upload never head-of-line blocks chat.
+        if !userInitiated && (!inFlightSubmissions.isEmpty || serialSubmissionInFlight) { return }
         var attempted: Set<UUID> = []
-        while let next = tasks.first(where: { $0.run == nil && $0.steeringRecovered != true && !$0.needsReview && !attempted.contains($0.id) &&
-            (!$0.deliveryFailed || (!$0.needsReview && connectionState != .unavailable) || $0.backgroundMessageIDs != nil) && ($0.backgroundMessageIDs == nil || $0.firstAttemptAt != nil) }) {
-            guard !Task.isCancelled, canContactServer, nextConnectionAttempt == nil else { return }
+        while let next = tasks.first(where: { task in
+            let laneBusy = !inFlightSubmissions.isEmpty || serialSubmissionInFlight
+            let allowedWhileBusy = userInitiated && canSubmitConcurrently(task) && freshUserTaskIDs.contains(task.id)
+            return task.run == nil
+                && task.steeringRecovered != true
+                && !task.needsReview
+                && !inFlightSubmissions.contains(task.id)
+                && !attempted.contains(task.id)
+                && (!laneBusy || allowedWhileBusy)
+                && (canSubmitConcurrently(task) || !serialSubmissionInFlight)
+                && (!task.deliveryFailed || (!task.needsReview && connectionState != .unavailable) || task.backgroundMessageIDs != nil)
+                && (task.backgroundMessageIDs == nil || task.firstAttemptAt != nil)
+        }) {
+            guard !Task.isCancelled, canContactServer, !serverIsThrottling else { return }
+            if nextConnectionAttempt != nil {
+                freshUserTaskIDs.removeAll()
+                return
+            }
             attempted.insert(next.id)
+            freshUserTaskIDs.remove(next.id)
+            let isConcurrent = canSubmitConcurrently(next)
+            inFlightSubmissions.insert(next.id)
+            if !isConcurrent { serialSubmissionInFlight = true }
+            defer {
+                inFlightSubmissions.remove(next.id)
+                if !isConcurrent { serialSubmissionInFlight = false }
+            }
             await submit(next.id)
         }
     }
@@ -1400,10 +1718,12 @@ public final class RemoteTaskStore {
                         throw StoreError.unsupportedRecordingReferences
                     }
                 }
-                try update(id) { $0.deliveryStartedAt = now() }
+                // Diagnostic timestamps piggyback on the crash-critical `firstAttemptAt`/`replayBefore`
+                // persist right below instead of synchronously re-encoding tasks.json twice on MainActor.
+                try update(id, persistImmediately: false) { $0.deliveryStartedAt = now() }
                 if original.backgroundMessageIDs == nil { try await prepareSubmission?(original) }
                 try Task.checkCancellation()
-                try update(id) { $0.sourcesPreparedAt = now() }
+                try update(id, persistImmediately: false) { $0.sourcesPreparedAt = now() }
                 let guarantee: AgentCapabilities.Features.Idempotency?
                 if original.sessionID == sharedSessionID, let shared = conversation?.capabilities.messageIdempotency {
                     guarantee = shared
@@ -1440,8 +1760,8 @@ public final class RemoteTaskStore {
                     try await client.submitMessage(input: original.input, operationID: id, targetRunID: original.targetRunID,
                         generation: original.targetGeneration, workID: original.targetWorkID, attachments: original.attachments)
                 }
-                pendingMessagePost = (id, post)
-                defer { pendingMessagePost = nil }
+                pendingMessagePosts[id] = post
+                defer { pendingMessagePosts.removeValue(forKey: id) }
                 receipt = try await request {
                     try await withTaskCancellationHandler { try await post.value } onCancel: { post.cancel() }
                 }
@@ -1603,10 +1923,15 @@ public final class RemoteTaskStore {
                 }
             }
             let known = Set(messages.map(\.id))
-            messages += incoming.filter { !known.contains($0.id) }; messages.sort { $0.seq < $1.seq }
+            let added = incoming.filter { !known.contains($0.id) }
+            messages += added; messages.sort { $0.seq < $1.seq }
             // This event can overtake another device's messages. Only contiguous
             // cursor reads advance messageCursor; stable IDs dedupe the later replay.
-            do { try update(id, persistImmediately: persistImmediately) { if $0.firstCommittedTextAt == nil { $0.firstCommittedTextAt = now() } } }
+            do {
+                try update(id, persistImmediately: persistImmediately, dirtyMessageIDs: incoming.map(\.id)) {
+                    if $0.firstCommittedTextAt == nil { $0.firstCommittedTextAt = now() }
+                }
+            }
             catch { messages = previous; throw error }
         }
         var reply = task.reply ?? RemoteReply()
@@ -1653,7 +1978,8 @@ public final class RemoteTaskStore {
         if respectBackoff, let deadline = nextConnectionAttempt, now() < deadline { return }
         guard subscription == nil, !serverIsThrottling, conversation?.capabilities.conversationEvents == true,
               canContactServer, connectionState != .unavailable, let owner = observationID else { return }
-        subscription = ConversationSubscription(client: client, cursor: { [weak self] in self?.eventCursor },
+        let includeDomains = conversation?.capabilities.domainEvents == true
+        subscription = ConversationSubscription(client: client, includeDomains: includeDomains, cursor: { [weak self] in self?.eventCursor },
             snapshot: { [weak self] value in
                 guard let self, self.observationID == owner, self.canContactServer else { throw CancellationError() }
                 try self.applyConversationSnapshot(value)
@@ -1682,7 +2008,6 @@ public final class RemoteTaskStore {
                     self.markUnavailable(error, operation: "conversationSubscription")
                 }
             })
-        loadOlderMessages()
     }
 
     private func mergeConversationMessages(_ incoming: [ConversationMessage], fromHistory: Bool) throws {
@@ -1717,7 +2042,8 @@ public final class RemoteTaskStore {
         messageCursor = max(messageCursor, incoming.map(\.seq).max() ?? 0)
     }
 
-    private func applyLiveRun(_ run: AgentRun) throws {
+    @discardableResult
+    private func applyLiveRun(_ run: AgentRun) throws -> UUID? {
         guard !run.runID.isEmpty else { throw StoreError.invalidResponse }
         if let index = sharedRuns.firstIndex(where: { $0.runID == run.runID }) {
             if sharedRuns[index] != run { sharedRuns[index] = run }
@@ -1729,17 +2055,21 @@ public final class RemoteTaskStore {
             if run.isTerminal { tasks[index].finishedAt = tasks[index].finishedAt ?? now() }
             if run.status == "not_applied" { tasks[index].needsReview = true }
             sharedRunReplies.removeValue(forKey: run.runID)
+            return tasks[index].id
         } else if run.isTerminal {
             sharedRunReplies.removeValue(forKey: run.runID)
         }
+        return nil
     }
 
     private func finishConfirmedPost() {
-        guard let post = pendingMessagePost,
-              tasks.contains(where: { $0.id == post.operation && $0.run != nil && $0.lastConfirmedAt != nil }) else { return }
-        // The durable event/snapshot is also an acknowledgement. Release the serial
-        // outbox immediately if the same operation's HTTP response is stuck in transit.
-        post.task.cancel()
+        for (operation, post) in pendingMessagePosts {
+            if tasks.contains(where: { $0.id == operation && $0.run != nil && $0.lastConfirmedAt != nil }) {
+                // The durable event/snapshot is also an acknowledgement. Release the in-flight
+                // POST immediately if its HTTP response is stuck in transit.
+                post.cancel()
+            }
+        }
     }
 
     private func applyLiveWork(_ work: [ConversationWork], states: [String: String], notice: ProviderServiceNotice? = nil) {
@@ -1764,15 +2094,56 @@ public final class RemoteTaskStore {
         connectionConfirmation &+= 1
         markConnectionReady()
         failures[.synchronization] = nil
+        if olderMessagesError != nil { olderMessagesError = nil }
     }
 
-    private func applyConversationSnapshot(_ value: ConversationSnapshot) throws {
+    private func applyConversationSnapshot(_ value: ConversationSnapshot, persistImmediately: Bool = false) throws {
         guard value.conversationID == conversation?.conversationID, value.cursor >= 0 else { throw StoreError.invalidResponse }
         let oldMessages = messages, oldRuns = sharedRuns, oldTasks = tasks, oldWork = backgroundWork
-        let oldReplies = sharedRunReplies
+        let oldReplies = sharedRunReplies, oldRecovered = recoveredSupplements
         let oldCursor = eventCursor, oldMessageCursor = messageCursor, oldBefore = olderMessagesBefore
         do {
-            try mergeConversationMessages(value.messages.data, fromHistory: true)
+            let snapshotMin = value.messages.data.map(\.seq).min()
+            let localBridgesSnapshot = !oldMessages.isEmpty && snapshotMin != nil && oldMessageCursor >= snapshotMin! - 1
+            if value.messages.hasMore, let snapshotMin, !localBridgesSnapshot {
+                // Disconnected gap (or cold fresh client): keep a single contiguous tail window
+                // and let on-demand `loadOlderPage()` fetch intermediate pages when scrolling up.
+                let droppedOps = Set(oldMessages.compactMap(\.operationID))
+                let droppedRuns = Set(oldMessages.compactMap(\.runID))
+                let newOps = Set(value.messages.data.compactMap(\.operationID))
+                let newRuns = Set(value.messages.data.compactMap(\.runID))
+                let steeringRecoveredOps = Set(tasks.lazy.filter { $0.steeringRecovered == true }.map(\.id))
+                if !steeringRecoveredOps.isEmpty {
+                    for row in oldMessages where row.operationID.map({ steeringRecoveredOps.contains($0) }) == true {
+                        recoveredSupplements.insert(row.id)
+                    }
+                }
+                tasks = tasks.filter { task in
+                    guard task.isFinished && !task.deliveryFailed && !task.needsReview else { return true }
+                    let confirmedInDropped = droppedOps.contains(task.id)
+                        || (task.run.map { droppedRuns.contains($0.runID) } ?? false)
+                    let stillInNew = newOps.contains(task.id)
+                        || (task.run.map { newRuns.contains($0.runID) } ?? false)
+                    return !(confirmedInDropped && !stillInNew)
+                }
+                messages = []
+                try mergeConversationMessages(value.messages.data, fromHistory: true)
+                olderMessagesBefore = snapshotMin
+            } else {
+                try mergeConversationMessages(value.messages.data, fromHistory: true)
+                if value.messages.hasMore, let snapshotMin {
+                    let hasEarlierThanSnapshot = oldMessages.first.map { $0.seq < snapshotMin } ?? false
+                    if oldBefore == nil && localBridgesSnapshot && hasEarlierThanSnapshot {
+                        olderMessagesBefore = nil
+                    } else if let oldBefore, localBridgesSnapshot && oldBefore < snapshotMin {
+                        olderMessagesBefore = oldBefore
+                    } else {
+                        olderMessagesBefore = snapshotMin
+                    }
+                } else {
+                    olderMessagesBefore = nil
+                }
+            }
             sharedRuns.removeAll { !$0.isTerminal }
             for run in value.runs { try applyLiveRun(run) }
             applyLiveWork(value.backgroundWork, states: value.messageStates, notice: value.providerNotice)
@@ -1784,30 +2155,24 @@ public final class RemoteTaskStore {
                 pruneSharedRunReplies()
             }
             tasks = stripConfirmedAttachmentPayloads(tasks)
-            if value.messages.hasMore, let snapshotMin = value.messages.data.map(\.seq).min() {
-                let hasEarlierThanSnapshot = oldMessages.first.map { $0.seq < snapshotMin } ?? false
-                let localBridgesSnapshot = !oldMessages.isEmpty && oldMessageCursor >= snapshotMin - 1
-                if oldBefore == nil && localBridgesSnapshot && hasEarlierThanSnapshot {
-                    olderMessagesBefore = nil
-                } else if let oldBefore, localBridgesSnapshot && oldBefore < snapshotMin {
-                    olderMessagesBefore = oldBefore
-                } else {
-                    olderMessagesBefore = snapshotMin
-                }
-            } else {
-                olderMessagesBefore = nil
-            }
             eventCursor = value.cursor
-            try persist(tasks: tasks, draft: draft)
+            if persistImmediately {
+                try persist(tasks: tasks, draft: draft)
+            } else {
+                // Prevent subsequent tiny outbox sidecars from stamping this snapshot's eventCursor
+                // onto disk before JournalWriter finishes persisting the full snapshot to tasks.json.
+                let snapshotGen = persistInBackground(tasksChanged: true)
+                outboxCursorBlockedGeneration = max(outboxCursorBlockedGeneration, snapshotGen)
+            }
         } catch {
             messages = oldMessages; sharedRuns = oldRuns; tasks = oldTasks; backgroundWork = oldWork
-            sharedRunReplies = oldReplies
+            sharedRunReplies = oldReplies; recoveredSupplements = oldRecovered
             eventCursor = oldCursor; messageCursor = oldMessageCursor; olderMessagesBefore = oldBefore
             throw error
         }
         finishConfirmedPost()
         initialMessagesSynced = true
-        liveConnectionConfirmed(); loadOlderMessages()
+        liveConnectionConfirmed()
     }
 
     private func applyConversationEvent(_ value: ConversationEvent) throws {
@@ -1819,24 +2184,37 @@ public final class RemoteTaskStore {
             return
         }
         if value.kind == "heartbeat" { liveConnectionConfirmed(); return }
+        if value.kind == "resource.changed" {
+            liveConnectionConfirmed()
+            if let raw = value.resource, let resource = ConversationDomainResource(rawValue: raw) {
+                onResourceInvalidated?(resource)
+            }
+            return
+        }
         guard let cursor = value.cursor, cursor > 0 else { throw StoreError.invalidResponse }
         if cursor <= (eventCursor ?? 0) { return }
         let oldMessages = messages, oldRuns = sharedRuns, oldTasks = tasks, oldWork = backgroundWork
         let oldReplies = sharedRunReplies
         let oldCursor = eventCursor, oldMessageCursor = messageCursor
         var shouldPersist = true
+        var mutatedTaskID: UUID? = nil
+        var mutatedMessageIDs: [String] = []
+        var includeSharedRuns = false
         do {
             switch value.kind {
             case "message.created":
                 guard let message = value.message else { throw StoreError.invalidResponse }
                 try mergeConversationMessages([message], fromHistory: false)
+                mutatedMessageIDs.append(message.id)
                 if message.role == "assistant", let index = tasks.firstIndex(where: { $0.run?.runID == message.runID }), tasks[index].firstCommittedTextAt == nil {
                     tasks[index].firstCommittedTextAt = now()
+                    mutatedTaskID = tasks[index].id
                 }
                 tasks = stripConfirmedAttachmentPayloads(tasks)
             case "run.updated":
                 guard let run = value.run else { throw StoreError.invalidResponse }
-                try applyLiveRun(run)
+                mutatedTaskID = try applyLiveRun(run)
+                includeSharedRuns = true
                 tasks = stripConfirmedAttachmentPayloads(tasks)
             case "work.updated":
                 guard let work = value.backgroundWork, let states = value.messageStates else { throw StoreError.invalidResponse }
@@ -1847,6 +2225,13 @@ public final class RemoteTaskStore {
                 if let task = tasks.first(where: { $0.run?.runID == event.runID }) {
                     sharedRunReplies.removeValue(forKey: event.runID)
                     shouldPersist = Self.shouldPersistImmediately(event, existingFirstText: task.firstTextReceivedAt)
+                    if shouldPersist {
+                        mutatedTaskID = task.id
+                        if event.event == "message.committed" {
+                            if let input = event.input { mutatedMessageIDs.append(input.id) }
+                            if let msg = event.message { mutatedMessageIDs.append(msg.id) }
+                        }
+                    }
                     try receive(event, for: task.id, persistImmediately: false)
                 } else {
                     if sharedRuns.first(where: { $0.runID == event.runID })?.isTerminal != true {
@@ -1864,8 +2249,19 @@ public final class RemoteTaskStore {
             }
             eventCursor = cursor
             if shouldPersist {
-                try persist(tasks: tasks, draft: draft)
+                try persistOutbox(
+                    tasks: tasks,
+                    draft: draft,
+                    dirtyTaskIDs: mutatedTaskID.map { [$0] } ?? [],
+                    dirtyMessageIDs: mutatedMessageIDs,
+                    includeCursors: true,
+                    includeSharedRuns: includeSharedRuns
+                )
             } else {
+                // Non-persisted events (work.updated, streaming deltas) advance eventCursor in memory
+                // without landing in OutboxSidecar; block outbox cursor advancement until the next
+                // full tasks.json consolidation commits this state cleanly.
+                outboxCursorBlockedGeneration = max(outboxCursorBlockedGeneration, persistGeneration &+ 1)
                 scheduleCheckpointSave()
             }
             if value.kind == "run.updated" { finishConfirmedPost() }
@@ -1887,36 +2283,119 @@ public final class RemoteTaskStore {
         liveConnectionConfirmed()
     }
 
-    private func loadOlderMessages() {
-        guard loadingOlderMessages == nil, olderMessagesBefore != nil, let owner = observationID else { return }
+    /// Loads one older history page from Mac (`GET /momo/v1/conversation/messages?before=...&limit=...`)
+    /// on demand when the user scrolls near the top of the transcript.
+    /// Does not persist older pages into `tasks.json`, keeping cold launch permanently O(hot-tail).
+    @discardableResult
+    public func loadOlderPage(limit: Int = RemoteTaskStore.historyPageSize) async -> Bool {
+        if let activeTask = loadingOlderMessages {
+            return await activeTask.value
+        }
+        guard let before = olderMessagesBefore else { return false }
+        guard canContactServer, connectionState != .unavailable, !serverIsThrottling else {
+            olderMessagesError = serverIsThrottling ? "请求过于频繁，请稍后重试" : "当前离线，联网后可加载更早消息"
+            return false
+        }
         let generation = lifetime
-        loadingOlderMessages = Task { [weak self, client] in
-            defer { if self?.observationID == owner { self?.loadingOlderMessages = nil } }
+        isLoadingOlderMessages = true
+        olderMessagesError = nil
+        let task = Task<Bool, Never> { [weak self, client] in
+            defer {
+                if let self, self.lifetime == generation {
+                    self.isLoadingOlderMessages = false
+                    self.loadingOlderMessages = nil
+                }
+            }
             do {
-                while let before = self?.olderMessagesBefore {
-                    guard let self, self.observationID == owner, self.lifetime == generation, self.canContactServer else { return }
-                    let page = try await client.conversationMessages(before: before)
-                    guard self.observationID == owner, self.lifetime == generation else { return }
-                    try Task.checkCancellation()
-                    guard page.data.allSatisfy({ $0.seq < before }),
-                          !page.hasMore || page.nextCursor < before && !page.data.isEmpty else { throw StoreError.invalidResponse }
-                    try self.mergeConversationMessages(page.data, fromHistory: true)
-                    self.olderMessagesBefore = page.hasMore ? page.nextCursor : nil
-                    self.scheduleCheckpointSave()
+                let clampedLimit = max(1, min(100, limit))
+                let page = try await client.conversationMessages(before: before, limit: clampedLimit)
+                guard let self, self.lifetime == generation else { return false }
+                try Task.checkCancellation()
+                guard page.data.allSatisfy({ $0.seq < before }),
+                      !page.hasMore || (page.nextCursor < before && !page.data.isEmpty) else {
+                    throw StoreError.invalidResponse
                 }
+                try self.mergeConversationMessages(page.data, fromHistory: true)
+                self.olderMessagesBefore = page.hasMore ? page.nextCursor : nil
+                self.olderMessagesError = nil
+                return !page.data.isEmpty
             } catch {
-                guard let self, self.observationID == owner, self.lifetime == generation, !AgentTransportFailure.isCancelled(error) else { return }
+                guard let self, self.lifetime == generation, !AgentTransportFailure.isCancelled(error) else { return false }
                 if case AgentClientError.http(401, _, _, _) = error {
-                    self.recordConnectionFailure(error, operation: "loadOlderMessages")
+                    self.recordConnectionFailure(error, operation: "loadOlderPage")
                 } else if !AgentTransportFailure.isTransient(error) {
-                    self.recordConnectionFailure(error, operation: "loadOlderMessages")
+                    self.recordConnectionFailure(error, operation: "loadOlderPage")
                 }
-                self.failures[.synchronization] = self.connectionErrorDescription(error)
+                self.olderMessagesError = self.connectionErrorDescription(error)
+                return false
             }
         }
+        loadingOlderMessages = task
+        return await task.value
     }
 
-    private func update(_ id: UUID, persistImmediately: Bool = true, change: (inout RemoteTask) -> Void) throws {
+    private static func trimToHotTail(
+        messages: [ConversationMessage],
+        tasks: [RemoteTask],
+        recoveredSupplements: inout Set<String>,
+        existingOlderBefore: Int?,
+        limit: Int
+    ) -> (messages: [ConversationMessage], tasks: [RemoteTask], olderMessagesBefore: Int?) {
+        guard limit > 0, messages.count > limit else {
+            return (messages, tasks, existingOlderBefore)
+        }
+        var tailStart = messages.count - limit
+        while tailStart > 0,
+              messages[tailStart].role == "assistant",
+              messages[tailStart - 1].role == "assistant",
+              let runID = messages[tailStart].runID,
+              runID == messages[tailStart - 1].runID {
+            tailStart -= 1
+        }
+        let retainedTaskOps = Set(tasks.lazy.filter { !$0.isFinished || $0.deliveryFailed || $0.needsReview }.map(\.id))
+        let retainedTaskRuns = Set(tasks.lazy.filter { !$0.isFinished || $0.deliveryFailed || $0.needsReview }.compactMap { $0.run?.runID })
+        if !retainedTaskOps.isEmpty || !retainedTaskRuns.isEmpty,
+           let earliestRetained = messages[..<tailStart].firstIndex(where: { row in
+               (row.operationID.map { retainedTaskOps.contains($0) } ?? false)
+                   || (row.runID.map { retainedTaskRuns.contains($0) } ?? false)
+           }) {
+            tailStart = earliestRetained
+            while tailStart > 0,
+                  messages[tailStart].role == "assistant",
+                  messages[tailStart - 1].role == "assistant",
+                  let runID = messages[tailStart].runID,
+                  runID == messages[tailStart - 1].runID {
+                tailStart -= 1
+            }
+        }
+        guard tailStart > 0 else {
+            return (messages, tasks, existingOlderBefore)
+        }
+        let dropped = messages[..<tailStart]
+        let kept = Array(messages[tailStart...])
+        let droppedOps = Set(dropped.compactMap(\.operationID))
+        let droppedRuns = Set(dropped.compactMap(\.runID))
+        let keptOps = Set(kept.compactMap(\.operationID))
+        let keptRuns = Set(kept.compactMap(\.runID))
+        let steeringRecoveredOps = Set(tasks.lazy.filter { $0.steeringRecovered == true }.map(\.id))
+        if !steeringRecoveredOps.isEmpty {
+            for row in dropped where row.operationID.map({ steeringRecoveredOps.contains($0) }) == true {
+                recoveredSupplements.insert(row.id)
+            }
+        }
+        let compactedTasks = tasks.filter { task in
+            guard task.isFinished && !task.deliveryFailed && !task.needsReview else { return true }
+            let confirmedInDropped = droppedOps.contains(task.id)
+                || (task.run.map { droppedRuns.contains($0.runID) } ?? false)
+            let stillInKept = keptOps.contains(task.id)
+                || (task.run.map { keptRuns.contains($0.runID) } ?? false)
+            return !(confirmedInDropped && !stillInKept)
+        }
+        let nextBefore = kept.first?.seq ?? existingOlderBefore
+        return (kept, compactedTasks, nextBefore)
+    }
+
+    private func update(_ id: UUID, persistImmediately: Bool = true, dirtyMessageIDs: [String] = [], change: (inout RemoteTask) -> Void) throws {
         var updated = tasks
         guard let index = updated.firstIndex(where: { $0.id == id }) else { throw StoreError.invalidJournal }
         change(&updated[index])
@@ -1925,45 +2404,143 @@ public final class RemoteTaskStore {
         updated[index].replyReceivedAt = timestamps
         if updated[index].run?.isTerminal == true, updated[index].finishedAt == nil { updated[index].finishedAt = now() }
         updated = stripConfirmedAttachmentPayloads(updated)
-        if persistImmediately { try persist(tasks: updated, draft: draft) }
+        if persistImmediately {
+            try persistOutbox(tasks: updated, draft: draft, dirtyTaskIDs: [id], dirtyMessageIDs: dirtyMessageIDs)
+        }
         tasks = updated
     }
 
-    private func makeSnapshotDocument(tasks: [RemoteTask], draft: String, draftAttachments: [AgentAttachment]? = nil, tasksChanged: Bool = true) -> (Document, [RemoteTask], UInt64, UInt64) {
+    private func makeSnapshotDocument(tasks: [RemoteTask], draft: String, draftAttachments: [AgentAttachment]? = nil, tasksChanged: Bool = true) -> (Document, [RemoteTask], UInt64, UInt64, UInt64) {
         let currentAttachments = draftAttachments ?? self.draftAttachments
         let sanitizedTasks = tasksChanged ? stripConfirmedAttachmentPayloads(tasks) : tasks
         if draft != self.draft {
             draftRevision &+= 1
         }
         let docDraftRev = draftRevision
+        let docOutboxRev = outboxRevision
         persistGeneration &+= 1
         let gen = persistGeneration
+        let persistedMessages: [ConversationMessage]
+        let persistedTasks: [RemoteTask]
+        let persistedOlderBefore: Int?
+        var persistedRecoveredSupplements = recoveredSupplements
+        if supportsCursorPagination && messages.count > Self.persistedHotTailLimit {
+            let trimmed = Self.trimToHotTail(
+                messages: messages,
+                tasks: sanitizedTasks,
+                recoveredSupplements: &persistedRecoveredSupplements,
+                existingOlderBefore: olderMessagesBefore,
+                limit: Self.persistedHotTailLimit
+            )
+            persistedMessages = trimmed.messages
+            persistedTasks = trimmed.tasks
+            persistedOlderBefore = trimmed.olderMessagesBefore
+        } else {
+            persistedMessages = messages
+            persistedTasks = sanitizedTasks
+            persistedOlderBefore = olderMessagesBefore
+        }
         let doc = Document(
             connection: connection,
             sessionID: sessionID,
             draft: draft,
             draftRevision: docDraftRev,
+            outboxRevision: docOutboxRev,
             draftAttachments: currentAttachments.isEmpty ? nil : currentAttachments,
-            tasks: sanitizedTasks,
+            tasks: persistedTasks,
             conversation: conversation,
-            messages: messages,
+            messages: persistedMessages,
             lastSeenMessageSequence: lastSeenMessageSequence,
             messageCursor: messageCursor,
             eventCursor: eventCursor,
-            olderMessagesBefore: olderMessagesBefore,
+            olderMessagesBefore: persistedOlderBefore,
             sharedRuns: sharedRuns,
             backgroundWork: backgroundWork,
             workOverview: workOverview,
             steeringTarget: (draft.isEmpty && currentAttachments.isEmpty) ? nil : steeringTarget,
             pendingCancellations: pendingCancellations,
             pendingReports: pendingReports,
-            recoveredSupplements: recoveredSupplements
+            recoveredSupplements: persistedRecoveredSupplements
         )
-        return (doc, sanitizedTasks, gen, docDraftRev)
+        return (doc, sanitizedTasks, gen, docDraftRev, docOutboxRev)
     }
 
-    private func persistInBackground(tasksChanged: Bool = true) {
-        let (doc, sanitizedTasks, gen, _) = makeSnapshotDocument(tasks: tasks, draft: draft, tasksChanged: tasksChanged)
+    private func persistOutbox(
+        tasks: [RemoteTask],
+        draft: String,
+        draftAttachments: [AgentAttachment]? = nil,
+        steeringTarget: AgentRun?? = nil,
+        dirtyTaskIDs: [UUID] = [],
+        dirtyMessageIDs: [String] = [],
+        includeCursors: Bool = false,
+        includeSharedRuns: Bool = false
+    ) throws {
+        let currentAttachments = draftAttachments ?? self.draftAttachments
+        let nextSteering: AgentRun? = {
+            if draft.isEmpty && currentAttachments.isEmpty { return nil }
+            if let explicit = steeringTarget { return explicit }
+            return self.steeringTarget
+        }()
+        let previousOutboxRev = outboxRevision
+        let previousDraftRev = draftRevision
+        let previousDirtyTasks = dirtyTaskRevisions
+        let previousDirtyMessages = dirtyMessageRevisions
+        let previousDirtySharedRunsRev = dirtySharedRunsOutboxRev
+
+        outboxRevision &+= 1
+        if draft != self.draft {
+            draftRevision &+= 1
+        }
+        let nextOutboxRev = outboxRevision
+        let nextDraftRev = draftRevision
+        for id in dirtyTaskIDs {
+            dirtyTaskRevisions[id] = nextOutboxRev
+        }
+        for id in dirtyMessageIDs {
+            dirtyMessageRevisions[id] = nextOutboxRev
+        }
+        if includeSharedRuns {
+            dirtySharedRunsOutboxRev = nextOutboxRev
+        }
+        let dirtyTasks = tasks.filter { dirtyTaskRevisions[$0.id] != nil }
+        let dirtyMessages = messages.filter { dirtyMessageRevisions[$0.id] != nil }
+        // Never advance persisted cursors in OutboxSidecar while an unconsolidated foreground
+        // snapshot or non-immediate SSE event sits ahead of tasks.json, guaranteeing zero history gaps on crash.
+        let cursorSafeToAdvance = lastCommittedJournalGeneration >= outboxCursorBlockedGeneration
+        let sidecar = OutboxSidecar(
+            revision: nextOutboxRev,
+            draft: draft,
+            draftRevision: nextDraftRev,
+            draftAttachments: currentAttachments,
+            steeringTarget: nextSteering,
+            tasks: dirtyTasks,
+            deltaMessages: dirtyMessages,
+            hasEventCursor: cursorSafeToAdvance && (includeCursors || !dirtyMessages.isEmpty),
+            eventCursor: cursorSafeToAdvance ? eventCursor : nil,
+            hasMessageCursor: cursorSafeToAdvance && (includeCursors || !dirtyMessages.isEmpty),
+            messageCursor: cursorSafeToAdvance ? messageCursor : nil,
+            sharedRuns: dirtySharedRunsOutboxRev > 0 ? sharedRuns : nil
+        )
+        do {
+            try outboxWriter.writeSync(sidecar)
+            draftWriter.clearIfNotNewer(than: nextDraftRev)
+            draftSaveTask?.cancel(); draftSaveTask = nil; draftDirty = false
+            failures[.storage] = nil
+            scheduleCheckpointSave()
+        } catch {
+            outboxRevision = previousOutboxRev
+            draftRevision = previousDraftRev
+            dirtyTaskRevisions = previousDirtyTasks
+            dirtyMessageRevisions = previousDirtyMessages
+            dirtySharedRunsOutboxRev = previousDirtySharedRunsRev
+            failures[.storage] = error.localizedDescription
+            throw error
+        }
+    }
+
+    @discardableResult
+    private func persistInBackground(tasksChanged: Bool = true) -> UInt64 {
+        let (doc, sanitizedTasks, gen, _, _) = makeSnapshotDocument(tasks: tasks, draft: draft, tasksChanged: tasksChanged)
         if tasksChanged && sanitizedTasks != self.tasks {
             self.tasks = sanitizedTasks
         }
@@ -1971,26 +2548,50 @@ public final class RemoteTaskStore {
         draftSaveTask?.cancel(); draftSaveTask = nil; draftDirty = false
         checkpointSaveTask?.cancel(); checkpointSaveTask = nil; journalDirty = false
         let draftWriter = self.draftWriter
-        journalWriter.scheduleBackgroundDrain { [weak self] committedDraftRev, error in
+        let outboxWriter = self.outboxWriter
+        journalWriter.scheduleBackgroundDrain { [weak self] committedGen, committedDraftRev, committedOutboxRev, error in
             if error == nil {
                 draftWriter.clearIfNotNewer(than: committedDraftRev)
+                outboxWriter.clearIfNotNewer(than: committedOutboxRev)
             }
             Task { @MainActor [weak self] in
                 if let error {
                     self?.failures[.storage] = error.localizedDescription
-                } else if self?.failures[.storage] != nil {
-                    self?.failures[.storage] = nil
+                } else {
+                    if let self {
+                        if committedGen > self.lastCommittedJournalGeneration {
+                            self.lastCommittedJournalGeneration = committedGen
+                        }
+                        self.dirtyTaskRevisions = self.dirtyTaskRevisions.filter { $0.value > committedOutboxRev }
+                        self.dirtyMessageRevisions = self.dirtyMessageRevisions.filter { $0.value > committedOutboxRev }
+                        if self.dirtySharedRunsOutboxRev <= committedOutboxRev {
+                            self.dirtySharedRunsOutboxRev = 0
+                        }
+                        if self.failures[.storage] != nil {
+                            self.failures[.storage] = nil
+                        }
+                    }
                 }
             }
         }
+        return gen
     }
 
     private func persist(tasks: [RemoteTask], draft: String, draftAttachments: [AgentAttachment]? = nil) throws {
         do {
-            let (doc, sanitizedTasks, gen, docDraftRev) = makeSnapshotDocument(tasks: tasks, draft: draft, draftAttachments: draftAttachments)
+            let (doc, sanitizedTasks, gen, docDraftRev, docOutboxRev) = makeSnapshotDocument(tasks: tasks, draft: draft, draftAttachments: draftAttachments)
             let data = try JSONEncoder().encode(doc)
             try journalWriter.writeData(data, generation: gen)
+            if gen > lastCommittedJournalGeneration {
+                lastCommittedJournalGeneration = gen
+            }
             draftWriter.clearIfNotNewer(than: docDraftRev)
+            outboxWriter.clearSyncIfNotNewer(than: docOutboxRev)
+            dirtyTaskRevisions = dirtyTaskRevisions.filter { $0.value > docOutboxRev }
+            dirtyMessageRevisions = dirtyMessageRevisions.filter { $0.value > docOutboxRev }
+            if dirtySharedRunsOutboxRev <= docOutboxRev {
+                dirtySharedRunsOutboxRev = 0
+            }
             if sanitizedTasks != self.tasks, tasks == self.tasks {
                 self.tasks = sanitizedTasks
             }

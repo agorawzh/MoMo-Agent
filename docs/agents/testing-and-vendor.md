@@ -1,6 +1,6 @@
-# Testing & `Vendor/SuperAgent` Worktree Guide
+# Testing & Worktree Guide
 
-Unwritten environment conventions for running tests and editing `Vendor/SuperAgent` cleanly from fresh git worktrees.
+Unwritten environment conventions for running Python, Swift, and `Vendor/SuperAgent` tests cleanly from fresh git worktrees.
 
 ## Python `Tests/AgentRuntime/` Suite
 
@@ -30,3 +30,17 @@ python3 -B Tests/Support/run-agent-runtime-tests.py Tests/AgentRuntime/test_supe
    - If `tsdown` reorders union keys inside untouched `Vendor/SuperAgent/lib/*.d.ts` files, restore those untouched `.d.ts` files (`git checkout -- Vendor/SuperAgent/lib/<untouched>.d.ts`) to keep diffs clean.
 3. **Record local patches**: append a concise entry to `Vendor/SuperAgent.UPSTREAM.json` (`local_patches`) describing the change and validation.
 4. **Clean up before finishing**: remove `Vendor/SuperAgent/node_modules` inside temporary worktrees once verification completes.
+
+## Swift Packages & App Builds in a Fresh Worktree
+
+- **`Packages/MoMoAgentAgentClient`** has no binary vendor dependencies and runs standalone in any worktree:
+  ```sh
+  swift test --package-path Packages/MoMoAgentAgentClient
+  ```
+- **`Packages/MoMoAgentKit`** (`MoMoRecordingTests`, `MoMoLinkTests`, `MoMoArchiveTests`, `MoMoContractsTests`) depends on local gitignored XCFrameworks in `Vendor/SherpaOnnx/Binaries` (`ios.xcframework`, `macos.xcframework`). Symlink them from the primary checkout before running `swift test`:
+  ```sh
+  ln -s <primary-checkout>/Vendor/SherpaOnnx/Binaries Vendor/SherpaOnnx/Binaries
+  swift test --package-path Packages/MoMoAgentKit --filter MoMoRecordingTests
+  ```
+- **Xcode iOS / macOS / watchOS builds** also require gitignored `Vendor/TailscaleKit/Build` (plus `libtailscale*.a` and `libtailscale_ios.h`, or rebuilding via `Vendor/TailscaleKit/Makefile`) and `Models` when bundling ASR weights. Symlink `Vendor/TailscaleKit/Build` and `Models` from the primary checkout as needed (`Vendor/SherpaOnnx/.gitignore`, `Vendor/TailscaleKit/.gitignore`, and root `.gitignore` ignore both directories and symlinks).
+- **Clean up before finishing**: remove temporary symlinks and SPM `.build` / `DerivedData` directories inside temporary worktrees once verification completes.

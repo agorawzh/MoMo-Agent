@@ -46,10 +46,11 @@ private struct FileQueueDiagnostic: Encodable {
     private var coalescedAttemptsFlushTask: Task<Void, Never>?
     private var receivedStatuses = LinkStatusReceiveState()
     private var publishedStatuses = LinkStatusReceiveState()
-    private var lastStatusRequest: TimeInterval = -.infinity
-    private var lastViewingStatusRequest: TimeInterval = -.infinity
+    private var statusRequestBudget = StatusRequestBudget()
+    private var hasReceivedPeerStatus = false
     private var lastPublishedWatchStatus: WatchCaptureStatus?
     private var lastPublishedPhoneStatusMetadata: [String: Any]?
+    private var lastPublishedPhoneStatusSignature: String?
     private let diagnosticsURL: URL?
     private let controlDiagnosticsURL: URL?
     private var controlDiagnostic = ControlTransferDiagnostic()
@@ -114,6 +115,8 @@ private struct FileQueueDiagnostic: Encodable {
         interactiveControls.allowReplay()
         submissions.allowFileReplay()
         submissions.seedCompletedFromLedger(fileAttempts)
+        hasReceivedPeerStatus = false
+        statusRequestBudget.resetPeer()
         activation = .activating
         submissions.update(activation: .activating, isReachable: false)
         session.activate()
@@ -159,6 +162,8 @@ private struct FileQueueDiagnostic: Encodable {
         try saveAttempts(next)
         controlSubmissions = LinkControlSubmissionState()
         interactiveControls = LinkControlSubmissionState(maximumOutstandingCount: 16)
+        hasReceivedPeerStatus = false
+        statusRequestBudget.resetPeer()
         let session = self.session
         let activeGeneration = fileAttempts.controlGeneration
         Self.cancelQueue.async {
@@ -328,14 +333,24 @@ private struct FileQueueDiagnostic: Encodable {
         guard try next.accept(snapshot) else { return false }
         try session.updateApplicationContext(metadata)
         var sendImmediately = true
+        let now = ProcessInfo.processInfo.systemUptime
         if case .watch(let report) = snapshot.payload {
             sendImmediately = lastPublishedWatchStatus?.activity != report.activity
                 || lastPublishedWatchStatus?.sessionID != report.sessionID
                 || lastPublishedWatchStatus?.epochID != report.epochID
                 || report.pendingChunkCount > (lastPublishedWatchStatus?.pendingChunkCount ?? 0)
             lastPublishedWatchStatus = report
-        } else {
+        } else if case .phone(let payload) = snapshot.payload {
+            let localSyncSig = payload.localSync.map { "\($0.baseURLs.joined(separator: ","))|\($0.bearerToken)" } ?? ""
+            let receiptBucket = StatusRequestBudget.pendingReceiptBucket(for: payload.pendingReceiptCount)
+            let signature = "\(payload.libraryInstanceID.uuidString)|\(payload.audioBlockVersion)|\(payload.binaryAudioBlocks ?? false)|\(receiptBucket)|\(localSyncSig)"
             lastPublishedPhoneStatusMetadata = metadata
+            lastPublishedPhoneStatusSignature = signature
+            if session.isReachable {
+                sendImmediately = statusRequestBudget.shouldPushInteractivePhoneStatus(signature: signature, now: now)
+            } else {
+                sendImmediately = false
+            }
         }
         if sendImmediately, session.isReachable {
             session.sendMessage(metadata, replyHandler: nil, errorHandler: { @Sendable _ in })
@@ -354,13 +369,12 @@ private struct FileQueueDiagnostic: Encodable {
     }
 
     /// Refresh the source observation; replaying a cached context cannot establish live recording.
-    public func requestPeerStatus(viewing: Bool = false) {
+    public func requestPeerStatus(viewing: Bool = false, passive: Bool = false) {
         let now = ProcessInfo.processInfo.systemUptime
-        let lastAllowed = viewing ? lastViewingStatusRequest : lastStatusRequest
+        let kind: StatusRequestBudget.RequestKind = viewing ? .viewing : (passive ? .passive : .activeBadge)
         guard session.activationState == .activated, session.isReachable,
-              peerState == .available, now - lastAllowed >= 5 else { return }
-        lastStatusRequest = now
-        if viewing { lastViewingStatusRequest = now }
+              peerState == .available,
+              statusRequestBudget.shouldRequest(kind: kind, now: now) else { return }
         // A reply uses this request's live conversation; it does not require another reverse send.
         session.sendMessage(LinkWireFormat.statusRequestMetadata(viewing: viewing), replyHandler: { @Sendable [weak self] metadata in
             self?.receivePeerStatusReply(metadata)
@@ -435,6 +449,18 @@ private struct FileQueueDiagnostic: Encodable {
             let gate = LinkReplyGate<ControlTransferReply>()
             Task { @MainActor [weak self] in
                 guard let self, self.controlGeneration == generation else { return }
+                // Guard against reachability dropping between synchronous reservation and async Task execution
+                // so we fall back cleanly to transferUserInfo instead of firing directly into WCError 7007.
+                guard self.session.activationState == .activated, self.session.isReachable else {
+                    _ = try? self.interactiveControls.didFinish(message, failed: true, channelFailure: true)
+                    if self.session.activationState == .activated, self.peerState == .available,
+                       (try? self.controlSubmissions.reserve(message)) == .submitted {
+                        self.session.transferUserInfo(metadata)
+                    } else {
+                        self.event(.controlSubmissionChanged)
+                    }
+                    return
+                }
                 do {
                     let result = try await withCheckedThrowingContinuation { continuation in
                         guard gate.install(continuation) else { return }
@@ -803,20 +829,47 @@ private struct FileQueueDiagnostic: Encodable {
         let reachable = session.isReachable
         Task { @MainActor [weak self] in
             guard let self else { return }
-            guard reachable, self.session.isReachable else {
-                self.activeAudioBlockGate?.finish(.failure(LinkError.notReachable))
+            guard reachable, self.session.isReachable,
+                  self.session.activationState == .activated,
+                  self.peerState == .available else {
+                if !reachable || !self.session.isReachable {
+                    self.activeAudioBlockGate?.finish(.failure(LinkError.notReachable))
+                }
                 return
             }
-            self.interactiveControls.allowReplay()
-            self.allowAudioBlockReplay()
+            let hasPendingWork = self.hasRetryableControls || self.hasRetryableFiles || self.resumableAudioBlockChunkID != nil
+            if hasPendingWork {
+                self.interactiveControls.allowReplay()
+                self.allowAudioBlockReplay()
+            }
+            let now = ProcessInfo.processInfo.systemUptime
             #if os(iOS)
-            if let metadata = self.lastPublishedPhoneStatusMetadata, self.session.activationState == .activated,
-               self.session.isReachable, self.peerState == .available {
+            let phoneSignature = self.lastPublishedPhoneStatusSignature
+            #else
+            let phoneSignature: String? = nil
+            #endif
+            let actions = self.statusRequestBudget.reachabilityRestored(
+                now: now,
+                hasReceivedPeerStatus: self.hasReceivedPeerStatus,
+                phoneStatusSignature: phoneSignature,
+                hasPendingInteractiveWork: hasPendingWork
+            )
+            #if os(iOS)
+            if actions.pushPhoneStatus, let metadata = self.lastPublishedPhoneStatusMetadata {
                 self.session.sendMessage(metadata, replyHandler: nil, errorHandler: { @Sendable _ in })
             }
             #endif
-            self.requestPeerStatus()
-            self.event(.controlSubmissionChanged)
+            if actions.requestPeerStatus {
+                self.session.sendMessage(LinkWireFormat.statusRequestMetadata(viewing: false), replyHandler: { @Sendable [weak self] metadata in
+                    self?.receivePeerStatusReply(metadata)
+                }, errorHandler: { @Sendable [weak self] error in
+                    let failure = TransportFailure(error)
+                    self?.logger.notice("Peer status request deferred: \(failure.domain, privacy: .public) / \(failure.code)")
+                })
+            }
+            if actions.notifySubmissionChanged {
+                self.event(.controlSubmissionChanged)
+            }
         }
     }
 
@@ -963,6 +1016,9 @@ private struct FileQueueDiagnostic: Encodable {
         do {
             let snapshot = try LinkWireFormat.statusSnapshot(metadata)
             guard snapshot.sourceRole == .watch else { throw LinkError.unexpectedStatusRole }
+            if origin != .restoredApplicationContext {
+                Task { @MainActor [weak self] in self?.hasReceivedPeerStatus = true }
+            }
             // The Archive owns validation and revision gates. Even an old scope can retain historical status.
             event(.selectedWatchStatusReceived(snapshot, origin: origin, context: context))
         } catch { event(.selectedWatchStatusFailed(TransportFailure(error), context: context)) }
@@ -981,6 +1037,9 @@ private struct FileQueueDiagnostic: Encodable {
         do {
             try validateStatusRole(snapshot, fromPeer: true)
             guard try receivedStatuses.accept(snapshot) else { return }
+            if origin != .restoredApplicationContext {
+                hasReceivedPeerStatus = true
+            }
             event(.statusReceived(snapshot, origin: origin))
         } catch { event(.failed(TransportFailure(error))) }
     }
@@ -1070,7 +1129,7 @@ private struct FileQueueDiagnostic: Encodable {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 guard self.fileAttempts.acceptsFileCallback(chunkID: envelope.manifest.chunkID, attemptID: attemptID) else {
-                    self.event(.fileTransportFinished(chunkID: envelope.manifest.chunkID, failure: nil))
+                    self.event(.controlSubmissionChanged)
                     return
                 }
                 var next = self.fileAttempts
@@ -1094,6 +1153,8 @@ private struct FileQueueDiagnostic: Encodable {
         event(.selectedWatchChanged(captureSelection(session, activation: .inactive)))
         Task { @MainActor [weak self] in
             self?.activation = .inactive
+            self?.hasReceivedPeerStatus = false
+            self?.statusRequestBudget.resetPeer()
             self?.event(.activationChanged(.inactive))
         }
     }
@@ -1108,6 +1169,8 @@ private struct FileQueueDiagnostic: Encodable {
             activation: session.activationState == .activated ? .activated : .inactive)))
         Task { @MainActor [weak self] in
             guard let self else { return }
+            self.hasReceivedPeerStatus = false
+            self.statusRequestBudget.resetPeer()
             if self.peerState == .available, self.activation != .activated { self.activate() }
             else { self.event(.activationChanged(self.activation)) }
         }

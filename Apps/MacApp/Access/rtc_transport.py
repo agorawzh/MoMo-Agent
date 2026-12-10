@@ -94,7 +94,16 @@ def permitted_route(method, path):
         query = parse_qs(parts.query, keep_blank_values=True)
         if method == 'GET' and suffix in ('','/push','/snapshot','/mode') and not parts.query: return path, False, False
         if method == 'GET' and suffix == '/works' and set(query) <= {'limit'} and all(len(v) == 1 and v[0].isdigit() for v in query.values()): return path, False, False
-        if method == 'GET' and suffix == '/subscribe' and set(query) == {'after'} and len(query['after']) == 1 and query['after'][0].isdigit(): return path, False, True
+        if (
+            method == 'GET'
+            and suffix == '/subscribe'
+            and 'after' in query
+            and set(query) <= {'after', 'domains'}
+            and len(query['after']) == 1
+            and query['after'][0].isdigit()
+            and ('domains' not in query or query['domains'] == ['1'])
+        ):
+            return path, False, True
         if method == 'GET' and suffix == '/runs' and set(query) <= {'after','limit'} and all(len(v) == 1 and v[0].isdigit() for v in query.values()): return path, False, False
         if method == 'GET' and suffix in ('/messages', '/events'):
             if set(query) <= {'after', 'before', 'limit'} and not {'after','before'} <= set(query) and all(len(v) == 1 and v[0].isdigit() for v in query.values()):

@@ -7,7 +7,6 @@ import MoMoAgentClient
 #if os(macOS)
 import AppKit
 #else
-import PhotosUI
 import UIKit
 #endif
 
@@ -52,15 +51,15 @@ struct ClientComposer: View {
     #if !os(macOS)
     var composerController: NativeComposerController? = nil
     var editingState: ComposerEditingState? = nil
+    var bridge: ComposerHostBridge? = nil
     var dictate: (@Sendable ([Float]) async throws -> String)? = nil
     var stopPlayback: () async -> Void = {}
     var voiceInputEnabled = true
-    var openLiveVoice: (() -> Void)? = nil
     #endif
     let send: () -> Void
+    #if os(macOS)
     @State private var showingFiles = false
     @State private var importingAttachments = false
-    #if os(macOS)
     @FocusState private var focused: Bool
     @State private var attachHovered = false
     @State private var sendHovered = false
@@ -69,22 +68,12 @@ struct ClientComposer: View {
     @State private var heldReasonDismissTask: Task<Void, Never>?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     #else
-    @Environment(\.scenePhase) private var scenePhase
     @State private var ownedNativeController = NativeComposerController()
     private var nativeController: NativeComposerController { composerController ?? ownedNativeController }
-    @State private var nativeHasText = false
-    @State private var nativeInputHeight: CGFloat = 44
-    @State private var fallbackExternalRevision: UInt64 = 0
-    @State private var voice = ChatVoiceInput()
     @Environment(EarphoneCaptureRuntime.self) private var earphone: EarphoneCaptureRuntime?
-    @State private var showingPhotos = false
-    @State private var showingCamera = false
-    @State private var cameraFailure: ChatCameraFailure?
-    @State private var cameraRequest: Task<Void, Never>?
-    @State private var selectedPhotos: [PhotosPickerItem] = []
     #endif
-    private var attachments: [AgentAttachment] { store?.draftAttachments ?? [] }
     #if os(macOS)
+    private var attachments: [AgentAttachment] { store?.draftAttachments ?? [] }
     private var isExpandedMacComposer: Bool {
         !attachments.isEmpty || importingAttachments || text.contains("\n") || text.count > 52
     }
@@ -99,47 +88,25 @@ struct ClientComposer: View {
             }
         }
     }
-    #endif
-    private var voiceIsActive: Bool {
-        #if os(macOS)
-        false
-        #else
-        voice.isActive
-        #endif
-    }
+
     private var canSend: Bool {
-        #if os(macOS)
         let hasContent = store?.hasDraftContent
             ?? (!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty)
-        #else
-        let hasContent = nativeHasText
-            || (store?.hasDraftContent ?? !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            || !attachments.isEmpty
-        #endif
-        return hasContent && !importingAttachments && !voiceIsActive
+        return hasContent && !importingAttachments
     }
+    #endif
     var body: some View {
+        #if os(macOS)
         composerBody
             .onChange(of: focusRequestToken) { _, token in
                 if token > 0 {
-                    #if os(macOS)
                     focused = true
-                    #else
-                    nativeController.focus(moveCaretToEnd: true)
-                    #endif
                 }
             }
-            #if os(macOS)
             .onChange(of: focused) { wasFocused, nowFocused in
                 guard !wasFocused, nowFocused else { return }
                 onCompose()
             }
-            #else
-            .onDisappear {
-                nativeController.blur(reason: "composerDisappear")
-                nativeController.resetEditingState()
-            }
-            #endif
             .fileImporter(isPresented: $showingFiles, allowedContentTypes: ClientAttachmentImporter.allowedTypes, allowsMultipleSelection: true) { result in
                 do {
                     let urls = try result.get()
@@ -157,56 +124,35 @@ struct ClientComposer: View {
                     }
                 } catch { onError?(error.localizedDescription) }
             }
-            #if !os(macOS)
-            .photosPicker(isPresented: $showingPhotos, selection: $selectedPhotos,
-                maxSelectionCount: max(1, 4 - attachments.count), matching: .images)
-            .onChange(of: selectedPhotos) { _, items in
-                guard !items.isEmpty else { return }
-                selectedPhotos = []
-                importingAttachments = true
-                Task {
-                    defer { importingAttachments = false }
-                    do {
-                        var values: [AgentAttachment] = []
-                        for item in items {
-                            guard let bytes = try await item.loadTransferable(type: Data.self) else { throw ClientAttachmentImportError.unreadable }
-                            let value = try await Task.detached(priority: .userInitiated) { try ClientAttachmentImporter.image(bytes) }.value
-                            values.append(value)
-                        }
-                        try store?.addAttachments(values)
-                    } catch { onError?(error.localizedDescription) }
-                }
-            }
-            .fullScreenCover(isPresented: $showingCamera) {
-                ChatCameraPicker(completion: receiveCameraPhoto).ignoresSafeArea()
-            }
-            .alert("无法使用相机", isPresented: Binding(get: { cameraFailure != nil }, set: { if !$0 { cameraFailure = nil } }), presenting: cameraFailure) { failure in
-                if failure == .denied {
-                    Button("打开设置") {
-                        if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
-                    }
-                }
-                Button("取消", role: .cancel) {}
-            } message: { failure in Text(failure.message) }
-            .onChange(of: store.map(ObjectIdentifier.init)) { voice.cancel() }
-            .onChange(of: voiceInputEnabled) { if !voiceInputEnabled { voice.cancel() } }
-            .onChange(of: scenePhase) { if scenePhase == .background { voice.cancel() } }
-            .onDisappear { cameraRequest?.cancel(); voice.cancel() }
-            .onAppear {
-                nativeController.editingState = editingState
-                // The capture runtime lives as long as the app, so the hooks hold it directly.
-                let earphone = earphone
-                voice.sessionWillActivate = { await earphone?.yieldAudioSession() }
-                voice.sessionDidDeactivate = { earphone?.reclaimAudioSession() }
-            }
-            .onChange(of: editingState.map(ObjectIdentifier.init)) { _, _ in
-                nativeController.editingState = editingState
-            }
-            #endif
+        #else
+        NativeChatComposerBarRepresentable(
+            text: $text,
+            store: store,
+            controller: nativeController,
+            editingState: editingState,
+            bridge: bridge,
+            earphone: earphone,
+            prompt: prompt,
+            inputID: inputID,
+            sendID: sendID,
+            focusRequestToken: focusRequestToken,
+            voiceInputEnabled: voiceInputEnabled,
+            dictate: dictate,
+            stopPlayback: stopPlayback,
+            onCompose: onCompose,
+            onPreviewAttachment: onPreviewAttachment,
+            onError: onError,
+            send: send
+        )
+        .onDisappear {
+            nativeController.blur(reason: "composerDisappear")
+            nativeController.resetEditingState()
+        }
+        #endif
     }
 
+    #if os(macOS)
     @ViewBuilder private var composerBody: some View {
-        #if os(macOS)
         let expanded = isExpandedMacComposer
         let radius: CGFloat = expanded ? 18 : 22
         VStack(alignment: .trailing, spacing: 6) {
@@ -288,96 +234,9 @@ struct ClientComposer: View {
         .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: focused)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: heldReasonMessage != nil)
         .tint(MoMoPalette.ink)
-        #else
-        VStack(alignment: .leading, spacing: 4) {
-            if !attachments.isEmpty {
-                ClientAttachmentStrip(attachments: attachments, remove: { store?.removeAttachment($0) },
-                                      preview: { onPreviewAttachment?($0) })
-            }
-            if importingAttachments {
-                Text("正在读取附件…").phoneText(.caption).foregroundStyle(MoMoPalette.muted)
-                    .multilineTextAlignment(.center).frame(maxWidth: .infinity).padding(.horizontal, 12).padding(.top, 4)
-            }
-            if voice.isActive {
-                ChatVoiceInputView(voice: voice)
-                    .buttonStyle(.plain)
-            } else {
-                HStack(alignment: .bottom, spacing: 6) {
-                    if store != nil { attachmentButton }
-                    NativeComposerTextView(
-                        placeholder: prompt,
-                        inputID: inputID,
-                        leadingPadding: store == nil ? 16 : 4,
-                        controller: nativeController,
-                        draftScopeID: store.map(ObjectIdentifier.init),
-                        externalRevision: store?.draftExternalRevision ?? fallbackExternalRevision,
-                        readExternalText: { store?.draft ?? text },
-                        onCommitText: { committed in
-                            if let store {
-                                store.setDraft(committed, fromUserTyping: true)
-                            } else {
-                                text = committed
-                            }
-                        },
-                        onHasTextChange: { hasText in
-                            if nativeHasText != hasText { nativeHasText = hasText }
-                        },
-                        onFocusChange: { isFocused in
-                            nativeController.handleFocusChange(isFocused, onCompose: onCompose)
-                        },
-                        onHeightChange: { height in
-                            if abs(nativeInputHeight - height) > 0.5 {
-                                nativeInputHeight = height
-                            }
-                        }
-                    )
-                    .frame(minWidth: 0, maxWidth: .infinity)
-                    .frame(height: nativeInputHeight)
-                    voiceButton
-                    if let openLiveVoice, !canSend, !importingAttachments {
-                        Button {
-                            // Committing marked text can reveal a draft before UIKit finishes composition.
-                            let draft = flushComposerDraft(blur: true)
-                            guard draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-                            openLiveVoice()
-                        } label: {
-                            Image(systemName: "waveform").font(.system(size: 16, weight: .semibold))
-                                .foregroundStyle(MoMoPalette.canvas)
-                                .frame(width: 32, height: 32).background(MoMoPalette.ink, in: Circle())
-                                .frame(width: 44, height: 44).contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!voiceInputEnabled || cameraRequest != nil)
-                        .accessibilityLabel("实时语音")
-                        .accessibilityIdentifier("assistant.liveVoice.open")
-                    } else {
-                        sendControl
-                    }
-                }
-                .frame(maxWidth: .infinity)
-            }
-            if let failure = voice.failure {
-                HStack(alignment: .top, spacing: 8) {
-                    Text(failure).phoneText(.caption).foregroundStyle(MoMoPalette.muted)
-                    if voice.permissionDenied {
-                        Button("打开设置") {
-                            if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
-                        }.phoneText(.caption)
-                    }
-                }
-                .padding(.horizontal, 12).padding(.bottom, 8)
-                .accessibilityElement(children: .contain)
-                .accessibilityIdentifier("assistant.voice.failure")
-            }
-        }
-        .padding(4)
-        .background(MoMoPalette.surface, in: RoundedRectangle(cornerRadius: 26))
-        .tint(MoMoPalette.ink)
-        #endif
     }
 
     @ViewBuilder private var attachmentButton: some View {
-        #if os(macOS)
         let atLimit = attachments.count >= 4
         Button {
             if importingAttachments {
@@ -403,98 +262,6 @@ struct ClientComposer: View {
         .help(atLimit ? "一次最多添加 4 个附件" : "添加照片或文件（也可直接拖入）")
         .accessibilityLabel("添加照片或文件")
         .accessibilityIdentifier("assistant.attachments")
-        #else
-        Menu {
-            Button("拍照", systemImage: "camera") { openCamera() }
-                .accessibilityIdentifier("assistant.attachments.camera")
-            Button("照片图库", systemImage: "photo.on.rectangle") { _ = flushComposerDraft(blur: true); showingPhotos = true }
-            Button("选择文件", systemImage: "doc") { _ = flushComposerDraft(blur: true); showingFiles = true }
-        } label: {
-            Image(systemName: "plus")
-                .font(.system(size: 18, weight: .medium))
-                .foregroundStyle(MoMoPalette.ink)
-                .frame(width: 32, height: 32)
-                .background(MoMoPalette.ink.opacity(0.06), in: Circle())
-                .frame(width: 44, height: 44)
-                .contentShape(Circle())
-        }
-        .disabled(importingAttachments || cameraRequest != nil || attachments.count >= 4)
-        .accessibilityLabel("拍照或添加照片和文件")
-        .accessibilityIdentifier("assistant.attachments")
-        #endif
-    }
-
-    #if !os(macOS)
-    private func flushComposerDraft(blur: Bool) -> String {
-        let committed = nativeController.commitPendingText()
-        if let store {
-            if store.draft != committed {
-                store.setDraft(committed, fromUserTyping: true)
-            }
-        } else if text != committed {
-            text = committed
-        }
-        if blur {
-            nativeController.blur()
-        }
-        return committed
-    }
-
-    private var voiceButton: some View {
-        Button {
-            guard let dictate else {
-                voice.failure = ChatVoiceFailure.unavailable.localizedDescription
-                return
-            }
-            _ = flushComposerDraft(blur: true)
-            onCompose()
-            voice.start(recognize: dictate,
-                        stopPlayback: stopPlayback) { result in
-                let current = store?.draft ?? text
-                let merged = current.isEmpty ? result : current + "\n" + result
-                if let store {
-                    store.setDraft(merged)
-                } else {
-                    text = merged
-                    fallbackExternalRevision &+= 1
-                }
-                nativeController.focus(moveCaretToEnd: true)
-            }
-        } label: {
-            Image(systemName: "mic").font(.system(size: 20, weight: .regular))
-                .frame(width: 44, height: 44).contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(!voiceInputEnabled || importingAttachments || cameraRequest != nil)
-        .accessibilityLabel("语音输入")
-        .accessibilityIdentifier("assistant.voice.start")
-    }
-
-    private func openCamera() {
-        guard cameraRequest == nil, !importingAttachments, attachments.count < 4 else { return }
-        _ = flushComposerDraft(blur: true)
-        cameraRequest = Task {
-            defer { cameraRequest = nil }
-            let failure = await ChatCameraPicker.authorizationFailure()
-            guard !Task.isCancelled else { return }
-            if let failure { cameraFailure = failure }
-            else { showingCamera = true }
-        }
-    }
-
-    private func receiveCameraPhoto(_ result: Result<UIImage?, ChatAttachmentImportError>) {
-        showingCamera = false
-        do {
-            guard let image = try result.get() else { return }
-            importingAttachments = true
-            Task {
-                defer { importingAttachments = false }
-                do {
-                    let value = try await Task.detached(priority: .userInitiated) { try ChatAttachmentImporter.cameraImage(image) }.value
-                    try store?.addAttachments([value])
-                } catch { onError?(error.localizedDescription) }
-            }
-        } catch { onError?(error.localizedDescription) }
     }
     #endif
 
@@ -505,9 +272,8 @@ struct ClientComposer: View {
             .lineLimit(1...5).textFieldStyle(.plain).accessibilityIdentifier(inputID)
             .focused($focused)
     }
-    #endif
+
     @ViewBuilder private var sendControl: some View {
-        #if os(macOS)
         Button {
             if canSend {
                 heldReasonMessage = nil
@@ -535,24 +301,8 @@ struct ClientComposer: View {
         .accessibilityLabel("发送给 MoMo")
         .accessibilityIdentifier(sendID)
         .keyboardShortcut(.return, modifiers: .command)
-        #else
-        Button {
-            let finalText = flushComposerDraft(blur: false)
-            send()
-            let remaining = store?.draft ?? text
-            nativeHasText = !remaining.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            if store == nil, remaining != finalText {
-                fallbackExternalRevision &+= 1
-            }
-        } label: {
-            Image(systemName: "arrow.up").font(.system(size: 16, weight: .semibold))
-                .frame(width: 32, height: 32).background(MoMoPalette.ink.opacity(canSend ? 1 : 0.12), in: Circle())
-                .foregroundStyle(canSend ? MoMoPalette.canvas : MoMoPalette.muted)
-                .frame(width: 44, height: 44).contentShape(Circle())
-        }.buttonStyle(.plain)
-            .disabled(!canSend).accessibilityLabel("发送给 MoMo").accessibilityIdentifier(sendID)
-        #endif
     }
+    #endif
 }
 
 @MainActor @Observable
