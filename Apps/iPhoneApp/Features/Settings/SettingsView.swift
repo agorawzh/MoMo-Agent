@@ -16,7 +16,7 @@ struct SettingsView: View {
     @AppStorage(LiveVoiceCredentials.retainAudioPreference) private var retainVoiceAudio = false
 
     private var macSpeechRowValue: String {
-        if remoteAgent.speechDataClient == nil { return String(localized: "未连接") }
+        if remoteAgent.backendDataClient == nil { return String(localized: "未连接") }
         if uploader?.macStatus?.settings.paused == true { return String(localized: "已暂停") }
         return remoteAgent.connectionManager.state.label
     }

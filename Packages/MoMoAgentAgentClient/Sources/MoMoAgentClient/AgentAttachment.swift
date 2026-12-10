@@ -127,6 +127,16 @@ public struct AgentAttachment: Codable, Equatable, Sendable, Identifiable {
         return ext == "html" || ext == "htm"
     }
 
+    public var isImmersiveStory: Bool {
+        guard isHTMLDocument, let text else { return false }
+        let headerPrefix = String(text.prefix(4_096)).lowercased()
+        guard headerPrefix.contains("momo-presentation") else { return false }
+        return headerPrefix.range(
+            of: #"<meta\b[^>]*name\s*=\s*["']?momo-presentation["']?[^>]*content\s*=\s*["']?story["']?|<meta\b[^>]*content\s*=\s*["']?story["']?[^>]*name\s*=\s*["']?momo-presentation["']?"#,
+            options: .regularExpression
+        ) != nil
+    }
+
     public var isMarkdownDocument: Bool {
         guard kind == .document else { return false }
         let mime = mediaType.lowercased()

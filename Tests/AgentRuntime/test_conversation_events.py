@@ -143,8 +143,28 @@ class ConversationEventsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cursor,self.store.events.cursor)
         async with self.session.get(self.public.make_url('/momo/v1/conversation/subscribe?after=999'),headers=self.headers) as response:
             self.assertEqual(409,response.status)
-        for suffix in ['?after=-1','?after=0&after=1','?after=0&url=http://example.com']:
+        for suffix in ['?after=-1','?after=0&after=1','?after=0&url=http://example.com','?after=0&domains=2']:
             self.assertIsNone(permitted_route('GET','/momo/v1/conversation/subscribe'+suffix))
+        self.assertIsNotNone(permitted_route('GET','/momo/v1/conversation/subscribe?after=0&domains=1'))
+
+    async def test_ephemeral_domain_invalidation_requires_opt_in_and_preserves_cursor(self):
+        cursor_before = self.store.events.cursor
+        async with self.session.get(self.public.make_url('/momo/v1/conversation/subscribe?after=0'), headers=self.headers) as legacy_stream, \
+                   self.session.get(self.public.make_url('/momo/v1/conversation/subscribe?after=0&domains=1'), headers=self.headers) as opt_in_stream:
+            self.assertEqual('ready', (await self.frame(legacy_stream))['kind'])
+            self.assertEqual('ready', (await self.frame(opt_in_stream))['kind'])
+            self.store.events.publish_ephemeral('resource.changed', {'resource': 'illustrations'})
+            pushed = await self.frame(opt_in_stream, 'resource.changed')
+            self.assertEqual('illustrations', pushed['resource'])
+            self.assertNotIn('cursor', pushed)
+            self.store.events.publish_ephemeral('resource.changed', {'resource': 'today'})
+            pushed_today = await self.frame(opt_in_stream, 'resource.changed')
+            self.assertEqual('today', pushed_today['resource'])
+            self.assertNotIn('cursor', pushed_today)
+            # Legacy subscriber without domains=1 receives heartbeat, never resource.changed.
+            legacy_next = await self.frame(legacy_stream)
+            self.assertEqual('heartbeat', legacy_next['kind'])
+            self.assertEqual(cursor_before, self.store.events.cursor)
 
 
 if __name__=='__main__':unittest.main()

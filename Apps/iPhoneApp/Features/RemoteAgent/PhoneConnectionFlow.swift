@@ -31,7 +31,7 @@ struct PhoneConnectionFlow: View {
                         Text(ready ? "已连接 Mac" : canScan ? "扫码连接 Mac" : "连接 Mac")
                             .phoneText(.heading).multilineTextAlignment(.center).accessibilityAddTraits(.isHeader)
                         if ready {
-                            if !reconnecting && agent.speechDataClient != nil {
+                            if !reconnecting && agent.backendDataClient != nil {
                                 VStack(spacing: 12) {
                                     Button {
                                         showingVoiceprintOnboarding = true

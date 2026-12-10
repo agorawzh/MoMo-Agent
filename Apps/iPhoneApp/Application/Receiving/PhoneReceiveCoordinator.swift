@@ -229,7 +229,7 @@ final class PhoneReceiveCoordinator {
             return
         case .activationChanged(let state):
             active = state == .activated
-            if active { transport?.requestPeerStatus() }
+            if active { transport?.requestPeerStatus(viewing: false, passive: true) }
         case .failed(let failure): reportTransportFailure(failure, context: String(localized: "设备传输失败"))
         case .controlTransportFinished(let message, let failure):
             do {
@@ -527,7 +527,7 @@ final class PhoneReceiveCoordinator {
                         try transport.transferControl(receiver)
                     }
                     if selectedWatchWatermark == nil, (try? await archive.pendingReceiptCount(sourceDeviceID: nil)) ?? 0 > 0 {
-                        transport.requestPeerStatus()
+                        transport.requestPeerStatus(viewing: false, passive: true)
                     }
                     try transport.refreshControlQueue()
                     for deletion in try await archive.pendingDeletions() {

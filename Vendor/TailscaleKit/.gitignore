@@ -1,4 +1,5 @@
-Build/
+# No trailing slash so worktree symlinks to the primary checkout's Build stay ignored.
+/Build
 libtailscale*.a
 libtailscale*.so
 libtailscale.h

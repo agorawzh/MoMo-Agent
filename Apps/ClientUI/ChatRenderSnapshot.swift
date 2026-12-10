@@ -50,6 +50,9 @@ struct ChatRenderSnapshot: Encodable, Equatable, Sendable {
     var waitingForReply: Bool? = nil
     var firstUnreadMessageID: String?
     var chatEntryReady = true
+    var hasOlderMessages = false
+    var loadingOlderMessages = false
+    var olderMessagesError: String? = nil
     let readingPosition: ChatReadingPosition?
 
     func isSameSessionRenderEquivalent(to other: ChatRenderSnapshot) -> Bool {
@@ -63,6 +66,9 @@ struct ChatRenderSnapshot: Encodable, Equatable, Sendable {
             && waitingForReply == other.waitingForReply
             && firstUnreadMessageID == other.firstUnreadMessageID
             && chatEntryReady == other.chatEntryReady
+            && hasOlderMessages == other.hasOlderMessages
+            && loadingOlderMessages == other.loadingOlderMessages
+            && olderMessagesError == other.olderMessagesError
             && messages == other.messages
     }
 
@@ -88,13 +94,17 @@ struct ChatRenderSnapshot: Encodable, Equatable, Sendable {
     }
 
     func nativeTimestampMarkers(now: Date = Date()) -> [String: String] {
+        nativeTimestampMarkers(for: messages[...], now: now)
+    }
+
+    func nativeTimestampMarkers(for slice: ArraySlice<Message>, now: Date = Date()) -> [String: String] {
         let calendar = Calendar.current
         let localeIdentifier = locale == "zh-Hans" ? "zh-CN" : locale
         let formatterLocale = Locale(identifier: localeIdentifier)
         var result: [String: String] = [:]
         var previousMarkerMs: Double?
         var previousTurnKey: String?
-        for message in messages {
+        for message in slice {
             if message.role == "system" {
                 previousTurnKey = "system:\(message.id)"
                 continue
@@ -235,6 +245,9 @@ struct ChatRenderSnapshot: Encodable, Equatable, Sendable {
             return rows
         }
         let displayed = store.displayMessages
+        hasOlderMessages = store.hasOlderMessages
+        loadingOlderMessages = store.isLoadingOlderMessages
+        olderMessagesError = store.olderMessagesError
         var receiptHasher = Hasher()
         receiptHasher.combine(displayed.count)
         for row in displayed where row.role == "user" {

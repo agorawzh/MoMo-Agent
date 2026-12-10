@@ -486,7 +486,7 @@ import UIKit
 
         clearInput()
         let w = max(1.0, input.frame.width)
-        for dy in [CGFloat(0.50), CGFloat(0.72), CGFloat(0.86)] {
+        for dy in [CGFloat(0.35), CGFloat(0.50), CGFloat(0.65)] {
             typePinyin(["n", "i", "h", "a", "o"], pick: "你好")
             input.coordinate(withNormalizedOffset: CGVector(dx: 19.0 / w, dy: dy)).tap()
             typePinyin(["h", "e", "n"], pick: "很")

@@ -13,9 +13,14 @@ final class PhoneRecordingSummaries {
     @ObservationIgnored private let archive: ArchiveStore
     @ObservationIgnored private let client: AgentClient
     @ObservationIgnored private let file: URL
+    @ObservationIgnored private let expectedLibraryID: UUID
+    @ObservationIgnored private let expectedConnection: AgentConnection
     @ObservationIgnored private let diskWriter = SummaryDiskWriter()
     @ObservationIgnored private var persistGeneration: UInt64 = 0
     @ObservationIgnored private var saved: State
+    @ObservationIgnored private var hydrated = true
+    @ObservationIgnored private var hydrateTask: Task<Void, Error>?
+    @ObservationIgnored private var hydrationError: Error?
     @ObservationIgnored private var polling: Task<Void, Never>?
     @ObservationIgnored private var inFlight: Task<Void, Never>?
     @ObservationIgnored private var active = false
@@ -80,25 +85,90 @@ final class PhoneRecordingSummaries {
     private var hasActiveItems: Bool {
         saved.items.values.contains { $0.window != nil && !Self.isTerminal($0.receipt?.state) }
     }
-    init(directory: URL, archive: ArchiveStore, connection: AgentConnection, client: AgentClient) throws {
+    init(directory: URL, archive: ArchiveStore, connection: AgentConnection, client: AgentClient, deferDiskLoad: Bool = false) throws {
         self.archive = archive; self.client = client
+        self.expectedLibraryID = archive.libraryInstanceID
+        self.expectedConnection = connection
         file = directory.appendingPathComponent("recording-summaries.json")
         if FileManager.default.fileExists(atPath: file.path) {
-            let rawData = try Data(contentsOf: file)
-            saved = try JSONDecoder().decode(State.self, from: rawData)
-            guard saved.libraryID == archive.libraryInstanceID, saved.connection.hasSameIdentity(as: connection) else {
-                throw PhoneContextSync.SyncError.identity
-            }
-            // Compact legacy multi-MB files ONLY when terminal items actually had TimelineWindow payloads stripped.
-            if saved.items.values.contains(where: \.strippedLegacyWindow) {
-                let compacted = saved
-                let writer = diskWriter
-                let targetFile = file
-                Task.detached(priority: .utility) {
-                    try? await writer.write(compacted, to: targetFile)
+            if deferDiskLoad {
+                saved = State(libraryID: archive.libraryInstanceID, connection: connection)
+                hydrated = false
+                startDeferredHydration()
+            } else {
+                let rawData = try Data(contentsOf: file)
+                saved = try JSONDecoder().decode(State.self, from: rawData)
+                guard saved.libraryID == archive.libraryInstanceID, saved.connection.hasSameIdentity(as: connection) else {
+                    throw PhoneContextSync.SyncError.identity
+                }
+                // Compact legacy multi-MB files ONLY when terminal items actually had TimelineWindow payloads stripped.
+                if saved.items.values.contains(where: \.strippedLegacyWindow) {
+                    let compacted = saved
+                    let writer = diskWriter
+                    let targetFile = file
+                    Task.detached(priority: .utility) {
+                        try? await writer.write(compacted, to: targetFile)
+                    }
                 }
             }
         } else { saved = State(libraryID: archive.libraryInstanceID, connection: connection) }
+    }
+
+    private func startDeferredHydration() {
+        guard !hydrated, hydrateTask == nil else { return }
+        let targetFile = file
+        let expectedLibraryID = self.expectedLibraryID
+        let expectedConnection = self.expectedConnection
+        let writer = diskWriter
+        hydrateTask = Task { [weak self] in
+            do {
+                let decoded = try await Task.detached(priority: .utility) { () throws -> State in
+                    let rawData = try Data(contentsOf: targetFile)
+                    let state = try JSONDecoder().decode(State.self, from: rawData)
+                    guard state.libraryID == expectedLibraryID,
+                          state.connection.hasSameIdentity(as: expectedConnection) else {
+                        throw PhoneContextSync.SyncError.identity
+                    }
+                    if state.items.values.contains(where: \.strippedLegacyWindow) {
+                        try? await writer.write(state, to: targetFile)
+                    }
+                    return state
+                }.value
+                guard let self else { return }
+                var merged = decoded
+                for (revision, item) in self.saved.items {
+                    merged.items[revision] = item
+                }
+                self.saved = merged
+                self.hydrated = true
+                self.hydrationError = nil
+                self.hydrateTask = nil
+                self.onChanged?()
+                if self.active, self.hasActiveItems {
+                    self.refresh()
+                }
+            } catch {
+                guard let self else { return }
+                self.hydrateTask = nil
+                if case PhoneContextSync.SyncError.identity = error {
+                    self.hydrationError = error
+                } else if error is DecodingError {
+                    self.hydrationError = error
+                }
+                self.failure = String(localized: "录音总结缓存暂时无法读取，原数据已保留。")
+                throw error
+            }
+        }
+    }
+
+    func ensureHydrated() async throws {
+        if hydrated { return }
+        if let hydrationError { throw hydrationError }
+        if hydrateTask == nil { startDeferredHydration() }
+        if let hydrateTask {
+            try await hydrateTask.value
+        }
+        if let hydrationError { throw hydrationError }
     }
 
     func cachedSummaries(for revisions: [String]) -> [String: String] {
@@ -114,6 +184,7 @@ final class PhoneRecordingSummaries {
     }
 
     func summaries(for windows: [TimelineWindow]) async throws -> [String: String] {
+        try await ensureHydrated()
         let eligible = windows.filter(\.canSummarize)
         let valid = try await archive.validTimelineSummaryRevisions(eligible)
         var updated = saved
@@ -160,8 +231,13 @@ final class PhoneRecordingSummaries {
         inFlight?.cancel() // Detaches only. Never cancels a Mac run.
         idlePollStreak = 0
     }
+    func requestRefresh() {
+        idlePollStreak = 0
+        refresh()
+    }
+
     private func refresh() {
-        guard inFlight == nil, hasActiveItems else { return }
+        guard inFlight == nil, hydrated, hasActiveItems else { return }
         inFlight = Task { [weak self] in
             guard let self else { return }
             defer { inFlight = nil }
@@ -183,6 +259,7 @@ final class PhoneRecordingSummaries {
         }
     }
     private func synchronize() async throws -> Bool {
+        try await ensureHydrated()
         var pendingWindows: [String: TimelineWindow] = [:]
         for (revision, item) in saved.items where !Self.isTerminal(item.receipt?.state) {
             if let window = item.window {

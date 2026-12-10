@@ -110,30 +110,41 @@ final class ChatVoiceInputTests: XCTestCase {
     }
 
     func testNativeComposerLaysOutMarkedTextAndShrinksAfterCommit() {
-        let view = ComposerUITextView(frame: CGRect(x: 0, y: 0, width: 180, height: 44), textContainer: nil)
+        let controller = NativeComposerController()
         var commits: [String] = []
-        var contentChanges: [Bool] = []
-        let coordinator = NativeComposerTextView.Coordinator(
-            onCommitText: { commits.append($0) },
-            onHasTextChange: { contentChanges.append($0) },
-            onFocusChange: { _ in }
+        let bar = NativeChatComposerBarView(
+            store: nil,
+            controller: controller,
+            onFallbackCommitText: { commits.append($0) },
+            onSend: {}
         )
-        view.delegate = coordinator
+        let container = UIView(frame: CGRect(x: 0, y: 0, width: 320, height: 400))
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(bar)
+        NSLayoutConstraint.activate([
+            bar.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            bar.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            bar.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+        ])
+        container.layoutIfNeeded()
+
+        let view = bar.textView
+        XCTAssertNil(view.textLayoutManager, "ComposerUITextView must use synchronous TextKit 1 (NSLayoutManager) for CJK IME stability")
+        XCTAssertTrue(view.textContainer.layoutManager === view.layoutManager)
+
         let marked = String(repeating: "nihao", count: 30)
         view.setMarkedText(marked, selectedRange: NSRange(location: marked.utf16.count, length: 0))
-        view.layoutIfNeeded()
-        XCTAssertTrue(commits.isEmpty)
-        XCTAssertEqual(contentChanges, [true])
-        XCTAssertGreaterThan(view.lastReportedHeight, view.minBoxHeight)
-        XCTAssertGreaterThan(view.contentSize.height, view.lastReportedHeight)
+        container.layoutIfNeeded()
+        XCTAssertTrue(commits.isEmpty, "Uncommitted Chinese Pinyin must never be written to backing draft store")
+        XCTAssertGreaterThan(view.targetBoxHeight, view.minBoxHeight)
+        XCTAssertGreaterThan(view.bounds.height, view.minBoxHeight)
+        XCTAssertGreaterThan(view.contentSize.height, view.targetBoxHeight)
 
-        view.frame.size.height = view.lastReportedHeight
         view.insertText("你好")
-        view.layoutIfNeeded()
+        container.layoutIfNeeded()
         XCTAssertEqual(commits.last, "你好")
-        XCTAssertLessThanOrEqual(view.contentSize.height, view.lastReportedHeight)
-        XCTAssertEqual(view.lastReportedHeight, view.minBoxHeight, accuracy: 1)
-        withExtendedLifetime(coordinator) {}
+        XCTAssertEqual(view.targetBoxHeight, view.minBoxHeight, accuracy: 1)
+        XCTAssertEqual(view.bounds.height, view.minBoxHeight, accuracy: 1)
     }
 
     func testStoreBackedComposerRestoresDraftWithoutLiveBinding() throws {
@@ -205,7 +216,7 @@ final class ChatVoiceInputTests: XCTestCase {
         XCTAssertGreaterThan(
             composerView.bounds.height,
             50,
-            "Long dispatched Today draft must wrap vertically into multiple lines (bounds=\(composerView.bounds), lastReported=\(composerView.lastReportedHeight), expected=\(expectedWrappedHeight))"
+            "Long dispatched Today draft must wrap vertically into multiple lines (bounds=\(composerView.bounds), target=\(composerView.targetBoxHeight), expected=\(expectedWrappedHeight))"
         )
         XCTAssertEqual(composerView.contentOffset.x, 0, accuracy: 0.5)
     }
@@ -284,10 +295,289 @@ final class ChatVoiceInputTests: XCTestCase {
         _ = composer.resignFirstResponder()
     }
 
+    func testObservationReentryDuringQueuedSyncNeverDeadlocksFutureUpdates() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let connection = AgentConnection(workspaceID: UUID(), assistantID: UUID(), instanceID: UUID(),
+                                         baseURL: URL(string: "https://unsent.invalid")!)
+        let client = try AgentClient(baseURL: connection.baseURL, credential: "fixture", assistantID: connection.assistantID)
+        let store = try RemoteTaskStore(file: folder.appendingPathComponent("tasks.json"), connection: connection, client: client)
+
+        let controller = NativeComposerController()
+        let bridge1 = ComposerHostBridge()
+        let bridge2 = ComposerHostBridge()
+        let bar = NativeChatComposerBarView(store: store, controller: controller, bridge: bridge1, onSend: {})
+
+        let hostVC = UIViewController()
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        hostVC.view.addSubview(bar)
+        NSLayoutConstraint.activate([
+            bar.leadingAnchor.constraint(equalTo: hostVC.view.leadingAnchor, constant: 16),
+            bar.trailingAnchor.constraint(equalTo: hostVC.view.trailingAnchor, constant: -16),
+            bar.bottomAnchor.constraint(equalTo: hostVC.view.safeAreaLayoutGuide.bottomAnchor, constant: -8),
+        ])
+
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window: UIWindow
+        let previousRoot: UIViewController?
+        if let existing = scene?.keyWindow ?? scene?.windows.first {
+            window = existing
+            previousRoot = existing.rootViewController
+        } else if let scene {
+            window = UIWindow(windowScene: scene)
+            previousRoot = nil
+        } else {
+            window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+            previousRoot = nil
+        }
+        window.rootViewController = hostVC
+        window.makeKeyAndVisible()
+        defer { if let previousRoot { window.rootViewController = previousRoot } }
+        hostVC.view.layoutIfNeeded()
+
+        // Mutate store (queues DispatchQueue.main.async sync on current generation), then synchronously
+        // re-enter startObserving() via bridge swap on the SAME RunLoop turn before the queued block runs.
+        store.setDraft("首次外部更新")
+        bar.updateConfiguration(store: store, controller: controller, bridge: bridge2, onSend: {})
+        XCTAssertEqual(bar.textView.text, "首次外部更新", "Same-turn external draft before bridge swap must sync immediately instead of being dropped")
+        try await Task.sleep(for: .milliseconds(80))
+
+        // Subsequent mutations MUST still be observed (no deadlocked pendingObservationGeneration).
+        store.setDraft("二次外部更新")
+        bridge2.focusRequestToken &+= 1
+        let doc = AgentAttachment(name: "plan.txt", kind: .document, mediaType: "text/plain", byteCount: 4, text: "plan")
+        try store.addAttachments([doc])
+
+        try await eventually {
+            bar.textView.text == "二次外部更新"
+                && bar.textView.isFirstResponder
+                && self.findSubview(withAccessibilityIdentifier: "assistant.attachment.\(doc.id)", in: bar) != nil
+        }
+        _ = bar.textView.resignFirstResponder()
+        store.flushDraft()
+    }
+
+    func testVoiceOverlayUsesOwningViewControllerWhileModalPresentedAndCleansUpSynchronously() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let connection = AgentConnection(workspaceID: UUID(), assistantID: UUID(), instanceID: UUID(),
+                                         baseURL: URL(string: "https://unsent.invalid")!)
+        let client = try AgentClient(baseURL: connection.baseURL, credential: "fixture", assistantID: connection.assistantID)
+        let store = try RemoteTaskStore(file: folder.appendingPathComponent("tasks.json"), connection: connection, client: client)
+
+        let controller = NativeComposerController()
+        let bridge = ComposerHostBridge()
+        bridge.canDictate = { true }
+        bridge.dictate = { _ in "语音识别内容" }
+        let fakeVoice = ChatVoiceInput(permission: { true }, makeRecording: { VoiceCaptureFake() })
+        let bar = NativeChatComposerBarView(store: store, controller: controller, bridge: bridge, voice: fakeVoice, onSend: {})
+
+        let owningVC = UIViewController()
+        bar.presentingViewController = { [weak owningVC] in owningVC }
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        owningVC.view.addSubview(bar)
+        NSLayoutConstraint.activate([
+            bar.leadingAnchor.constraint(equalTo: owningVC.view.leadingAnchor, constant: 16),
+            bar.trailingAnchor.constraint(equalTo: owningVC.view.trailingAnchor, constant: -16),
+            bar.bottomAnchor.constraint(equalTo: owningVC.view.safeAreaLayoutGuide.bottomAnchor, constant: -8),
+        ])
+
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window: UIWindow
+        let previousRoot: UIViewController?
+        if let existing = scene?.keyWindow ?? scene?.windows.first {
+            window = existing
+            previousRoot = existing.rootViewController
+        } else if let scene {
+            window = UIWindow(windowScene: scene)
+            previousRoot = nil
+        } else {
+            window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+            previousRoot = nil
+        }
+        window.rootViewController = owningVC
+        window.makeKeyAndVisible()
+        defer {
+            owningVC.dismiss(animated: false)
+            if let previousRoot { window.rootViewController = previousRoot }
+        }
+        owningVC.view.layoutIfNeeded()
+
+        // Present a modal over owningVC; voiceHostController must still attach to owningVC, never modalVC.
+        let modalVC = UIViewController()
+        owningVC.present(modalVC, animated: false)
+        XCTAssertTrue(owningVC.presentedViewController === modalVC)
+
+        let micButton = try XCTUnwrap(findSubview(withAccessibilityIdentifier: "assistant.voice.start", in: bar) as? UIButton)
+        micButton.sendActions(for: .touchUpInside)
+
+        let host1 = try XCTUnwrap(bar.voiceHostController, "Starting voice input must mount voiceHostController synchronously")
+        XCTAssertTrue(host1.parent === owningVC, "voiceHostController must attach to owningVC, never to presentedViewController")
+        XCTAssertFalse(host1.parent === modalVC)
+        XCTAssertEqual(host1.safeAreaRegions, [])
+
+        // cancelTransientInputs() must tear down voiceHostController synchronously.
+        bar.cancelTransientInputs()
+        XCTAssertNil(bar.voiceHostController)
+        XCTAssertTrue(owningVC.children.isEmpty)
+
+        // Starting again and entering background must also tear down voiceHostController synchronously.
+        micButton.sendActions(for: .touchUpInside)
+        XCTAssertNotNil(bar.voiceHostController)
+        NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        XCTAssertNil(bar.voiceHostController)
+        XCTAssertTrue(owningVC.children.isEmpty)
+        store.flushDraft()
+    }
+
+    func testAttachmentRemoveButtonsStayTappableInOverhangWithoutNeighborStealing() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let connection = AgentConnection(workspaceID: UUID(), assistantID: UUID(), instanceID: UUID(),
+                                         baseURL: URL(string: "https://unsent.invalid")!)
+        let client = try AgentClient(baseURL: connection.baseURL, credential: "fixture", assistantID: connection.assistantID)
+        let store = try RemoteTaskStore(file: folder.appendingPathComponent("tasks.json"), connection: connection, client: client)
+
+        let controller = NativeComposerController()
+        let bar = NativeChatComposerBarView(store: store, controller: controller, onSend: {})
+        let hostVC = UIViewController()
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        hostVC.view.addSubview(bar)
+        NSLayoutConstraint.activate([
+            bar.leadingAnchor.constraint(equalTo: hostVC.view.leadingAnchor, constant: 16),
+            bar.trailingAnchor.constraint(equalTo: hostVC.view.trailingAnchor, constant: -16),
+            bar.bottomAnchor.constraint(equalTo: hostVC.view.safeAreaLayoutGuide.bottomAnchor, constant: -8),
+        ])
+
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+        window.rootViewController = hostVC
+        window.makeKeyAndVisible()
+        hostVC.view.layoutIfNeeded()
+
+        let doc0 = AgentAttachment(name: "first.txt", kind: .document, mediaType: "text/plain", byteCount: 5, text: "first")
+        let doc1 = AgentAttachment(name: "second.txt", kind: .document, mediaType: "text/plain", byteCount: 6, text: "second")
+        try store.addAttachments([doc0, doc1])
+
+        try await eventually {
+            self.findSubview(withAccessibilityIdentifier: "assistant.attachment.\(doc0.id)", in: bar) != nil
+                && self.findSubview(withAccessibilityIdentifier: "assistant.attachment.\(doc1.id)", in: bar) != nil
+        }
+        window.layoutIfNeeded()
+
+        for doc in [doc0, doc1] {
+            let chip = try XCTUnwrap(findSubview(withAccessibilityIdentifier: "assistant.attachment.\(doc.id)", in: bar))
+            let removeBtn = try XCTUnwrap(findButton(withAccessibilityLabel: String(localized: "移除\(doc.name)"), in: chip))
+            let topOverhangInBar = removeBtn.convert(CGPoint(x: removeBtn.bounds.midX, y: 2), to: bar)
+            let rightOverhangInBar = removeBtn.convert(CGPoint(x: removeBtn.bounds.maxX - 2, y: removeBtn.bounds.midY), to: bar)
+            XCTAssertTrue(
+                bar.hitTest(topOverhangInBar, with: nil) === removeBtn,
+                "Top overhanging remove target for \(doc.name) must resolve to its own removeButton"
+            )
+            XCTAssertTrue(
+                bar.hitTest(rightOverhangInBar, with: nil) === removeBtn,
+                "Right overhanging remove target for \(doc.name) must resolve to its own removeButton without neighbor stealing"
+            )
+        }
+
+        // Verify compact 44pt recording chip strip (height 68) also preserves overhanging removeButton hit-testing.
+        store.removeAttachment(doc0.id)
+        store.removeAttachment(doc1.id)
+        let rec = AgentAttachment(
+            name: "录音 · 11:00–11:05",
+            kind: .document,
+            mediaType: "application/vnd.momo.recording-reference",
+            byteCount: 0,
+            recording: .init(
+                libraryID: UUID(),
+                sessions: [.init(sessionID: UUID(), version: 1, generation: 0, spanIDs: [UUID()])]
+            )
+        )
+        try store.setRecordingAttachment(rec)
+        try await eventually {
+            self.findSubview(withAccessibilityIdentifier: "assistant.attachment.\(rec.id)", in: bar) != nil
+        }
+        window.layoutIfNeeded()
+
+        let recChip = try XCTUnwrap(findSubview(withAccessibilityIdentifier: "assistant.attachment.\(rec.id)", in: bar))
+        let recRemove = try XCTUnwrap(findButton(withAccessibilityLabel: String(localized: "移除\(rec.name)"), in: recChip))
+        let recTop = recRemove.convert(CGPoint(x: recRemove.bounds.midX, y: 2), to: bar)
+        let recRight = recRemove.convert(CGPoint(x: recRemove.bounds.maxX - 2, y: recRemove.bounds.midY), to: bar)
+        XCTAssertTrue(bar.hitTest(recTop, with: nil) === recRemove)
+        XCTAssertTrue(bar.hitTest(recRight, with: nil) === recRemove)
+        store.flushDraft()
+    }
+
+    func testEmptyDraftPreservesActiveMarkedTextOnAsyncRecordingAttachment() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let connection = AgentConnection(workspaceID: UUID(), assistantID: UUID(), instanceID: UUID(),
+                                         baseURL: URL(string: "https://unsent.invalid")!)
+        let client = try AgentClient(baseURL: connection.baseURL, credential: "fixture", assistantID: connection.assistantID)
+        let store = try RemoteTaskStore(file: folder.appendingPathComponent("tasks.json"), connection: connection, client: client)
+
+        let controller = NativeComposerController()
+        let bar = NativeChatComposerBarView(store: store, controller: controller, onSend: {})
+        let hostVC = UIViewController()
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        hostVC.view.addSubview(bar)
+        NSLayoutConstraint.activate([
+            bar.leadingAnchor.constraint(equalTo: hostVC.view.leadingAnchor, constant: 16),
+            bar.trailingAnchor.constraint(equalTo: hostVC.view.trailingAnchor, constant: -16),
+            bar.bottomAnchor.constraint(equalTo: hostVC.view.safeAreaLayoutGuide.bottomAnchor, constant: -8),
+        ])
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+        window.rootViewController = hostVC
+        window.makeKeyAndVisible()
+        hostVC.view.layoutIfNeeded()
+
+        let tv = bar.textView
+        XCTAssertEqual(store.draft, "")
+        tv.setMarkedText("nihao", selectedRange: NSRange(location: 5, length: 0))
+        XCTAssertNotNil(tv.markedTextRange)
+
+        let rec = AgentAttachment(
+            name: "录音 · 12:00–12:05",
+            kind: .document,
+            mediaType: "application/vnd.momo.recording-reference",
+            byteCount: 0,
+            recording: .init(
+                libraryID: UUID(),
+                sessions: [.init(sessionID: UUID(), version: 1, generation: 0, spanIDs: [UUID()])]
+            )
+        )
+        try store.setRecordingAttachment(rec)
+        try await eventually {
+            self.findSubview(withAccessibilityIdentifier: "assistant.attachment.\(rec.id)", in: bar) != nil
+        }
+        XCTAssertEqual(tv.text, "nihao", "Empty-draft async recording attachment must never wipe active Chinese Pinyin")
+        XCTAssertEqual(tv.markedTextRange.flatMap { tv.text(in: $0) }, "nihao")
+        store.flushDraft()
+    }
+
     private func findSubview<T: UIView>(ofType type: T.Type, in root: UIView) -> T? {
         if let match = root as? T { return match }
         for child in root.subviews {
             if let found = findSubview(ofType: type, in: child) { return found }
+        }
+        return nil
+    }
+
+    private func findSubview(withAccessibilityIdentifier identifier: String, in root: UIView) -> UIView? {
+        if root.accessibilityIdentifier == identifier { return root }
+        for child in root.subviews {
+            if let found = findSubview(withAccessibilityIdentifier: identifier, in: child) { return found }
+        }
+        return nil
+    }
+
+    private func findButton(withAccessibilityLabel label: String, in root: UIView) -> UIButton? {
+        if let btn = root as? UIButton, btn.accessibilityLabel == label { return btn }
+        for child in root.subviews {
+            if let found = findButton(withAccessibilityLabel: label, in: child) { return found }
         }
         return nil
     }
@@ -1024,14 +1314,14 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
         XCTAssertLessThanOrEqual(insetSum, composer.minBoxHeight + 0.5)
 
         let caret1 = composer.caretRect(for: try XCTUnwrap(composer.position(from: composer.beginningOfDocument, offset: 1)))
-        // Every vertical coordinate across the 44pt composer pill must map horizontally between 你 and 好.
-        for y in [CGFloat(4), CGFloat(12), CGFloat(22), CGFloat(31.5), CGFloat(36), CGFloat(40), CGFloat(42)] {
+        // Stock TextKit 1 UITextView maps taps anywhere across the character line height cleanly between 你 and 好.
+        for y in [caret1.minY + 1, caret1.midY, caret1.maxY - 1] {
             let pos = try XCTUnwrap(composer.closestPosition(to: CGPoint(x: caret1.midX, y: y)))
             let off = composer.offset(from: composer.beginningOfDocument, to: pos)
             XCTAssertEqual(off, 1, "Expected middle offset 1 at y=\(y), got \(off)")
         }
-        // Taps far to the right of text in the lower third still place caret at end.
-        let rightPos = try XCTUnwrap(composer.closestPosition(to: CGPoint(x: 140, y: 38)))
+        // Taps far to the right of text still place caret at end.
+        let rightPos = try XCTUnwrap(composer.closestPosition(to: CGPoint(x: 140, y: caret1.midY)))
         XCTAssertEqual(composer.offset(from: composer.beginningOfDocument, to: rightPos), 2)
 
         // Expand to multiple lines and shrink back to 1 line: even before SwiftUI async shrink completes,
@@ -1098,66 +1388,61 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
         XCTAssertEqual(store.draft, "你ma很好")
 
         // Verify non-divergent externalRevision bump does NOT wipe active markedTextRange,
-        // while draftScopeID swap with matching externalRevision == 0 DOES sync saved draft.
+        // while store replacement with matching externalRevision == 0 DOES sync saved draft.
         let (root2, runtime2, server2, instanceID2) = try await makeFixtureRuntime(messages: [])
         defer { cleanup(root: root2, server: server2, instanceID: instanceID2) }
         let store2 = try XCTUnwrap(runtime2.remoteAgent.store)
-        store2.setDraft("你好", fromUserTyping: true)
+        store2.setDraft("跨会话保留草稿")
 
         let isolatedController = NativeComposerController()
-        var currentScope = ObjectIdentifier(store)
-        var currentRev: UInt64 = 0
-        var externalDraft = "你好"
-        @MainActor func makeTextView() -> NativeComposerTextView {
-            NativeComposerTextView(
-                placeholder: "发消息给 MoMo",
-                inputID: "remote.input",
-                leadingPadding: 4,
-                controller: isolatedController,
-                draftScopeID: currentScope,
-                externalRevision: currentRev,
-                readExternalText: { externalDraft },
-                onCommitText: { externalDraft = $0 },
-                onHasTextChange: { _ in },
-                onFocusChange: { _ in },
-                onHeightChange: { _ in }
-            )
-        }
-        let harness = UIHostingController(rootView: makeTextView())
-        window.rootViewController = harness
-        harness.view.frame = window.bounds
-        harness.view.layoutIfNeeded()
+        let bar = NativeChatComposerBarView(store: store, controller: isolatedController, onSend: {})
+        let vc = UIViewController()
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        vc.view.addSubview(bar)
+        NSLayoutConstraint.activate([
+            bar.leadingAnchor.constraint(equalTo: vc.view.leadingAnchor, constant: 16),
+            bar.trailingAnchor.constraint(equalTo: vc.view.trailingAnchor, constant: -16),
+            bar.bottomAnchor.constraint(equalTo: vc.view.safeAreaLayoutGuide.bottomAnchor, constant: -8),
+        ])
+        window.rootViewController = vc
+        window.makeKeyAndVisible()
+        vc.view.layoutIfNeeded()
         try await Task.sleep(for: .milliseconds(50))
-        let tv = try XCTUnwrap(findSubview(ofType: ComposerUITextView.self, in: harness.view))
+
+        let tv = bar.textView
+        store.setDraft("你好")
+        try await Task.sleep(for: .milliseconds(50))
         XCTAssertEqual(tv.text, "你好")
 
-        // Bump revision without changing committed text while user is composing Pinyin in the middle.
+        // Bump revision without changing committed text while user is composing Pinyin in the middle
+        // (e.g. attaching a recording reference mid-syllable).
         tv.selectedRange = NSRange(location: 1, length: 0)
         tv.setMarkedText("hen", selectedRange: NSRange(location: 3, length: 0))
-        currentRev &+= 1
-        harness.rootView = makeTextView()
-        harness.view.layoutIfNeeded()
+        let recAttachment = AgentAttachment(
+            name: "录音 · 10:00–10:05",
+            kind: .document,
+            mediaType: "application/vnd.momo.recording-reference",
+            byteCount: 0,
+            recording: .init(
+                libraryID: UUID(),
+                sessions: [.init(sessionID: UUID(), version: 1, generation: 0, spanIDs: [UUID()])]
+            )
+        )
+        try store.setRecordingAttachment(recAttachment)
         try await Task.sleep(for: .milliseconds(50))
         XCTAssertEqual(tv.text, "你hen好", "Non-divergent revision bump must never wipe active Chinese Pinyin")
         XCTAssertEqual(tv.markedTextRange.flatMap { tv.text(in: $0) }, "hen")
 
-        // Swap store (draftScopeID change with revision reset to 0) when view is cleared picks up saved draft.
+        // Swap store when view is cleared picks up saved draft from store2.
         tv.unmarkText()
         tv.text = ""
-        currentScope = ObjectIdentifier(store2)
-        currentRev = 0
-        externalDraft = "跨会话保留草稿"
-        harness.rootView = makeTextView()
-        harness.view.layoutIfNeeded()
+        bar.updateConfiguration(store: store2, controller: isolatedController, onSend: {})
         try await Task.sleep(for: .milliseconds(50))
         XCTAssertEqual(tv.text, "跨会话保留草稿")
 
         // Explicit divergent revision replacement cleanly unmarks active IME and loads the external text.
         tv.setMarkedText("ma", selectedRange: NSRange(location: 2, length: 0))
-        currentRev &+= 1
-        externalDraft = "来自今日待办"
-        harness.rootView = makeTextView()
-        harness.view.layoutIfNeeded()
+        store2.setDraft("来自今日待办")
         try await Task.sleep(for: .milliseconds(50))
         XCTAssertNil(tv.markedTextRange)
         XCTAssertEqual(tv.text, "来自今日待办")
@@ -1576,27 +1861,32 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
 
     func testComposerEditingStatePausesAvatarDuringTypingAndResumesAfterBlurSettle() async throws {
         let controller = NativeComposerController()
+        controller.avatarPauseDelay = .milliseconds(80)
+        controller.avatarResumeSettleDelay = .milliseconds(120)
         let editingState = ComposerEditingState()
         controller.editingState = editingState
         XCTAssertFalse(editingState.isEditing)
 
-        // Focus flips isEditing asynchronously (zero synchronous SwiftUI work inside textViewDidBeginEditing).
+        // Focus does NOT pause Avatar synchronously inside textViewDidBeginEditing (avoiding WebKit
+        // JS IPC during 3rd-party IME RTIInputSystemSession handshakes).
         controller.handleFocusChange(true, onCompose: {})
         XCTAssertFalse(editingState.isEditing)
-        try await Task.sleep(for: .milliseconds(40))
-        XCTAssertTrue(editingState.isEditing, "Avatar WKWebView must pause while keyboard/IME is active")
+        try await Task.sleep(for: .milliseconds(25))
+        XCTAssertFalse(editingState.isEditing, "Avatar must wait past the initial IME handshake window")
+        try await Task.sleep(for: .milliseconds(90))
+        XCTAssertTrue(editingState.isEditing, "Avatar WKWebView must pause once editing settles")
 
-        // Rapid blur -> re-focus within 250ms keeps Avatar paused without waking WebKit DisplayLink.
+        // Rapid blur -> re-focus within settle window keeps Avatar paused without waking WebKit DisplayLink.
         controller.handleFocusChange(false, onCompose: {})
-        try await Task.sleep(for: .milliseconds(80))
+        try await Task.sleep(for: .milliseconds(40))
         XCTAssertTrue(editingState.isEditing, "Rapid collapse/expand must not bounce Avatar active mid-transition")
         controller.handleFocusChange(true, onCompose: {})
-        try await Task.sleep(for: .milliseconds(250))
+        try await Task.sleep(for: .milliseconds(120))
         XCTAssertTrue(editingState.isEditing)
 
-        // Settled blur resumes Avatar cleanly after the 250ms settle window.
+        // Settled blur resumes Avatar cleanly after the settle window.
         controller.handleFocusChange(false, onCompose: {})
-        try await Task.sleep(for: .milliseconds(320))
+        try await Task.sleep(for: .milliseconds(180))
         XCTAssertFalse(editingState.isEditing, "Avatar must resume once keyboard dismissal settles")
     }
 
@@ -1901,24 +2191,35 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
         let tbc = try XCTUnwrap(findViewController(ofType: UITabBarController.self, in: host))
         let composer = try XCTUnwrap(findSubview(ofType: ComposerUITextView.self, in: host.view))
         let tabBar = try XCTUnwrap(findSubview(ofType: UITabBar.self, in: window))
-        let chatWeb = try XCTUnwrap(
-            Self.findAllSubviews(ofType: WKWebView.self, in: host.view).first(where: \.isUserInteractionEnabled)
-        )
-        XCTAssertFalse(chatWeb.canBecomeFirstResponder, "Read-only ChatWKWebView must never steal first responder from ComposerUITextView")
+        let allWebs = Self.findAllSubviews(ofType: WKWebView.self, in: host.view)
+        XCTAssertFalse(allWebs.isEmpty)
+        for web in allWebs {
+            XCTAssertFalse(web.canBecomeFirstResponder, "Read-only chat and avatar WKWebViews must never steal first responder from ComposerUITextView")
+        }
 
-        // 1. Verify responder chain routes directly through native UIKit ChatKeyboardDockedViewController
-        //    with ZERO dead NavigationStackHostingController / UIKitNavigationController wrappers.
+        // 1. Verify responder chain routes directly from ComposerUITextView -> NativeChatComposerBarView ->
+        //    ChatKeyboardDockedViewController with ZERO UIHostingController and ZERO NavigationStack in between.
         let chainNames = sequence(first: composer as UIResponder) { $0.next }
             .prefix(20)
             .map { String(describing: type(of: $0)) }
-        XCTAssertTrue(
-            chainNames.contains { $0.contains("ChatKeyboardDockedViewController") },
+        let dockedIndex = try XCTUnwrap(
+            chainNames.firstIndex { $0.contains("ChatKeyboardDockedViewController") },
             "Expected ChatKeyboardDockedViewController in composer responder chain: \(chainNames)"
+        )
+        let prefixBeforeDocked = Array(chainNames.prefix(dockedIndex))
+        XCTAssertTrue(
+            prefixBeforeDocked.contains { $0.contains("NativeChatComposerBarView") },
+            "Expected pure-UIKit NativeChatComposerBarView directly below ChatKeyboardDockedViewController: \(prefixBeforeDocked)"
+        )
+        XCTAssertFalse(
+            prefixBeforeDocked.contains { $0.contains("UIHostingController") || $0.contains("HostingView") },
+            "Pure-UIKit composer must have ZERO UIHostingController between ComposerUITextView and ChatKeyboardDockedViewController: \(prefixBeforeDocked)"
         )
         XCTAssertFalse(
             chainNames.contains { $0.contains("NavigationStackHostingController") || $0.contains("UIKitNavigationController") },
             "Chat tab must not wrap PhoneRemoteView in an empty NavigationStack: \(chainNames)"
         )
+        XCTAssertNil(composer.textLayoutManager, "ComposerUITextView must run on deterministic TextKit 1 (NSLayoutManager)")
 
         // 2. Baseline geometry: composer sits cleanly above floating TabBar (no gap, no overlap).
         let tabBarFrame = tabBar.convert(tabBar.bounds, to: window)
@@ -1929,8 +2230,12 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
         // 3. Focus lifts composer via UIKit composerBottomConstraint; tab switch resigns cleanly;
         //    returning to Chat lands back at exact baseline (never stranded with a blank white gap).
         XCTAssertTrue(composer.becomeFirstResponder())
-        try await Task.sleep(for: .milliseconds(500))
-        let focusedFrame = composer.convert(composer.bounds, to: window)
+        var focusedFrame = composer.convert(composer.bounds, to: window)
+        for _ in 0..<30 {
+            try await Task.sleep(for: .milliseconds(50))
+            focusedFrame = composer.convert(composer.bounds, to: window)
+            if focusedFrame.maxY < baselineFrame.maxY - 120 { break }
+        }
         XCTAssertTrue(composer.isFirstResponder)
         XCTAssertLessThan(focusedFrame.maxY, baselineFrame.maxY - 120, "Explicit composerBottomConstraint must lift composer above keyboard (focused=\(focusedFrame), baseline=\(baselineFrame))")
 
@@ -1968,7 +2273,8 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
         runtime.leavingForeground()
         await runtime.background()
 
-        // 4. Deterministic unit verification of NativeComposerController self-healing paths:
+        // 4. Transient 3rd-party IME recycle (didShow 361 -> didHide 0 -> didShow 361, e.g. WeType)
+        //    must NEVER trigger auto-resign (zombieResign) or timer-driven reloadInputViews/session resets.
         let isolatedTV = ComposerUITextView(frame: CGRect(x: 0, y: 0, width: 260, height: 44), textContainer: nil)
         let testVC = UIViewController()
         testVC.view.addSubview(isolatedTV)
@@ -1976,110 +2282,51 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
         window.makeKeyAndVisible()
 
         let ctrl = NativeComposerController()
-        ctrl.hardwareKeyboardProvider = { false }
-        ctrl.activeAppStateProvider = { true }
-        ctrl.tapRecoveryMinFocusAge = .zero
-        ctrl.recoveryCooldown = .milliseconds(80)
-        ctrl.resetReFocusDelay = .milliseconds(30)
-        ctrl.autoRecoveryWatchdogDelay = .seconds(10)
+        let editingState = ComposerEditingState()
+        ctrl.editingState = editingState
         ctrl.attach(isolatedTV)
 
         XCTAssertTrue(isolatedTV.becomeFirstResponder())
         ctrl.handleFocusChange(true, onCompose: {})
-        // Simulate 3rd-party IME collapsed to 73pt globe-only dock bar; tapping composer triggers bounded reset.
+        XCTAssertFalse(editingState.isEditing, "Avatar pause must not fire synchronously during beginEditing")
+
+        // Software keyboard settles at 361pt -> pauses Avatar cleanly.
         ctrl.handleKeyboardNotification(
             name: "didShow",
-            endFrame: CGRect(x: 0, y: window.bounds.maxY - 73, width: window.bounds.width, height: 73),
+            endFrame: CGRect(x: 0, y: window.bounds.maxY - 361, width: window.bounds.width, height: 361),
+            isDidShow: true,
             isDidHide: false
         )
-        XCTAssertFalse(ctrl.hasHealthySoftwareKeyboard)
-        ctrl.handleComposerTap(isolatedTV)
-        XCTAssertEqual(ctrl.recoveryAttemptCount, 1, "Tap while collapsed to 73pt dock bar must trigger session reset")
-        XCTAssertFalse(isolatedTV.isFirstResponder, "Session reset resigns stale responder first")
-        try await Task.sleep(for: .milliseconds(80))
-        XCTAssertTrue(isolatedTV.isFirstResponder, "Session reset re-focuses composer cleanly")
-
-        // Cooldown prevents thrashing on rapid repeated taps.
-        ctrl.handleComposerTap(isolatedTV)
-        XCTAssertEqual(ctrl.recoveryAttemptCount, 1, "Cooldown must prevent rapid reset thrashing")
-
-        // Hardware keyboard suppresses software-height recovery.
-        try await Task.sleep(for: .milliseconds(100))
-        ctrl.hardwareKeyboardProvider = { true }
-        ctrl.handleComposerTap(isolatedTV)
-        XCTAssertEqual(ctrl.recoveryAttemptCount, 1, "Hardware keyboard must never trigger software-keyboard reset")
-
-        // Stale didHide from a prior resign before the keyboard presents in the current focus
-        // must NEVER prematurely resign a newly focused composer.
-        ctrl.hardwareKeyboardProvider = { false }
-        ctrl.handleFocusChange(true, onCompose: {})
-        ctrl.handleKeyboardNotification(
-            name: "didHide",
-            endFrame: CGRect(x: 0, y: window.bounds.maxY, width: window.bounds.width, height: 0),
-            isDidHide: true
-        )
-        XCTAssertEqual(ctrl.zombieResignCount, 0, "Stale didHide before presentation must not kill fresh focus")
+        XCTAssertTrue(editingState.isEditing)
         XCTAssertTrue(isolatedTV.isFirstResponder)
 
-        // Silent keyboard vanish AFTER presentation (didHide while still first responder) resigns zombie responder.
-        ctrl.handleKeyboardNotification(
-            name: "didShow",
-            endFrame: CGRect(x: 0, y: window.bounds.maxY - 329, width: window.bounds.width, height: 329),
-            isDidHide: false
-        )
-        try await Task.sleep(for: .milliseconds(320))
+        // WeType transient recycle emits didHide while still first responder -> MUST KEEP firstResponder!
+        try await Task.sleep(for: .milliseconds(350))
         ctrl.handleKeyboardNotification(
             name: "didHide",
             endFrame: CGRect(x: 0, y: window.bounds.maxY, width: window.bounds.width, height: 0),
+            isDidShow: false,
             isDidHide: true
         )
-        XCTAssertEqual(ctrl.zombieResignCount, 1, "Silent keyboardDidHide after presentation must resign zombie first responder")
-        XCTAssertFalse(isolatedTV.isFirstResponder)
-        ctrl.detach(isolatedTV)
+        XCTAssertTrue(isolatedTV.isFirstResponder, "Transient 3rd-party IME didHide must NEVER auto-resign firstResponder")
 
-        // 5. Watchdog auto-recovery must stay bounded to AT MOST 1 attempt per user focus even when
-        //    keyboard overlap remains < 120pt well past watchdog + confirm + reset + cooldown.
-        final class FocusBridgeDelegate: NSObject, UITextViewDelegate {
-            let onFocus: (Bool) -> Void
-            init(onFocus: @escaping (Bool) -> Void) { self.onFocus = onFocus }
-            func textViewDidBeginEditing(_ textView: UITextView) { onFocus(true) }
-            func textViewDidEndEditing(_ textView: UITextView) { onFocus(false) }
-        }
-        let watchdogTV = ComposerUITextView(frame: CGRect(x: 0, y: 0, width: 260, height: 44), textContainer: nil)
-        // Collapsed 1pt custom inputView keeps real UIKit keyboard overlap < 120pt natively across
-        // becomeFirstResponder() / resignFirstResponder() so the watchdog exercises the real reset path.
-        watchdogTV.inputView = UIView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
-        let watchdogVC = UIViewController()
-        watchdogVC.view.addSubview(watchdogTV)
-        window.rootViewController = watchdogVC
-        window.makeKeyAndVisible()
-
-        let watchdogCtrl = NativeComposerController()
-        watchdogCtrl.hardwareKeyboardProvider = { false }
-        watchdogCtrl.activeAppStateProvider = { true }
-        watchdogCtrl.autoRecoveryWatchdogDelay = .milliseconds(60)
-        watchdogCtrl.autoRecoveryConfirmDelay = .milliseconds(40)
-        watchdogCtrl.resetReFocusDelay = .milliseconds(25)
-        watchdogCtrl.recoveryCooldown = .milliseconds(80)
-        let bridge = FocusBridgeDelegate { focused in
-            watchdogCtrl.handleFocusChange(focused, onCompose: {})
-        }
-        watchdogTV.delegate = bridge
-        watchdogCtrl.attach(watchdogTV)
-
-        XCTAssertTrue(watchdogTV.becomeFirstResponder())
-        // Wait well past autoRecoveryWatchdogDelay + autoRecoveryConfirmDelay + resetReFocusDelay + recoveryCooldown
-        // (> 2 full cycles) while overlap stays < 120pt.
-        try await Task.sleep(for: .milliseconds(550))
-        XCTAssertEqual(
-            watchdogCtrl.recoveryAttemptCount,
-            1,
-            "Watchdog auto-recovery must fire at most once per user focus and never oscillate in a resign/re-focus loop"
+        // When WeType re-presents 75pt dock bar then 361pt panel, composer stays firstResponder with zero reset churn.
+        ctrl.handleKeyboardNotification(
+            name: "didShow",
+            endFrame: CGRect(x: 0, y: window.bounds.maxY - 75, width: window.bounds.width, height: 75),
+            isDidShow: true,
+            isDidHide: false
         )
-        XCTAssertTrue(watchdogTV.isFirstResponder, "Composer should remain focused after its single bounded watchdog reset")
-        watchdogCtrl.detach(watchdogTV)
-        watchdogTV.delegate = nil
-        _ = bridge
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertTrue(isolatedTV.isFirstResponder)
+        ctrl.handleKeyboardNotification(
+            name: "didShow",
+            endFrame: CGRect(x: 0, y: window.bounds.maxY - 361, width: window.bounds.width, height: 361),
+            isDidShow: true,
+            isDidHide: false
+        )
+        XCTAssertTrue(isolatedTV.isFirstResponder)
+        ctrl.detach(isolatedTV)
     }
 
     func testPhoneSourcesReaderOffMainMotionCallbackNeverTrapsSwift6Isolation() async throws {
@@ -2110,6 +2357,287 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
             to: now
         )
         XCTAssertEqual(records.count, 0)
+    }
+
+    func testComposerPasteSurvivesConnectingChurnAndRouteStoreSwap() async throws {
+        // 1. ComposerUITextView must stay 100% stock UIKit: TextKit 1 (NSLayoutManager), zero
+        //    UIGestureRecognizerDelegate shadowing, zero closestPosition(to:) override, and zero
+        //    custom UITapGestureRecognizer attached to the UITextView.
+        let tv = ComposerUITextView(frame: CGRect(x: 0, y: 0, width: 260, height: 44), textContainer: nil)
+        XCTAssertNil(tv.textLayoutManager, "ComposerUITextView must use TextKit 1 (NSLayoutManager)")
+        let simSel = #selector(UIGestureRecognizerDelegate.gestureRecognizer(_:shouldRecognizeSimultaneouslyWith:))
+        XCTAssertEqual(
+            ComposerUITextView.instanceMethod(for: simSel),
+            UITextView.instanceMethod(for: simSel),
+            "ComposerUITextView must never shadow UITextView's internal gestureRecognizer(_:shouldRecognizeSimultaneouslyWith:) implementation"
+        )
+        let closestSel = #selector(UITextInput.closestPosition(to:))
+        XCTAssertEqual(
+            ComposerUITextView.instanceMethod(for: closestSel),
+            UITextView.instanceMethod(for: closestSel),
+            "ComposerUITextView must not override UITextView's native closestPosition(to:)"
+        )
+        let stockTV = UITextView(usingTextLayoutManager: false)
+        XCTAssertEqual(
+            tv.gestureRecognizers?.count ?? 0,
+            stockTV.gestureRecognizers?.count ?? 0,
+            "ComposerUITextView must not attach extra custom gesture recognizers"
+        )
+
+        let (window, origRoot) = try activeWindow()
+        defer { window.rootViewController = origRoot }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let connection = AgentConnection(workspaceID: UUID(), assistantID: UUID(), instanceID: UUID(),
+                                         baseURL: URL(string: "https://unsent.invalid")!)
+        let client = try AgentClient(baseURL: connection.baseURL, credential: "fixture", assistantID: connection.assistantID)
+        let store1 = try RemoteTaskStore(file: folder.appendingPathComponent("tasks.json"), connection: connection, client: client)
+        // Advance store1's external revision (simulating a previously sent message in this session).
+        store1.setDraft("上一条消息")
+        _ = try store1.enqueue()
+        XCTAssertGreaterThan(store1.draftExternalRevision, 0)
+
+        let controller = NativeComposerController()
+        let bridge = ComposerHostBridge()
+        let dockedVC = ChatKeyboardDockedViewController(
+            store: store1,
+            composerController: controller,
+            bridge: bridge,
+            content: Text("connecting-v1")
+        )
+        window.rootViewController = dockedVC
+        window.makeKeyAndVisible()
+        dockedVC.view.layoutIfNeeded()
+
+        let composer = dockedVC.composerBar.textView
+        let initialComposerIdentity = ObjectIdentifier(composer)
+        XCTAssertTrue(composer.becomeFirstResponder())
+
+        // 2. Repeated parent content updates, bridge signal changes, AND in-place route rebind
+        //    keep the exact same pure-UIKit ComposerUITextView instance alive with zero UIHostingController.
+        for tick in 0..<5 {
+            bridge.voiceInputEnabled = (tick % 2 == 0)
+            dockedVC.update(
+                content: Text("connecting-v\(tick + 2)"),
+                store: store1,
+                composerController: controller,
+                bridge: bridge
+            )
+        }
+        let relayConnection = AgentConnection(
+            workspaceID: connection.workspaceID,
+            assistantID: connection.assistantID,
+            instanceID: connection.instanceID,
+            baseURL: URL(string: "https://relay-failover.invalid")!,
+            network: "relay",
+            relayCode: "FAILOVER"
+        )
+        let relayClient = try AgentClient(baseURL: relayConnection.baseURL, credential: "fixture", assistantID: relayConnection.assistantID)
+        try store1.rebindConnection(relayConnection, client: relayClient)
+        dockedVC.update(
+            content: Text("rebound-relay"),
+            store: store1,
+            composerController: controller,
+            bridge: bridge
+        )
+        XCTAssertEqual(ObjectIdentifier(dockedVC.composerBar.textView), initialComposerIdentity)
+
+        // 3. Pasting both plain text and rich-text payload into the focused composer commits
+        //    cleanly to store1 even with allowsEditingTextAttributes = false.
+        let pastedPayload = "连接中粘贴的测试文本 123"
+        UIPasteboard.general.string = pastedPayload
+        XCTAssertTrue(composer.canPerformAction(#selector(UIResponderStandardEditActions.paste(_:)), withSender: nil))
+        composer.paste(nil)
+        for _ in 0..<25 {
+            if composer.text == pastedPayload { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(composer.text, pastedPayload)
+        XCTAssertEqual(store1.draft, pastedPayload)
+
+        let richSuffix = " 富文本补充"
+        let richAttr = NSAttributedString(
+            string: richSuffix,
+            attributes: [.font: UIFont.boldSystemFont(ofSize: 20)]
+        )
+        if let rtfData = try? richAttr.data(
+            from: NSRange(location: 0, length: richAttr.length),
+            documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf]
+        ) {
+            UIPasteboard.general.setItems([[
+                "public.rtf": rtfData,
+                "public.utf8-plain-text": richSuffix,
+            ]])
+            composer.selectedRange = NSRange(location: (composer.text as NSString).length, length: 0)
+            composer.paste(nil)
+            let expectedCombined = pastedPayload + richSuffix
+            for _ in 0..<25 {
+                if composer.text == expectedCombined { break }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertEqual(composer.text, expectedCombined)
+            XCTAssertEqual(store1.draft, expectedCombined)
+        }
+
+        // 4. Genuine store replacement (e.g. re-pairing with reset externalRevision=0) must
+        //    preserve live pasted text and active Chinese IME markedTextRange cleanly.
+        let expectedTextBeforeSwap = composer.text ?? ""
+        let store2 = try RemoteTaskStore(file: folder.appendingPathComponent("tasks-route2.json"), connection: connection, client: client)
+        XCTAssertEqual(store2.draftExternalRevision, 0)
+        XCTAssertEqual(store2.draft, "")
+        dockedVC.update(
+            content: Text("repaired-store2"),
+            store: store2,
+            composerController: controller,
+            bridge: bridge
+        )
+        dockedVC.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(ObjectIdentifier(dockedVC.composerBar.textView), initialComposerIdentity)
+        XCTAssertEqual(composer.text, expectedTextBeforeSwap, "Store swap with reset externalRevision=0 must not erase pasted text")
+        XCTAssertEqual(store2.draft, expectedTextBeforeSwap, "Live pasted text must be committed into the replacement RemoteTaskStore")
+
+        // 5. Store swap during active Chinese Pinyin markedTextRange must keep lastSyncedText
+        //    aligned with the replacement store's committed draft so ending editing commits it.
+        if !composer.isFirstResponder {
+            XCTAssertTrue(composer.becomeFirstResponder())
+        }
+        composer.text = ""
+        composer.setMarkedText("nihao", selectedRange: NSRange(location: 5, length: 0))
+        XCTAssertNotNil(composer.markedTextRange)
+        let store3 = try RemoteTaskStore(file: folder.appendingPathComponent("tasks-route3.json"), connection: connection, client: client)
+        dockedVC.update(
+            content: Text("repaired-store3"),
+            store: store3,
+            composerController: controller,
+            bridge: bridge
+        )
+        dockedVC.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(composer.text, "nihao")
+        XCTAssertEqual(store3.draft, "", "Uncommitted Pinyin must not be prematurely written to store3")
+        _ = composer.resignFirstResponder()
+        XCTAssertEqual(store3.draft, "nihao", "Ending editing after a mid-IME store swap must still commit the final text to store3")
+
+        store1.flushDraft()
+        store2.flushDraft()
+        store3.flushDraft()
+    }
+
+    func testWeTypeMidBootDockHoldsComposeAndSendPreservesLateArrivingSuffix() async throws {
+        let (window, origRoot) = try activeWindow()
+        defer { window.rootViewController = origRoot }
+
+        // 1. While WeType is mid-boot at the 75pt accessory dock bar (overlap=75 < 120),
+        //    NativeComposerController must hold BOTH onCompose() and Avatar pause until didShow >= 120.
+        let tv = ComposerUITextView(frame: CGRect(x: 0, y: 0, width: 260, height: 44), textContainer: nil)
+        let hostVC = UIViewController()
+        hostVC.view.addSubview(tv)
+        window.rootViewController = hostVC
+        window.makeKeyAndVisible()
+
+        let controller = NativeComposerController()
+        controller.avatarPauseDelay = .milliseconds(80)
+        let editingState = ComposerEditingState()
+        controller.editingState = editingState
+        controller.attach(tv)
+        XCTAssertTrue(tv.becomeFirstResponder())
+
+        var composeCalls = 0
+        controller.handleFocusChange(true, onCompose: { composeCalls += 1 })
+        controller.handleKeyboardNotification(
+            name: "didShow",
+            endFrame: CGRect(x: 0, y: window.bounds.maxY - 75, width: window.bounds.width, height: 75),
+            isDidShow: true,
+            isDidHide: false
+        )
+        try await Task.sleep(for: .milliseconds(420))
+        XCTAssertEqual(composeCalls, 0, "onCompose must not fire while WeType is mid-boot at the 75pt dock bar")
+        XCTAssertFalse(editingState.isEditing, "Avatar pause must wait until full software keyboard settles")
+
+        // Once WeType finishes booting from 75pt -> 361pt via didChangeFrame (even without a second
+        // didShow), BOTH Avatar pause and onCompose fire cleanly once.
+        controller.handleKeyboardNotification(
+            name: "didChange",
+            endFrame: CGRect(x: 0, y: window.bounds.maxY - 361, width: window.bounds.width, height: 361),
+            isDidShow: false,
+            isDidSettle: true,
+            isDidHide: false
+        )
+        XCTAssertTrue(editingState.isEditing)
+        XCTAssertEqual(composeCalls, 1)
+
+        // Hardware/Bluetooth keyboard staying at the 75pt shortcut bar still settles after dockBootMaxWait.
+        controller.handleFocusChange(false, onCompose: {})
+        controller.resetEditingState()
+        controller.dockBootMaxWait = .milliseconds(120)
+        var hwComposeCalls = 0
+        controller.handleFocusChange(true, onCompose: { hwComposeCalls += 1 })
+        controller.handleKeyboardNotification(
+            name: "didShow",
+            endFrame: CGRect(x: 0, y: window.bounds.maxY - 75, width: window.bounds.width, height: 75),
+            isDidShow: true,
+            isDidSettle: true,
+            isDidHide: false
+        )
+        try await Task.sleep(for: .milliseconds(550))
+        XCTAssertEqual(hwComposeCalls, 1, "Hardware keyboard staying at 75pt dock must still settle onCompose after dockBootMaxWait")
+        XCTAssertTrue(editingState.isEditing, "Hardware keyboard staying at 75pt dock must still pause Avatar after dockBootMaxWait")
+        controller.detach(tv)
+
+        // 2. When a trailing sentence arrives into textView during Send (e.g. WeType fast-typing XPC
+        //    landing mid-send), NativeChatComposerBarView must preserve that trailing suffix instead
+        //    of wiping textView.text to "".
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let connection = AgentConnection(workspaceID: UUID(), assistantID: UUID(), instanceID: UUID(),
+                                         baseURL: URL(string: "https://unsent.invalid")!)
+        let client = try AgentClient(baseURL: connection.baseURL, credential: "fixture", assistantID: connection.assistantID)
+        let store = try RemoteTaskStore(file: folder.appendingPathComponent("tasks.json"), connection: connection, client: client)
+
+        let barController = NativeComposerController()
+        let bridge = ComposerHostBridge()
+        var barRef: NativeChatComposerBarView?
+        let bar = NativeChatComposerBarView(
+            store: store,
+            controller: barController,
+            bridge: bridge,
+            onSend: {
+                _ = try? store.enqueue()
+                // Simulate late-arriving WeType insertText appending sentence #2 before send clear runs.
+                barRef?.textView.text = (barRef?.textView.text ?? "") + "第二句话也别丢。"
+            }
+        )
+        barRef = bar
+        let barVC = UIViewController()
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        barVC.view.addSubview(bar)
+        NSLayoutConstraint.activate([
+            bar.leadingAnchor.constraint(equalTo: barVC.view.leadingAnchor, constant: 16),
+            bar.trailingAnchor.constraint(equalTo: barVC.view.trailingAnchor, constant: -16),
+            bar.bottomAnchor.constraint(equalTo: barVC.view.safeAreaLayoutGuide.bottomAnchor, constant: -8),
+        ])
+        window.rootViewController = barVC
+        window.makeKeyAndVisible()
+        barVC.view.layoutIfNeeded()
+
+        XCTAssertTrue(bar.textView.becomeFirstResponder())
+        bar.textView.insertText("第一句话。")
+        XCTAssertEqual(store.draft, "第一句话。")
+
+        let sendButton = try XCTUnwrap(
+            Self.findAllSubviews(ofType: UIButton.self, in: bar).first {
+                $0.accessibilityIdentifier == "assistant.send"
+            }
+        )
+        sendButton.sendActions(for: .touchUpInside)
+
+        XCTAssertEqual(store.tasks.last?.input, "第一句话。")
+        XCTAssertEqual(bar.textView.text, "第二句话也别丢。", "Late-arriving trailing text during send must be preserved in composer")
+        XCTAssertEqual(store.draft, "第二句话也别丢。", "Preserved trailing text must sync back into store.draft")
+        store.background()
     }
 
     private func switchTabs(

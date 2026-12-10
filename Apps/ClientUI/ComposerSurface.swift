@@ -179,13 +179,14 @@ struct MacComposerAdaptiveLayout: Layout {
 #else
 import UIKit
 import OSLog
-#if canImport(GameController)
-import GameController
-#endif
+import Observation
+import PhotosUI
+import UniformTypeIdentifiers
+import MoMoAgentClient
 
-/// Privacy-safe rolling diagnostics for iOS keyboard lifecycle, frame transitions, and recovery.
-/// Logs ONLY static event names, frame dimensions, responder booleans, and IME language identifier —
-/// never user text or message content.
+/// Privacy-safe rolling diagnostics for iOS keyboard lifecycle, frame transitions, and UITextInput milestones.
+/// Logs ONLY static event names, frame dimensions, text length counts, responder booleans, and IME language
+/// identifier — never user text or message content.
 enum KeyboardDiagnosticsLog {
     private static let logger = Logger(subsystem: "com.momoagent.ios", category: "Keyboard")
     private static let queue = DispatchQueue(label: "com.momoagent.ios.keyboard-diag", qos: .utility)
@@ -219,19 +220,41 @@ enum KeyboardDiagnosticsLog {
     }
 }
 
-/// Native UIKit container that owns iOS chat keyboard layout directly via an explicit
-/// `composerBottomConstraint` pinned to `view.safeAreaLayoutGuide.bottomAnchor` instead of
-/// SwiftUI `.safeAreaInset(edge: .bottom)` or `UIView.keyboardLayoutGuide` inside `TabView`.
+/// Imperative + leaf-observable bridge between the chat screen and the pure-UIKit
+/// `NativeChatComposerBarView` so parent SwiftUI re-renders during connecting/recovery never
+/// rebuild or touch `ComposerUITextView`.
+@MainActor @Observable
+final class ComposerHostBridge {
+    var focusRequestToken: UInt64 = 0
+    var voiceInputEnabled: Bool = true
+    @ObservationIgnored var openLiveVoice: (@MainActor @Sendable () -> Void)?
+    @ObservationIgnored var canDictate: () -> Bool = { false }
+    @ObservationIgnored var dictate: (@Sendable ([Float]) async throws -> String)?
+    @ObservationIgnored var stopPlayback: () async -> Void = {}
+    @ObservationIgnored var onCompose: () -> Void = {}
+    @ObservationIgnored var onSent: () -> Void = {}
+    @ObservationIgnored var onPreviewAttachment: (AgentAttachment) -> Void = { _ in }
+    @ObservationIgnored var onError: (String) -> Void = { _ in }
+}
+
+/// Native UIKit container that docks the pure-UIKit `NativeChatComposerBarView` directly inside
+/// `ChatKeyboardDockedViewController` via an explicit `composerBottomConstraint` pinned to
+/// `view.safeAreaLayoutGuide.bottomAnchor` — with ZERO `UIHostingController` and ZERO
+/// `UIViewRepresentable` wrapping `ComposerUITextView`:
 /// - Eliminates both SwiftUI keyboard safe-area blank-gap desyncs and iOS 26/27
 ///   `UIKeyboardLayoutGuide` corruption after `UITabBarController` tab round-trips;
-/// - Keeps keyboard show/hide/3rd-party IME height changes strictly inside UIKit AutoLayout
-///   (`contentHost.safeAreaRegions = [.container]`, `composerHost.safeAreaRegions = []`);
+/// - Eliminates `UIHostingController(sizingOptions: [.intrinsicContentSize])` ↔ `UITextView`
+///   sizing feedback loops during 3rd-party Chinese IME (`markedTextRange`) composition;
 /// - Cleanly resigns the chat composer and resets the bottom offset in `viewWillDisappear`
 ///   before tab switches or modals detach it.
-struct ChatKeyboardDockedContainer<Content: View, Composer: View>: View {
+struct ChatKeyboardDockedContainer<Content: View>: View {
+    let store: RemoteTaskStore
     let composerController: NativeComposerController
+    let editingState: ComposerEditingState
+    let bridge: ComposerHostBridge
+    var prompt: String = String(localized: "发消息给 MoMo")
+    let onSend: () -> Void
     @ViewBuilder let content: () -> Content
-    @ViewBuilder let composer: () -> Composer
 
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
@@ -242,15 +265,20 @@ struct ChatKeyboardDockedContainer<Content: View, Composer: View>: View {
 
     var body: some View {
         ChatKeyboardDockedRepresentable(
+            store: store,
             composerController: composerController,
-            content: bridged(content()),
-            composer: bridged(composer().fixedSize(horizontal: false, vertical: true))
+            editingState: editingState,
+            bridge: bridge,
+            earphone: earphone,
+            prompt: prompt,
+            onSend: onSend,
+            content: bridgedContent(content())
         )
         .ignoresSafeArea(.keyboard, edges: .bottom)
         .ignoresSafeArea(.container, edges: [.top, .bottom])
     }
 
-    private func bridged<V: View>(_ view: V) -> some View {
+    private func bridgedContent<V: View>(_ view: V) -> some View {
         view
             .environment(\.scenePhase, scenePhase)
             .environment(\.openURL, openURL)
@@ -261,40 +289,78 @@ struct ChatKeyboardDockedContainer<Content: View, Composer: View>: View {
     }
 }
 
-private struct ChatKeyboardDockedRepresentable<Content: View, Composer: View>: UIViewControllerRepresentable {
+private struct ChatKeyboardDockedRepresentable<Content: View>: UIViewControllerRepresentable {
+    let store: RemoteTaskStore
     let composerController: NativeComposerController
+    let editingState: ComposerEditingState
+    let bridge: ComposerHostBridge
+    let earphone: EarphoneCaptureRuntime?
+    let prompt: String
+    let onSend: () -> Void
     let content: Content
-    let composer: Composer
 
-    func makeUIViewController(context: Context) -> ChatKeyboardDockedViewController<Content, Composer> {
+    func makeUIViewController(context: Context) -> ChatKeyboardDockedViewController<Content> {
         ChatKeyboardDockedViewController(
+            store: store,
             composerController: composerController,
-            content: content,
-            composer: composer
+            editingState: editingState,
+            bridge: bridge,
+            earphone: earphone,
+            prompt: prompt,
+            onSend: onSend,
+            content: content
         )
     }
 
-    func updateUIViewController(_ controller: ChatKeyboardDockedViewController<Content, Composer>, context: Context) {
-        controller.composerController = composerController
-        controller.update(content: content, composer: composer)
+    func updateUIViewController(_ controller: ChatKeyboardDockedViewController<Content>, context: Context) {
+        controller.update(
+            content: content,
+            store: store,
+            composerController: composerController,
+            editingState: editingState,
+            bridge: bridge,
+            earphone: earphone,
+            prompt: prompt,
+            onSend: onSend
+        )
     }
 }
 
 @MainActor
-final class ChatKeyboardDockedViewController<Content: View, Composer: View>: UIViewController {
+final class ChatKeyboardDockedViewController<Content: View>: UIViewController {
     weak var composerController: NativeComposerController?
     private let contentHost: UIHostingController<Content>
-    private let composerHost: UIHostingController<Composer>
+    let composerBar: NativeChatComposerBarView
     private var composerBottomConstraint: NSLayoutConstraint?
     private var keyboardOverlapFromBottom: CGFloat = 0
     private var isViewVisible = false
+    private let composerVerticalMargin: CGFloat = 8
+    private let composerHorizontalMargin: CGFloat = 16
     nonisolated(unsafe) private var keyboardObservers: [NSObjectProtocol] = []
 
-    init(composerController: NativeComposerController, content: Content, composer: Composer) {
+    init(
+        store: RemoteTaskStore?,
+        composerController: NativeComposerController,
+        editingState: ComposerEditingState? = nil,
+        bridge: ComposerHostBridge? = nil,
+        earphone: EarphoneCaptureRuntime? = nil,
+        prompt: String = String(localized: "发消息给 MoMo"),
+        onSend: @escaping () -> Void = {},
+        content: Content
+    ) {
         self.composerController = composerController
         self.contentHost = UIHostingController(rootView: content)
-        self.composerHost = UIHostingController(rootView: composer)
+        self.composerBar = NativeChatComposerBarView(
+            store: store,
+            controller: composerController,
+            editingState: editingState,
+            bridge: bridge,
+            earphone: earphone,
+            prompt: prompt,
+            onSend: onSend
+        )
         super.init(nibName: nil, bundle: nil)
+        self.composerBar.presentingViewController = { [weak self] in self }
     }
 
     @available(*, unavailable)
@@ -317,23 +383,19 @@ final class ChatKeyboardDockedViewController<Content: View, Composer: View>: UIV
         contentHost.view.setContentHuggingPriority(.defaultLow, for: .vertical)
         contentHost.view.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
 
-        composerHost.safeAreaRegions = []
-        composerHost.sizingOptions = [.intrinsicContentSize]
-        composerHost.view.backgroundColor = .clear
-        composerHost.view.translatesAutoresizingMaskIntoConstraints = false
-        composerHost.view.setContentHuggingPriority(.required, for: .vertical)
-        composerHost.view.setContentCompressionResistancePriority(UILayoutPriority(751), for: .vertical)
+        composerBar.translatesAutoresizingMaskIntoConstraints = false
+        composerBar.setContentHuggingPriority(.required, for: .vertical)
+        composerBar.setContentCompressionResistancePriority(UILayoutPriority(751), for: .vertical)
 
         addChild(contentHost)
         view.addSubview(contentHost.view)
         contentHost.didMove(toParent: self)
 
-        addChild(composerHost)
-        view.addSubview(composerHost.view)
-        composerHost.didMove(toParent: self)
+        view.addSubview(composerBar)
 
-        let bottomConstraint = composerHost.view.bottomAnchor.constraint(
-            equalTo: view.safeAreaLayoutGuide.bottomAnchor
+        let bottomConstraint = composerBar.bottomAnchor.constraint(
+            equalTo: view.safeAreaLayoutGuide.bottomAnchor,
+            constant: -composerVerticalMargin
         )
         composerBottomConstraint = bottomConstraint
 
@@ -341,10 +403,10 @@ final class ChatKeyboardDockedViewController<Content: View, Composer: View>: UIV
             contentHost.view.topAnchor.constraint(equalTo: view.topAnchor),
             contentHost.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             contentHost.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            contentHost.view.bottomAnchor.constraint(equalTo: composerHost.view.topAnchor),
+            contentHost.view.bottomAnchor.constraint(equalTo: composerBar.topAnchor, constant: -composerVerticalMargin),
 
-            composerHost.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            composerHost.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            composerBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: composerHorizontalMargin),
+            composerBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -composerHorizontalMargin),
             bottomConstraint,
         ])
 
@@ -371,6 +433,8 @@ final class ChatKeyboardDockedViewController<Content: View, Composer: View>: UIV
         // Always resign before UITabBarController or a modal detaches the Chat tab so
         // out-of-process 3rd-party IMEs (e.g. WeType) never get stranded on an orphaned responder.
         composerController?.blur(reason: "viewWillDisappear")
+        composerController?.resetEditingState()
+        composerBar.cancelTransientInputs()
         keyboardOverlapFromBottom = 0
         applyKeyboardBottomOffset(animated: false)
     }
@@ -380,9 +444,27 @@ final class ChatKeyboardDockedViewController<Content: View, Composer: View>: UIV
         applyKeyboardBottomOffset(animated: false)
     }
 
-    func update(content: Content, composer: Composer) {
+    func update(
+        content: Content,
+        store: RemoteTaskStore?,
+        composerController: NativeComposerController,
+        editingState: ComposerEditingState? = nil,
+        bridge: ComposerHostBridge? = nil,
+        earphone: EarphoneCaptureRuntime? = nil,
+        prompt: String = String(localized: "发消息给 MoMo"),
+        onSend: @escaping () -> Void = {}
+    ) {
         contentHost.rootView = content
-        composerHost.rootView = composer
+        self.composerController = composerController
+        composerBar.updateConfiguration(
+            store: store,
+            controller: composerController,
+            editingState: editingState,
+            bridge: bridge,
+            earphone: earphone,
+            prompt: prompt,
+            onSend: onSend
+        )
     }
 
     private func installKeyboardObservers() {
@@ -462,7 +544,7 @@ final class ChatKeyboardDockedViewController<Content: View, Composer: View>: UIV
     private func applyKeyboardBottomOffset(animated: Bool, duration: Double = 0, curveRaw: UInt = 7) {
         guard let composerBottomConstraint else { return }
         let liftAboveSafeArea = max(0, keyboardOverlapFromBottom - view.safeAreaInsets.bottom)
-        let targetConstant = -liftAboveSafeArea
+        let targetConstant = -(composerVerticalMargin + liftAboveSafeArea)
         guard abs(composerBottomConstraint.constant - targetConstant) > 0.5 else { return }
         composerBottomConstraint.constant = targetConstant
         guard view.window != nil else { return }
@@ -479,58 +561,47 @@ final class ChatKeyboardDockedViewController<Content: View, Composer: View>: UIV
 
 /// Isolated editing flag observed ONLY by `RemoteIdentityHeader` so pausing the Avatar WKWebView
 /// while the keyboard is up never re-evaluates `RemoteConversationView`, `PhoneTranscriptHost`,
-/// or `ClientComposer`.
+/// or `NativeChatComposerBarView`.
 @MainActor @Observable
 final class ComposerEditingState {
     var isEditing = false
 }
 
-/// Direct UIKit responder handle for the iOS chat composer so tap-to-focus, blur, IME commit,
-/// lifecycle teardown, and 3rd-party IME desync recovery run natively without stalling behind
-/// SwiftUI `@FocusState` or `.safeAreaInset` attribute-graph propagation.
+/// Direct UIKit responder & lifecycle controller for the iOS chat composer.
+/// - Defers programmatic `becomeFirstResponder()` off SwiftUI transactions;
+/// - Resigns cleanly on tab switch (`viewWillDisappear`), modal presentation, downward transcript
+///   drag, and `didEnterBackground`;
+/// - Defers Avatar `WKWebView` pause until after `keyboardDidShow` (or settle delay) so zero WebKit
+///   JS IPC competes with 3rd-party IME `RTIInputSystemSession` handshakes during `beginEditing`;
+/// - Never invokes timer-driven input-view reloads, responder resign/re-focus resets, or
+///   `keyboardDidHide` auto-resigns that break 3rd-party keyboard extensions.
 @MainActor
 final class NativeComposerController {
     weak var textView: ComposerUITextView?
     weak var editingState: ComposerEditingState?
-    /// Non-`@Observable` focus mirror so `UITextViewDelegate.textViewDidBeginEditing` /
-    /// `textViewDidEndEditing` never mutate SwiftUI `@State` synchronously inside
-    /// `becomeFirstResponder()` / `resignFirstResponder()`.
     private(set) var isFocused = false
     private(set) var lastKeyboardOverlap: CGFloat = 0
     private(set) var lastFocusBeganAt: ContinuousClock.Instant?
-    private(set) var recoveryAttemptCount = 0
-    private(set) var zombieResignCount = 0
 
-    /// Injectable environment probes for deterministic unit testing.
-    var hardwareKeyboardProvider: () -> Bool = {
-        #if canImport(GameController)
-        return GCKeyboard.coalesced != nil
-        #else
-        return false
-        #endif
-    }
-    var activeAppStateProvider: () -> Bool = {
-        UIApplication.shared.applicationState == .active
-    }
-    var autoRecoveryWatchdogDelay: Duration = .milliseconds(750)
-    var autoRecoveryConfirmDelay: Duration = .milliseconds(350)
-    var resetReFocusDelay: Duration = .milliseconds(60)
-    var tapRecoveryMinFocusAge: Duration = .milliseconds(450)
-    var recoveryCooldown: Duration = .milliseconds(1200)
-
-    static let healthySoftwareKeyboardMinOverlap: CGFloat = 120
+    /// Settle delays for pausing/resuming the Avatar WKWebView off the critical IME handshake window.
+    var avatarPauseDelay: Duration = .milliseconds(400)
+    var avatarResumeSettleDelay: Duration = .milliseconds(250)
+    /// Upper bound for holding compose/avatar pause while a 75pt dock-only bar is shown (allows
+    /// WeType to finish cold-booting to 361pt, while hardware/Bluetooth keyboards still settle cleanly).
+    var dockBootMaxWait: Duration = .milliseconds(1500)
 
     private var pendingFocus: (active: Bool, moveCaretToEnd: Bool) = (false, false)
     private var focusGeneration: UInt64 = 0
     private var focusComposeTask: Task<Void, Never>?
+    private var pendingComposeAction: (() -> Void)?
     private var editingStateTask: Task<Void, Never>?
-    private var recoveryTask: Task<Void, Never>?
-    private var sessionResetTask: Task<Void, Never>?
-    private var didAutoRecoverThisFocus = false
-    private var sawKeyboardPresentInCurrentFocus = false
-    private var lastRecoveryAt: ContinuousClock.Instant?
-    private var isPerformingSessionReset = false
     nonisolated(unsafe) private var lifecycleObservers: [NSObjectProtocol] = []
+
+    /// True when UIKit has presented only the 75pt accessory dock while a 3rd-party keyboard
+    /// extension (e.g. WeType) is still cold-booting its full software keyboard panel.
+    private var isMidDockOnlyKeyboardBoot: Bool {
+        lastKeyboardOverlap > 0 && lastKeyboardOverlap < 120
+    }
 
     init() {}
 
@@ -541,21 +612,17 @@ final class NativeComposerController {
         }
     }
 
-    var isWithinInitialFocusGraceWindow: Bool {
-        guard isFocused, let began = lastFocusBeganAt else { return false }
-        return began.duration(to: .now) < .milliseconds(120)
-    }
-
-    var hasHealthySoftwareKeyboard: Bool {
-        hardwareKeyboardProvider() || lastKeyboardOverlap >= Self.healthySoftwareKeyboardMinOverlap
-    }
-
     func attach(_ view: ComposerUITextView) {
+        if textView === view {
+            if pendingFocus.active, view.window != nil {
+                let moveEnd = pendingFocus.moveCaretToEnd
+                pendingFocus = (false, false)
+                scheduleFocus(on: view, moveCaretToEnd: moveEnd)
+            }
+            return
+        }
         textView = view
         installLifecycleObserversIfNeeded()
-        view.onTapWhileFocused = { [weak self] tapped in
-            self?.handleComposerTap(tapped)
-        }
         view.onWindowAttached = { [weak self, weak view] in
             guard let self, let view, self.pendingFocus.active else { return }
             let moveEnd = self.pendingFocus.moveCaretToEnd
@@ -573,18 +640,16 @@ final class NativeComposerController {
         guard textView === view else { return }
         cancelPendingFocus()
         cancelPendingComposeScroll()
-        cancelRecoveryTask()
-        cancelSessionReset()
+        editingStateTask?.cancel()
+        editingStateTask = nil
         textView = nil
         isFocused = false
-        sawKeyboardPresentInCurrentFocus = false
         lastFocusBeganAt = nil
         removeLifecycleObservers()
     }
 
     func focus(moveCaretToEnd: Bool = false) {
         focusGeneration &+= 1
-        cancelSessionReset()
         guard let textView else {
             pendingFocus = (true, moveCaretToEnd)
             return
@@ -605,8 +670,6 @@ final class NativeComposerController {
     func blur(reason: String = "explicit") {
         cancelPendingFocus()
         cancelPendingComposeScroll()
-        cancelRecoveryTask()
-        cancelSessionReset()
         guard let textView, textView.isFirstResponder else { return }
         KeyboardDiagnosticsLog.record("blur", details: "reason=\(reason) overlap=\(Int(lastKeyboardOverlap))")
         textView.resignFirstResponder()
@@ -621,87 +684,50 @@ final class NativeComposerController {
     func handleFocusChange(_ focused: Bool, onCompose: @escaping () -> Void) {
         isFocused = focused
         cancelPendingComposeScroll()
-        cancelRecoveryTask()
         if focused {
-            let resumingFromReset = isPerformingSessionReset
             lastFocusBeganAt = .now
-            didAutoRecoverThisFocus = resumingFromReset
-            sawKeyboardPresentInCurrentFocus = false
             let lang = textView?.textInputMode?.primaryLanguage ?? "nil"
             KeyboardDiagnosticsLog.record(
                 "beginEditing",
-                details: "overlap=\(Int(lastKeyboardOverlap)) lang=\(lang) hw=\(hardwareKeyboardProvider()) fromReset=\(resumingFromReset)"
+                details: "overlap=\(Int(lastKeyboardOverlap)) lang=\(lang)"
             )
-            // Bound automatic recovery to at most once per user-initiated focus so a persistently
-            // broken 3rd-party IME or unrecognized hardware keyboard never oscillates in a loop.
-            if !resumingFromReset {
-                armPostFocusHealthWatchdog()
+            // Defer Avatar WKWebView pause past the initial 3rd-party IME RTI handshake window
+            // (or immediately once keyboardDidShow confirms the software keyboard is settled).
+            scheduleEditingStateUpdate(focused: true, delay: avatarPauseDelay)
+            // Wait until the iOS keyboard presentation settles before asking WKWebView to scroll
+            // or prewarming network routes; if a 3rd-party keyboard is still mid-boot at the 75pt
+            // dock bar, wait up to `dockBootMaxWait` (releasing early when didShow/didChange >= 120).
+            pendingComposeAction = onCompose
+            focusComposeTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(320))
+                guard !Task.isCancelled, let self, self.isFocused, self.textView?.isFirstResponder == true else { return }
+                if self.isMidDockOnlyKeyboardBoot {
+                    let extraWait = self.dockBootMaxWait
+                    if extraWait > .zero {
+                        try? await Task.sleep(for: extraWait)
+                    }
+                    guard !Task.isCancelled, self.isFocused, self.textView?.isFirstResponder == true else { return }
+                }
+                self.consumePendingComposeAction()
             }
         } else {
             lastFocusBeganAt = nil
-            sawKeyboardPresentInCurrentFocus = false
-            KeyboardDiagnosticsLog.record("endEditing", details: "overlap=\(Int(lastKeyboardOverlap)) reset=\(isPerformingSessionReset)")
-        }
-        editingStateTask?.cancel()
-        editingStateTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            if !focused {
-                // Brief settle delay before resuming the Avatar WKWebView on keyboard dismiss so
-                // rapid collapse/expand cycles never wake WebKit DisplayLink mid-transition.
-                try? await Task.sleep(for: .milliseconds(250))
-                guard !Task.isCancelled, !self.isFocused else { return }
-            }
-            if self.editingState?.isEditing != focused {
-                self.editingState?.isEditing = focused
-            }
-        }
-        guard focused else { return }
-        // Wait until the iOS keyboard presentation settles before asking WKWebView to scroll,
-        // without mutating SwiftUI @State inside textViewDidBeginEditing / textViewDidEndEditing.
-        focusComposeTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(320))
-            guard !Task.isCancelled, let self, self.isFocused, self.textView?.isFirstResponder == true else { return }
-            onCompose()
+            pendingComposeAction = nil
+            KeyboardDiagnosticsLog.record("endEditing", details: "overlap=\(Int(lastKeyboardOverlap))")
+            scheduleEditingStateUpdate(focused: false, delay: avatarResumeSettleDelay)
         }
     }
 
-    /// If the user taps an already-focused composer while the software keyboard is missing or
-    /// collapsed to a 3rd-party IME dock-only bar (<120pt, e.g. 73pt globe bar), reset the input
-    /// session cleanly instead of leaving UIKit trapped in the AutoFill edit menu.
-    func handleComposerTap(_ tappedView: ComposerUITextView) {
-        guard tappedView === textView,
-              tappedView.isFirstResponder,
-              tappedView.window != nil,
-              !isPerformingSessionReset,
-              activeAppStateProvider(),
-              !hardwareKeyboardProvider(),
-              lastKeyboardOverlap < Self.healthySoftwareKeyboardMinOverlap else { return }
-        if let began = lastFocusBeganAt, began.duration(to: .now) < tapRecoveryMinFocusAge {
-            return
-        }
-        if let lastRecoveryAt, lastRecoveryAt.duration(to: .now) < recoveryCooldown {
-            return
-        }
-        KeyboardDiagnosticsLog.record("tapReset", details: "overlap=\(Int(lastKeyboardOverlap))")
-        didAutoRecoverThisFocus = true
-        lastRecoveryAt = .now
-        performBoundedSessionReset(on: tappedView)
+    private func consumePendingComposeAction() {
+        guard let action = pendingComposeAction else { return }
+        pendingComposeAction = nil
+        action()
     }
 
     func cancelPendingComposeScroll() {
         focusComposeTask?.cancel()
         focusComposeTask = nil
-    }
-
-    private func cancelRecoveryTask() {
-        recoveryTask?.cancel()
-        recoveryTask = nil
-    }
-
-    private func cancelSessionReset() {
-        sessionResetTask?.cancel()
-        sessionResetTask = nil
-        isPerformingSessionReset = false
+        pendingComposeAction = nil
     }
 
     func resetEditingState() {
@@ -712,32 +738,54 @@ final class NativeComposerController {
         }
     }
 
+    private func scheduleEditingStateUpdate(focused: Bool, delay: Duration) {
+        editingStateTask?.cancel()
+        editingStateTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            if delay > .zero {
+                try? await Task.sleep(for: delay)
+            }
+            guard !Task.isCancelled, self.isFocused == focused else { return }
+            if focused, self.isMidDockOnlyKeyboardBoot {
+                // Hold Avatar WKWebView JS IPC while WeType cold-boots at the 75pt dock bar,
+                // with an upper-bound fallback for external hardware keyboards that remain at ~55-75pt.
+                if self.dockBootMaxWait > .zero {
+                    try? await Task.sleep(for: self.dockBootMaxWait)
+                }
+                guard !Task.isCancelled, self.isFocused == focused else { return }
+            }
+            if self.editingState?.isEditing != focused {
+                self.editingState?.isEditing = focused
+            }
+        }
+    }
+
     private func installLifecycleObserversIfNeeded() {
         guard lifecycleObservers.isEmpty else { return }
         let center = NotificationCenter.default
         let willShow = center.addObserver(forName: UIResponder.keyboardWillShowNotification, object: nil, queue: .main) { [weak self] note in
             let endFrame = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue
-            MainActor.assumeIsolated { self?.handleKeyboardNotification(name: "willShow", endFrame: endFrame, isDidHide: false) }
+            MainActor.assumeIsolated { self?.handleKeyboardNotification(name: "willShow", endFrame: endFrame, isDidSettle: false, isDidHide: false) }
         }
         let didShow = center.addObserver(forName: UIResponder.keyboardDidShowNotification, object: nil, queue: .main) { [weak self] note in
             let endFrame = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue
-            MainActor.assumeIsolated { self?.handleKeyboardNotification(name: "didShow", endFrame: endFrame, isDidHide: false) }
+            MainActor.assumeIsolated { self?.handleKeyboardNotification(name: "didShow", endFrame: endFrame, isDidSettle: true, isDidHide: false) }
         }
         let willChange = center.addObserver(forName: UIResponder.keyboardWillChangeFrameNotification, object: nil, queue: .main) { [weak self] note in
             let endFrame = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue
-            MainActor.assumeIsolated { self?.handleKeyboardNotification(name: "willChange", endFrame: endFrame, isDidHide: false) }
+            MainActor.assumeIsolated { self?.handleKeyboardNotification(name: "willChange", endFrame: endFrame, isDidSettle: false, isDidHide: false) }
         }
         let didChange = center.addObserver(forName: UIResponder.keyboardDidChangeFrameNotification, object: nil, queue: .main) { [weak self] note in
             let endFrame = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue
-            MainActor.assumeIsolated { self?.handleKeyboardNotification(name: "didChange", endFrame: endFrame, isDidHide: false) }
+            MainActor.assumeIsolated { self?.handleKeyboardNotification(name: "didChange", endFrame: endFrame, isDidSettle: true, isDidHide: false) }
         }
         let willHide = center.addObserver(forName: UIResponder.keyboardWillHideNotification, object: nil, queue: .main) { [weak self] note in
             let endFrame = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue
-            MainActor.assumeIsolated { self?.handleKeyboardNotification(name: "willHide", endFrame: endFrame, isDidHide: false) }
+            MainActor.assumeIsolated { self?.handleKeyboardNotification(name: "willHide", endFrame: endFrame, isDidSettle: false, isDidHide: false) }
         }
         let didHide = center.addObserver(forName: UIResponder.keyboardDidHideNotification, object: nil, queue: .main) { [weak self] note in
             let endFrame = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue
-            MainActor.assumeIsolated { self?.handleKeyboardNotification(name: "didHide", endFrame: endFrame, isDidHide: true) }
+            MainActor.assumeIsolated { self?.handleKeyboardNotification(name: "didHide", endFrame: endFrame, isDidSettle: false, isDidHide: true) }
         }
         let inputMode = center.addObserver(forName: UITextInputMode.currentInputModeDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -748,8 +796,8 @@ final class NativeComposerController {
         }
         let didEnterBackground = center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
-                // Cleanly tear down the RTI input session before another app (e.g. WeChat) claims the
-                // shared 3rd-party keyboard extension process, preventing zombie firstResponder on return.
+                // Cleanly tear down the RTI input session before another app claims the shared
+                // 3rd-party keyboard extension process, preventing zombie firstResponder on return.
                 self?.blur(reason: "didEnterBackground")
             }
         }
@@ -765,40 +813,28 @@ final class NativeComposerController {
         lifecycleObservers.removeAll()
     }
 
-    func handleKeyboardNotification(name: String, endFrame: CGRect?, isDidHide: Bool) {
+    func handleKeyboardNotification(name: String, endFrame: CGRect?, isDidShow: Bool = false, isDidSettle: Bool = false, isDidHide: Bool) {
         guard let tv = textView else { return }
         let overlap = computeKeyboardOverlap(endFrame: endFrame)
         lastKeyboardOverlap = isDidHide ? 0 : overlap
-        if !isDidHide, isFocused, lastKeyboardOverlap >= 40 {
-            sawKeyboardPresentInCurrentFocus = true
-        }
-        if lastKeyboardOverlap >= Self.healthySoftwareKeyboardMinOverlap {
-            cancelRecoveryTask()
-        }
         if let endFrame {
             KeyboardDiagnosticsLog.record(name, details: "endH=\(Int(endFrame.height)) overlap=\(Int(lastKeyboardOverlap)) firstResp=\(tv.isFirstResponder)")
         } else {
             KeyboardDiagnosticsLog.record(name, details: "end=nil overlap=\(Int(lastKeyboardOverlap)) firstResp=\(tv.isFirstResponder)")
         }
-
-        // Self-Heal #1: Keyboard vanished completely AFTER having presented during the current focus
-        // session while the composer is still first responder (e.g. 3rd-party IME extension dropped
-        // its remote scene). Gating on `isFocused && sawKeyboardPresentInCurrentFocus && age >= 300ms`
-        // prevents a stale `didHide` from a prior resign flushing inside `becomeFirstResponder()`
-        // from falsely killing a brand-new focus session.
-        if isDidHide,
-           isFocused,
-           sawKeyboardPresentInCurrentFocus,
-           !isPerformingSessionReset,
-           let began = lastFocusBeganAt,
-           began.duration(to: .now) >= .milliseconds(300),
-           tv.isFirstResponder,
-           tv.window != nil,
-           activeAppStateProvider() {
-            sawKeyboardPresentInCurrentFocus = false
-            zombieResignCount += 1
-            KeyboardDiagnosticsLog.record("zombieResign", details: "count=\(zombieResignCount)")
-            tv.resignFirstResponder()
+        // Pause Avatar WKWebView and fire deferred compose work once a full software keyboard has
+        // finished presenting (via either didShow or didChangeFrame expansion from 75pt -> 361pt).
+        if (isDidShow || isDidSettle), isFocused, lastKeyboardOverlap >= 120 {
+            if editingState?.isEditing != true {
+                editingStateTask?.cancel()
+                editingStateTask = nil
+                editingState?.isEditing = true
+            }
+            if tv.isFirstResponder {
+                focusComposeTask?.cancel()
+                focusComposeTask = nil
+                consumePendingComposeAction()
+            }
         }
     }
 
@@ -811,78 +847,6 @@ final class NativeComposerController {
         return max(0, window.bounds.maxY - intersection.minY)
     }
 
-    private func armPostFocusHealthWatchdog() {
-        cancelRecoveryTask()
-        let gen = focusGeneration
-        recoveryTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            do { try await Task.sleep(for: self.autoRecoveryWatchdogDelay) } catch { return }
-            guard !Task.isCancelled,
-                  self.focusGeneration == gen,
-                  self.isFocused,
-                  !self.didAutoRecoverThisFocus,
-                  !self.isPerformingSessionReset,
-                  let tv = self.textView,
-                  tv.isFirstResponder,
-                  tv.window != nil,
-                  self.activeAppStateProvider(),
-                  !self.hardwareKeyboardProvider(),
-                  self.lastKeyboardOverlap < Self.healthySoftwareKeyboardMinOverlap else { return }
-
-            if let lastRecoveryAt = self.lastRecoveryAt,
-               lastRecoveryAt.duration(to: .now) < self.recoveryCooldown {
-                return
-            }
-            self.didAutoRecoverThisFocus = true
-            self.lastRecoveryAt = .now
-            KeyboardDiagnosticsLog.record("watchdogReload", details: "overlap=\(Int(self.lastKeyboardOverlap))")
-            tv.reloadInputViews()
-
-            do { try await Task.sleep(for: self.autoRecoveryConfirmDelay) } catch { return }
-            guard !Task.isCancelled,
-                  self.focusGeneration == gen,
-                  self.isFocused,
-                  !self.isPerformingSessionReset,
-                  let tv2 = self.textView,
-                  tv2.isFirstResponder,
-                  tv2.window != nil,
-                  self.activeAppStateProvider(),
-                  !self.hardwareKeyboardProvider(),
-                  self.lastKeyboardOverlap < Self.healthySoftwareKeyboardMinOverlap else { return }
-
-            KeyboardDiagnosticsLog.record("watchdogReset", details: "overlap=\(Int(self.lastKeyboardOverlap))")
-            self.performBoundedSessionReset(on: tv2)
-        }
-    }
-
-    private func performBoundedSessionReset(on textView: ComposerUITextView) {
-        recoveryAttemptCount += 1
-        lastRecoveryAt = .now
-        focusGeneration &+= 1
-        let gen = focusGeneration
-        sessionResetTask?.cancel()
-        sessionResetTask = nil
-        isPerformingSessionReset = true
-        textView.resignFirstResponder()
-        let delay = resetReFocusDelay
-        sessionResetTask = Task { @MainActor [weak self, weak textView] in
-            defer {
-                if let self, self.focusGeneration == gen {
-                    self.isPerformingSessionReset = false
-                    self.sessionResetTask = nil
-                }
-            }
-            do { try await Task.sleep(for: delay) } catch { return }
-            guard !Task.isCancelled,
-                  let self, let textView,
-                  self.focusGeneration == gen,
-                  textView.window != nil,
-                  self.activeAppStateProvider(),
-                  !textView.isFirstResponder else { return }
-            _ = textView.becomeFirstResponder()
-        }
-    }
-
     /// Commits any in-flight IME marked text (e.g. Chinese Pinyin) right before sending so the
     /// final uncommitted syllable is never dropped when tapping Send.
     func commitPendingText() -> String {
@@ -891,13 +855,12 @@ final class NativeComposerController {
             textView.unmarkText()
         }
         textView.updatePlaceholderVisibility()
-        textView.setNeedsLayout()
         return textView.text ?? ""
     }
 
     /// Defers programmatic `becomeFirstResponder()` to the next RunLoop turn so it never runs
-    /// synchronously inside SwiftUI's `.onChange` / `updateUIView` / `didMoveToWindow` commit
-    /// transaction, preventing `UIKeyboardTaskQueue` contention during tab transitions.
+    /// synchronously inside SwiftUI's `.onChange` / `didMoveToWindow` commit transaction,
+    /// preventing `UIKeyboardTaskQueue` contention during tab transitions.
     private func scheduleFocus(on textView: ComposerUITextView, moveCaretToEnd: Bool) {
         focusGeneration &+= 1
         let gen = focusGeneration
@@ -909,8 +872,6 @@ final class NativeComposerController {
 
     private func applyFocus(to textView: ComposerUITextView, moveCaretToEnd: Bool) {
         let wasFirstResponder = textView.isFirstResponder
-        // Only move the caret to the end on a fresh focus entry (e.g. voice merge or Todo dispatch);
-        // never override user-placed selection or active IME composition while already editing.
         // Position the caret BEFORE `becomeFirstResponder()` so UIKit starts the keyboard /
         // IME session once with the final selection rather than issuing a mid-handshake
         // selection-change IPC to `UIKeyboardTaskQueue`.
@@ -924,7 +885,6 @@ final class NativeComposerController {
             _ = textView.becomeFirstResponder()
         }
         if let endRange {
-            // Defer caret scrolling to the next turn after height / bounds settle.
             let gen = focusGeneration
             DispatchQueue.main.async { [weak self, weak textView] in
                 guard let self, let textView, self.focusGeneration == gen, textView.window != nil else { return }
@@ -935,38 +895,57 @@ final class NativeComposerController {
     }
 }
 
-/// Native UIKit `UITextView` engineered for 120Hz chat typing and Chinese Pinyin IME composition:
-/// - Owns full 44pt+ tap region directly (no SwiftUI padding dead zones);
-/// - Constrains horizontal intrinsic/proposed width so long pasted or dispatched Today task drafts
-///   always wrap vertically inside the composer pill instead of expanding the whole chat screen;
-/// - Gates SwiftUI height notifications strictly on line-wrap deltas (`> 0.5pt`) so same-line
-///   keystrokes trigger zero `.safeAreaInset` / `TabView` / `WKWebView` relayouts.
-final class ComposerUITextView: UITextView, UIGestureRecognizerDelegate {
+/// Stock-behavior TextKit 1 (`NSLayoutManager`) `UITextView` engineered for rock-solid CJK /
+/// 3rd-party IME (WeType, Sogou, Apple Pinyin) composition and Paste:
+/// - Explicitly opts into synchronous TextKit 1 (`NSLayoutManager`) to avoid TextKit 2 async
+///   viewport / `markedTextRange` desynchronization on iOS 18–27;
+/// - Zero custom `UIGestureRecognizer`s, zero gesture-delegate shadowing, zero
+///   `closestPosition(to:)` hit-test overrides, and zero `contentOffset` mutations in `layoutSubviews`;
+/// - Constrains horizontal `intrinsicContentSize` (`noIntrinsicMetric`) so long drafts always wrap
+///   vertically inside the composer pill.
+final class ComposerUITextView: UITextView {
     let placeholderLabel = UILabel()
-    var onHeightChange: ((CGFloat) -> Void)?
     var onWindowAttached: (() -> Void)?
-    var onTapWhileFocused: ((ComposerUITextView) -> Void)?
-    private var focusedTapProbe: UITapGestureRecognizer?
     var maxVisibleLines: Int = 5
     var minBoxHeight: CGFloat = 44
     var leadingInset: CGFloat = 4 {
         didSet {
             if abs(oldValue - leadingInset) > 0.5 {
                 applyInsets()
-                setNeedsLayout()
+                updatePlaceholderConstraints()
             }
         }
     }
-    private(set) var lastReportedHeight: CGFloat = 44
+    var targetBoxHeight: CGFloat = 44
+
+    private var placeholderLeadingConstraint: NSLayoutConstraint?
+    private var placeholderTopConstraint: NSLayoutConstraint?
+    private var placeholderTrailingConstraint: NSLayoutConstraint?
 
     override var intrinsicContentSize: CGSize {
-        // Never advertise unwrapped single-line text width to UIKit / SwiftUI auto-sizing;
-        // horizontal width is always owned by the SwiftUI composer HStack proposal.
-        CGSize(width: UIView.noIntrinsicMetric, height: lastReportedHeight)
+        CGSize(width: UIView.noIntrinsicMetric, height: targetBoxHeight)
+    }
+
+    private static func makeTextKit1Stack() -> (NSTextStorage, NSLayoutManager, NSTextContainer) {
+        let storage = NSTextStorage()
+        let layoutManager = NSLayoutManager()
+        let container = NSTextContainer(size: CGSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
+        container.widthTracksTextView = true
+        container.lineFragmentPadding = 0
+        container.lineBreakMode = .byWordWrapping
+        layoutManager.addTextContainer(container)
+        storage.addLayoutManager(layoutManager)
+        return (storage, layoutManager, container)
     }
 
     override init(frame: CGRect, textContainer: NSTextContainer?) {
-        super.init(frame: frame, textContainer: textContainer)
+        if let textContainer {
+            super.init(frame: frame, textContainer: textContainer)
+        } else {
+            let (storage, layoutManager, container) = Self.makeTextKit1Stack()
+            super.init(frame: frame, textContainer: container)
+            withExtendedLifetime((storage, layoutManager)) {}
+        }
         configure()
     }
 
@@ -977,8 +956,7 @@ final class ComposerUITextView: UITextView, UIGestureRecognizerDelegate {
 
     private func configure() {
         backgroundColor = .clear
-        let baseFont = UIFont.systemFont(ofSize: PhoneTextStyle.body.size, weight: .regular)
-        let scaledFont = UIFontMetrics(forTextStyle: .body).scaledFont(for: baseFont)
+        let scaledFont = Self.resolvedBodyFont()
         font = scaledFont
         adjustsFontForContentSizeCategory = true
         let ink = UIColor(named: "PhoneInk") ?? .label
@@ -988,9 +966,15 @@ final class ComposerUITextView: UITextView, UIGestureRecognizerDelegate {
         if #available(iOS 18.0, *) {
             supportsAdaptiveImageGlyph = false
         }
-        // Keep `isScrollEnabled = true` permanently so TextKit keeps updating `contentSize`
-        // without flipping between non-scrolling and scrolling container modes right before
-        // `becomeFirstResponder()`. With bouncing disabled, only overflow scrolls.
+        keyboardType = .default
+        returnKeyType = .default
+        autocorrectionType = .default
+        spellCheckingType = .default
+        smartDashesType = .default
+        smartQuotesType = .default
+
+        // Keep `isScrollEnabled = true` permanently with bouncing disabled so TextKit never flips
+        // scroll container modes mid-edit or on long pasted/dispatched drafts.
         isScrollEnabled = true
         bounces = false
         showsHorizontalScrollIndicator = false
@@ -1000,11 +984,12 @@ final class ComposerUITextView: UITextView, UIGestureRecognizerDelegate {
         contentInsetAdjustmentBehavior = .never
         setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         setContentHuggingPriority(.defaultLow, for: .horizontal)
-        self.textContainer.lineFragmentPadding = 0
-        self.textContainer.lineBreakMode = .byWordWrapping
-        self.textContainer.widthTracksTextView = true
+        textContainer.lineFragmentPadding = 0
+        textContainer.lineBreakMode = .byWordWrapping
+        textContainer.widthTracksTextView = true
         applyInsets()
 
+        placeholderLabel.translatesAutoresizingMaskIntoConstraints = false
         placeholderLabel.font = scaledFont
         placeholderLabel.adjustsFontForContentSizeCategory = true
         placeholderLabel.textColor = (UIColor(named: "PhoneMuted") ?? .secondaryLabel).withAlphaComponent(0.75)
@@ -1014,25 +999,32 @@ final class ComposerUITextView: UITextView, UIGestureRecognizerDelegate {
         placeholderLabel.isAccessibilityElement = false
         addSubview(placeholderLabel)
 
-        let tapProbe = UITapGestureRecognizer(target: self, action: #selector(handleFocusedTapProbe(_:)))
-        tapProbe.cancelsTouchesInView = false
-        tapProbe.delaysTouchesBegan = false
-        tapProbe.delaysTouchesEnded = false
-        tapProbe.delegate = self
-        addGestureRecognizer(tapProbe)
-        focusedTapProbe = tapProbe
+        let leading = placeholderLabel.leadingAnchor.constraint(equalTo: frameLayoutGuide.leadingAnchor, constant: textContainerInset.left)
+        let top = placeholderLabel.topAnchor.constraint(equalTo: frameLayoutGuide.topAnchor, constant: textContainerInset.top)
+        let trailing = placeholderLabel.trailingAnchor.constraint(lessThanOrEqualTo: frameLayoutGuide.trailingAnchor, constant: -textContainerInset.right)
+        placeholderLeadingConstraint = leading
+        placeholderTopConstraint = top
+        placeholderTrailingConstraint = trailing
+        NSLayoutConstraint.activate([leading, top, trailing])
+
+        registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (self: ComposerUITextView, _) in
+            let updatedFont = Self.resolvedBodyFont()
+            self.font = updatedFont
+            self.placeholderLabel.font = updatedFont
+            self.applyInsets()
+            self.updatePlaceholderConstraints()
+        }
     }
 
-    @objc private func handleFocusedTapProbe(_ gesture: UITapGestureRecognizer) {
-        guard gesture.state == .ended, isFirstResponder else { return }
-        onTapWhileFocused?(self)
+    private static func resolvedBodyFont() -> UIFont {
+        let baseFont = UIFont.systemFont(ofSize: PhoneTextStyle.body.size, weight: .regular)
+        return UIFontMetrics(forTextStyle: .body).scaledFont(for: baseFont)
     }
 
-    func gestureRecognizer(
-        _ gestureRecognizer: UIGestureRecognizer,
-        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
-    ) -> Bool {
-        gestureRecognizer === focusedTapProbe
+    override func paste(_ sender: Any?) {
+        let beforeLen = textStorage.length
+        KeyboardDiagnosticsLog.record("paste", details: "before=\(beforeLen) firstResp=\(isFirstResponder)")
+        super.paste(sender)
     }
 
     private func applyInsets() {
@@ -1043,50 +1035,16 @@ final class ComposerUITextView: UITextView, UIGestureRecognizerDelegate {
         textContainerInset = UIEdgeInsets(top: topInset, left: leadingInset, bottom: bottomInset, right: 4)
     }
 
+    private func updatePlaceholderConstraints() {
+        placeholderLeadingConstraint?.constant = textContainerInset.left
+        placeholderTopConstraint?.constant = textContainerInset.top
+        placeholderTrailingConstraint?.constant = -textContainerInset.right
+    }
+
     override func didMoveToWindow() {
         super.didMoveToWindow()
         if window != nil {
             onWindowAttached?()
-        }
-    }
-
-    private func clampedLinePoint(for point: CGPoint) -> CGPoint {
-        guard textStorage.length > 0 else { return point }
-        let firstCaret = caretRect(for: beginningOfDocument)
-        let lastCaret = caretRect(for: endOfDocument)
-        guard !firstCaret.isNull, !lastCaret.isNull,
-              firstCaret.height > 0, lastCaret.height > 0 else {
-            return point
-        }
-        // Keep taps inside top/bottom pill padding aligned horizontally with the first/last line
-        // so tapping between Chinese characters in the lower third never snaps to the end.
-        let minY = firstCaret.midY
-        let maxY = max(minY, lastCaret.midY)
-        return CGPoint(x: point.x, y: min(max(point.y, minY), maxY))
-    }
-
-    override func closestPosition(to point: CGPoint) -> UITextPosition? {
-        super.closestPosition(to: clampedLinePoint(for: point))
-    }
-
-    override func closestPosition(to point: CGPoint, within range: UITextRange) -> UITextPosition? {
-        super.closestPosition(to: clampedLinePoint(for: point), within: range)
-    }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        let inset = textContainerInset
-        let labelWidth = max(0, bounds.width - inset.left - inset.right)
-        let lineHeight = ceil((font ?? .systemFont(ofSize: PhoneTextStyle.body.size)).lineHeight)
-        placeholderLabel.frame = CGRect(x: inset.left, y: inset.top, width: labelWidth, height: lineHeight)
-        if contentOffset.x != 0 {
-            contentOffset.x = 0
-        }
-        recalculateHeightIfNeeded()
-        let maxHeight = ceil(lineHeight * CGFloat(maxVisibleLines) + inset.top + inset.bottom)
-        let canScrollVertically = textStorage.length > 0 && lastReportedHeight >= maxHeight - 0.5 && contentSize.height > bounds.height + 0.5
-        if !canScrollVertically, contentOffset.y != 0 {
-            contentOffset.y = 0
         }
     }
 
@@ -1097,246 +1055,1597 @@ final class ComposerUITextView: UITextView, UIGestureRecognizerDelegate {
         }
     }
 
+    func maxBoxHeight() -> CGFloat {
+        let lineHeight = ceil((font ?? .systemFont(ofSize: PhoneTextStyle.body.size)).lineHeight)
+        return ceil(lineHeight * CGFloat(maxVisibleLines) + textContainerInset.top + textContainerInset.bottom)
+    }
+
     func fittedBoxHeight(forWidth width: CGFloat) -> CGFloat {
         guard width > 1 else { return minBoxHeight }
-        let lineHeight = ceil((font ?? .systemFont(ofSize: PhoneTextStyle.body.size)).lineHeight)
-        let maxHeight = ceil(lineHeight * CGFloat(maxVisibleLines) + textContainerInset.top + textContainerInset.bottom)
+        let maxHeight = maxBoxHeight()
         let fitting = sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
         return min(maxHeight, max(minBoxHeight, ceil(fitting)))
     }
+}
 
-    // Reuse TextKit's completed layout, including marked text and trailing newlines.
-    private func recalculateHeightIfNeeded() {
-        guard bounds.width > 1, contentSize.height > 0 else { return }
-        let lineHeight = ceil((font ?? .systemFont(ofSize: PhoneTextStyle.body.size)).lineHeight)
-        let maxHeight = ceil(lineHeight * CGFloat(maxVisibleLines) + textContainerInset.top + textContainerInset.bottom)
-        let fitting = contentSize.height
-        let clamped = min(maxHeight, max(minBoxHeight, ceil(fitting)))
-        guard abs(clamped - lastReportedHeight) > 0.5 else { return }
-        lastReportedHeight = clamped
+/// Pure UIKit chat composer bar directly hosted inside `ChatKeyboardDockedViewController`.
+/// Zero `UIHostingController` and zero `UIViewRepresentable` sit in the typing/IME path:
+/// - Owns `ComposerUITextView`, `+` (`UIMenu` attachment picker), pure-UIKit horizontal attachment
+///   strip, `mic` voice trigger (mounting `ChatVoiceInputView` ONLY while recording), and `send`;
+/// - Drives dynamic 1..5-line height directly via a UIKit `NSLayoutConstraint`;
+/// - Observes external draft revisions, attachments, focus requests, and voice state via
+///   `withObservationTracking` on `@MainActor`.
+@MainActor
+final class NativeChatComposerBarView: UIView,
+    UITextViewDelegate,
+    UIDocumentPickerDelegate,
+    UIImagePickerControllerDelegate,
+    UINavigationControllerDelegate {
+
+    let textView: ComposerUITextView
+    var presentingViewController: (() -> UIViewController?)?
+
+    private weak var store: RemoteTaskStore?
+    private weak var controller: NativeComposerController?
+    private weak var editingState: ComposerEditingState?
+    private weak var bridge: ComposerHostBridge?
+    private weak var earphone: EarphoneCaptureRuntime?
+    private var prompt: String
+    private var inputID: String
+    private var sendID: String
+    private var onSend: () -> Void
+
+    // Fallback mode for standalone SwiftUI tests/previews without a RemoteTaskStore.
+    private var fallbackExternalText: String = ""
+    private var fallbackExternalRevision: UInt64 = 0
+    private var readFallbackText: (() -> String)?
+    private var onFallbackCommitText: ((String) -> Void)?
+    private var directVoiceInputEnabled: Bool = true
+    private var directDictate: (@Sendable ([Float]) async throws -> String)?
+    private var directStopPlayback: () async -> Void = {}
+    private var directOnCompose: () -> Void = {}
+    private var directOnPreviewAttachment: ((AgentAttachment) -> Void)?
+    private var directOnError: ((String) -> Void)?
+    private var directFocusToken: UInt64 = 0
+
+    // Pure UIKit subviews
+    private let pillView = UIView()
+    private let rootStack = UIStackView()
+    private let attachmentScrollView = UIScrollView()
+    private let attachmentStack = UIStackView()
+    private var attachmentScrollHeightConstraint: NSLayoutConstraint!
+    private let importingLabel = UILabel()
+    private let inputRowView = UIView()
+    private let attachButton = UIButton(type: .system)
+    private let attachCircleView = UIView()
+    private let attachIconView = UIImageView()
+    private let micButton = UIButton(type: .system)
+    private let sendButton = UIButton(type: .system)
+    private let sendCircleView = UIView()
+    private let sendIconView = UIImageView()
+    private let voiceContainerView = UIView()
+    private(set) var voiceHostController: UIHostingController<AnyView>?
+    private let voiceFailureStack = UIStackView()
+    private let voiceFailureLabel = UILabel()
+    private let voiceSettingsButton = UIButton(type: .system)
+
+    private var textViewHeightConstraint: NSLayoutConstraint!
+    private var textViewLeadingToAttach: NSLayoutConstraint!
+    private var textViewLeadingToRow: NSLayoutConstraint!
+
+    // Draft / IME / observation state
+    let voice: ChatVoiceInput
+    private var lastSyncedText: String = ""
+    private var lastStoreID: ObjectIdentifier?
+    private var lastObservedExternalRevision: UInt64 = 0
+    private var lastObservedFocusToken: UInt64 = 0
+    private var lastObservedAttachmentSignature: [UUID] = []
+    private var lastMeasuredTextWidth: CGFloat = 0
+    private var lastHasStoreForAttachmentButton: Bool?
+    private var showsLiveVoice = false
+    private var lastTrailingButtonEnabled: Bool?
+    private var hasConfiguredVoiceAudioHooks = false
+    private weak var lastHookedEarphone: EarphoneCaptureRuntime?
+    private var lastLoggedCharLen: Int = 0
+    private var isImportingAttachments = false
+    private var cameraRequest: Task<Void, Never>?
+    private var cameraRequestID: UUID?
+    private var wasMarkedTextActive = false
+    private var lastLoggedTextChangeAt: ContinuousClock.Instant?
+    private var observationGeneration: UInt64 = 0
+    private var pendingObservationGeneration: UInt64?
+    nonisolated(unsafe) private var backgroundObserver: NSObjectProtocol?
+
+    init(
+        store: RemoteTaskStore?,
+        controller: NativeComposerController,
+        editingState: ComposerEditingState? = nil,
+        bridge: ComposerHostBridge? = nil,
+        earphone: EarphoneCaptureRuntime? = nil,
+        voice: ChatVoiceInput = ChatVoiceInput(),
+        prompt: String = String(localized: "发消息给 MoMo"),
+        inputID: String = "remote.input",
+        sendID: String = "remote.send",
+        initialFallbackText: String = "",
+        readFallbackText: (() -> String)? = nil,
+        onFallbackCommitText: ((String) -> Void)? = nil,
+        onSend: @escaping () -> Void = {}
+    ) {
+        self.store = store
+        self.controller = controller
+        self.editingState = editingState
+        self.bridge = bridge
+        self.earphone = earphone
+        self.voice = voice
+        self.prompt = prompt
+        self.inputID = inputID
+        self.sendID = sendID
+        self.fallbackExternalText = initialFallbackText
+        self.readFallbackText = readFallbackText
+        self.onFallbackCommitText = onFallbackCommitText
+        self.onSend = onSend
+        self.textView = ComposerUITextView()
+        super.init(frame: .zero)
+
+        configureHierarchy()
+        configureVoiceAudioHooks()
+        applyInitialTextAndState()
+        installBackgroundObserver()
+        controller.editingState = editingState
+        controller.attach(textView)
+        startObserving()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    deinit {
+        if let backgroundObserver {
+            NotificationCenter.default.removeObserver(backgroundObserver)
+        }
+    }
+
+    override func willMove(toWindow newWindow: UIWindow?) {
+        super.willMove(toWindow: newWindow)
+        if newWindow == nil {
+            stopObserving()
+            cancelTransientInputs()
+        }
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil {
+            controller?.attach(textView)
+            startObserving()
+            syncFromObservedSources()
+        }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let width = textView.bounds.width
+        if width > 1, abs(width - lastMeasuredTextWidth) > 0.5 {
+            lastMeasuredTextWidth = width
+            updateTextViewHeightIfNeeded(forWidth: width)
+        }
+    }
+
+    override var intrinsicContentSize: CGSize {
+        CGSize(width: UIView.noIntrinsicMetric, height: UIView.noIntrinsicMetric)
+    }
+
+    func cancelTransientInputs() {
+        cameraRequest?.cancel()
+        cameraRequest = nil
+        cameraRequestID = nil
+        voice.cancel()
+        syncObservedControls()
+    }
+
+    func updateConfiguration(
+        store: RemoteTaskStore?,
+        controller: NativeComposerController,
+        editingState: ComposerEditingState? = nil,
+        bridge: ComposerHostBridge? = nil,
+        earphone: EarphoneCaptureRuntime? = nil,
+        prompt: String = String(localized: "发消息给 MoMo"),
+        inputID: String = "remote.input",
+        sendID: String = "remote.send",
+        directFocusToken: UInt64 = 0,
+        directVoiceInputEnabled: Bool = true,
+        directDictate: (@Sendable ([Float]) async throws -> String)? = nil,
+        directStopPlayback: @escaping () async -> Void = {},
+        directOnCompose: @escaping () -> Void = {},
+        directOnPreviewAttachment: ((AgentAttachment) -> Void)? = nil,
+        directOnError: ((String) -> Void)? = nil,
+        fallbackText: String? = nil,
+        readFallbackText: (() -> String)? = nil,
+        onFallbackCommitText: ((String) -> Void)? = nil,
+        onSend: @escaping () -> Void
+    ) {
+        let previousStore = self.store
+        let previousStoreID = lastStoreID
+        let nextStoreID = store.map(ObjectIdentifier.init)
+        let storeChanged = (previousStore !== store) || (previousStoreID != nextStoreID)
+
+        let previousBridge = self.bridge
+        let bridgeChanged = previousBridge !== bridge
+        let previousController = self.controller
+        self.store = store
+        self.controller = controller
+        self.editingState = editingState
+        self.bridge = bridge
+        self.earphone = earphone
+        self.prompt = prompt
+        self.inputID = inputID
+        self.sendID = sendID
+        self.directVoiceInputEnabled = directVoiceInputEnabled
+        self.directDictate = directDictate
+        self.directStopPlayback = directStopPlayback
+        self.directOnCompose = directOnCompose
+        self.directOnPreviewAttachment = directOnPreviewAttachment
+        self.directOnError = directOnError
+        if let readFallbackText {
+            self.readFallbackText = readFallbackText
+        }
+        if let onFallbackCommitText {
+            self.onFallbackCommitText = onFallbackCommitText
+        }
+        self.onSend = onSend
+
+        configureVoiceAudioHooks()
+        controller.editingState = editingState
+        if previousController !== controller {
+            previousController?.detach(textView)
+            controller.attach(textView)
+        }
+
+        if textView.accessibilityIdentifier != inputID {
+            textView.accessibilityIdentifier = inputID
+        }
+        if textView.placeholderLabel.text != prompt {
+            textView.placeholderLabel.text = prompt
+            textView.accessibilityLabel = prompt
+        }
+        updateAttachmentButtonVisibility()
+
+        if storeChanged {
+            voice.cancel()
+            lastStoreID = nextStoreID
+            lastObservedExternalRevision = store?.draftExternalRevision ?? fallbackExternalRevision
+            handleStoreScopeTransition(to: store)
+        } else if store == nil, let fallbackText, fallbackText != fallbackExternalText {
+            fallbackExternalText = fallbackText
+            if textView.markedTextRange == nil, textView.text != fallbackText {
+                applyExternalText(fallbackText)
+            }
+        }
+
+        if bridgeChanged {
+            lastObservedFocusToken = bridge?.focusRequestToken ?? directFocusToken
+        }
+
+        if bridge == nil, directFocusToken != self.directFocusToken {
+            self.directFocusToken = directFocusToken
+            if directFocusToken > 0 {
+                controller.focus(moveCaretToEnd: true)
+            }
+        }
+
+        if storeChanged || bridgeChanged {
+            startObserving()
+            syncFromObservedSources()
+        } else {
+            syncObservedControls()
+        }
+    }
+
+    /// Commits any in-flight IME marked text, syncs to backing store, and optionally blurs.
+    @discardableResult
+    func flushComposerDraft(blur: Bool) -> String {
+        let committed = controller?.commitPendingText() ?? {
+            if textView.markedTextRange != nil { textView.unmarkText() }
+            textView.updatePlaceholderVisibility()
+            return textView.text ?? ""
+        }()
+        lastSyncedText = committed
+        if let store {
+            if store.draft != committed {
+                store.setDraft(committed, fromUserTyping: true)
+            }
+        } else if fallbackExternalText != committed {
+            fallbackExternalText = committed
+            onFallbackCommitText?(committed)
+        }
+        if blur {
+            controller?.blur()
+        }
+        updateSendButtonState()
+        return committed
+    }
+
+    // MARK: - View Hierarchy & Styling
+
+    private func configureHierarchy() {
+        backgroundColor = .clear
+        pillView.translatesAutoresizingMaskIntoConstraints = false
+        pillView.layer.cornerRadius = 26
+        pillView.layer.cornerCurve = .continuous
+        addSubview(pillView)
+
+        rootStack.translatesAutoresizingMaskIntoConstraints = false
+        rootStack.axis = .vertical
+        rootStack.alignment = .fill
+        rootStack.spacing = 4
+        pillView.addSubview(rootStack)
+
+        NSLayoutConstraint.activate([
+            pillView.topAnchor.constraint(equalTo: topAnchor),
+            pillView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            pillView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            pillView.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+            rootStack.topAnchor.constraint(equalTo: pillView.topAnchor, constant: 4),
+            rootStack.leadingAnchor.constraint(equalTo: pillView.leadingAnchor, constant: 4),
+            rootStack.trailingAnchor.constraint(equalTo: pillView.trailingAnchor, constant: -4),
+            rootStack.bottomAnchor.constraint(equalTo: pillView.bottomAnchor, constant: -4),
+        ])
+
+        // 1. Pure UIKit horizontal attachment strip
+        attachmentScrollView.translatesAutoresizingMaskIntoConstraints = false
+        attachmentScrollView.showsHorizontalScrollIndicator = false
+        attachmentScrollView.showsVerticalScrollIndicator = false
+        attachmentScrollView.alwaysBounceHorizontal = false
+        attachmentScrollView.backgroundColor = .clear
+        attachmentScrollView.isHidden = true
+        attachmentScrollHeightConstraint = attachmentScrollView.heightAnchor.constraint(equalToConstant: 120)
+        attachmentScrollHeightConstraint.priority = UILayoutPriority(999)
+        attachmentScrollHeightConstraint.isActive = true
+
+        attachmentStack.translatesAutoresizingMaskIntoConstraints = false
+        attachmentStack.axis = .horizontal
+        attachmentStack.alignment = .center
+        attachmentStack.spacing = 14
+        attachmentStack.isLayoutMarginsRelativeArrangement = true
+        attachmentStack.layoutMargins = UIEdgeInsets(top: 14, left: 12, bottom: 10, right: 16)
+        attachmentScrollView.addSubview(attachmentStack)
+        let attachmentStackHeight = attachmentStack.heightAnchor.constraint(equalTo: attachmentScrollView.frameLayoutGuide.heightAnchor)
+        attachmentStackHeight.priority = UILayoutPriority(999)
+        NSLayoutConstraint.activate([
+            attachmentStack.topAnchor.constraint(equalTo: attachmentScrollView.contentLayoutGuide.topAnchor),
+            attachmentStack.bottomAnchor.constraint(equalTo: attachmentScrollView.contentLayoutGuide.bottomAnchor),
+            attachmentStack.leadingAnchor.constraint(equalTo: attachmentScrollView.contentLayoutGuide.leadingAnchor),
+            attachmentStack.trailingAnchor.constraint(equalTo: attachmentScrollView.contentLayoutGuide.trailingAnchor),
+            attachmentStackHeight,
+        ])
+        rootStack.addArrangedSubview(attachmentScrollView)
+
+        // 2. Importing indicator label
+        importingLabel.translatesAutoresizingMaskIntoConstraints = false
+        importingLabel.text = String(localized: "正在读取附件…")
+        importingLabel.font = Self.resolvedCaptionFont()
+        importingLabel.adjustsFontForContentSizeCategory = true
+        importingLabel.textAlignment = .center
+        importingLabel.isHidden = true
+        rootStack.addArrangedSubview(importingLabel)
+
+        // 3. Main input row: [+] [ComposerUITextView] [mic] [send]
+        inputRowView.translatesAutoresizingMaskIntoConstraints = false
+        inputRowView.backgroundColor = .clear
+        rootStack.addArrangedSubview(inputRowView)
+
+        configureAttachButton()
+        configureTextView()
+        configureMicButton()
+        configureSendButton()
+
+        inputRowView.addSubview(attachButton)
+        inputRowView.addSubview(textView)
+        inputRowView.addSubview(micButton)
+        inputRowView.addSubview(sendButton)
+
+        textViewHeightConstraint = textView.heightAnchor.constraint(equalToConstant: textView.minBoxHeight)
+        textViewHeightConstraint.priority = UILayoutPriority(999)
+        textViewLeadingToAttach = textView.leadingAnchor.constraint(equalTo: attachButton.trailingAnchor, constant: 6)
+        textViewLeadingToRow = textView.leadingAnchor.constraint(equalTo: inputRowView.leadingAnchor)
+        let inputRowMinHeight = inputRowView.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
+        inputRowMinHeight.priority = UILayoutPriority(999)
+
+        NSLayoutConstraint.activate([
+            attachButton.leadingAnchor.constraint(equalTo: inputRowView.leadingAnchor),
+            attachButton.bottomAnchor.constraint(equalTo: inputRowView.bottomAnchor),
+            attachButton.widthAnchor.constraint(equalToConstant: 44),
+            attachButton.heightAnchor.constraint(equalToConstant: 44),
+
+            textView.topAnchor.constraint(equalTo: inputRowView.topAnchor),
+            textView.bottomAnchor.constraint(equalTo: inputRowView.bottomAnchor),
+            textView.trailingAnchor.constraint(equalTo: micButton.leadingAnchor, constant: -6),
+            textViewHeightConstraint,
+
+            micButton.bottomAnchor.constraint(equalTo: inputRowView.bottomAnchor),
+            micButton.trailingAnchor.constraint(equalTo: sendButton.leadingAnchor, constant: -6),
+            micButton.widthAnchor.constraint(equalToConstant: 44),
+            micButton.heightAnchor.constraint(equalToConstant: 44),
+
+            sendButton.trailingAnchor.constraint(equalTo: inputRowView.trailingAnchor),
+            sendButton.bottomAnchor.constraint(equalTo: inputRowView.bottomAnchor),
+            sendButton.widthAnchor.constraint(equalToConstant: 44),
+            sendButton.heightAnchor.constraint(equalToConstant: 44),
+
+            inputRowMinHeight,
+        ])
+        updateAttachmentButtonVisibility()
+
+        // 4. Voice overlay container (empty & hidden unless voice.isActive)
+        voiceContainerView.translatesAutoresizingMaskIntoConstraints = false
+        voiceContainerView.backgroundColor = .clear
+        let voiceMinHeight = voiceContainerView.heightAnchor.constraint(greaterThanOrEqualToConstant: 88)
+        voiceMinHeight.priority = UILayoutPriority(999)
+        voiceMinHeight.isActive = true
+        voiceContainerView.isHidden = true
+        rootStack.addArrangedSubview(voiceContainerView)
+
+        // 5. Voice failure banner
+        voiceFailureStack.translatesAutoresizingMaskIntoConstraints = false
+        voiceFailureStack.axis = .horizontal
+        voiceFailureStack.alignment = .top
+        voiceFailureStack.spacing = 8
+        voiceFailureStack.isLayoutMarginsRelativeArrangement = true
+        voiceFailureStack.layoutMargins = UIEdgeInsets(top: 0, left: 12, bottom: 8, right: 12)
+        voiceFailureStack.isHidden = true
+        voiceFailureStack.accessibilityIdentifier = "assistant.voice.failure"
+
+        voiceFailureLabel.font = Self.resolvedCaptionFont()
+        voiceFailureLabel.adjustsFontForContentSizeCategory = true
+        voiceFailureLabel.numberOfLines = 0
+        voiceFailureLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        applyVoiceSettingsButtonConfiguration()
+        voiceSettingsButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        voiceSettingsButton.addAction(UIAction { _ in
+            if let url = URL(string: UIApplication.openSettingsURLString) {
+                UIApplication.shared.open(url)
+            }
+        }, for: .touchUpInside)
+        voiceSettingsButton.isHidden = true
+
+        voiceFailureStack.addArrangedSubview(voiceFailureLabel)
+        voiceFailureStack.addArrangedSubview(voiceSettingsButton)
+        rootStack.addArrangedSubview(voiceFailureStack)
+
+        applyPalette()
+        registerForTraitChanges([UITraitUserInterfaceStyle.self, UITraitPreferredContentSizeCategory.self]) { (self: NativeChatComposerBarView, _) in
+            self.applyPalette()
+            self.applyDynamicTypeMetrics()
+            self.rebuildAttachmentStrip(attachments: self.store?.draftAttachments ?? [])
+        }
+    }
+
+    private static func resolvedCaptionFont() -> UIFont {
+        UIFontMetrics(forTextStyle: .caption1).scaledFont(for: .systemFont(ofSize: PhoneTextStyle.caption.size))
+    }
+
+    private func applyVoiceSettingsButtonConfiguration() {
+        let captionFont = Self.resolvedCaptionFont()
+        var settingsConfig = UIButton.Configuration.plain()
+        settingsConfig.contentInsets = .zero
+        settingsConfig.title = String(localized: "打开设置")
+        settingsConfig.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var updated = incoming
+            updated.font = captionFont
+            return updated
+        }
+        voiceSettingsButton.configuration = settingsConfig
+    }
+
+    private func applyDynamicTypeMetrics() {
+        let captionFont = Self.resolvedCaptionFont()
+        importingLabel.font = captionFont
+        voiceFailureLabel.font = captionFont
+        applyVoiceSettingsButtonConfiguration()
+        lastMeasuredTextWidth = 0
+        updateTextViewHeightIfNeeded()
+        invalidateIntrinsicContentSize()
+    }
+
+    private func configureAttachButton() {
+        attachButton.translatesAutoresizingMaskIntoConstraints = false
+        attachButton.showsMenuAsPrimaryAction = true
+        attachButton.menu = buildAttachmentMenu()
+        attachButton.accessibilityLabel = String(localized: "拍照或添加照片和文件")
+        attachButton.accessibilityIdentifier = "assistant.attachments"
+
+        attachCircleView.translatesAutoresizingMaskIntoConstraints = false
+        attachCircleView.isUserInteractionEnabled = false
+        attachCircleView.layer.cornerRadius = 16
+        attachCircleView.layer.cornerCurve = .continuous
+        attachButton.addSubview(attachCircleView)
+
+        attachIconView.image = UIImage(systemName: "plus", withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: .medium))
+        attachIconView.translatesAutoresizingMaskIntoConstraints = false
+        attachIconView.isUserInteractionEnabled = false
+        attachCircleView.addSubview(attachIconView)
+
+        NSLayoutConstraint.activate([
+            attachCircleView.centerXAnchor.constraint(equalTo: attachButton.centerXAnchor),
+            attachCircleView.centerYAnchor.constraint(equalTo: attachButton.centerYAnchor),
+            attachCircleView.widthAnchor.constraint(equalToConstant: 32),
+            attachCircleView.heightAnchor.constraint(equalToConstant: 32),
+            attachIconView.centerXAnchor.constraint(equalTo: attachCircleView.centerXAnchor),
+            attachIconView.centerYAnchor.constraint(equalTo: attachCircleView.centerYAnchor),
+        ])
+    }
+
+    private func buildAttachmentMenu() -> UIMenu {
+        let cameraAction = UIAction(title: String(localized: "拍照"), image: UIImage(systemName: "camera")) { [weak self] _ in
+            self?.openCamera()
+        }
+        cameraAction.accessibilityIdentifier = "assistant.attachments.camera"
+        let photosAction = UIAction(title: String(localized: "照片图库"), image: UIImage(systemName: "photo.on.rectangle")) { [weak self] _ in
+            self?.openPhotoLibrary()
+        }
+        let filesAction = UIAction(title: String(localized: "选择文件"), image: UIImage(systemName: "doc")) { [weak self] _ in
+            self?.openDocumentPicker()
+        }
+        return UIMenu(children: [cameraAction, photosAction, filesAction])
+    }
+
+    private func configureTextView() {
+        textView.translatesAutoresizingMaskIntoConstraints = false
+        textView.accessibilityIdentifier = inputID
+        textView.accessibilityLabel = prompt
+        textView.placeholderLabel.text = prompt
+        textView.delegate = self
+    }
+
+    private func configureMicButton() {
+        micButton.translatesAutoresizingMaskIntoConstraints = false
+        let config = UIImage.SymbolConfiguration(pointSize: 20, weight: .regular)
+        micButton.setImage(UIImage(systemName: "mic", withConfiguration: config), for: .normal)
+        micButton.accessibilityLabel = String(localized: "语音输入")
+        micButton.accessibilityIdentifier = "assistant.voice.start"
+        micButton.addAction(UIAction { [weak self] _ in
+            self?.startVoiceInput()
+        }, for: .touchUpInside)
+    }
+
+    private func configureSendButton() {
+        sendButton.translatesAutoresizingMaskIntoConstraints = false
+        sendButton.accessibilityLabel = String(localized: "发送给 MoMo")
+        sendButton.accessibilityIdentifier = sendID
+        sendButton.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            if self.showsLiveVoice {
+                let committed = self.flushComposerDraft(blur: true)
+                guard !Self.hasContent(committed), self.showsLiveVoice, self.sendButton.isEnabled else { return }
+                self.bridge?.openLiveVoice?()
+            } else {
+                self.handleSendTap()
+            }
+        }, for: .touchUpInside)
+
+        sendCircleView.translatesAutoresizingMaskIntoConstraints = false
+        sendCircleView.isUserInteractionEnabled = false
+        sendCircleView.layer.cornerRadius = 16
+        sendCircleView.layer.cornerCurve = .continuous
+        sendButton.addSubview(sendCircleView)
+
+        sendIconView.translatesAutoresizingMaskIntoConstraints = false
+        sendIconView.isUserInteractionEnabled = false
+        sendIconView.image = UIImage(systemName: "arrow.up", withConfiguration: UIImage.SymbolConfiguration(pointSize: 16, weight: .semibold))
+        sendCircleView.addSubview(sendIconView)
+
+        NSLayoutConstraint.activate([
+            sendCircleView.centerXAnchor.constraint(equalTo: sendButton.centerXAnchor),
+            sendCircleView.centerYAnchor.constraint(equalTo: sendButton.centerYAnchor),
+            sendCircleView.widthAnchor.constraint(equalToConstant: 32),
+            sendCircleView.heightAnchor.constraint(equalToConstant: 32),
+            sendIconView.centerXAnchor.constraint(equalTo: sendCircleView.centerXAnchor),
+            sendIconView.centerYAnchor.constraint(equalTo: sendCircleView.centerYAnchor),
+        ])
+    }
+
+    private func updateAttachmentButtonVisibility() {
+        let hasStore = store != nil
+        guard lastHasStoreForAttachmentButton != hasStore else { return }
+        lastHasStoreForAttachmentButton = hasStore
+        attachButton.isHidden = !hasStore
+        textViewLeadingToAttach.isActive = hasStore
+        textViewLeadingToRow.isActive = !hasStore
+        textView.leadingInset = hasStore ? 4 : 16
+    }
+
+    private func applyPalette() {
+        lastTrailingButtonEnabled = nil
+        let ink = UIColor(named: "PhoneInk") ?? .label
+        let muted = UIColor(named: "PhoneMuted") ?? .secondaryLabel
+        let surface = UIColor(named: "PhoneSurface") ?? .secondarySystemBackground
+        pillView.backgroundColor = surface
+        tintColor = ink
+        attachButton.tintColor = ink
+        attachIconView.tintColor = ink
+        attachCircleView.backgroundColor = ink.withAlphaComponent(0.06)
+        micButton.tintColor = ink
+        importingLabel.textColor = muted
+        voiceFailureLabel.textColor = muted
+        voiceSettingsButton.tintColor = ink
+        textView.textColor = ink
+        textView.tintColor = ink
+        textView.placeholderLabel.textColor = muted.withAlphaComponent(0.75)
+        updateSendButtonState()
+    }
+
+    private func configureVoiceAudioHooks() {
+        if hasConfiguredVoiceAudioHooks, lastHookedEarphone === earphone { return }
+        hasConfiguredVoiceAudioHooks = true
+        lastHookedEarphone = earphone
+        let earphone = self.earphone
+        voice.sessionWillActivate = { await earphone?.yieldAudioSession() }
+        voice.sessionDidDeactivate = { earphone?.reclaimAudioSession() }
+    }
+
+    private func installBackgroundObserver() {
+        backgroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.voice.cancel()
+                self?.syncObservedControls()
+            }
+        }
+    }
+
+    // MARK: - Initial Sync & Observation
+
+    private func applyInitialTextAndState() {
+        let initial = store?.draft ?? fallbackExternalText
+        lastStoreID = store.map(ObjectIdentifier.init)
+        lastObservedExternalRevision = store?.draftExternalRevision ?? fallbackExternalRevision
+        lastObservedFocusToken = bridge?.focusRequestToken ?? directFocusToken
+        textView.text = initial
+        lastSyncedText = initial
+        textView.updatePlaceholderVisibility()
+        syncObservedControls()
+        updateSendButtonState()
+    }
+
+    private func startObserving() {
+        observationGeneration &+= 1
+        pendingObservationGeneration = nil
+        let gen = observationGeneration
+        registerObservationPass(generation: gen)
+    }
+
+    private func stopObserving() {
+        observationGeneration &+= 1
+        pendingObservationGeneration = nil
+    }
+
+    private func registerObservationPass(generation: UInt64) {
+        guard generation == observationGeneration else { return }
+        withObservationTracking {
+            _ = store?.draftExternalRevision
+            _ = store?.draftAttachments
+            _ = bridge?.focusRequestToken
+            _ = bridge?.voiceInputEnabled
+            _ = voice.isActive
+            _ = voice.failure
+            _ = voice.permissionDenied
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.observationGeneration == generation else { return }
+                self.scheduleObservedSync(generation: generation)
+            }
+        }
+    }
+
+    private func scheduleObservedSync(generation: UInt64) {
+        guard pendingObservationGeneration != generation else { return }
+        pendingObservationGeneration = generation
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.lastReportedHeight == clamped else { return }
-            self.onHeightChange?(clamped)
+            guard let self, self.observationGeneration == generation else { return }
+            self.pendingObservationGeneration = nil
+            self.syncFromObservedSources()
+            self.registerObservationPass(generation: generation)
+        }
+    }
+
+    private func syncFromObservedSources() {
+        if let store {
+            let rev = store.draftExternalRevision
+            if rev != lastObservedExternalRevision {
+                lastObservedExternalRevision = rev
+                let external = store.draft
+                // Preserve active Chinese Pinyin composition if an external revision fired without
+                // changing the committed draft text (e.g. attaching a recording reference mid-syllable,
+                // even when starting from an empty draft).
+                if textView.markedTextRange != nil, external == lastSyncedText {
+                    // Keep active marked text intact.
+                } else if textView.text != external {
+                    applyExternalText(external)
+                }
+            }
+        }
+
+        if let bridge {
+            let token = bridge.focusRequestToken
+            if token != lastObservedFocusToken {
+                lastObservedFocusToken = token
+                if token > 0 {
+                    controller?.focus(moveCaretToEnd: true)
+                }
+            }
+        }
+
+        syncObservedControls()
+    }
+
+    private func handleStoreScopeTransition(to newStore: RemoteTaskStore?) {
+        let external = newStore?.draft ?? fallbackExternalText
+        let current = textView.text ?? ""
+        if current.isEmpty && !external.isEmpty {
+            applyExternalText(external)
+        } else if !current.isEmpty {
+            if textView.markedTextRange == nil {
+                lastSyncedText = current
+                if current != external {
+                    newStore?.setDraft(current, fromUserTyping: true)
+                }
+            } else {
+                // Keep lastSyncedText aligned with the replacement store's committed draft while
+                // Chinese IME composition is uncommitted so ending editing commits cleanly.
+                lastSyncedText = external
+            }
+        }
+        rebuildAttachmentStrip(attachments: newStore?.draftAttachments ?? [])
+        updateSendButtonState()
+    }
+
+    private func applyExternalText(_ external: String) {
+        if textView.markedTextRange != nil {
+            textView.unmarkText()
+        }
+        wasMarkedTextActive = false
+        textView.text = external
+        lastSyncedText = external
+        textView.updatePlaceholderVisibility()
+        if external.isEmpty, textView.contentOffset != .zero {
+            textView.setContentOffset(.zero, animated: false)
+        }
+        lastMeasuredTextWidth = 0
+        updateTextViewHeightIfNeeded()
+        updateSendButtonState()
+    }
+
+    private func syncObservedControls() {
+        let attachments = store?.draftAttachments ?? []
+        let signature = attachments.map(\.id)
+        if signature != lastObservedAttachmentSignature {
+            lastObservedAttachmentSignature = signature
+            rebuildAttachmentStrip(attachments: attachments)
+        }
+        let wasImportingHidden = importingLabel.isHidden
+        importingLabel.isHidden = !isImportingAttachments
+        if wasImportingHidden != importingLabel.isHidden {
+            invalidateIntrinsicContentSize()
+        }
+
+        let voiceEnabled = bridge?.voiceInputEnabled ?? directVoiceInputEnabled
+        if !voiceEnabled, voice.isActive {
+            voice.cancel()
+        }
+        micButton.isEnabled = voiceEnabled && !isImportingAttachments && cameraRequest == nil
+
+        let atAttachmentLimit = attachments.count >= 4
+        attachButton.isEnabled = !isImportingAttachments && cameraRequest == nil && !atAttachmentLimit
+        attachCircleView.alpha = attachButton.isEnabled ? 1.0 : 0.45
+
+        syncVoiceOverlay()
+        syncVoiceFailureBanner()
+        updateSendButtonState()
+    }
+
+    private func syncVoiceOverlay() {
+        let wasVoiceHidden = voiceContainerView.isHidden
+        if voice.isActive {
+            inputRowView.isHidden = true
+            voiceContainerView.isHidden = false
+            if voiceHostController == nil {
+                let host = UIHostingController(rootView: AnyView(ChatVoiceInputView(voice: voice).buttonStyle(.plain)))
+                host.safeAreaRegions = []
+                host.view.backgroundColor = .clear
+                host.view.translatesAutoresizingMaskIntoConstraints = false
+                if let parent = resolveOwningViewController() {
+                    parent.addChild(host)
+                    voiceContainerView.addSubview(host.view)
+                    host.didMove(toParent: parent)
+                } else {
+                    voiceContainerView.addSubview(host.view)
+                }
+                NSLayoutConstraint.activate([
+                    host.view.topAnchor.constraint(equalTo: voiceContainerView.topAnchor),
+                    host.view.leadingAnchor.constraint(equalTo: voiceContainerView.leadingAnchor),
+                    host.view.trailingAnchor.constraint(equalTo: voiceContainerView.trailingAnchor),
+                    host.view.bottomAnchor.constraint(equalTo: voiceContainerView.bottomAnchor),
+                ])
+                voiceHostController = host
+            }
+        } else {
+            if let host = voiceHostController {
+                host.willMove(toParent: nil)
+                host.view.removeFromSuperview()
+                host.removeFromParent()
+                voiceHostController = nil
+            }
+            voiceContainerView.isHidden = true
+            inputRowView.isHidden = false
+        }
+        if wasVoiceHidden != voiceContainerView.isHidden {
+            invalidateIntrinsicContentSize()
+        }
+    }
+
+    private func syncVoiceFailureBanner() {
+        let wasHidden = voiceFailureStack.isHidden
+        if let failure = voice.failure {
+            voiceFailureLabel.text = failure
+            voiceSettingsButton.isHidden = !voice.permissionDenied
+            voiceFailureStack.isHidden = false
+        } else {
+            voiceFailureStack.isHidden = true
+        }
+        if wasHidden != voiceFailureStack.isHidden {
+            invalidateIntrinsicContentSize()
+        }
+    }
+
+    private func hasNonWhitespaceText() -> Bool {
+        if let marked = textView.markedTextRange,
+           let composing = textView.text(in: marked),
+           Self.hasContent(composing) {
+            return true
+        }
+        return Self.hasContent(textView.text ?? "")
+    }
+
+    private static func hasContent(_ text: String) -> Bool {
+        text.unicodeScalars.contains { !CharacterSet.whitespacesAndNewlines.contains($0) }
+    }
+
+    private func updateSendButtonState() {
+        let hasText = hasNonWhitespaceText()
+        let hasAttachments = !(store?.draftAttachments.isEmpty ?? true)
+        let callMode = !hasText && !hasAttachments && !isImportingAttachments && !voice.isActive
+            && bridge?.openLiveVoice != nil
+        let canSend = (hasText || hasAttachments) && !isImportingAttachments && !voice.isActive
+        let enabled = callMode ? (bridge?.voiceInputEnabled == true && cameraRequest == nil) : canSend
+        let identifier = callMode ? "assistant.liveVoice.open" : sendID
+        guard showsLiveVoice != callMode || lastTrailingButtonEnabled != enabled
+                || sendButton.accessibilityIdentifier != identifier else { return }
+        showsLiveVoice = callMode
+        lastTrailingButtonEnabled = enabled
+        sendButton.isEnabled = enabled
+        sendButton.accessibilityIdentifier = identifier
+        sendButton.accessibilityLabel = callMode ? String(localized: "实时语音") : String(localized: "发送给 MoMo")
+        let icon = callMode ? "waveform" : "arrow.up"
+        sendIconView.image = UIImage(systemName: icon, withConfiguration: UIImage.SymbolConfiguration(pointSize: 16, weight: .semibold))
+
+        let ink = UIColor(named: "PhoneInk") ?? .label
+        let canvas = UIColor(named: "PhoneBackground") ?? .systemBackground
+        let muted = UIColor(named: "PhoneMuted") ?? .secondaryLabel
+        sendCircleView.backgroundColor = ink.withAlphaComponent(enabled ? 1.0 : 0.12)
+        sendIconView.tintColor = enabled ? canvas : muted
+    }
+
+    func prepareHeightForContainerWidth(_ containerWidth: CGFloat) {
+        guard containerWidth > 1 else { return }
+        let pillPadding: CGFloat = 8
+        let trailingControls: CGFloat = 44 + 6 + 44 + 6
+        let leadingControls: CGFloat = store != nil ? (44 + 6) : 0
+        let textWidth = max(1, containerWidth - pillPadding - leadingControls - trailingControls)
+        updateTextViewHeightIfNeeded(forWidth: textWidth)
+    }
+
+    private func updateTextViewHeightIfNeeded(forWidth explicitWidth: CGFloat? = nil) {
+        let width = explicitWidth ?? textView.bounds.width
+        guard width > 1 else { return }
+        let clamped = textView.fittedBoxHeight(forWidth: width)
+        textView.targetBoxHeight = clamped
+        guard abs(textViewHeightConstraint.constant - clamped) > 0.5 else { return }
+        textViewHeightConstraint.constant = clamped
+        textView.invalidateIntrinsicContentSize()
+        invalidateIntrinsicContentSize()
+        setNeedsLayout()
+        superview?.setNeedsLayout()
+    }
+
+    // MARK: - UITextViewDelegate (Strict markedTextRange Isolation)
+
+    func textViewDidBeginEditing(_ textView: UITextView) {
+        controller?.handleFocusChange(true) { [weak self] in
+            guard let self else { return }
+            if let bridge = self.bridge {
+                bridge.onCompose()
+            } else {
+                self.directOnCompose()
+            }
+        }
+    }
+
+    func textViewDidEndEditing(_ textView: UITextView) {
+        if textView.markedTextRange != nil {
+            textView.unmarkText()
+        }
+        wasMarkedTextActive = false
+        let current = textView.text ?? ""
+        if current != lastSyncedText {
+            lastSyncedText = current
+            commitDraftToBackingStore(current)
+        }
+        self.textView.updatePlaceholderVisibility()
+        updateSendButtonState()
+        controller?.handleFocusChange(false, onCompose: {})
+    }
+
+    func textViewDidChange(_ textView: UITextView) {
+        self.textView.updatePlaceholderVisibility()
+
+        let isMarked = textView.markedTextRange != nil
+        let charLen = textView.textStorage.length
+        if isMarked && !wasMarkedTextActive {
+            KeyboardDiagnosticsLog.record("markedBegin", details: "len=\(charLen)")
+        } else if !isMarked && wasMarkedTextActive {
+            KeyboardDiagnosticsLog.record("markedCommit", details: "len=\(charLen)")
+        } else {
+            let now = ContinuousClock.now
+            let jumped = abs(charLen - lastLoggedCharLen) >= 4
+            let shouldLog = charLen == 0
+                || jumped
+                || lastLoggedTextChangeAt == nil
+                || lastLoggedTextChangeAt!.duration(to: now) >= .seconds(1)
+            if shouldLog {
+                lastLoggedTextChangeAt = now
+                lastLoggedCharLen = charLen
+                KeyboardDiagnosticsLog.record("textChange", details: "len=\(charLen) marked=\(isMarked)")
+            }
+        }
+        wasMarkedTextActive = isMarked
+
+        // Pure UIKit AutoLayout height & Send button update — zero SwiftUI work and zero setNeedsLayout().
+        updateTextViewHeightIfNeeded()
+        updateSendButtonState()
+
+        // Golden CJK IME rule: NEVER bridge text or mutate external stores while markedTextRange != nil.
+        guard !isMarked else { return }
+
+        let current = textView.text ?? ""
+        if current != lastSyncedText {
+            lastSyncedText = current
+            commitDraftToBackingStore(current)
+        }
+    }
+
+    private func commitDraftToBackingStore(_ committed: String) {
+        if let store {
+            store.setDraft(committed, fromUserTyping: true)
+        } else {
+            fallbackExternalText = committed
+            onFallbackCommitText?(committed)
+        }
+    }
+
+    // MARK: - Actions (Send / Voice / Attachments)
+
+    private func handleSendTap() {
+        let finalText = flushComposerDraft(blur: false)
+        let finalLen = (finalText as NSString).length
+        onSend()
+        let liveText = textView.text ?? ""
+        let liveLen = (liveText as NSString).length
+        var preservedLen = 0
+        if let store {
+            if store.draft.isEmpty,
+               !finalText.isEmpty,
+               liveText.hasPrefix(finalText),
+               liveText.count > finalText.count {
+                // Preserve any trailing characters appended by a 3rd-party IME (e.g. WeType)
+                // during send instead of blindly wiping textView.text to "".
+                let trailing = String(liveText.dropFirst(finalText.count))
+                preservedLen = (trailing as NSString).length
+                applyExternalText(trailing)
+                commitDraftToBackingStore(trailing)
+            } else if store.draft != liveText {
+                applyExternalText(store.draft)
+            }
+            lastObservedExternalRevision = store.draftExternalRevision
+        } else {
+            let latestFallback = readFallbackText?() ?? fallbackExternalText
+            fallbackExternalText = latestFallback
+            if latestFallback.isEmpty,
+               !finalText.isEmpty,
+               liveText.hasPrefix(finalText),
+               liveText.count > finalText.count {
+                let trailing = String(liveText.dropFirst(finalText.count))
+                preservedLen = (trailing as NSString).length
+                applyExternalText(trailing)
+                commitDraftToBackingStore(trailing)
+            } else if latestFallback != liveText {
+                applyExternalText(latestFallback)
+            }
+        }
+        lastLoggedCharLen = textView.textStorage.length
+        KeyboardDiagnosticsLog.record("send", details: "len=\(finalLen) liveLen=\(liveLen) preserved=\(preservedLen)")
+        syncObservedControls()
+    }
+
+    private func startVoiceInput() {
+        let recognizer: (@Sendable ([Float]) async throws -> String)?
+        if let bridge {
+            recognizer = bridge.canDictate() ? bridge.dictate : nil
+        } else {
+            recognizer = directDictate
+        }
+        guard let recognizer else {
+            voice.failure = ChatVoiceFailure.unavailable.localizedDescription
+            syncVoiceFailureBanner()
+            return
+        }
+        _ = flushComposerDraft(blur: true)
+        if let bridge { bridge.onCompose() } else { directOnCompose() }
+        let stopPlayback = bridge?.stopPlayback ?? directStopPlayback
+        voice.start(recognize: recognizer, stopPlayback: stopPlayback) { [weak self] result in
+            guard let self else { return }
+            let current = self.store?.draft ?? self.fallbackExternalText
+            let merged = current.isEmpty ? result : current + "\n" + result
+            if let store = self.store {
+                store.setDraft(merged)
+                self.lastObservedExternalRevision = store.draftExternalRevision
+            } else {
+                self.fallbackExternalText = merged
+                self.onFallbackCommitText?(merged)
+            }
+            self.applyExternalText(merged)
+            self.controller?.focus(moveCaretToEnd: true)
+        }
+        syncObservedControls()
+    }
+
+    private func reportError(_ message: String) {
+        if let bridge { bridge.onError(message) } else { directOnError?(message) }
+    }
+
+    private func previewAttachment(_ attachment: AgentAttachment) {
+        if let bridge { bridge.onPreviewAttachment(attachment) } else { directOnPreviewAttachment?(attachment) }
+    }
+
+    /// Owning view controller in this view's own responder chain (never walks `.presentedViewController`),
+    /// used strictly for UIKit child view-controller containment (`addChild` for `voiceHostController`).
+    private func resolveOwningViewController() -> UIViewController? {
+        if let provided = presentingViewController?() {
+            return provided
+        }
+        var responder: UIResponder? = next
+        while let current = responder {
+            if let vc = current as? UIViewController {
+                return vc
+            }
+            responder = current.next
+        }
+        return nil
+    }
+
+    /// Topmost presenter (walks `.presentedViewController`), used strictly for modal pickers & alerts.
+    private func resolvePresentingViewController() -> UIViewController? {
+        if let owner = resolveOwningViewController() {
+            return topMostViewController(from: owner)
+        }
+        if let root = window?.rootViewController {
+            return topMostViewController(from: root)
+        }
+        return nil
+    }
+
+    private func topMostViewController(from root: UIViewController) -> UIViewController {
+        var current = root
+        while let presented = current.presentedViewController, !presented.isBeingDismissed {
+            current = presented
+        }
+        return current
+    }
+
+    private func openCamera() {
+        let attachmentsCount = store?.draftAttachments.count ?? 0
+        guard cameraRequest == nil, !isImportingAttachments, attachmentsCount < 4 else { return }
+        _ = flushComposerDraft(blur: true)
+        let requestID = UUID()
+        cameraRequestID = requestID
+        cameraRequest = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.cameraRequestID == requestID {
+                    self.cameraRequestID = nil
+                    self.cameraRequest = nil
+                    self.syncObservedControls()
+                }
+            }
+            self.syncObservedControls()
+            let failure = await ChatCameraPicker.authorizationFailure()
+            guard !Task.isCancelled, self.cameraRequestID == requestID else { return }
+            if let failure {
+                self.presentCameraFailureAlert(failure)
+                return
+            }
+            guard let presenter = self.resolvePresentingViewController() else { return }
+            let picker = UIImagePickerController()
+            picker.sourceType = .camera
+            picker.mediaTypes = [UTType.image.identifier]
+            picker.cameraCaptureMode = .photo
+            picker.allowsEditing = false
+            picker.delegate = self
+            picker.modalPresentationStyle = .fullScreen
+            presenter.present(picker, animated: true)
+        }
+    }
+
+    private func presentCameraFailureAlert(_ failure: ChatCameraFailure) {
+        guard let presenter = resolvePresentingViewController() else { return }
+        let alert = UIAlertController(
+            title: String(localized: "无法使用相机"),
+            message: failure.message,
+            preferredStyle: .alert
+        )
+        if failure == .denied {
+            alert.addAction(UIAlertAction(title: String(localized: "打开设置"), style: .default) { _ in
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    UIApplication.shared.open(url)
+                }
+            })
+        }
+        alert.addAction(UIAlertAction(title: String(localized: "取消"), style: .cancel))
+        presenter.present(alert, animated: true)
+    }
+
+    private func openPhotoLibrary() {
+        let attachmentsCount = store?.draftAttachments.count ?? 0
+        guard !isImportingAttachments, attachmentsCount < 4,
+              let presenter = resolvePresentingViewController() else { return }
+        _ = flushComposerDraft(blur: true)
+        var configuration = PHPickerConfiguration()
+        configuration.filter = .images
+        configuration.selectionLimit = max(1, 4 - attachmentsCount)
+        let picker = PHPickerViewController(configuration: configuration)
+        picker.delegate = self
+        presenter.present(picker, animated: true)
+    }
+
+    private func openDocumentPicker() {
+        let attachmentsCount = store?.draftAttachments.count ?? 0
+        guard !isImportingAttachments, attachmentsCount < 4,
+              let presenter = resolvePresentingViewController() else { return }
+        _ = flushComposerDraft(blur: true)
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: ClientAttachmentImporter.allowedTypes, asCopy: false)
+        picker.allowsMultipleSelection = true
+        picker.delegate = self
+        presenter.present(picker, animated: true)
+    }
+
+    // MARK: - Picker Delegates
+
+    func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+        picker.dismiss(animated: true)
+    }
+
+    func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+        picker.dismiss(animated: true)
+        guard let image = info[.originalImage] as? UIImage else {
+            reportError(ChatAttachmentImportError.unreadable.localizedDescription)
+            return
+        }
+        isImportingAttachments = true
+        syncObservedControls()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.isImportingAttachments = false
+                self.syncObservedControls()
+            }
+            do {
+                let value = try await Task.detached(priority: .userInitiated) {
+                    try ChatAttachmentImporter.cameraImage(image)
+                }.value
+                try self.store?.addAttachments([value])
+            } catch {
+                self.reportError(error.localizedDescription)
+            }
+        }
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        guard urls.count + (store?.draftAttachments.count ?? 0) <= 4 else {
+            reportError(String(localized: "一次最多添加 4 个附件。"))
+            return
+        }
+        isImportingAttachments = true
+        syncObservedControls()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.isImportingAttachments = false
+                self.syncObservedControls()
+            }
+            do {
+                let values = try await Task.detached(priority: .userInitiated) {
+                    try urls.map(ClientAttachmentImporter.file)
+                }.value
+                try self.store?.addAttachments(values)
+            } catch {
+                self.reportError(error.localizedDescription)
+            }
+        }
+    }
+
+    private func handlePhotoPickerProviders(_ providers: [NSItemProvider]) {
+        guard !providers.isEmpty else { return }
+        guard providers.count + (store?.draftAttachments.count ?? 0) <= 4 else {
+            reportError(String(localized: "一次最多添加 4 个附件。"))
+            return
+        }
+        isImportingAttachments = true
+        syncObservedControls()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.isImportingAttachments = false
+                self.syncObservedControls()
+            }
+            do {
+                var values: [AgentAttachment] = []
+                for provider in providers {
+                    let data = try await Self.loadImageData(from: provider)
+                    let value = try await Task.detached(priority: .userInitiated) {
+                        try ClientAttachmentImporter.image(data)
+                    }.value
+                    values.append(value)
+                }
+                try self.store?.addAttachments(values)
+            } catch {
+                self.reportError(error.localizedDescription)
+            }
+        }
+    }
+
+    private static func loadImageData(from provider: NSItemProvider) async throws -> Data {
+        try await withCheckedThrowingContinuation { continuation in
+            let typeID = provider.registeredTypeIdentifiers.first {
+                UTType($0)?.conforms(to: .image) == true
+            } ?? UTType.image.identifier
+            _ = provider.loadDataRepresentation(forTypeIdentifier: typeID) { data, error in
+                if let data {
+                    continuation.resume(returning: data)
+                } else {
+                    continuation.resume(throwing: error ?? ClientAttachmentImportError.unreadable)
+                }
+            }
+        }
+    }
+
+    // MARK: - Pure UIKit Attachment Strip
+
+    private func rebuildAttachmentStrip(attachments: [AgentAttachment]) {
+        for subview in attachmentStack.arrangedSubviews {
+            attachmentStack.removeArrangedSubview(subview)
+            subview.removeFromSuperview()
+        }
+        guard !attachments.isEmpty else {
+            if !attachmentScrollView.isHidden {
+                attachmentScrollView.isHidden = true
+                invalidateIntrinsicContentSize()
+            }
+            return
+        }
+        attachmentScrollView.isHidden = false
+        let allRecording = attachments.allSatisfy { $0.recording != nil }
+        attachmentScrollHeightConstraint.constant = allRecording ? 68 : 120
+        for item in attachments {
+            attachmentStack.addArrangedSubview(makeAttachmentChipView(for: item))
+        }
+        invalidateIntrinsicContentSize()
+    }
+
+    private func makeAttachmentChipView(for item: AgentAttachment) -> UIView {
+        let ink = UIColor(named: "PhoneInk") ?? .label
+        let muted = UIColor(named: "PhoneMuted") ?? .secondaryLabel
+        let surface = UIColor(named: "PhoneSurface") ?? .secondarySystemBackground
+        let canvas = UIColor(named: "PhoneBackground") ?? .systemBackground
+
+        let container = AttachmentChipContainerView()
+        container.translatesAutoresizingMaskIntoConstraints = false
+        container.backgroundColor = .clear
+        container.accessibilityIdentifier = "assistant.attachment.\(item.id)"
+
+        if item.recording != nil {
+            let pill = UIView()
+            pill.translatesAutoresizingMaskIntoConstraints = false
+            pill.backgroundColor = surface
+            pill.layer.cornerRadius = 12
+            pill.layer.cornerCurve = .continuous
+            pill.accessibilityIdentifier = "assistant.recording-reference"
+
+            let icon = UIImageView(image: UIImage(systemName: "waveform", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .medium)))
+            icon.translatesAutoresizingMaskIntoConstraints = false
+            icon.tintColor = ink
+
+            let label = UILabel()
+            label.translatesAutoresizingMaskIntoConstraints = false
+            label.text = item.name
+            label.font = .systemFont(ofSize: 12, weight: .medium)
+            label.textColor = ink
+
+            pill.addSubview(icon)
+            pill.addSubview(label)
+            container.addSubview(pill)
+            NSLayoutConstraint.activate([
+                pill.topAnchor.constraint(equalTo: container.topAnchor),
+                pill.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+                pill.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                pill.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+                pill.heightAnchor.constraint(equalToConstant: 44),
+                icon.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 12),
+                icon.centerYAnchor.constraint(equalTo: pill.centerYAnchor),
+                label.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 6),
+                label.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -20),
+                label.centerYAnchor.constraint(equalTo: pill.centerYAnchor),
+            ])
+        } else {
+            let previewButton = UIButton(type: .custom)
+            previewButton.translatesAutoresizingMaskIntoConstraints = false
+            previewButton.backgroundColor = surface
+            previewButton.layer.cornerRadius = 12
+            previewButton.layer.cornerCurve = .continuous
+            previewButton.clipsToBounds = true
+            previewButton.layer.borderWidth = 0.5
+            previewButton.layer.borderColor = muted.withAlphaComponent(0.2).resolvedColor(with: traitCollection).cgColor
+            previewButton.accessibilityLabel = String(localized: "预览\(item.name)")
+            previewButton.addAction(UIAction { [weak self] _ in
+                self?.previewAttachment(item)
+            }, for: .touchUpInside)
+
+            if let bytes = item.preview ?? item.data, let uiImage = UIImage(data: bytes) {
+                let imageView = UIImageView(image: uiImage)
+                imageView.translatesAutoresizingMaskIntoConstraints = false
+                imageView.contentMode = .scaleAspectFit
+                imageView.isUserInteractionEnabled = false
+                imageView.isAccessibilityElement = false
+                previewButton.addSubview(imageView)
+                NSLayoutConstraint.activate([
+                    imageView.topAnchor.constraint(equalTo: previewButton.topAnchor),
+                    imageView.bottomAnchor.constraint(equalTo: previewButton.bottomAnchor),
+                    imageView.leadingAnchor.constraint(equalTo: previewButton.leadingAnchor),
+                    imageView.trailingAnchor.constraint(equalTo: previewButton.trailingAnchor),
+                ])
+            } else {
+                let docStack = UIStackView()
+                docStack.translatesAutoresizingMaskIntoConstraints = false
+                docStack.axis = .vertical
+                docStack.alignment = .leading
+                docStack.spacing = 4
+                docStack.isUserInteractionEnabled = false
+
+                let nameLabel = UILabel()
+                nameLabel.text = item.name
+                nameLabel.font = .systemFont(ofSize: 12)
+                nameLabel.textColor = ink
+                nameLabel.numberOfLines = 2
+
+                let sizeLabel = UILabel()
+                sizeLabel.text = item.displaySize
+                sizeLabel.font = .systemFont(ofSize: 11)
+                sizeLabel.textColor = muted
+
+                let spacer = UIView()
+                spacer.setContentHuggingPriority(.defaultLow, for: .vertical)
+
+                let badgeContainer = UIView()
+                badgeContainer.backgroundColor = canvas
+                badgeContainer.layer.cornerRadius = 5
+                badgeContainer.layer.cornerCurve = .continuous
+                let formatLabel = UILabel()
+                formatLabel.translatesAutoresizingMaskIntoConstraints = false
+                formatLabel.text = item.displayFormat
+                formatLabel.font = .systemFont(ofSize: 10, weight: .medium)
+                formatLabel.textColor = muted
+                badgeContainer.addSubview(formatLabel)
+                NSLayoutConstraint.activate([
+                    formatLabel.topAnchor.constraint(equalTo: badgeContainer.topAnchor, constant: 2),
+                    formatLabel.bottomAnchor.constraint(equalTo: badgeContainer.bottomAnchor, constant: -2),
+                    formatLabel.leadingAnchor.constraint(equalTo: badgeContainer.leadingAnchor, constant: 6),
+                    formatLabel.trailingAnchor.constraint(equalTo: badgeContainer.trailingAnchor, constant: -6),
+                ])
+
+                docStack.addArrangedSubview(nameLabel)
+                docStack.addArrangedSubview(sizeLabel)
+                docStack.addArrangedSubview(spacer)
+                docStack.addArrangedSubview(badgeContainer)
+
+                previewButton.addSubview(docStack)
+                NSLayoutConstraint.activate([
+                    docStack.topAnchor.constraint(equalTo: previewButton.topAnchor, constant: 10),
+                    docStack.bottomAnchor.constraint(equalTo: previewButton.bottomAnchor, constant: -10),
+                    docStack.leadingAnchor.constraint(equalTo: previewButton.leadingAnchor, constant: 10),
+                    docStack.trailingAnchor.constraint(equalTo: previewButton.trailingAnchor, constant: -10),
+                ])
+            }
+
+            container.addSubview(previewButton)
+            NSLayoutConstraint.activate([
+                previewButton.topAnchor.constraint(equalTo: container.topAnchor),
+                previewButton.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+                previewButton.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                previewButton.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+                previewButton.widthAnchor.constraint(equalToConstant: 96),
+                previewButton.heightAnchor.constraint(equalToConstant: 96),
+            ])
+        }
+
+        let removeButton = UIButton(type: .system)
+        removeButton.translatesAutoresizingMaskIntoConstraints = false
+        removeButton.accessibilityLabel = String(localized: "移除\(item.name)")
+        removeButton.addAction(UIAction { [weak self] _ in
+            self?.store?.removeAttachment(item.id)
+        }, for: .touchUpInside)
+
+        let badgeCircle = UIView()
+        badgeCircle.translatesAutoresizingMaskIntoConstraints = false
+        badgeCircle.isUserInteractionEnabled = false
+        badgeCircle.backgroundColor = canvas
+        badgeCircle.layer.cornerRadius = 10
+        badgeCircle.layer.borderWidth = 0.5
+        badgeCircle.layer.borderColor = muted.withAlphaComponent(0.25).resolvedColor(with: traitCollection).cgColor
+
+        let xIcon = UIImageView(image: UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 10, weight: .semibold)))
+        xIcon.translatesAutoresizingMaskIntoConstraints = false
+        xIcon.tintColor = ink
+        xIcon.isUserInteractionEnabled = false
+        badgeCircle.addSubview(xIcon)
+        removeButton.addSubview(badgeCircle)
+        container.addSubview(removeButton)
+        container.removeButton = removeButton
+
+        NSLayoutConstraint.activate([
+            removeButton.widthAnchor.constraint(equalToConstant: 36),
+            removeButton.heightAnchor.constraint(equalToConstant: 36),
+            removeButton.centerXAnchor.constraint(equalTo: container.trailingAnchor, constant: -4),
+            removeButton.centerYAnchor.constraint(equalTo: container.topAnchor, constant: 4),
+            badgeCircle.centerXAnchor.constraint(equalTo: removeButton.centerXAnchor),
+            badgeCircle.centerYAnchor.constraint(equalTo: removeButton.centerYAnchor),
+            badgeCircle.widthAnchor.constraint(equalToConstant: 20),
+            badgeCircle.heightAnchor.constraint(equalToConstant: 20),
+            xIcon.centerXAnchor.constraint(equalTo: badgeCircle.centerXAnchor),
+            xIcon.centerYAnchor.constraint(equalTo: badgeCircle.centerYAnchor),
+        ])
+
+        return container
+    }
+}
+
+extension NativeChatComposerBarView: PHPickerViewControllerDelegate {
+    nonisolated func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+        nonisolated(unsafe) let providers = results.map(\.itemProvider)
+        MainActor.assumeIsolated {
+            picker.dismiss(animated: true)
+            handlePhotoPickerProviders(providers)
         }
     }
 }
 
-/// Zero-SwiftUI-round-trip `UITextView` wrapper for iOS chat composition.
-/// Only reads `externalRevision` during SwiftUI updates so normal user typing and Chinese Pinyin
-/// `markedTextRange` composition trigger zero `updateUIView` loops.
-struct NativeComposerTextView: UIViewRepresentable {
-    let placeholder: String
-    let inputID: String
-    let leadingPadding: CGFloat
-    let controller: NativeComposerController
-    var draftScopeID: ObjectIdentifier? = nil
-    let externalRevision: UInt64
-    let readExternalText: () -> String
-    let onCommitText: (String) -> Void
-    let onHasTextChange: (Bool) -> Void
-    let onFocusChange: (Bool) -> Void
-    let onHeightChange: (CGFloat) -> Void
+/// Routes overhanging corner-button touches strictly to `removeButton` without expanding
+/// `point(inside:)` symmetrically (so adjacent chips never swallow a neighbor's `×` tap).
+private final class AttachmentChipContainerView: UIView {
+    weak var removeButton: UIButton?
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(
-            onCommitText: onCommitText,
-            onHasTextChange: onHasTextChange,
-            onFocusChange: onFocusChange
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard !isHidden, alpha > 0.01, isUserInteractionEnabled else { return nil }
+        if let removeButton, !removeButton.isHidden, removeButton.alpha > 0.01, removeButton.isUserInteractionEnabled {
+            let converted = convert(point, to: removeButton)
+            if removeButton.point(inside: converted, with: event) {
+                return removeButton.hitTest(converted, with: event) ?? removeButton
+            }
+        }
+        return super.hitTest(point, with: event)
+    }
+}
+
+/// Thin 1-layer SwiftUI bridge for standalone `ClientComposer` usage in tests/previews on iOS.
+/// Production Chat embeds `NativeChatComposerBarView` directly in `ChatKeyboardDockedViewController`
+/// without any `UIHostingController` or `UIViewRepresentable` wrapper around the composer.
+struct NativeChatComposerBarRepresentable: UIViewRepresentable {
+    @Binding var text: String
+    let store: RemoteTaskStore?
+    let controller: NativeComposerController
+    let editingState: ComposerEditingState?
+    let bridge: ComposerHostBridge?
+    let earphone: EarphoneCaptureRuntime?
+    let prompt: String
+    let inputID: String
+    let sendID: String
+    let focusRequestToken: UInt64
+    let voiceInputEnabled: Bool
+    let dictate: (@Sendable ([Float]) async throws -> String)?
+    let stopPlayback: () async -> Void
+    let onCompose: () -> Void
+    let onPreviewAttachment: ((AgentAttachment) -> Void)?
+    let onError: ((String) -> Void)?
+    let send: () -> Void
+
+    func makeUIView(context: Context) -> NativeChatComposerBarView {
+        let binding = _text
+        let bar = NativeChatComposerBarView(
+            store: store,
+            controller: controller,
+            editingState: editingState,
+            bridge: bridge,
+            earphone: earphone,
+            prompt: prompt,
+            inputID: inputID,
+            sendID: sendID,
+            initialFallbackText: store == nil ? binding.wrappedValue : "",
+            readFallbackText: store == nil ? { binding.wrappedValue } : nil,
+            onFallbackCommitText: store == nil ? { updated in
+                if binding.wrappedValue != updated { binding.wrappedValue = updated }
+            } : nil,
+            onSend: send
+        )
+        bar.setContentHuggingPriority(.required, for: .vertical)
+        bar.setContentCompressionResistancePriority(.required, for: .vertical)
+        return bar
+    }
+
+    func updateUIView(_ bar: NativeChatComposerBarView, context: Context) {
+        let binding = _text
+        bar.updateConfiguration(
+            store: store,
+            controller: controller,
+            editingState: editingState,
+            bridge: bridge,
+            earphone: earphone,
+            prompt: prompt,
+            inputID: inputID,
+            sendID: sendID,
+            directFocusToken: focusRequestToken,
+            directVoiceInputEnabled: voiceInputEnabled,
+            directDictate: dictate,
+            directStopPlayback: stopPlayback,
+            directOnCompose: onCompose,
+            directOnPreviewAttachment: onPreviewAttachment,
+            directOnError: onError,
+            fallbackText: store == nil ? binding.wrappedValue : nil,
+            readFallbackText: store == nil ? { binding.wrappedValue } : nil,
+            onFallbackCommitText: store == nil ? { updated in
+                if binding.wrappedValue != updated { binding.wrappedValue = updated }
+            } : nil,
+            onSend: send
         )
     }
 
-    func sizeThatFits(_ proposal: ProposedViewSize, uiView: ComposerUITextView, context: Context) -> CGSize? {
-        // Strictly honor SwiftUI's finite proposed width (including 0pt min-width probes) so a
-        // UITextView containing a long single-line draft never expands past screen width.
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: NativeChatComposerBarView, context: Context) -> CGSize? {
         let width: CGFloat
         if let proposedWidth = proposal.width, proposedWidth.isFinite {
             width = max(0, proposedWidth)
         } else {
-            width = uiView.bounds.width > 1 ? uiView.bounds.width : 120
+            width = uiView.bounds.width > 1 ? uiView.bounds.width : 320
         }
-        let height: CGFloat
-        if let proposedHeight = proposal.height, proposedHeight.isFinite {
-            height = max(uiView.minBoxHeight, proposedHeight)
-        } else {
-            height = uiView.fittedBoxHeight(forWidth: max(1, width))
-        }
-        return CGSize(width: width, height: height)
-    }
-
-    func makeUIView(context: Context) -> ComposerUITextView {
-        let view = ComposerUITextView()
-        view.leadingInset = leadingPadding
-        view.accessibilityIdentifier = inputID
-        view.accessibilityLabel = placeholder
-        view.placeholderLabel.text = placeholder
-        view.onHeightChange = onHeightChange
-        view.delegate = context.coordinator
-
-        let initial = readExternalText()
-        view.text = initial
-        context.coordinator.lastSyncedText = initial
-        context.coordinator.lastDraftScopeID = draftScopeID
-        context.coordinator.lastExternalRevision = externalRevision
-        let initialHasText = !initial.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        context.coordinator.lastHasText = initialHasText
-        view.updatePlaceholderVisibility()
-        context.coordinator.controller = controller
-        controller.attach(view)
-        if initialHasText {
-            DispatchQueue.main.async { [onHasTextChange] in
-                onHasTextChange(true)
-            }
-        }
-        return view
-    }
-
-    func updateUIView(_ view: ComposerUITextView, context: Context) {
-        context.coordinator.onCommitText = onCommitText
-        context.coordinator.onHasTextChange = onHasTextChange
-        context.coordinator.onFocusChange = onFocusChange
-        view.onHeightChange = onHeightChange
-        if abs(view.leadingInset - leadingPadding) > 0.5 {
-            view.leadingInset = leadingPadding
-        }
-        if view.accessibilityIdentifier != inputID {
-            view.accessibilityIdentifier = inputID
-        }
-        if view.placeholderLabel.text != placeholder {
-            view.placeholderLabel.text = placeholder
-            view.accessibilityLabel = placeholder
-        }
-        context.coordinator.controller = controller
-        controller.attach(view)
-
-        let scopeChanged = draftScopeID != context.coordinator.lastDraftScopeID
-        let revisionChanged = externalRevision != context.coordinator.lastExternalRevision
-        guard scopeChanged || revisionChanged else { return }
-        context.coordinator.lastDraftScopeID = draftScopeID
-        context.coordinator.lastExternalRevision = externalRevision
-
-        let external = readExternalText()
-        if scopeChanged && !revisionChanged {
-            let current = view.text ?? ""
-            if current.isEmpty && !external.isEmpty {
-                applyExternalText(external, to: view, coordinator: context.coordinator)
-            } else if view.markedTextRange == nil && !current.isEmpty && external.isEmpty {
-                context.coordinator.lastSyncedText = current
-                onCommitText(current)
-            }
-            return
-        }
-
-        // Preserve active Chinese Pinyin composition if the external revision was triggered without
-        // actually changing the committed draft text (e.g. attaching a file mid-syllable).
-        if view.markedTextRange != nil, !external.isEmpty, external == context.coordinator.lastSyncedText {
-            return
-        }
-        if view.text != external {
-            applyExternalText(external, to: view, coordinator: context.coordinator)
-        }
-    }
-
-    private func applyExternalText(_ external: String, to view: ComposerUITextView, coordinator: Coordinator) {
-        if view.markedTextRange != nil {
-            view.unmarkText()
-        }
-        view.text = external
-        coordinator.lastSyncedText = external
-        view.updatePlaceholderVisibility()
-        if external.isEmpty, view.contentOffset != .zero {
-            view.setContentOffset(.zero, animated: false)
-        }
-        view.setNeedsLayout()
-        let hasText = !external.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        if hasText != coordinator.lastHasText {
-            coordinator.lastHasText = hasText
-            DispatchQueue.main.async { [onHasTextChange] in
-                onHasTextChange(hasText)
-            }
-        }
-    }
-
-    static func dismantleUIView(_ uiView: ComposerUITextView, coordinator: Coordinator) {
-        if uiView.isFirstResponder {
-            uiView.resignFirstResponder()
-        }
-        coordinator.controller?.detach(uiView)
-        coordinator.controller = nil
-        uiView.onTapWhileFocused = nil
-        uiView.onWindowAttached = nil
-        uiView.onHeightChange = nil
-        uiView.delegate = nil
-    }
-
-    @MainActor
-    final class Coordinator: NSObject, UITextViewDelegate {
-        weak var controller: NativeComposerController?
-        var onCommitText: (String) -> Void
-        var onHasTextChange: (Bool) -> Void
-        var onFocusChange: (Bool) -> Void
-        var lastSyncedText: String = ""
-        var lastDraftScopeID: ObjectIdentifier?
-        var lastExternalRevision: UInt64 = 0
-        var lastHasText: Bool = false
-
-        init(
-            onCommitText: @escaping (String) -> Void,
-            onHasTextChange: @escaping (Bool) -> Void,
-            onFocusChange: @escaping (Bool) -> Void
-        ) {
-            self.onCommitText = onCommitText
-            self.onHasTextChange = onHasTextChange
-            self.onFocusChange = onFocusChange
-        }
-
-        func textViewDidBeginEditing(_ textView: UITextView) {
-            onFocusChange(true)
-        }
-
-        func textViewDidEndEditing(_ textView: UITextView) {
-            if textView.markedTextRange != nil {
-                textView.unmarkText()
-            }
-            let current = textView.text ?? ""
-            if current != lastSyncedText {
-                lastSyncedText = current
-                onCommitText(current)
-            }
-            (textView as? ComposerUITextView)?.updatePlaceholderVisibility()
-            updateHasText(hasContent(current))
-            onFocusChange(false)
-        }
-
-        func textViewDidChange(_ textView: UITextView) {
-            guard let composer = textView as? ComposerUITextView else { return }
-            composer.updatePlaceholderVisibility()
-            composer.setNeedsLayout()
-            // A nonblank marked range already enables Send. Avoid bridging the entire
-            // draft to String for each intermediate syllable in a long message.
-            if let marked = composer.markedTextRange,
-               let composing = composer.text(in: marked), hasContent(composing) {
-                updateHasText(true)
-                return
-            }
-            let current = composer.text ?? ""
-            updateHasText(hasContent(current))
-            guard composer.markedTextRange == nil else { return }
-            if current != lastSyncedText {
-                lastSyncedText = current
-                onCommitText(current)
-            }
-        }
-
-        private func hasContent(_ text: String) -> Bool {
-            text.unicodeScalars.contains { !CharacterSet.whitespacesAndNewlines.contains($0) }
-        }
-
-        private func updateHasText(_ hasText: Bool) {
-            if hasText != lastHasText {
-                lastHasText = hasText
-                onHasTextChange(hasText)
-            }
-        }
+        uiView.prepareHeightForContainerWidth(width)
+        let target = CGSize(width: width, height: UIView.layoutFittingCompressedSize.height)
+        let measured = uiView.systemLayoutSizeFitting(
+            target,
+            withHorizontalFittingPriority: .required,
+            verticalFittingPriority: .fittingSizeLevel
+        )
+        return CGSize(width: width, height: max(52, ceil(measured.height)))
     }
 }
 #endif

@@ -236,4 +236,48 @@ final class ConnectionArchitectureTests: XCTestCase {
         XCTAssertTrue(cpDiag?.headline.contains("控制面") == true)
         XCTAssertTrue(cpDiag?.plainTextReport.contains("控制面状态: 离线恢复中") == true)
     }
+
+    func testRoutedBackendEndpointHotSwapsRouteAtomicallyAcrossSharedClients() async throws {
+        actor RecordingTransport: AgentTransport {
+            let requiresExclusiveRouting = true
+            let label: String
+            var seenURLs: [String] = []
+            init(label: String) { self.label = label }
+            func open(_ request: URLRequest) async throws -> AgentByteStream? {
+                seenURLs.append(request.url?.absoluteString ?? "")
+                let payload = Data("{\"features\":{\"run_submission\":true}}".utf8)
+                return AgentByteStream(status: 200, contentType: "application/json", chunks: AsyncThrowingStream {
+                    $0.yield(payload); $0.finish()
+                })
+            }
+        }
+
+        let transportA = RecordingTransport(label: "tailnet")
+        let transportB = RecordingTransport(label: "relay-like")
+        let endpoint = try RoutedBackendEndpoint(baseURL: URL(string: "http://100.64.0.2:8767")!, transport: transportA)
+        let client1 = try AgentClient(endpoint: endpoint, credential: "fixture", assistantID: UUID())
+        let client2 = try AgentClient(endpoint: endpoint, credential: "fixture", assistantID: UUID())
+        XCTAssertTrue(client1.supportsLargePayloads)
+
+        _ = try await client1.capabilities()
+        let seenA1 = await transportA.seenURLs
+        XCTAssertEqual(seenA1, ["http://100.64.0.2:8767/v1/capabilities"])
+
+        // Hot-swap route in-place: BOTH pre-existing clients immediately route to the new URL + transport.
+        try endpoint.update(baseURL: URL(string: "https://relay.example.invalid")!, transport: transportB)
+        _ = try await client1.capabilities()
+        _ = try await client2.capabilities()
+        let seenB = await transportB.seenURLs
+        XCTAssertEqual(seenB, [
+            "https://relay.example.invalid/v1/capabilities",
+            "https://relay.example.invalid/v1/capabilities",
+        ])
+
+        // Swapping to an actual RelayTransport dynamically updates supportsLargePayloads to false.
+        let relayCode = Data(repeating: 9, count: 32).relayBase64URL
+        let realRelay = try RelayTransport(endpoint: URL(string: "https://relay.example.invalid")!, code: relayCode)
+        try endpoint.update(baseURL: URL(string: "https://relay.example.invalid")!, transport: realRelay)
+        XCTAssertFalse(client1.supportsLargePayloads)
+        XCTAssertFalse(client2.supportsLargePayloads)
+    }
 }

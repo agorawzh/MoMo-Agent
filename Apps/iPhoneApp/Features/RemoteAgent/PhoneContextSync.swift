@@ -23,8 +23,11 @@ final class PhoneContextSync {
     private(set) var isDreamRequesting = false
     var pendingSources: Int { state.sources.values.filter { $0.receipt == nil }.count }
     var needsDelivery: Bool {
-        stateNeedsPersistence || (state.lastSourcesSent == nil && state.examinedChangeRevision == nil)
-            || state.sources.values.contains { $0.receipt == nil && $0.deliveryFailure == nil }
+        let hasPending = sourcesHydrated
+            ? state.sources.values.contains { $0.receipt == nil && $0.deliveryFailure == nil }
+            : (pendingSourcesHint ?? false)
+        return stateNeedsPersistence || (state.lastSourcesSent == nil && state.examinedChangeRevision == nil)
+            || hasPending
             || ((state.sourceChangeRevision ?? 0) != (state.deliveredChangeRevision ?? 0)
                 && state.sourceChangeRevision != state.examinedChangeRevision)
     }
@@ -48,6 +51,18 @@ final class PhoneContextSync {
     @ObservationIgnored private var hasPersistedStateFile = false
     @ObservationIgnored private var statePersistGeneration: UInt64 = 0
     @ObservationIgnored private var state: State
+    @ObservationIgnored private var hasLoadedMetaOverride = false
+    @ObservationIgnored private var preHydrationSourceRevisionIncrements: Int64 = 0
+    @ObservationIgnored private var preHydrationExaminedCleared = false
+    @ObservationIgnored private var preHydrationIllustrationOverride: (refreshPending: Bool?, downloadIncomplete: Bool?)?
+    @ObservationIgnored private var sourcesHydrated = true
+    @ObservationIgnored private var sourcesHydrateTask: Task<Void, Error>?
+    @ObservationIgnored private var sourcesHydrationError: Error?
+    @ObservationIgnored private var pendingClearSourceDeliveryFailures = false
+    @ObservationIgnored private var pendingSourcesHint: Bool?
+    @ObservationIgnored private var memoriesHydrated = true
+    @ObservationIgnored private var memoriesHydrateTask: Task<Void, Never>?
+    @ObservationIgnored private var hasLiveMemories = false
     @ObservationIgnored private var inFlight: Task<Void, Error>?
     @ObservationIgnored private var syncRequested = false
     @ObservationIgnored private var sourceGeneration = UUID()
@@ -103,6 +118,7 @@ final class PhoneContextSync {
         var examinedChangeRevision: Int64?
         var illustrationRefreshPending: Bool?
         var illustrationDownloadIncomplete: Bool?
+        var hasPendingSources: Bool? = nil
     }
     private struct MemoryCache: Codable, Sendable {
         let libraryID: UUID
@@ -113,7 +129,12 @@ final class PhoneContextSync {
         let lastSynced: Date?
     }
     private actor ContextDiskWriter {
-        func write(_ state: State, to url: URL) throws {
+        private var latestGeneration: UInt64 = 0
+        func write(_ state: State, generation: UInt64 = 0, to url: URL) throws {
+            if generation > 0 {
+                guard generation >= latestGeneration else { return }
+                latestGeneration = generation
+            }
             let data = try JSONEncoder().encode(state)
             try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         }
@@ -124,28 +145,58 @@ final class PhoneContextSync {
             try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         }
     }
-    init(directory: URL, archive: ArchiveStore, deviceID: UUID, connection: AgentConnection, key: String, configuration: URLSessionConfiguration = .ephemeral, transport: (any AgentTransport)? = nil) throws {
-        guard let endpoint = connection.dataURL else { throw SyncError.unavailable }
-        client = try AgentClient(baseURL: endpoint, credential: key, assistantID: connection.assistantID, configuration: configuration, transport: transport)
+    init(directory: URL, archive: ArchiveStore, deviceID: UUID, connection: AgentConnection, key: String, configuration: URLSessionConfiguration = .ephemeral, transport: (any AgentTransport)? = nil, sharedClient: AgentClient? = nil, deferHeavyDiskLoad: Bool = false) throws {
+        if let sharedClient {
+            client = sharedClient
+        } else {
+            guard let endpoint = connection.dataURL else { throw SyncError.unavailable }
+            client = try AgentClient(baseURL: endpoint, credential: key, assistantID: connection.assistantID, configuration: configuration, transport: transport)
+        }
         self.archive = archive; self.deviceID = deviceID; file = directory.appendingPathComponent("context.json")
         metaFile = directory.appendingPathComponent("context-meta.json")
         memoryFile = directory.appendingPathComponent("memories-cache.json")
+        var loadedMeta: Meta?
+        if FileManager.default.fileExists(atPath: metaFile.path) {
+            let meta = try JSONDecoder().decode(Meta.self, from: Data(contentsOf: metaFile))
+            guard meta.libraryID == archive.libraryInstanceID,
+                  meta.instanceID == connection.instanceID,
+                  meta.workspaceID == connection.workspaceID else { throw SyncError.identity }
+            loadedMeta = meta
+        }
+        if deferHeavyDiskLoad {
+            var initialState = State(libraryID: archive.libraryInstanceID, connection: connection)
+            if let meta = loadedMeta {
+                Self.applyMeta(meta, into: &initialState)
+                hasLoadedMetaOverride = true
+                pendingSourcesHint = meta.hasPendingSources
+            }
+            state = initialState
+            if FileManager.default.fileExists(atPath: file.path) {
+                hasPersistedStateFile = true
+                sourcesHydrated = false
+            }
+            let shouldHydrateMemories = FileManager.default.fileExists(atPath: memoryFile.path)
+            if shouldHydrateMemories {
+                memoriesHydrated = false
+            }
+            do { recordingSummaries = try PhoneRecordingSummaries(directory: directory, archive: archive, connection: connection, client: client, deferDiskLoad: true) }
+            catch {
+                recordingSummaries = nil
+                summaryStorageFailure = String(localized: "录音总结缓存暂时无法读取，原数据已保留。")
+            }
+            if shouldHydrateMemories {
+                startDeferredMemoriesHydration()
+            }
+            return
+        }
         if FileManager.default.fileExists(atPath: file.path) {
             state = try JSONDecoder().decode(State.self, from: Data(contentsOf: file))
             guard state.libraryID == archive.libraryInstanceID, state.connection.hasSameIdentity(as: connection) else { throw SyncError.identity }
             hasPersistedStateFile = true
         } else { state = State(libraryID: archive.libraryInstanceID, connection: connection) }
-        if FileManager.default.fileExists(atPath: metaFile.path) {
-            let meta = try JSONDecoder().decode(Meta.self, from: Data(contentsOf: metaFile))
-            guard meta.libraryID == state.libraryID,
-                  meta.instanceID == connection.instanceID,
-                  meta.workspaceID == connection.workspaceID else { throw SyncError.identity }
-            state.lastSourcesSent = meta.lastSourcesSent
-            state.sourceChangeRevision = meta.sourceChangeRevision
-            state.deliveredChangeRevision = meta.deliveredChangeRevision
-            state.examinedChangeRevision = meta.examinedChangeRevision
-            state.illustrationRefreshPending = meta.illustrationRefreshPending
-            state.illustrationDownloadIncomplete = meta.illustrationDownloadIncomplete
+        if let meta = loadedMeta {
+            Self.applyMeta(meta, into: &state)
+            hasLoadedMetaOverride = true
         }
         // Migrate the marker used by older phone builds for the same Mac notebook.
         if state.memoryBackend == "Hermes" { state.memoryBackend = "SuperAgent" }
@@ -174,6 +225,173 @@ final class PhoneContextSync {
             summaryStorageFailure = String(localized: "录音总结缓存暂时无法读取，原数据已保留。")
         }
         setMemories(resolvedMemories)
+    }
+
+    private static func applyMeta(_ meta: Meta, into target: inout State) {
+        target.lastSourcesSent = meta.lastSourcesSent
+        target.sourceChangeRevision = meta.sourceChangeRevision
+        target.deliveredChangeRevision = meta.deliveredChangeRevision
+        target.examinedChangeRevision = meta.examinedChangeRevision
+        target.illustrationRefreshPending = meta.illustrationRefreshPending
+        target.illustrationDownloadIncomplete = meta.illustrationDownloadIncomplete
+    }
+
+    private func startDeferredMemoriesHydration() {
+        guard !memoriesHydrated, memoriesHydrateTask == nil else { return }
+        let targetFile = memoryFile
+        let expectedLibraryID = state.libraryID
+        let expectedConnection = state.connection
+        memoriesHydrateTask = Task { [weak self] in
+            enum CacheOutcome: Sendable {
+                case loaded(MemoryCache, DreamBriefingDocument?)
+                case unverifiedWorkspace
+                case identityMismatch
+                case unreadable
+            }
+            let outcome = await Task.detached(priority: .utility) { () -> CacheOutcome in
+                do {
+                    let cached = try JSONDecoder().decode(MemoryCache.self, from: Data(contentsOf: targetFile))
+                    guard cached.libraryID == expectedLibraryID,
+                          cached.instanceID == expectedConnection.instanceID else {
+                        return .identityMismatch
+                    }
+                    if let workspace = cached.workspaceID {
+                        guard workspace == expectedConnection.workspaceID else { return .identityMismatch }
+                        let fallback = DreamBriefingDocument.resolve(from: cached.memories)
+                        return .loaded(cached, fallback)
+                    }
+                    return .unverifiedWorkspace
+                } catch {
+                    return .unreadable
+                }
+            }.value
+            guard let self else { return }
+            self.memoriesHydrated = true
+            self.memoriesHydrateTask = nil
+            switch outcome {
+            case .loaded(let cached, let fallback):
+                guard !self.hasLiveMemories else { return }
+                self.setMemories(cached.memories, precomputedFallback: fallback)
+                self.lastSynced = cached.lastSynced
+                self.notebookRevision = cached.revision
+            case .unverifiedWorkspace:
+                if !self.hasLiveMemories {
+                    self.failure = String(localized: "笔记需要重新同步。")
+                }
+            case .identityMismatch:
+                self.authenticationRequired = true
+                self.background()
+                self.failure = SyncError.identity.localizedDescription
+            case .unreadable:
+                if !self.hasLiveMemories {
+                    self.failure = String(localized: "笔记缓存暂时无法读取，原数据已保留。")
+                }
+            }
+        }
+    }
+
+    func ensureMemoriesHydrated() async {
+        if memoriesHydrated { return }
+        if let memoriesHydrateTask {
+            await memoriesHydrateTask.value
+        }
+    }
+
+    func ensureSourcesHydrated() async throws {
+        if sourcesHydrated { return }
+        if let sourcesHydrationError { throw sourcesHydrationError }
+        if let existing = sourcesHydrateTask {
+            try await existing.value
+            return
+        }
+        let targetFile = file
+        let expectedLibraryID = state.libraryID
+        let expectedConnection = state.connection
+        let task = Task<Void, Error> { [weak self] in
+            do {
+                let decoded = try await Task.detached(priority: .utility) { () throws -> State in
+                    let raw = try Data(contentsOf: targetFile)
+                    let loaded = try JSONDecoder().decode(State.self, from: raw)
+                    guard loaded.libraryID == expectedLibraryID,
+                          loaded.connection.hasSameIdentity(as: expectedConnection) else {
+                        throw SyncError.identity
+                    }
+                    return loaded
+                }.value
+                guard let self else { return }
+                var merged = decoded
+                if merged.memoryBackend == "Hermes" { merged.memoryBackend = "SuperAgent" }
+                if self.hasLoadedMetaOverride {
+                    merged.lastSourcesSent = self.state.lastSourcesSent
+                    merged.sourceChangeRevision = self.state.sourceChangeRevision
+                    merged.deliveredChangeRevision = self.state.deliveredChangeRevision
+                    merged.examinedChangeRevision = self.state.examinedChangeRevision
+                    merged.illustrationRefreshPending = self.state.illustrationRefreshPending
+                    merged.illustrationDownloadIncomplete = self.state.illustrationDownloadIncomplete
+                } else {
+                    if self.preHydrationSourceRevisionIncrements > 0 {
+                        merged.sourceChangeRevision = (merged.sourceChangeRevision ?? 0) + self.preHydrationSourceRevisionIncrements
+                    }
+                    if self.preHydrationExaminedCleared {
+                        merged.examinedChangeRevision = nil
+                    }
+                    if let override = self.preHydrationIllustrationOverride {
+                        merged.illustrationRefreshPending = override.refreshPending
+                        merged.illustrationDownloadIncomplete = override.downloadIncomplete
+                    }
+                }
+                self.preHydrationSourceRevisionIncrements = 0
+                self.preHydrationExaminedCleared = false
+                self.preHydrationIllustrationOverride = nil
+                for (id, source) in self.state.sources {
+                    merged.sources[id] = source
+                }
+                var shouldPersistClearedFailures = false
+                if self.pendingClearSourceDeliveryFailures {
+                    self.pendingClearSourceDeliveryFailures = false
+                    for id in merged.sources.keys where merged.sources[id]?.deliveryFailure != nil {
+                        merged.sources[id]?.deliveryFailure = nil
+                        shouldPersistClearedFailures = true
+                    }
+                }
+                self.state = merged
+                self.sourcesHydrated = true
+                self.pendingSourcesHint = nil
+                self.sourcesHydrationError = nil
+                self.sourcesHydrateTask = nil
+                self.sourceDeliveryFailure = merged.sources.values.compactMap(\.deliveryFailure).first
+                if !self.hasLiveMemories, self.memories.isEmpty,
+                   !FileManager.default.fileExists(atPath: self.memoryFile.path),
+                   merged.memoryBackend == "SuperAgent", !merged.memories.isEmpty {
+                    let legacyMemories = merged.memories
+                    let fallback = await Task.detached(priority: .utility) {
+                        DreamBriefingDocument.resolve(from: legacyMemories)
+                    }.value
+                    if !self.hasLiveMemories, self.memories.isEmpty {
+                        self.setMemories(legacyMemories, precomputedFallback: fallback)
+                        self.lastSynced = merged.lastSynced
+                    }
+                }
+                if shouldPersistClearedFailures {
+                    try? await self.commitAsync(self.state)
+                }
+                try? self.commitMeta(self.state)
+            } catch {
+                guard let self else { throw error }
+                self.sourcesHydrateTask = nil
+                if case SyncError.identity = error {
+                    self.sourcesHydrationError = error
+                    self.authenticationRequired = true
+                    self.background()
+                    self.failure = SyncError.identity.localizedDescription
+                } else if error is DecodingError {
+                    self.sourcesHydrationError = error
+                }
+                throw error
+            }
+        }
+        sourcesHydrateTask = task
+        try await task.value
     }
     var sources: [SourceReference] {
         state.sources.values.filter { !$0.envelope.deleted }.flatMap { source in
@@ -221,11 +439,22 @@ final class PhoneContextSync {
         updated.sourceChangeRevision = (updated.sourceChangeRevision ?? 0) + 1
         updated.illustrationRefreshPending = true
         updated.illustrationDownloadIncomplete = true
+        if !sourcesHydrated && !hasLoadedMetaOverride {
+            preHydrationSourceRevisionIncrements += 1
+            preHydrationIllustrationOverride = (true, true)
+            state = updated
+            return
+        }
         try commitMeta(updated)
     }
     func requestIllustrationRefresh() throws {
         var updated = state; updated.illustrationRefreshPending = true
         updated.illustrationDownloadIncomplete = true
+        if !sourcesHydrated && !hasLoadedMetaOverride {
+            preHydrationIllustrationOverride = (true, true)
+            state = updated
+            return
+        }
         try commitMeta(updated)
     }
     func didRefreshIllustrations(enabled: Bool, sourceRevision: Int64) throws {
@@ -233,6 +462,11 @@ final class PhoneContextSync {
         // Keep observing future Mac results while generation is enabled, including work not admitted yet.
         updated.illustrationRefreshPending = enabled || sourceRevision != sourceChangeRevision
         updated.illustrationDownloadIncomplete = sourceRevision != sourceChangeRevision
+        if !sourcesHydrated && !hasLoadedMetaOverride {
+            preHydrationIllustrationOverride = (updated.illustrationRefreshPending, updated.illustrationDownloadIncomplete)
+            state = updated
+            return
+        }
         try commitMeta(updated)
     }
     func cancelSynchronization() {
@@ -251,6 +485,8 @@ final class PhoneContextSync {
     func resumeAfterCredentialVerification() { authenticationRequired = false }
 
     private func synchronizeMemories(minimumInterval: TimeInterval = 0) async throws {
+        try Task.checkCancellation()
+        await ensureMemoriesHydrated()
         try Task.checkCancellation()
         guard !authenticationRequired else { throw CancellationError() }
         if let memoryTask, !memoryTask.isCancelled { return try await memoryTask.value }
@@ -358,18 +594,32 @@ final class PhoneContextSync {
     }
 
     func allowSourceDeliveryRetry() throws {
-        let hadSourceFailures = state.sources.values.contains { $0.deliveryFailure != nil }
         var updated = state
         updated.examinedChangeRevision = nil
+        if !sourcesHydrated {
+            pendingClearSourceDeliveryFailures = true
+            pendingSourcesHint = true
+            sourceDeliveryFailure = nil
+            if !hasLoadedMetaOverride {
+                preHydrationExaminedCleared = true
+                state = updated
+                return
+            }
+            try commitMeta(updated)
+            return
+        }
+        let hadSourceFailures = state.sources.values.contains { $0.deliveryFailure != nil }
         if hadSourceFailures {
             for id in updated.sources.keys { updated.sources[id]?.deliveryFailure = nil }
             try commitMeta(updated)
             stateNeedsPersistence = true
+            statePersistGeneration &+= 1
+            let gen = statePersistGeneration
             let snapshot = state
             let writer = diskWriter
             let stateFile = file
             Task.detached(priority: .utility) {
-                try? await writer.write(snapshot, to: stateFile)
+                try? await writer.write(snapshot, generation: gen, to: stateFile)
             }
         } else {
             try commitMeta(updated)
@@ -447,6 +697,12 @@ final class PhoneContextSync {
         }
     }
     func prepareSubmission(input: String, attachments: [AgentAttachment] = []) async throws {
+        // Plain text messages without recording attachments or source links skip the archive query
+        // and regex scan entirely so sending stays off the local SQLite hot path.
+        let hasRecordingAttachments = attachments.contains(where: { $0.recording != nil })
+        let hasSourceLinks = input.contains("momoagent://source/")
+        guard hasRecordingAttachments || hasSourceLinks else { return }
+        try await ensureSourcesHydrated()
         let macOwnedSessions = (try? await archive.macAuthoritativeSessionIDs()) ?? []
         for reference in attachments.compactMap(\.recording) {
             guard reference.libraryID == archive.libraryInstanceID else { throw RemoteTaskStore.StoreError.recordingReferenceChanged }
@@ -577,6 +833,7 @@ final class PhoneContextSync {
     }
 
     private func synchronizeArchive() async throws {
+        try await ensureSourcesHydrated()
         let status = try await client.contextStatus()
         try Task.checkCancellation(); try validate(status)
         if let error = await applySpeakerCorrections(status) { throw error }
@@ -792,6 +1049,7 @@ final class PhoneContextSync {
         try Task.checkCancellation()
         guard memoryGeneration == owner else { throw CancellationError() }
         setMemories(items, precomputedFallback: resolvedFallback)
+        hasLiveMemories = true
         notebookRevision = revision
         lastSynced = cached.lastSynced
         lastLiveMemorySyncAt = syncedAt
@@ -814,6 +1072,9 @@ final class PhoneContextSync {
 
     private func commitMeta(_ updated: State) throws {
         try Task.checkCancellation()
+        let hasPending: Bool? = sourcesHydrated
+            ? updated.sources.values.contains { $0.receipt == nil && $0.deliveryFailure == nil }
+            : pendingSourcesHint
         let meta = Meta(
             libraryID: updated.libraryID,
             instanceID: updated.connection.instanceID,
@@ -823,9 +1084,11 @@ final class PhoneContextSync {
             deliveredChangeRevision: updated.deliveredChangeRevision,
             examinedChangeRevision: updated.examinedChangeRevision,
             illustrationRefreshPending: updated.illustrationRefreshPending,
-            illustrationDownloadIncomplete: updated.illustrationDownloadIncomplete
+            illustrationDownloadIncomplete: updated.illustrationDownloadIncomplete,
+            hasPendingSources: hasPending
         )
         try JSONEncoder().encode(meta).write(to: metaFile, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        hasLoadedMetaOverride = true
         state = updated
     }
 
@@ -842,8 +1105,11 @@ final class PhoneContextSync {
         let snapshot = updated
         do {
             // Keep the legacy notebook checkpoint for rollback; new reads use memoryFile.
-            try await diskWriter.write(snapshot, to: file)
+            try await diskWriter.write(snapshot, generation: gen, to: file)
             hasPersistedStateFile = true
+            if FileManager.default.fileExists(atPath: metaFile.path) || hasLoadedMetaOverride {
+                try? commitMeta(state)
+            }
         } catch {
             if statePersistGeneration == gen {
                 stateNeedsPersistence = true

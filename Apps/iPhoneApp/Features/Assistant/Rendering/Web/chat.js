@@ -2,6 +2,7 @@
   'use strict';
   const t = (key, ...args) => globalThis.MoMoChatLocalization ? MoMoChatLocalization.text(key, ...args) : key.replace(/\{(\d+)\}/g, (_, i) => String(args[Number(i)] ?? ''));
   const core = MoMoChatCore, root = document.querySelector('#transcript');
+  const historyLoader = document.querySelector('#history-loader');
   const working = document.querySelector('#working');
   const responseSlot = document.querySelector('#response-slot');
   const activityMark = working.querySelector('.activity-mark');
@@ -17,6 +18,8 @@
   let entryGuard = null, entryGuardEpoch = 0, entryGuardSettleDeadline = 0;
   let lastEntryKind = 'bottom', lastEntryMessageID = null;
   let hasUserScrolled = false, lastHeaderInset = null;
+  let loadingOlder = false, loadingOlderTimer = null, loadOlderDebounce = null;
+  let pendingPrependAnchor = null;
   let internalScrollDepth = 0;
   const nativeScrollTo = window.scrollTo.bind(window);
   function internalScrollTo(top) {
@@ -30,7 +33,14 @@
       openingChat = false;
       cancelScrollIntent();
     }
-    return nativeScrollTo(...args);
+    const result = nativeScrollTo(...args);
+    if (internalScrollDepth === 0) {
+      const height = currentScrollHeight();
+      const near = Math.ceil(window.scrollY + window.innerHeight) >= Math.floor(height - 8);
+      pin.pinned = near;
+      pin.top = window.scrollY;
+    }
+    return result;
   };
   let jumpMotion = null;
   const jump = document.querySelector('#jump');
@@ -407,21 +417,27 @@
     const receiptIndex = items.findLastIndex(turn => turn.role === 'user');
     const finishing = items.some((turn,index) => core.replyFinished(turn,latest.busy && index === items.length - 1) &&
       [...(views.get(turn.id)?.pieces.values() || [])].some(piece => piece.type === 'process' && !piece.completed));
-    const prepending = !hydrated && items.length > 0 && root.firstElementChild && root.firstElementChild.dataset.message !== items[0].id &&
-      items.some(turn => turn.id === root.firstElementChild.dataset.message);
-    const shouldPreserveAnchor = (finishing || prepending) && !pin.pinned && !restoring && !entryGuard && !userScrolling && !wheelScrolling;
+    const firstNode = root.firstElementChild;
+    const firstNodeSourceIds = firstNode ? JSON.parse(firstNode.dataset.sourceIds || '[]') : [];
+    const prepending = !hydrated && items.length > 0 && firstNode && firstNode.dataset.message !== items[0].id &&
+      items.some(turn => turn.id === firstNode.dataset.message
+        || (firstNodeSourceIds.length > 0 && turn.messageIDs.some(id => firstNodeSourceIds.includes(id))));
+    const loaderWillChange = historyLoader ? willHistoryLoaderChange() : false;
+    const shouldPreserveAnchor = ((prepending || loaderWillChange) && !pin.pinned)
+      || (finishing && !pin.pinned && !restoring && !entryGuard && !userScrolling && !wheelScrolling);
     const anchor = shouldPreserveAnchor ?
       [...root.querySelectorAll('.md-chunk,.user-bubble,.system-action-card')].find(node => {
         const rect = node.getBoundingClientRect(); return rect.height > 0 && rect.bottom > headerInset() && rect.top < innerHeight;
       }) : null;
     const anchorTop = anchor?.getBoundingClientRect().top;
+    syncHistoryLoader();
     let collapsed = false;
     const replacingOutgoing = [...views.keys()].some(id => id.startsWith('outgoing-'));
     items.forEach((turn,index) => {
       kept.add(turn.id); let view = views.get(turn.id);
       if (!view) {
         const node = element('article',`turn ${turn.role}`), parts = element('div','parts');
-        if (!hydrated && turn.role === 'assistant') node.classList.add('assistant-enter');
+        if (!hydrated && !prepending && turn.role === 'assistant') node.classList.add('assistant-enter');
         node.dataset.message = turn.id;
         if (turn.role !== 'system') node.setAttribute('aria-label',turn.role === 'user' ? t("你") : t("助理"));
         node.append(parts); view = { node, parts, pieces:new Map(), actions:null, timestamp:null, sentAtMs:null }; views.set(turn.id,view);
@@ -490,7 +506,7 @@
           const bubble = element('div','user-bubble',turn.text);
           bubble.dataset.bubbleId = `${turn.id}:user`;
           bubble.dataset.copyText = turn.text;
-          if (!hydrated && firstBubble && !replacingOutgoing) bubble.classList.add('user-enter');
+          if (!hydrated && !prepending && firstBubble && !replacingOutgoing) bubble.classList.add('user-enter');
           if (turn.text) {
             const row = element('div','user-message-row'); row.append(bubble);
             nodes.push(row);
@@ -536,18 +552,56 @@
           view.parts.replaceChildren(element('div','run-status',turn.text));
         }
       } else {
-        collapsed = patchAssistantTurn(view, turn, busy, completed, hydrated) || collapsed;
+        collapsed = patchAssistantTurn(view, turn, busy, completed, hydrated || prepending) || collapsed;
       }
       if (root.children[index] !== view.node) root.insertBefore(view.node,root.children[index] || null);
     });
     for (const [id,view] of views) if (!kept.has(id)) { view.node.remove(); views.delete(id); }
     cachedScrollHeight = 0;
-    if ((collapsed || prepending) && anchor?.isConnected) {
+    if ((collapsed || prepending || loaderWillChange) && anchor?.isConnected) {
       const top = scrollY + anchor.getBoundingClientRect().top - anchorTop;
-      internalScrollTo(Math.max(0,Math.min(maximumScrollTop(),top)));
+      internalScrollTo(Math.max(0,Math.min(maximumScrollTop(true),top)));
       pin.top = scrollY;
+      if (prepending && !pin.pinned) {
+        pendingPrependAnchor = { node: anchor, top: anchorTop, framesLeft: 2 };
+      }
     }
     syncResponseFooter(items.at(-1), core.responseActivity(items,latest.busy && !latest.stopped,latest.stopped ? 'idle' : latest.contextState));
+  }
+  function desiredHistoryLoaderState() {
+    if (!latest || !latest.hasOlderMessages) return { kind: 'hidden', text: '' };
+    if (latest.loadingOlderMessages) return { kind: 'loading', text: '' };
+    if (latest.olderMessagesError) return { kind: 'error', text: String(latest.olderMessagesError) };
+    return { kind: 'hidden', text: '' };
+  }
+  function willHistoryLoaderChange() {
+    if (!historyLoader) return false;
+    const next = desiredHistoryLoaderState();
+    return historyLoader.dataset.state !== next.kind || (historyLoader.dataset.error || '') !== next.text;
+  }
+  function syncHistoryLoader() {
+    if (!historyLoader) return;
+    const next = desiredHistoryLoaderState();
+    if (historyLoader.dataset.state === next.kind && (historyLoader.dataset.error || '') === next.text) return;
+    historyLoader.dataset.state = next.kind;
+    historyLoader.dataset.error = next.text;
+    if (next.kind === 'hidden') {
+      historyLoader.hidden = true;
+      historyLoader.replaceChildren();
+      return;
+    }
+    historyLoader.hidden = false;
+    if (next.kind === 'loading') {
+      const spinner = element('span', 'history-spinner');
+      spinner.setAttribute('aria-hidden', 'true');
+      historyLoader.replaceChildren(spinner);
+    } else {
+      const msg = element('span', 'history-error-text', next.text);
+      const retry = element('button', 'history-retry', t('重试'));
+      retry.type = 'button';
+      retry.dataset.action = 'loadOlder';
+      historyLoader.replaceChildren(msg, retry);
+    }
   }
   function patchAssistantTurn(view, turn, busy, completed, hydrated) {
     let collapsed = false;
@@ -762,6 +816,20 @@
           follow();
           return;
         }
+      } else if (pendingPrependAnchor && !pin.pinned && !userScrolling && !wheelScrolling) {
+        const saved = pendingPrependAnchor;
+        if (!saved.node?.isConnected) {
+          pendingPrependAnchor = null;
+        } else {
+          const drift = saved.node.getBoundingClientRect().top - saved.top;
+          if (Math.abs(drift) >= 1) {
+            internalScrollTo(Math.max(0, Math.min(maximumScrollTop(true), scrollY + drift)));
+            pin.top = window.scrollY;
+          }
+          saved.framesLeft -= 1;
+          if (saved.framesLeft <= 0) pendingPrependAnchor = null;
+          else follow();
+        }
       } else if (pin.pinned && !userScrolling) {
         let top = maximumScrollTop();
         if (jumpMotion) {
@@ -946,6 +1014,9 @@
       entryGuard = null; entryGuardEpoch++; entryGuardSettleDeadline = 0;
       lastEntryKind = 'bottom'; lastEntryMessageID = null;
       hasUserScrolled = false; lastHeaderInset = null;
+      loadingOlder = false; clearTimeout(loadingOlderTimer); loadingOlderTimer = null;
+      clearTimeout(loadOlderDebounce); loadOlderDebounce = null;
+      pendingPrependAnchor = null;
       session = snapshot.sessionID; views.clear(); root.replaceChildren(); pin.reset(); first = true; focusedRequest = null;
       previousTurnCount = -1; referenceNowMs = Date.now();
       previousBusy = false; previousStopped = false; previousActivity = 'idle';
@@ -961,6 +1032,8 @@
         })));
       }
     }
+    const previousFirstID = !sessionChanged && !first && latest?.messages?.length ? latest.messages[0].id : null;
+    const previousMessageCount = !sessionChanged && !first && latest?.messages?.length ? latest.messages.length : 0;
     const lastIncoming = snapshot.messages.findLast(message => message.role === 'assistant');
     if (!pin.pinned && latest?.sessionID === session && lastIncoming &&
         !latest.messages.some(message => message.id === lastIncoming.id)) newMessageBelow = lastIncoming.id;
@@ -978,6 +1051,11 @@
     document.documentElement.style.setProperty('--scale',Math.max(.8,Math.min(3.2,snapshot.appearance.scale)));
     const wasFirst = first;
     renderTurns(first); first = false;
+    const prependedOlderPage = previousFirstID !== null && snapshot.messages.length > previousMessageCount && snapshot.messages[0]?.id !== previousFirstID;
+    if (prependedOlderPage || !snapshot.hasOlderMessages || (!snapshot.loadingOlderMessages && snapshot.olderMessagesError)) {
+      loadingOlder = false;
+      clearTimeout(loadingOlderTimer); loadingOlderTimer = null;
+    }
     if (snapshot.focus) {
       focusNotification(snapshot.focus);
     } else {
@@ -989,6 +1067,16 @@
           armEntryGuard('message', lastEntryMessageID);
         }
       }
+    }
+    // Dots parity: if the loaded window does not fill the viewport yet, automatically fetch one more older page.
+    if (snapshot.hasOlderMessages && !snapshot.loadingOlderMessages && !snapshot.olderMessagesError && !loadingOlder &&
+        !restoring && currentScrollHeight() <= window.innerHeight + 1) {
+      queueMicrotask(() => {
+        if (latest?.hasOlderMessages && !latest.loadingOlderMessages && !latest.olderMessagesError && !loadingOlder &&
+            document.documentElement.scrollHeight <= window.innerHeight + 1) {
+          requestOlderMessages();
+        }
+      });
     }
   }
   function collectBubbleRegions() {
@@ -1194,6 +1282,10 @@
     if (anchor) { event.preventDefault(); post('link',anchor.getAttribute('href')); return; }
     const action = event.target.closest('button[data-action]');
     if (!action) return;
+    if (action.dataset.action === 'loadOlder') {
+      requestOlderMessages();
+      return;
+    }
     if (action.dataset.action === 'regenerate') {
       if (!latest.busy) post('regenerate',{ sessionID:session, messageID:action.closest('.actions')?.dataset.message });
       return;
@@ -1247,8 +1339,29 @@
     follow();
   }
   jump.addEventListener('click',() => { hasUserScrolled = true; scrollToBottom(true); });
+  function requestOlderMessages() {
+    if (!latest || !latest.hasOlderMessages || latest.loadingOlderMessages || loadingOlder) return;
+    loadingOlder = true;
+    clearTimeout(loadingOlderTimer);
+    loadingOlderTimer = setTimeout(() => { loadingOlder = false; loadingOlderTimer = null; }, 2500);
+    post('loadOlder', { sessionID: session, count: latest.messages.length });
+  }
+  function scheduleLoadOlderIfNeeded() {
+    clearTimeout(loadOlderDebounce); loadOlderDebounce = null;
+    if (!latest || !latest.hasOlderMessages || latest.loadingOlderMessages || latest.olderMessagesError || loadingOlder) return;
+    if (first || restoring || jumpMotion || entryGuard || openingChat || pin.pinned) return;
+    if (window.scrollY > 200) return;
+    // Dots parity: 100ms debounce near top (<= 200px) prevents burst multi-page fetches during momentum flicks.
+    loadOlderDebounce = setTimeout(() => {
+      loadOlderDebounce = null;
+      if (!latest || !latest.hasOlderMessages || latest.loadingOlderMessages || latest.olderMessagesError || loadingOlder) return;
+      if (first || restoring || jumpMotion || entryGuard || openingChat || pin.pinned) return;
+      if (window.scrollY > 200) return;
+      requestOlderMessages();
+    }, 100);
+  }
   window.addEventListener('scroll',() => {
-    if (restoring || jumpMotion) return;
+    if (internalScrollDepth > 0 || restoring || jumpMotion) return;
     if (entryGuard) {
       if (!userScrolling && !wheelScrolling) follow();
       return;
@@ -1264,11 +1377,12 @@
     pin.observe(window.scrollY,window.innerHeight,currentScrollHeight());
     updateJump();
     scheduleReadingPosition();
+    scheduleLoadOlderIfNeeded();
   },{ passive:true });
   window.addEventListener('scrollend',() => { cachedScrollHeight = document.documentElement.scrollHeight; saveReadingPosition(); syncBubbleRegions(); },{ passive:true });
-  window.addEventListener('wheel',() => { hasUserScrolled = true; openingChat = false; cancelScrollIntent(); wheelScrolling = true; clearTimeout(wheelTimer); wheelTimer = setTimeout(() => { wheelScrolling = false; },300); },{ passive:true });
-  window.addEventListener('touchstart',() => { hasUserScrolled = true; openingChat = false; cancelScrollIntent(); userScrolling = true; },{ passive:true });
-  window.addEventListener('keydown',() => { hasUserScrolled = true; openingChat = false; cancelScrollIntent(); });
+  window.addEventListener('wheel',() => { pendingPrependAnchor = null; hasUserScrolled = true; openingChat = false; cancelScrollIntent(); wheelScrolling = true; clearTimeout(wheelTimer); wheelTimer = setTimeout(() => { wheelScrolling = false; },300); },{ passive:true });
+  window.addEventListener('touchstart',() => { pendingPrependAnchor = null; hasUserScrolled = true; openingChat = false; cancelScrollIntent(); userScrolling = true; },{ passive:true });
+  window.addEventListener('keydown',() => { pendingPrependAnchor = null; hasUserScrolled = true; openingChat = false; cancelScrollIntent(); });
   const finishTouch = () => { userScrolling = false; };
   window.addEventListener('touchend',finishTouch,{ passive:true });
   window.addEventListener('touchcancel',finishTouch,{ passive:true });

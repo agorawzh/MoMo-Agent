@@ -6,7 +6,8 @@ xcuserdata/
 tmp_agent_output/
 .env
 Config/Local.xcconfig
-Models/
+# Anchored without trailing slash so both directories and worktree symlinks stay ignored.
+/Models
 *.xcresult
 __pycache__/
 *.pyc

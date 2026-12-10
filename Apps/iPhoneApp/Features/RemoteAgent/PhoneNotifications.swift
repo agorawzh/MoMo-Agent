@@ -146,10 +146,8 @@ final class PhoneNotifications {
         navigationRevision += 1
         Task {
             guard let agent else { return }
-            if agent.connectionManager.state != .ready {
-                await agent.connectionManager.request(.manual)?.value
-            }
-            if agent.connectionManager.state == .ready { await agent.store?.refresh(userInitiated: true) }
+            agent.connectionManager.wakeIfBackedOff()
+            await agent.store?.refresh(userInitiated: true)
             await restoreTarget()
         }
     }

@@ -875,6 +875,50 @@ def _cmd_pulse_config(data: Path, args: argparse.Namespace) -> dict:
     }
 
 
+def _cmd_weekly_wrapped(data: Path, args: argparse.Namespace) -> dict:
+    import weekly_wrapped
+
+    updates: dict = {}
+    if getattr(args, "enabled", None) is not None:
+        updates["enabled"] = str(args.enabled).strip().lower() in ("1", "true", "yes", "on")
+    if getattr(args, "weekday", None) is not None:
+        updates["weekday"] = int(args.weekday)
+    if getattr(args, "hour", None) is not None:
+        updates["hour"] = int(args.hour)
+    if getattr(args, "minute", None) is not None:
+        updates["minute"] = int(args.minute)
+
+    if updates:
+        cfg = weekly_wrapped.write_weekly_config(data, updates)
+        return {"ok": True, "updated": True, "config": cfg}
+
+    if getattr(args, "generate", False):
+        conn = json.loads((data / "connection.json").read_text(encoding="utf-8"))
+        api_key = (data / "api-key").read_text(encoding="utf-8").strip()
+        url = f"{conn['base_url'].rstrip('/')}/momo/v1/weekly-wrapped/generate"
+        payload: dict = {"force": True, "deliver": True, "wait": bool(getattr(args, "wait", False))}
+        if getattr(args, "start", None):
+            payload["start"] = str(args.start).strip()
+        if getattr(args, "end", None):
+            payload["end"] = str(args.end).strip()
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        timeout = 370 if payload["wait"] else 30
+        with opener.open(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    return {
+        "ok": True,
+        "config": weekly_wrapped.read_weekly_config(data),
+        "editions": weekly_wrapped.list_archived_editions(data),
+    }
+
+
 def main() -> int:
     default_data = Path(os.environ["MOMO_DATA_DIR"]) if os.environ.get("MOMO_DATA_DIR") else None
     parser = argparse.ArgumentParser(description="MoMo personal context & memory CLI")
@@ -1059,6 +1103,16 @@ def main() -> int:
     pulse_cmd.add_argument("--quiet-start", default=None, help="Quiet hours start in HH:MM (e.g. 23:00 or 00:00)")
     pulse_cmd.add_argument("--quiet-end", default=None, help="Quiet hours end in HH:MM (e.g. 08:00 or 06:30)")
 
+    weekly_cmd = sub.add_parser("weekly-wrapped", help="Generate, list, or configure MoMo Weekly Wrapped interactive HTML stories")
+    weekly_cmd.add_argument("--generate", action="store_true", help="Fork a background weekly wrapped generation and push the HTML story to chat")
+    weekly_cmd.add_argument("--wait", action="store_true", help="With --generate, wait for completion before returning")
+    weekly_cmd.add_argument("--start", default=None, help="Optional YYYY-MM-DD start date")
+    weekly_cmd.add_argument("--end", default=None, help="Optional YYYY-MM-DD end date")
+    weekly_cmd.add_argument("--enabled", default=None, help="Enable or disable automatic weekly delivery (true|false)")
+    weekly_cmd.add_argument("--weekday", type=int, default=None, help="Auto-delivery weekday (0=Mon .. 6=Sun)")
+    weekly_cmd.add_argument("--hour", type=int, default=None, help="Auto-delivery local hour (0..23)")
+    weekly_cmd.add_argument("--minute", type=int, default=None, help="Auto-delivery local minute (0..59)")
+
     args = parser.parse_args()
     data = args.data_dir.expanduser().resolve()
     handlers = {
@@ -1088,6 +1142,7 @@ def main() -> int:
         "dream": _cmd_dream,
         "connectors": _cmd_connectors,
         "pulse-config": _cmd_pulse_config,
+        "weekly-wrapped": _cmd_weekly_wrapped,
     }
     try:
         output = handlers[args.command](data, args)

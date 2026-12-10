@@ -669,6 +669,8 @@ class ContextService:
                         threshold=float(settings.get("speaker_lock_threshold", 0.56)),
                         margin=float(settings.get("speaker_lock_margin", 0.08)),
                     )
+                    self.notify_domain_changed("voiceprints")
+                    self.notify_domain_changed("transcripts")
                 except Exception as exc:
                     logging.warning("Background voiceprint rematch failed: %s", exc)
                 finally:
@@ -732,6 +734,7 @@ class ContextService:
                         pass
                     self.illustration_wake.set()
                     self.next_dispatch = 0
+                    self.notify_domain_changed("transcripts")
 
                 while not self.stopped.is_set():
                     res = pipeline.process_next_batch(self.speech_bridge, on_source_committed=_notify_ingest)
@@ -745,6 +748,18 @@ class ContextService:
                 logging.error("MoMo Mac audio transcription dispatch failed: %s: %s", type(error).__name__, error)
             finally:
                 store.close()
+
+    def notify_domain_changed(self, resource: str) -> None:
+        """Best-effort ephemeral SSE invalidation hint so connected iPhones refresh immediately."""
+        conn = getattr(self, "connection", None)
+        if not isinstance(conn, dict) or not conn.get("base_url") or not conn.get("assistant_id"):
+            return
+        try:
+            self.request("/momo/v1/conversation/invalidate", {"resource": resource})
+        except urllib.error.HTTPError as error:
+            logging.warning("MoMo domain invalidation rejected (%s) for %s", error.code, resource)
+        except (urllib.error.URLError, TimeoutError, OSError) as error:
+            logging.debug("MoMo domain invalidation unavailable for %s: %s", resource, error)
 
     def request(self, path, body=None, operation=None):
         headers = {"Authorization": "Bearer " + self.key, "Content-Type": "application/json",
@@ -833,7 +848,14 @@ class ContextService:
             try:
                 job = recording_summary.next_job(store)
                 if job:
+                    before = (job["state"], job["result"], job["error"])
                     recording_summary.advance(store, job, self.request)
+                    after = store.db.execute(
+                        "SELECT state, result, error FROM recording_summaries WHERE id=?",
+                        (job["id"],),
+                    ).fetchone()
+                    if after is not None and (after["state"], after["result"], after["error"]) != before:
+                        self.notify_domain_changed("summaries")
             except Exception as error:
                 logging.error('MoMo summary dispatch failed: %s', type(error).__name__)
             finally:
@@ -860,6 +882,7 @@ class ContextService:
                         manual = False
                         if not illustrations.advance(generator, store):
                             break
+                        self.notify_domain_changed("illustrations")
                 else:
                     illustrations.reconcile(store)
             except Exception as error:
@@ -907,6 +930,7 @@ class ContextService:
             if status == "completed":
                 receipt = memory_review.outcome(memory_home(self.data), snapshot['session_id'], snapshot.get('output'))
                 transcript_ingestion.finish(store, job, receipt)
+                self.notify_domain_changed("memories")
             elif status == 'failed':
                 memory_review.handle_failed_run(store, 'jobs', job, snapshot)
             elif status in {"started", "queued", "running", "stopping"}:
@@ -957,6 +981,7 @@ class ContextService:
             if snapshot['status'] == 'completed':
                 receipt = memory_review.outcome(memory_home(self.data), session, snapshot.get('output'))
                 memory_review.finish(store, job, receipt, memory_home(self.data))
+                self.notify_domain_changed("memories")
             elif snapshot['status'] == 'failed':
                 memory_review.handle_failed_run(store, 'memory_reviews', job, snapshot)
             elif snapshot['status'] in {'started','queued','running','stopping'}:

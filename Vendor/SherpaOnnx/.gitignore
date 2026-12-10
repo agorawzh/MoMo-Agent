@@ -1,1 +1,2 @@
-Binaries/
+# No trailing slash so worktree symlinks to the primary checkout's Binaries stay ignored.
+/Binaries

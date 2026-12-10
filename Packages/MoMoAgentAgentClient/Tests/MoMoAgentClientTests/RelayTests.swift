@@ -418,7 +418,19 @@ final class RelayTests: XCTestCase {
             return try XCTUnwrap(opened)
         }
 
-        // A. Simple GET through NativeRelayHost -> backend.
+        // 0. Proactive prewarm establishes the persistent E2EE WebSocket session ahead of the first request.
+        let warmBefore = await client.hasWarmSession
+        XCTAssertFalse(warmBefore)
+        client.prewarm()
+        let prewarmDeadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while !(await client.hasWarmSession) {
+            XCTAssertLessThan(ContinuousClock.now, prewarmDeadline, "RelayTransport.prewarm() must establish a warm E2EE session")
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        let warmAfterPrewarm = await client.hasWarmSession
+        XCTAssertTrue(warmAfterPrewarm)
+
+        // A. Simple GET through NativeRelayHost -> backend reuses the prewarmed E2EE session.
         let capReq = URLRequest(url: relayEndpoint.appendingPathComponent("v1/capabilities"))
         let capStream = try await openStream(capReq)
         XCTAssertEqual(capStream.status, 200)

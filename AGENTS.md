@@ -3,7 +3,7 @@
 按任务分支按需查阅：
 - **真机安装 / Apple Watch 联调 / DDI 与隧道恢复**：先读 [install.md](install.md)，严格串行操作手表并独立读回版本。
 - **网络传输 / SQLite / 远端桌面 / 移动端页面与轮询 / 评审**：先读 [CODING_STANDARDS.md](CODING_STANDARDS.md)，修结构性问题必须做同类全仓排查（sibling sweep），提交前跑 `python3 Tests/Support/check-architecture-invariants.py`（建议启用 `git config core.hooksPath .githooks`）。
-- **Python 单元测试 / `Vendor/SuperAgent` 改动与 Worktree 联调**：用 `python3 -B Tests/Support/run-agent-runtime-tests.py` 跑核心套件，工作树离线安装与构建约束见 [docs/agents/testing-and-vendor.md](docs/agents/testing-and-vendor.md)。
+- **Python / Swift / `Vendor/SuperAgent` 单元测试与 Worktree 联调**：Python 核心套件用 `python3 -B Tests/Support/run-agent-runtime-tests.py`，工作树 Swift 二进制链接、`Vendor/SuperAgent` 离线安装与构建约束见 [docs/agents/testing-and-vendor.md](docs/agents/testing-and-vendor.md)。
 - **卡顿 / 延迟 / 画质 / 后台任务诊断与验收**：先跑 `python3 Tests/Support/momo-doctor.py` 核对实机 SQLite 一致性、运行日志、轮询频次与 WebRTC 遥测，禁止仅凭本机 localhost 表现下结论。
 - **界面与品牌**：三端界面、品牌组件与宣发原图见 [design.md](design.md)。
 

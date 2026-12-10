@@ -22,6 +22,15 @@ struct RemoteTaskRecoveryView: View {
         var needsBanner: Bool {
             isConnecting || isWaitingForNetwork || isRetrying || isUnavailable || isAuthenticationRequired
         }
+
+        /// Mac-as-Backend banner rule: only surface definite actionable outages
+        /// (auth expired, offline network, or unrecoverable server unavailability).
+        /// Transient connecting / background auto-retry / pending outbox states stay silent in chat.
+        var showsActionableBanner: Bool {
+            isAuthenticationRequired
+                || isWaitingForNetwork
+                || isUnavailable
+        }
     }
 
     private struct PresentedDiagnosis: Identifiable {
@@ -44,33 +53,25 @@ struct RemoteTaskRecoveryView: View {
         !isAuthRequired && connectionStatus?.isWaitingForNetwork == true
     }
 
-    private var isRetryingState: Bool {
-        !isAuthRequired && !isWaitingForNetwork && (store.connectionState == .retrying || connectionStatus?.isRetrying == true)
-    }
-
-    private var pendingOutbox: Bool {
-        store.tasks.contains(where: { $0.run == nil && $0.isPending && !$0.deliveryFailed && !$0.stopRequested })
-    }
-
-    private var isInitialConnecting: Bool {
-        !isAuthRequired && !isWaitingForNetwork && !pendingOutbox
-            && connectionStatus?.isConnecting == true
-            && connectionStatus?.isSilentRecovering != true
-            && connectionStatus?.isRetrying != true
-            && connectionStatus?.isUnavailable != true
-    }
-
-    private var isCalmRetry: Bool {
-        !isAuthRequired && !isWaitingForNetwork && !pendingOutbox
-            && connectionStatus?.isSilentRecovering == true
-    }
-
-    private var isSuppressedByHeader: Bool {
-        connectionStatus?.suppressCalmConnectingBanner == true && (isInitialConnecting || isCalmRetry)
+    static func shouldShowBanner(
+        storeConnectionState: RemoteTaskStore.ConnectionState,
+        connectionStatus: ConnectionStatus?
+    ) -> Bool {
+        let definiteStoreOutage = storeConnectionState == .authenticationRequired
+            || storeConnectionState == .unavailable
+        if let connectionStatus {
+            if connectionStatus.suppressCalmConnectingBanner {
+                return definiteStoreOutage || connectionStatus.showsActionableBanner
+            }
+            return definiteStoreOutage || connectionStatus.needsBanner
+        }
+        // Mac Desktop (loopback daemon): stay silent during startup/auto-retry (.retrying)
+        // and only surface definite outages (.authenticationRequired / .unavailable).
+        return definiteStoreOutage
     }
 
     private var shouldShow: Bool {
-        (store.connectionState != .ready || connectionStatus?.needsBanner == true) && !isSuppressedByHeader
+        Self.shouldShowBanner(storeConnectionState: store.connectionState, connectionStatus: connectionStatus)
     }
 
     var body: some View {
@@ -91,41 +92,24 @@ struct RemoteTaskRecoveryView: View {
                 .accessibilityIdentifier("remote.hostFreezeNotice")
             }
             if shouldShow {
-                let pendingOutbox = self.pendingOutbox
-                let isInitialConnecting = self.isInitialConnecting
-                let calmRetry = self.isCalmRetry
                 HStack(spacing: 10) {
-                    if isInitialConnecting || calmRetry {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Image(systemName: isAuthRequired ? "link.badge.plus" : "wifi.slash")
-                    }
+                    Image(systemName: isAuthRequired ? "link.badge.plus" : "wifi.slash")
                     if isAuthRequired {
                         Text("配对已失效")
-                    } else if pendingOutbox {
-                        Text("消息已保存，等待送达确认")
-                    } else if isInitialConnecting {
-                        Text("正在连接中")
-                    } else if calmRetry {
-                        Text("正在恢复连接…")
                     } else if let headline = connectionStatus?.diagnosis?.headline {
                         Text(headline).lineLimit(2)
                     } else if isWaitingForNetwork {
                         Text("等待网络")
-                    } else if isRetryingState {
-                        Text("正在恢复同步")
                     } else {
                         Text("暂时无法同步")
                     }
                     Spacer(minLength: 8)
-                    if !isInitialConnecting && !calmRetry, let diag = connectionStatus?.diagnosis {
+                    if let diag = connectionStatus?.diagnosis {
                         Button("诊断") { presentedDiagnosis = PresentedDiagnosis(diagnosis: diag) }
                             .buttonStyle(.plain)
                             .accessibilityIdentifier("remote.connectionDiagnosis")
                     }
-                    if isInitialConnecting {
-                        EmptyView()
-                    } else if !isAuthRequired {
+                    if !isAuthRequired {
                         Button {
                             retrying = true
                             Task {
@@ -1174,9 +1158,7 @@ private struct AgentTaskDetailView: View {
             }
         }
         .phonePageSurface()
-        .sheet(item: $previewAttachment) { item in
-            ClientAttachmentPreview(attachment: item)
-        }
+        .clientAttachmentPreviewPresenter($previewAttachment)
         .task(id: initialWork.id) {
             await fetchDetail()
             while !Task.isCancelled {

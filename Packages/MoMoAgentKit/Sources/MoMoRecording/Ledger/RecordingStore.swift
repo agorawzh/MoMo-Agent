@@ -399,10 +399,21 @@ public actor RecordingStore {
     }
 
     public func hasPendingControlMessages() throws -> Bool {
+        try hasPendingControlMessages(afterSavedPositions: false)
+    }
+
+    public func hasPendingControlMessages(afterSavedPositions: Bool, excludingReceipt: Bool = false) throws -> Bool {
         for kind in RecordingControlKind.allCases {
-            if try !controlBatch(kind: kind, after: 0, limit: 1).isEmpty { return true }
+            if excludingReceipt && kind == .receipt { continue }
+            let after = afterSavedPositions ? try controlPosition(kind: kind) : 0
+            if try !controlBatch(kind: kind, after: after, limit: 1).isEmpty { return true }
         }
         return false
+    }
+
+    public func hasPendingReceiptControls(afterSavedPosition: Bool = true) throws -> Bool {
+        let after = afterSavedPosition ? try controlPosition(kind: .receipt) : 0
+        return try !controlBatch(kind: .receipt, after: after, limit: 1).isEmpty
     }
 
     private func persistCaptureEvent(_ event: ControlMessage, id: UUID, sessionID: UUID) throws {

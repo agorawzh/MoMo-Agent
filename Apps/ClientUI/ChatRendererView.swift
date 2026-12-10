@@ -33,6 +33,7 @@ struct ChatRendererView: View {
     var onAttachment: (UUID) -> Void = { _ in }
     var onRetryMessage: (UUID) -> Void = { _ in }
     var onQuickReply: (String) -> Void = { _ in }
+    var onLoadOlder: (() -> Void)? = nil
     var onDismissKeyboard: (() -> Void)? = nil
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -62,7 +63,7 @@ struct ChatRendererView: View {
                         failed: { renderingFailed = true }, rendered: { rendererReady = true },
                         recovering: { rendererReady = false; nativeEntryPlaced = false },
                         open: { openURL($0) }, regenerate: onRegenerate,
-                        readingPosition: onReadingPosition, systemAction: onSystemAction, attachment: onAttachment, retryMessage: onRetryMessage, quickReply: onQuickReply, dismissKeyboard: onDismissKeyboard)
+                        readingPosition: onReadingPosition, systemAction: onSystemAction, attachment: onAttachment, retryMessage: onRetryMessage, quickReply: onQuickReply, loadOlder: onLoadOlder, dismissKeyboard: onDismissKeyboard)
                         .opacity(rendererReady ? 1 : 0)
                         .accessibilityHidden(!rendererReady)
                         .accessibilityIdentifier("assistant.transcript")
@@ -96,12 +97,35 @@ struct ChatRendererView: View {
         #else
         let bubbleFontSize: CGFloat = 16
         #endif
-        let markers = snapshot.nativeTimestampMarkers()
+        // During transient cold-launch placeholder before ChatWKWebView paints, render ONLY the
+        // tail viewport window (25 messages) instead of diffing 900+ SwiftUI rows & DateFormatters
+        // on the Main Thread while WebKit and 3rd-party IMEs boot. Full history remains available
+        // if renderingFailed falls back permanently or when jumping to a focused target message.
+        let displayMessages: ArraySlice<ChatRenderSnapshot.Message> = (renderingFailed || snapshot.focus != nil)
+            ? snapshot.messages[...]
+            : snapshot.messages.suffix(25)
+        let markers = snapshot.nativeTimestampMarkers(for: displayMessages)
         return GeometryReader { geometry in
             ScrollViewReader { reader in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 16) {
-                    ForEach(Array(snapshot.messages.enumerated()), id: \.element.id) { index, message in
+                    if renderingFailed, snapshot.hasOlderMessages, let onLoadOlder {
+                        Button(action: onLoadOlder) {
+                            if snapshot.loadingOlderMessages {
+                                ProgressView().controlSize(.small)
+                            } else if snapshot.olderMessagesError != nil {
+                                Text("加载更早消息失败 · 点击重试", bundle: AppLanguage.resourceBundle)
+                            } else {
+                                Text("加载更早消息", bundle: AppLanguage.resourceBundle)
+                            }
+                        }
+                        .disabled(snapshot.loadingOlderMessages)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 36)
+                        .buttonStyle(.plain)
+                    }
+                    ForEach(Array(displayMessages.enumerated()), id: \.element.id) { index, message in
                         let body = message.blocks.filter { $0.type == "text" }.compactMap(\.text).joined()
                         let text = body.isEmpty ? message.blocks.filter { $0.type == "attachment" }.compactMap(\.name).joined(separator: "\n") : body
                         if !text.isEmpty {
@@ -342,6 +366,7 @@ private struct ChatWebSurface: ChatWebRepresentable {
     let attachment: (UUID) -> Void
     let retryMessage: (UUID) -> Void
     let quickReply: (String) -> Void
+    let loadOlder: (() -> Void)?
     let dismissKeyboard: (() -> Void)?
 
     func makeCoordinator() -> ChatWebCoordinator {
@@ -352,6 +377,7 @@ private struct ChatWebSurface: ChatWebRepresentable {
         coordinator.attachment = attachment
         coordinator.retryMessage = retryMessage
         coordinator.quickReply = quickReply
+        coordinator.onLoadOlder = loadOlder
         coordinator.onDismissKeyboard = dismissKeyboard
         return coordinator
     }
@@ -437,6 +463,7 @@ private struct ChatWebSurface: ChatWebRepresentable {
         context.coordinator.attachment = attachment
         context.coordinator.retryMessage = retryMessage
         context.coordinator.quickReply = quickReply
+        context.coordinator.onLoadOlder = loadOlder
         context.coordinator.onDismissKeyboard = dismissKeyboard
         if !active { context.coordinator.setActive(false) }
         context.coordinator.update(.init(snapshot: snapshot, appearance: .init(dark: dark, reduceMotion: reduceMotion, scale: scale, headerInset: headerInset)), scrollRequest: scrollRequest)
@@ -558,6 +585,7 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
     var attachment: (UUID) -> Void = { _ in }
     var retryMessage: (UUID) -> Void = { _ in }
     var quickReply: (String) -> Void = { _ in }
+    var onLoadOlder: (() -> Void)? = nil
     var onDismissKeyboard: (() -> Void)? = nil
     var rendered: () -> Void = {}
     var recovering: () -> Void = {}
@@ -713,6 +741,9 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
               previous.snapshot.waitingForReply == next.snapshot.waitingForReply,
               previous.snapshot.firstUnreadMessageID == next.snapshot.firstUnreadMessageID,
               previous.snapshot.chatEntryReady == next.snapshot.chatEntryReady,
+              previous.snapshot.hasOlderMessages == next.snapshot.hasOlderMessages,
+              previous.snapshot.loadingOlderMessages == next.snapshot.loadingOlderMessages,
+              previous.snapshot.olderMessagesError == next.snapshot.olderMessagesError,
               previous.snapshot.messages.count == next.snapshot.messages.count,
               let prevLast = previous.snapshot.messages.last,
               let nextLast = next.snapshot.messages.last,
@@ -889,6 +920,12 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
                let snapshot = pending?.snapshot ?? sent?.snapshot,
                value["sessionID"] == snapshot.sessionID {
                 quickReply(rawText)
+            }
+        case "loadOlder":
+            if let value = body["value"] as? [String: Any],
+               let snapshot = pending?.snapshot ?? sent?.snapshot,
+               value["sessionID"] as? String == snapshot.sessionID {
+                onLoadOlder?()
             }
         case "link":
             if let text = body["value"] as? String, let url = URL(string: text) {

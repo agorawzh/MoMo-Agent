@@ -8,10 +8,11 @@ struct PhoneRemoteView: View {
     let openSettings: () -> Void
     var library: LibraryModel? = nil
     var watchStatus: WatchStatusObservation? = nil
-    var requestWatchStatus: (() -> Void)?
+    var requestWatchStatus: ((Bool) -> Void)?
     let openLibrary: () -> Void
     var openToday: () -> Void = {}
     var openMemory: (String?) -> Void = { _ in }
+    var canDictate: (() -> Bool)? = nil
     var dictate: (@Sendable ([Float]) async throws -> String)? = nil
     var stopPlayback: () async -> Void = {}
     var chatIsVisible = true
@@ -29,7 +30,7 @@ struct PhoneRemoteView: View {
                 RemoteConversationView(store: store, agent: agent, library: library, watchStatus: watchStatus,
                     requestWatchStatus: requestWatchStatus, openLibrary: openLibrary, openToday: openToday, reconnect: { reconnecting = true },
                     openDesktop: { showingDesktop = true }, openNotebook: openMemory,
-                    dictate: dictate, stopPlayback: stopPlayback,
+                    canDictate: canDictate, dictate: dictate, stopPlayback: stopPlayback,
                     chatIsVisible: chatIsVisible && !showingDesktop && !showingTasks && !reconnecting, chatIsSelected: chatIsSelected,
                     composerFocusToken: composerFocusToken)
             } else {
@@ -178,12 +179,13 @@ private struct RemoteConversationView: View {
     let agent: PhoneRemoteAgent
     let library: LibraryModel?
     let watchStatus: WatchStatusObservation?
-    let requestWatchStatus: (() -> Void)?
+    let requestWatchStatus: ((Bool) -> Void)?
     let openLibrary: () -> Void
     let openToday: () -> Void
     let reconnect: () -> Void
     let openDesktop: () -> Void
     let openNotebook: (String?) -> Void
+    let canDictate: (() -> Bool)?
     let dictate: (@Sendable ([Float]) async throws -> String)?
     let stopPlayback: () async -> Void
     let chatIsVisible: Bool
@@ -191,9 +193,11 @@ private struct RemoteConversationView: View {
     var composerFocusToken: UInt64 = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.openURL) private var parentOpenURL
+    @Environment(\.openMoMoVoiceCall) private var openVoiceCall
     @State private var composerScroll = ComposerScroll()
     @State private var composerController = NativeComposerController()
     @State private var composerEditingState = ComposerEditingState()
+    @State private var composerBridge = ComposerHostBridge()
     @State private var sendFailure: String?
     @State private var viewportState = ConversationViewportState()
     @State private var previewAttachment: AgentAttachment?
@@ -204,9 +208,49 @@ private struct RemoteConversationView: View {
         chatIsVisible && previewAttachment == nil && previewingMemoryNote == nil
     }
 
+    private func syncComposerBridgeCallbacks() {
+        let canDictateCheck = canDictate
+        let dictateHandler = dictate
+        composerBridge.canDictate = {
+            if let canDictateCheck { return canDictateCheck() }
+            return dictateHandler != nil
+        }
+        composerBridge.openLiveVoice = openVoiceCall
+        composerBridge.dictate = dictateHandler
+        composerBridge.stopPlayback = stopPlayback
+        composerBridge.onCompose = { [composerScroll, agent] in
+            composerScroll.requestLatest()
+            agent.prewarmForCompose()
+        }
+        composerBridge.onSent = { [composerScroll, agent] in
+            sendFailure = nil
+            composerScroll.requestLatest()
+            agent.connectionManager.wakeIfBackedOff()
+        }
+        composerBridge.onPreviewAttachment = { previewAttachment = $0 }
+        composerBridge.onError = { sendFailure = $0 }
+    }
+
     var body: some View {
         let isEmpty = store.isEmpty
-        ChatKeyboardDockedContainer(composerController: composerController) {
+        let voiceInputEnabled = chatIsVisible && previewAttachment == nil && previewingMemoryNote == nil
+        let _ = syncComposerBridgeCallbacks()
+        ChatKeyboardDockedContainer(
+            store: store,
+            composerController: composerController,
+            editingState: composerEditingState,
+            bridge: composerBridge,
+            prompt: String(localized: "发消息给 MoMo"),
+            onSend: {
+                do {
+                    try store.enqueue()
+                    composerBridge.onSent()
+                    Task { await store.refresh(userInitiated: true) }
+                } catch {
+                    composerBridge.onError(error.localizedDescription)
+                }
+            }
+        ) {
             VStack(spacing: 0) {
                 if isEmpty {
                     identityHeader(isEmpty: true, active: identityActive)
@@ -257,34 +301,26 @@ private struct RemoteConversationView: View {
                     agent: agent,
                     reconnect: reconnect
                 )
-                if let failure = agent.recordingReferenceFailure ?? sendFailure ?? store.interactionFailure {
-                    Text(failure).foregroundStyle(.red).font(.footnote)
-                }
+                PhoneComposerFailureHost(
+                    store: store,
+                    agent: agent,
+                    sendFailure: sendFailure
+                )
             }
             .background {
                 PhoneConversationViewportObserver(store: store, viewportState: viewportState)
             }
             .animation(reduceMotion ? nil : .smooth(duration: 0.35), value: isEmpty)
-        } composer: {
-            PhoneComposerHost(
-                store: store,
-                controller: composerController,
-                editingState: composerEditingState,
-                focusRequestToken: composerFocusToken,
-                voiceInputEnabled: chatIsVisible && previewAttachment == nil,
-                dictate: dictate,
-                stopPlayback: stopPlayback,
-                onCompose: { composerScroll.requestLatest() },
-                onSent: {
-                    sendFailure = nil
-                    composerScroll.requestLatest()
-                    agent.connectionManager.wakeIfBackedOff()
-                },
-                onPreviewAttachment: { previewAttachment = $0 },
-                onError: { sendFailure = $0 }
-            )
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
+        }
+        .onChange(of: composerFocusToken, initial: true) { _, token in
+            if composerBridge.focusRequestToken != token {
+                composerBridge.focusRequestToken = token
+            }
+        }
+        .onChange(of: voiceInputEnabled, initial: true) { _, enabled in
+            if composerBridge.voiceInputEnabled != enabled {
+                composerBridge.voiceInputEnabled = enabled
+            }
         }
         .onChange(of: chatIsVisible) { _, visible in
             if !visible { composerController.blur(reason: "chatNotVisible") }
@@ -300,12 +336,14 @@ private struct RemoteConversationView: View {
         }
         .task {
             guard agent.connectionManager.state == .ready else { return }
+            await agent.waitForColdLaunchQuietWindowIfNeeded()
+            guard !Task.isCancelled, agent.connectionManager.state == .ready else { return }
             async let memories: Void = agent.context?.refreshMemories(minimumInterval: 15) ?? ()
             async let reading: Void = agent.interestReading.refresh(minimumInterval: 60)
             await memories
             await reading
         }
-        .sheet(item: $previewAttachment) { ClientAttachmentPreview(attachment: $0) }
+        .clientAttachmentPreviewPresenter($previewAttachment)
         .sheet(item: $previewingMemoryNote) { note in
             MemoryNotePreviewSheet(
                 memory: note,
@@ -343,12 +381,24 @@ private struct RemoteConversationView: View {
             active: active,
             editingState: composerEditingState,
             store: store,
-            agent: agent,
             library: library,
             watchStatus: watchStatus,
             requestWatchStatus: requestWatchStatus,
             openLibrary: openLibrary
         )
+    }
+}
+
+/// Leaf banner isolating recording-reference and store interaction failures from `RemoteConversationView`.
+private struct PhoneComposerFailureHost: View {
+    let store: RemoteTaskStore
+    let agent: PhoneRemoteAgent
+    let sendFailure: String?
+
+    var body: some View {
+        if let failure = agent.recordingReferenceFailure ?? sendFailure ?? store.interactionFailure {
+            Text(failure).foregroundStyle(.red).font(.footnote)
+        }
     }
 }
 
@@ -379,28 +429,20 @@ private struct PhoneTaskRecoveryHost: View {
     }
 }
 
-/// Leaf header isolating connection-state animations, wordmark shimmer, and the folding connecting sub-label
-/// from the surrounding chat viewport without shifting `PhoneHeaderViewport`'s top inset.
+/// Leaf header rendering the MoMo avatar and wordmark cleanly without broadcasting transient
+/// transport-layer probing states (Mac-as-Backend UX: chat stays calm like a cloud messaging app).
 private struct RemoteIdentityHeader: View {
     let isEmpty: Bool
     let active: Bool
     let editingState: ComposerEditingState
     let store: RemoteTaskStore
-    let agent: PhoneRemoteAgent
     let library: LibraryModel?
     let watchStatus: WatchStatusObservation?
-    let requestWatchStatus: (() -> Void)?
+    let requestWatchStatus: ((Bool) -> Void)?
     let openLibrary: () -> Void
 
-    private var isConnectingToMac: Bool {
-        guard agent.connection != nil else { return false }
-        let manager = agent.connectionManager
-        return (manager.state == .checking && !manager.isProbingLiveSession) || manager.isSilentRecovering
-    }
-
     private var avatarExpression: PersonalAgentExpression {
-        if isConnectingToMac { return .connecting }
-        return store.hasActiveTask ? .working : .present
+        store.hasActiveTask ? .working : .present
     }
 
     var body: some View {
@@ -410,147 +452,14 @@ private struct RemoteIdentityHeader: View {
         let avatarActive = active && !editingState.isEditing
         VStack(spacing: 6) {
             RemoteAvatar(size: isEmpty ? 144 : 84, active: avatarActive, expression: avatarExpression,
+                deferColdMount: true,
                 library: library, watchStatus: watchStatus, requestWatchStatus: requestWatchStatus, openLibrary: openLibrary)
-            PhoneBrandWordmark(.momo, size: isEmpty ? 22 : 14, shimmering: isConnectingToMac && active)
+            PhoneBrandWordmark(.momo, size: isEmpty ? 22 : 14)
                 .accessibilityIdentifier("personalAgent.name")
-                .overlay(alignment: .bottom) {
-                    ConnectingHeaderSublabel(visible: isConnectingToMac, active: active)
-                        .alignmentGuide(.bottom) { d in d[.top] - 4 }
-                }
         }
         .frame(maxWidth: .infinity)
         .frame(maxHeight: isEmpty ? .infinity : nil)
         .padding(.bottom, isEmpty ? 0 : 8)
-    }
-}
-
-private struct ConnectingHeaderSublabel: View {
-    let visible: Bool
-    let active: Bool
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.scenePhase) private var scenePhase
-
-    var body: some View {
-        Group {
-            if visible {
-                HStack(spacing: 4) {
-                    Text("正在连接 Mac")
-                        .font(.system(size: 12, weight: .regular))
-                        .foregroundStyle(MoMoPalette.muted)
-                    ConnectingWaveDots(active: active && !reduceMotion && scenePhase == .active)
-                }
-                .fixedSize()
-                .transition(reduceMotion ? .identity : .opacity.combined(with: .offset(y: -4)))
-                .accessibilityIdentifier("remote.headerConnecting")
-            }
-        }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.28), value: visible)
-        .allowsHitTesting(false)
-    }
-}
-
-private struct ConnectingWaveDots: View {
-    let active: Bool
-
-    var body: some View {
-        ConnectingWaveDotsLayerView(active: active)
-            .frame(width: 14, height: 5)
-            .offset(y: 1)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
-    }
-}
-
-private struct ConnectingWaveDotsLayerView: UIViewRepresentable {
-    let active: Bool
-
-    func makeUIView(context: Context) -> WaveDotsUIView {
-        WaveDotsUIView()
-    }
-
-    func updateUIView(_ view: WaveDotsUIView, context: Context) {
-        view.setAnimating(active)
-    }
-
-    @MainActor
-    final class WaveDotsUIView: UIView {
-        private let dots: [CALayer] = (0..<3).map { _ in
-            let dot = CALayer()
-            dot.bounds = CGRect(x: 0, y: 0, width: 3, height: 3)
-            dot.cornerRadius = 1.5
-            dot.opacity = 0.25
-            return dot
-        }
-        private var animating = false
-
-        override init(frame: CGRect) {
-            super.init(frame: frame)
-            isUserInteractionEnabled = false
-            backgroundColor = .clear
-            for dot in dots { layer.addSublayer(dot) }
-            applyColor()
-            registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: WaveDotsUIView, _) in
-                self.applyColor()
-            }
-        }
-
-        required init?(coder: NSCoder) { fatalError() }
-
-        private func applyColor() {
-            let color = (UIColor(named: "PhoneMuted") ?? .secondaryLabel).resolvedColor(with: traitCollection).cgColor
-            for dot in dots { dot.backgroundColor = color }
-        }
-
-        override func layoutSubviews() {
-            super.layoutSubviews()
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            let midY = bounds.midY
-            for (index, dot) in dots.enumerated() {
-                dot.position = CGPoint(x: 1.5 + CGFloat(index) * 5.5, y: midY)
-            }
-            CATransaction.commit()
-        }
-
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            applyColor()
-            syncAnimation()
-        }
-
-        func setAnimating(_ next: Bool) {
-            guard animating != next else { return }
-            animating = next
-            syncAnimation()
-        }
-
-        private func syncAnimation() {
-            if animating && window != nil {
-                for (index, dot) in dots.enumerated() {
-                    guard dot.animation(forKey: "wavePulse") == nil else { continue }
-                    let opacity = CABasicAnimation(keyPath: "opacity")
-                    opacity.fromValue = 0.25
-                    opacity.toValue = 0.92
-                    let scale = CABasicAnimation(keyPath: "transform.scale")
-                    scale.fromValue = 0.85
-                    scale.toValue = 1.08
-                    let group = CAAnimationGroup()
-                    group.animations = [opacity, scale]
-                    group.duration = 0.72
-                    group.autoreverses = true
-                    group.repeatCount = .infinity
-                    group.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                    group.timeOffset = Double(index) * 0.21
-                    group.isRemovedOnCompletion = false
-                    dot.add(group, forKey: "wavePulse")
-                }
-            } else {
-                for dot in dots {
-                    dot.removeAnimation(forKey: "wavePulse")
-                    dot.opacity = 0.25
-                }
-            }
-        }
     }
 }
 
@@ -600,6 +509,9 @@ private struct PhoneTranscriptHost: View {
                 } catch {
                     onError(error.localizedDescription)
                 }
+            },
+            onLoadOlder: {
+                Task { await store.loadOlderPage() }
             },
             onDismissKeyboard: onDismissKeyboard
         )
@@ -690,66 +602,26 @@ private struct PhoneTaskControlsHost: View {
     }
 }
 
-private struct PhoneComposerHost: View {
-    @Environment(\.openMoMoVoiceCall) private var openVoiceCall
-    let store: RemoteTaskStore
-    let controller: NativeComposerController
-    let editingState: ComposerEditingState
-    var focusRequestToken: UInt64 = 0
-    let voiceInputEnabled: Bool
-    let dictate: (@Sendable ([Float]) async throws -> String)?
-    let stopPlayback: () async -> Void
-    let onCompose: () -> Void
-    let onSent: () -> Void
-    let onPreviewAttachment: (AgentAttachment) -> Void
-    let onError: (String) -> Void
-
-    var body: some View {
-        ClientComposer(
-            // UIKit reads and commits through the store. A live Binding here observes every edit.
-            text: .constant(""),
-            store: store,
-            prompt: String(localized: "发消息给 MoMo"),
-            focusRequestToken: focusRequestToken,
-            onCompose: onCompose,
-            onPreviewAttachment: onPreviewAttachment,
-            onError: onError,
-            composerController: controller,
-            editingState: editingState,
-            dictate: dictate,
-            stopPlayback: stopPlayback,
-            voiceInputEnabled: voiceInputEnabled,
-            openLiveVoice: openVoiceCall
-        ) {
-            do {
-                try store.enqueue()
-                onSent()
-                Task { await store.refresh(userInitiated: true) }
-            } catch {
-                onError(error.localizedDescription)
-            }
-        }
-    }
-}
-
 private struct RemoteAvatar: View {
     let size: CGFloat
     let active: Bool
     var expression: PersonalAgentExpression = .present
+    var deferColdMount = false
     let library: LibraryModel?
     let watchStatus: WatchStatusObservation?
-    let requestWatchStatus: (() -> Void)?
+    let requestWatchStatus: ((Bool) -> Void)?
     let openLibrary: () -> Void
     @Environment(EarphoneCaptureRuntime.self) private var earphone: EarphoneCaptureRuntime?
     var body: some View {
-        PersonalAgentSlot(size: size, active: active, expression: expression)
-            .watchStatusRefresh(requestWatchStatus)
+        PersonalAgentSlot(size: size, active: active, expression: expression, deferColdMount: deferColdMount)
+            .watchStatusRefresh(requestWatchStatus, active: active, initialViewing: false, continuousViewing: false, intervalSeconds: 6)
             .frame(height: size * (72.0 / 84.0), alignment: .top)
             .overlay(alignment: .bottomTrailing) {
                 if let earphone, earphone.settings.device == .earphone {
                     RemoteEarphoneBadgeHost(earphone: earphone, openLibrary: openLibrary)
                 } else {
-                    RemoteWatchBadgeHost(active: active, library: library, fallbackWatchStatus: watchStatus, openLibrary: openLibrary)
+                    RemoteWatchBadgeHost(active: active, library: library, fallbackWatchStatus: watchStatus,
+                                         requestWatchStatus: requestWatchStatus, openLibrary: openLibrary)
                 }
             }
     }
@@ -787,6 +659,7 @@ private struct RemoteWatchBadgeHost: View {
     let active: Bool
     let library: LibraryModel?
     let fallbackWatchStatus: WatchStatusObservation?
+    let requestWatchStatus: ((Bool) -> Void)?
     let openLibrary: () -> Void
     @State private var showingStatus = false
 
@@ -810,7 +683,7 @@ private struct RemoteWatchBadgeHost: View {
                 .accessibilityLabel(status.title).accessibilityValue(status.indicator.title)
                 .accessibilityHint("查看录音与同步状态").accessibilityIdentifier("assistant.watchStatus")
                 .popover(isPresented: $showingStatus, attachmentAnchor: .rect(.bounds), arrowEdge: .top) {
-                    WatchStatusPopover(observation: observation) { showingStatus = false; openLibrary() }
+                    WatchStatusPopover(observation: observation, requestWatchStatus: requestWatchStatus) { showingStatus = false; openLibrary() }
                         .presentationCompactAdaptation(.popover)
                 }
         }.offset(x: 8, y: 8)
@@ -849,6 +722,9 @@ struct PhoneMacConnectionView: View {
                         }
                     }
                     if let failure = agent.failure { Text(failure).phoneText(.metadata).foregroundStyle(MoMoPalette.failure) }
+                    else if let headline = agent.connectionManager.diagnosis?.headline {
+                        Text(headline).phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
+                    }
                 }
                 if let endpoint = agent.connection?.baseURL {
                     PhoneSettingsSection(title: "网络") {

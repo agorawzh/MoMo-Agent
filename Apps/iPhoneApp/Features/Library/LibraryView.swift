@@ -24,7 +24,7 @@ struct LibraryView: View {
     var illustrations: LifeIllustrationStore? = nil
     var openSettings: (() -> Void)? = nil
     var discussSources: (([SourceReference], TimelineWindow) -> Void)? = nil
-    var requestWatchStatus: (() -> Void)? = nil
+    var requestWatchStatus: ((Bool) -> Void)? = nil
     var onSpeakersChanged: (() async -> Void)? = nil
     var resolveFiles: ((RecordingFileIssue, RecordingFileRecoveryAction) async throws -> Void)? = nil
     var isTabSelected: Bool = true
@@ -68,7 +68,7 @@ struct LibraryView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .phonePageSurface()
-        .watchStatusRefresh(requestWatchStatus)
+        .watchStatusRefresh(requestWatchStatus, active: isTabSelected, initialViewing: true, continuousViewing: false, intervalSeconds: 6)
         .navigationTitle("转录")
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if playback.activeTarget != nil {

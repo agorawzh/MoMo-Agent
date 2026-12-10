@@ -68,7 +68,7 @@ struct PhoneConnectorsView: View {
     }()
 
     private var dataClient: AgentClient? {
-        remoteAgent.speechDataClient
+        remoteAgent.backendDataClient
     }
 
     private var emailStatus: ConnectorsStatusSnapshot.EmailStatus? {
