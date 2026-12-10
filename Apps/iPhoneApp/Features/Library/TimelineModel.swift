@@ -390,7 +390,6 @@ final class TimelineModel {
         if changed {
             if let windows = snapshots[day] {
                 hydrateCachedSummaries(for: windows)
-                queueSummaries(windows)
                 requestSummaries?(day)
             }
             onSelectedDayChanged?(day)
@@ -466,7 +465,6 @@ final class TimelineModel {
             guard !Task.isCancelled, selectedDay == day else { return }
             let currentWindows = snapshots[day, default: []]
             hydrateCachedSummaries(for: currentWindows)
-            queueSummaries(currentWindows)
             requestSummaries?(day)
             return
         }
@@ -490,7 +488,6 @@ final class TimelineModel {
             hydrateCachedSummaries(for: currentWindows)
             if day == selectedDay {
                 preparePlayback?(currentWindows)
-                queueSummaries(currentWindows)
                 requestSummaries?(day)
             }
             return
@@ -548,7 +545,7 @@ final class TimelineModel {
                         }
                     }
                 }
-                if day == selectedDay { queueSummaries(windows); requestSummaries?(day) }
+                if day == selectedDay { requestSummaries?(day) }
                 scheduleDiskCacheSave()
                 return
             } catch is CancellationError {
@@ -607,12 +604,11 @@ final class TimelineModel {
         let windows = snapshots.values.flatMap { $0 } + readingLayouts.values.map(\.window)
         let filtered = windows.filter { day == nil || $0.id.day == day }
         hydrateCachedSummaries(for: filtered)
-        queueSummaries(filtered, reload: false)
     }
 
-    private func queueSummaries(_ windows: [TimelineWindow], reload: Bool = false) {
+    private func queueSummaries(_ windows: [TimelineWindow]) {
         guard let summarize else { return }
-        for window in windows where window.canSummarize && (reload || summary(for: window) == nil) {
+        for window in windows where window.canSummarize && summary(for: window) == nil {
             let revision = summaryRevision(for: window)
             if !summaryQueue.contains(where: { summaryRevision(for: $0) == revision }) { summaryQueue.append(window) }
         }

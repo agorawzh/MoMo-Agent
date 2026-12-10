@@ -319,7 +319,9 @@ def main() -> int:
     check("timeline-cache-v1.json" in timeline_model
           and "func preloadAdjacentDays(" in timeline_model
           and "loaded.archive == currentRevision" in timeline_model
-          and "queueSummaries(filtered, reload: false)" in timeline_model,
+          and "hydrateCachedSummaries(for: filtered)" in timeline_model
+          and "queueSummaries([value])" in timeline_model
+          and not re.search(r"queueSummaries\((?:filtered|(?:currentW|w)indows)\b", timeline_model),
           "TimelineModel.swift: must persist local timeline-cache-v1.json, preload adjacent days, reuse unchanged day in loadWindow, and avoid full-day reload storm on summary completion")
     check("awaitRemoteSync: Bool = false" in phone_runtime,
           "PhoneRuntime.swift: refresh() must default awaitRemoteSync=false so cold start and foreground resume never block local transcripts on DERP")

@@ -205,6 +205,11 @@ class ContextStore:
                     stage INTEGER NOT NULL DEFAULT 0, part INTEGER NOT NULL DEFAULT 0,
                     attempt INTEGER NOT NULL DEFAULT 0, run_id TEXT, first_attempt REAL, replay_before REAL,
                     error TEXT, result TEXT, finished REAL);
+                CREATE TABLE IF NOT EXISTS summary_admissions (
+                    operation TEXT PRIMARY KEY, summary_id TEXT NOT NULL, charged_at REAL NOT NULL,
+                    input_chars INTEGER NOT NULL, automatic INTEGER NOT NULL);
+                CREATE INDEX IF NOT EXISTS summary_admissions_time ON summary_admissions(automatic,charged_at);
+                CREATE INDEX IF NOT EXISTS summary_admissions_job ON summary_admissions(summary_id);
                 CREATE INDEX IF NOT EXISTS jobs_source ON jobs(source_id, source_revision);
                 CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state);
                 CREATE INDEX IF NOT EXISTS recording_summaries_state ON recording_summaries(state, id, fingerprint);
@@ -244,6 +249,10 @@ class ContextStore:
                     self.db.execute('ALTER TABLE recording_summaries ADD COLUMN auto_background INTEGER NOT NULL DEFAULT 0')
                 if 'window_end_at' not in summary_cols:
                     self.db.execute('ALTER TABLE recording_summaries ADD COLUMN window_end_at REAL')
+                if 'defer_until' not in summary_cols:
+                    self.db.execute('ALTER TABLE recording_summaries ADD COLUMN defer_until REAL DEFAULT 0')
+                if 'resume_failed_at' not in summary_cols:
+                    self.db.execute('ALTER TABLE recording_summaries ADD COLUMN resume_failed_at REAL')
             initialized_id = _db_identity(db_path)
             if initialized_id is not None:
                 with _CACHE_LOCK:
@@ -520,7 +529,7 @@ class ContextStore:
 
     def _load_summary_index(self):
         srows = self.db.execute(
-            "SELECT id, fingerprint, state FROM recording_summaries WHERE state IN ('done','pending','running')"
+            "SELECT id, fingerprint, state FROM recording_summaries WHERE state IN ('done','pending','running','waiting_provider')"
         ).fetchall()
         active_fps = {r["fingerprint"] for r in srows}
         done_ids = [r["id"] for r in srows if r["state"] == "done"]

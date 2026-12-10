@@ -6,6 +6,9 @@ headers, tokens, and stack traces never leave the local runtime process.
 from __future__ import annotations
 
 import contextlib
+from datetime import datetime
+from email.utils import parsedate_to_datetime
+import math
 import fcntl
 import json
 import os
@@ -110,10 +113,11 @@ _RATE_LIMIT_PATTERNS = (
     r"\bresource[_\s-]*exhausted\b",
     r"请求过于频繁",
     r"触发限流",
+    r"当前请求较忙",
 )
 
 _HTTP_STATUS_RE = re.compile(
-    r"(?:\bstatus(?:[_\s-]*code)?\s*[:=]\s*|\bHTTP(?:/\d(?:\.\d)?)?\s+|\bError\s+code:\s*)(401|402|403|429|529)\b",
+    r"(?:\bstatus(?:[_\s-]*code)?\s*[:=]\s*|\bHTTP(?:/\d(?:\.\d)?)?\s+|\bError\s+code:\s*)(401|402|403|429|502|503|504|529)\b",
     re.IGNORECASE,
 )
 
@@ -253,6 +257,133 @@ def classify_provider_issue(
     return None
 
 
+# Provider availability outlives the dismissible UI banner and is scoped to the provider.
+_BACKOFF_SECONDS = {"quota": 86400, "rate_limit": 60, "unavailable": 300}
+
+
+def background_issue_kind(error, *, provider="", status_code=None):
+    if isinstance(error, BackgroundProviderPaused):
+        return error.hold["kind"]
+    notice = classify_provider_issue(error, provider=provider, status_code=status_code)
+    if notice and notice["kind"] in _BACKOFF_SECONDS:
+        return notice["kind"]
+    text, status = _extract_error_signals(error, status_code)
+    if status in (502, 503, 504) or re.search(
+        r"model[_ -](?:unavailable|not[_ -](?:found|available))|模型(?:暂时)?不可用|service unavailable", text, re.I
+    ):
+        return "unavailable"
+    return None
+
+
+def _provider_deadline(error, now):
+    text, _ = _extract_error_signals(error, None)
+    for key in ("resets_at", "reset_at", "resets_in_seconds", "retry_after_seconds"):
+        match = re.search(r"""['"]?""" + key + r"""['"]?\s*[:=]\s*['"]?([0-9T:+.Z-]+)""", text, re.I)
+        if not match:
+            continue
+        value = match[1]
+        try:
+            seconds = float(value)
+            if key in ("resets_in_seconds", "retry_after_seconds"):
+                seconds += now
+            elif seconds > 1e12:
+                seconds /= 1000
+        except ValueError:
+            try:
+                seconds = datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+            except (ValueError, OverflowError):
+                continue
+        if math.isfinite(seconds) and seconds > now:
+            return seconds
+    headers = getattr(getattr(error, "response", None), "headers", None) or getattr(error, "headers", {})
+    retry_after = (headers or {}).get("retry-after") or (headers or {}).get("Retry-After")
+    if retry_after:
+        try:
+            deadline = now + float(retry_after)
+        except (TypeError, ValueError):
+            try:
+                deadline = parsedate_to_datetime(retry_after).timestamp()
+            except (TypeError, ValueError, OverflowError):
+                return None
+        if math.isfinite(deadline) and deadline > now:
+            return deadline
+    return None
+
+
+def provider_refusal(error):
+    """A refusal before gateway admission can safely release the replay deadline."""
+    from urllib.error import HTTPError
+    if not isinstance(error, HTTPError) or error.code != 429:
+        return None
+    try:
+        details = json.loads(error.read(2048))["error"]
+        return details["kind"] if details["code"] == "provider_wait" else None
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def check_stream_failure(event):
+    if event.type in ("response.failed", "error"):
+        failure = getattr(getattr(event, "response", None), "error", None) or event
+        raise RuntimeError(f"{getattr(failure, 'code', '')} {getattr(failure, 'message', '')}")
+
+
+def background_provider_hold(data_dir, provider, now=None):
+    now = time.time() if now is None else now
+    provider = canonical_provider(provider)
+    holds = _read_state(Path(data_dir) / "runtime/background-provider-holds.json")
+    hold = holds.get(provider)
+    if hold and hold["until"] > now:
+        return hold
+    # Adopt the current notice from older installs, even after its display TTL.
+    if provider not in holds:
+        old = _current_notice(_read_state(_notice_path(Path(data_dir))))
+        if old and old["provider"] == provider and old["kind"] in _BACKOFF_SECONDS:
+            until = old["updated_at"] + _BACKOFF_SECONDS[old["kind"]]
+            if until > now:
+                return {"provider": provider, "kind": old["kind"], "until": until}
+    return None
+
+
+class BackgroundProviderPaused(RuntimeError):
+    def __init__(self, hold):
+        super().__init__(hold["kind"])
+        self.hold = hold
+
+
+def require_background_provider(data_dir, provider):
+    hold = background_provider_hold(data_dir, provider)
+    if hold:
+        raise BackgroundProviderPaused(hold)
+
+
+def record_background_hold(data_dir, error, *, provider, status_code=None, now=None):
+    now = time.time() if now is None else now
+    if isinstance(error, BackgroundProviderPaused):
+        return error.hold
+    kind = background_issue_kind(error, provider=provider, status_code=status_code)
+    if kind is None:
+        return None
+    provider = canonical_provider(provider)
+    path = Path(data_dir) / "runtime/background-provider-holds.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = _provider_deadline(error, now)
+    with _notice_lock(path):
+        holds = _read_state(path)
+        old = holds.get(provider)
+        if old and old["until"] > now:
+            if old["kind"] == "quota" and kind != "quota":
+                return old
+            if old["kind"] == kind and deadline is None:
+                return old
+        hold = {"kind": kind, "provider": provider, "until": deadline or (now + _BACKOFF_SECONDS[kind])}
+        if old and old["kind"] == kind:
+            hold["until"] = max(old["until"], hold["until"])
+        holds[provider] = hold
+        _write_private_json(path, holds)
+        return hold
+
+
 def _notice_path(data_dir: Path) -> Path:
     return Path(data_dir) / PROVIDER_NOTICE_REL
 
@@ -347,6 +478,8 @@ def record_provider_issue(
 ) -> dict | None:
     ref_now = float(now if now is not None else time.time())
     classified = classify_provider_issue(raw_error, provider=provider, status_code=status_code, now=ref_now)
+    record_background_hold(data_dir, raw_error, provider=classified["provider"] if classified else provider,
+                           status_code=status_code, now=ref_now)
     if classified is None:
         return None
 
