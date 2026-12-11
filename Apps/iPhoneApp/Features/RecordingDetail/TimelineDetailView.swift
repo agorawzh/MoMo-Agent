@@ -68,6 +68,8 @@ struct TimelineDetailView: View {
                         duration: window.flatMap { $0.speechDuration > 0 ? String(localized: "说话约 \(TimelineDate.duration($0.speechDuration))") : nil })
                     if let window, let summary = library.timeline.summary(for: window) {
                         TimelineSummaryView(text: summary).padding(.top, 10)
+                    } else if let window, let waiting = library.timeline.summaryWaitingMessage?(window.summaryRevision) {
+                        Text(waiting).phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
                     }
                     if let window, !window.marks.isEmpty {
                         markPicker(window)

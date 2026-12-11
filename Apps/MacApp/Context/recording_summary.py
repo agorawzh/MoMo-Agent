@@ -45,7 +45,25 @@ def chunks(text, budget=PART_BYTES):
     return result
 
 
-def enqueue(store, body, *, auto_background=False, window_end_at=None):
+def summary_id(library, revision):
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, 'momo-summary-v1:' + library + ':' + revision))
+
+
+def completed_summaries(store, library, revisions):
+    """Mac-created jobs use the transcript fingerprint as their revision."""
+    library = str(uuid.UUID(library))
+    if not isinstance(revisions, dict) or len(revisions) > 256 or not all(
+        isinstance(key, str) and re.fullmatch(r"[a-f0-9]{64}", key)
+        for pair in revisions.items() for key in pair
+    ):
+        raise ValueError("Invalid summary fingerprints")
+    ids = [summary_id(library, key) for key in revisions.keys() | set(revisions.values())]
+    rows = store.db.execute("""SELECT fingerprint,id,result FROM recording_summaries
+        WHERE state='done' AND id IN (SELECT value FROM json_each(?))""", (canonical(ids),))
+    return {row["fingerprint"]: {"id": row["id"], "text": row["result"]} for row in rows}
+
+
+def enqueue(store, body, *, auto_background=False, window_end_at=None, hold=None):
     library = str(uuid.UUID(body['library_id']))
     revision, text, window = body['revision'], body['text'], body['window_id']
     if not isinstance(window, str) or not re.fullmatch(r'-?\d+-[-\d]+', window):
@@ -56,7 +74,7 @@ def enqueue(store, body, *, auto_background=False, window_end_at=None):
         raise ValueError('Recording text is empty')
     if len(text.encode()) > MAX_INPUT_BYTES:
         raise ValueError('Recording exceeds 2 MB; nothing was truncated or accepted')
-    identity = str(uuid.uuid5(uuid.NAMESPACE_URL, 'momo-summary-v1:' + library + ':' + revision))
+    identity = summary_id(library, revision)
     fingerprint = digest(text)
     end_ts = float(window_end_at) if isinstance(window_end_at, (int, float)) else None
     with store.write():
@@ -81,12 +99,15 @@ def enqueue(store, body, *, auto_background=False, window_end_at=None):
             )
         elif previous['state'] == 'superseded':
             store.db.execute(
-                "UPDATE recording_summaries SET state='pending',error=NULL,defer_until=0,auto_background=?,window_end_at=COALESCE(?,window_end_at) WHERE id=?",
-                (int(bool(auto_background)), end_ts, identity),
+                """UPDATE recording_summaries SET state=CASE WHEN resume_failed_at IS NOT NULL THEN 'waiting_provider'
+                    WHEN run_id IS NOT NULL THEN 'running' ELSE 'pending' END,
+                    error=NULL,defer_until=0,auto_background=?,input=json_set(input,'$.user_requested',?),
+                    window_end_at=COALESCE(?,window_end_at) WHERE id=?""",
+                (int(auto_background), int(not auto_background), end_ts, identity),
             )
         elif not auto_background and previous['state'] in ('pending','waiting_provider') and previous['auto_background']:
             store.db.execute("UPDATE recording_summaries SET auto_background=0,defer_until=0,input=json_set(input,'$.user_requested',1) WHERE id=?", (identity,))
-    return read(store, identity)
+    return read(store, identity, hold=hold)
 
 
 def recover_provider_failures(store, data):
@@ -129,14 +150,15 @@ def recover_provider_failures(store, data):
             set_state(store, marker, True)
 
 
-def read(store, identity):
+def read(store, identity, *, hold=None):
     row = store.db.execute('SELECT * FROM recording_summaries WHERE id=?', (str(uuid.UUID(identity)),)).fetchone()
     if not row:
         raise Conflict('Unknown recording summary')
     # Older paired clients poll pending receipts; the error field carries the waiting reason.
     state = 'pending' if row['state'] == 'waiting_provider' else row['state']
-    return {'id': row['id'], 'revision': json.loads(row['input'])['revision'], 'state': state,
-            'text': row['result'], 'error': row['error']}
+    waiting = hold if state == 'pending' else None
+    return {'retry_at': waiting['until'] if waiting else None, 'id': row['id'], 'revision': json.loads(row['input'])['revision'], 'state': state,
+            'text': row['result'], 'error': waiting['kind'] if waiting else row['error']}
 
 
 def next_job(store, now=None, *, provider_blocked=False):
@@ -231,8 +253,8 @@ def reserve_admission(store, job, text, now):
     if job['auto_background']:
         used, chars, oldest = store.db.execute("""SELECT count(*),coalesce(sum(input_chars),0),min(charged_at)
             FROM summary_admissions WHERE automatic=1 AND charged_at>?""", (now - 86400,)).fetchone()
-        if used >= AUTO_CALLS_PER_DAY or chars + len(text) > AUTO_INPUT_CHARS_PER_DAY:
-            store.db.execute("UPDATE recording_summaries SET defer_until=? WHERE id=?", ((oldest or now) + 86400, job['id']))
+        if used >= AUTO_CALLS_PER_DAY or (used and chars + len(text) > AUTO_INPUT_CHARS_PER_DAY):
+            store.db.execute("UPDATE recording_summaries SET defer_until=? WHERE id=?", (oldest + 86400, job['id']))
             return False
     store.db.execute("INSERT INTO summary_admissions VALUES(?,?,?,?,?)",
                      (key, job['id'], now, len(text), job['auto_background']))
@@ -284,7 +306,7 @@ def advance(store, job, request):
                 accept_result(store, job, run.get('output'))
             elif run['status'] == 'failed':
                 issue = run.get('provider_issue')
-                if issue in ('quota', 'rate_limit', 'unavailable'):
+                if issue in ('quota', 'rate_limit', 'unavailable', 'auth'):
                     store.db.execute("""UPDATE recording_summaries SET state='waiting_provider',error=?,
                         resume_failed_at=?,defer_until=0 WHERE id=?""", (issue, run['updated_at'], job['id']))
                 else:

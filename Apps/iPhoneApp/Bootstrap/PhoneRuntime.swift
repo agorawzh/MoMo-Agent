@@ -139,6 +139,12 @@ final class PhoneRuntime {
             self.library.timeline.handleDayBoundaryChanged()
             Task { await self.library.refresh() }
         }
+        library.timeline.summaryWaitingMessage = { [weak remoteAgent] revision in
+            remoteAgent?.context?.recordingSummaries?.waitingMessage(for: revision)
+        }
+        library.timeline.loadCompletedSummaries = { [weak remoteAgent] windows in
+            try await remoteAgent?.context?.recordingSummaries?.loadCompletedSummaries(for: windows)
+        }
         remoteAgent.onSummariesChanged = { [weak self] in self?.library.timeline.refreshCachedSummaries() }
 
         receiver.onChanged = { [weak self] in await self?.archiveChanged() }

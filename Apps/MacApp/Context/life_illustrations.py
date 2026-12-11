@@ -1001,6 +1001,13 @@ class LifeIllustrations:
             current = self.db.execute('SELECT state,attempt FROM slots WHERE id=?', (row['id'],)).fetchone()
             if current['state'] not in ('preparing', 'submitting'):
                 return False
+            from provider_notice import BackgroundProviderPaused
+            if (isinstance(error, BackgroundProviderPaused) and
+                    (current['state'] == 'preparing' or error.__cause__ is None or error.hold['kind'] != 'unavailable')):
+                # A 5xx after image submission can still represent an admitted render.
+                self.db.execute("UPDATE slots SET state='pending',attempt=?,retry_at=0,error=?,updated_at=? WHERE id=? AND state=?",
+                                (row['attempt'], error.hold['kind'], now, row['id'], current['state']))
+                return False
             safe_retry = current['state'] == 'preparing' or getattr(error, 'safe_to_retry', False)
             max_attempts = PREPARING_MAX_ATTEMPTS if current['state'] == 'preparing' else SUBMITTING_MAX_ATTEMPTS
             attempts = max(current['attempt'], row['attempt'] + 1)

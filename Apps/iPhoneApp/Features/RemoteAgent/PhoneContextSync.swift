@@ -408,6 +408,7 @@ final class PhoneContextSync {
     }
 
     private var foregroundPollInterval: Duration {
+        if memoryReview?.providerBlocked == true && !isMemoryReviewActive { return .seconds(45) }
         if memories.isEmpty || consecutiveTransientMemoryFailures > 0 || isMemoryReviewActive {
             return .seconds(10)
         }

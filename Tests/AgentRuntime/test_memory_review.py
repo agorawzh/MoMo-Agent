@@ -735,6 +735,46 @@ class MemoryReviewTests(unittest.TestCase):
             self.assertEqual(["needs_review"], [r[0] for r in self.store.db.execute(f"SELECT state FROM {table}")])
         self.assertIsNone(review.state(self.store, "dream"))
 
+    def test_held_daily_and_transcript_poll_once_then_resume_from_checkpoint(self):
+        import daily_review
+        from provider_notice import clear_verified_provider, record_provider_issue
+        from unittest.mock import Mock
+        (self.data / "hermes/config.yaml").write_text('{"model":{"provider":"openai-codex"}}')
+        self.message(1, "page one")
+        self.source("page two")
+        daily, _ = review.enqueue_manual_dream(self.store, self.data)
+        daily, _, first = self.start_daily_batch(daily)
+        daily_review.read_page(self.store, daily["id"], first["next_page"], completed_page=first["page"])
+        transcript = self.store.db.execute("SELECT * FROM jobs LIMIT 1").fetchone()
+        self.store.db.execute("UPDATE jobs SET state='running',run_id='transcript' WHERE id=?", (transcript["id"],))
+        service = ContextService.__new__(ContextService)
+        service.data, service.directory = self.data, self.data / "context"
+        service.next_dispatch = service.next_connector_sync = service.next_pulse_dispatch = float("inf")
+        service.stopped = Mock()
+        service.stopped.wait.side_effect = [False] * 5 + [True]
+        sessions = {daily["run_id"]: "momo-review-" + daily["id"], "transcript": "momo-transcript-" + transcript["id"]}
+        def receipt(path):
+            rid = path.rsplit("/", 1)[1]
+            return {"status": "failed", "session_id": sessions[rid], "run_id": rid, "provider_issue": "quota", "updated_at": 42}
+        service.request = Mock(side_effect=receipt)
+        record_provider_issue(self.data, "usage_limit_reached", provider="codex")
+        service.dispatch()
+        self.assertEqual(service.request.call_count, 2)
+        status = review.status(self.store, provider_blocked=True)
+        self.assertEqual((status["running"], status["pending"]), (False, 0))
+        for table in ("jobs", "memory_reviews"):
+            self.assertEqual(self.store.db.execute(f"SELECT state FROM {table} LIMIT 1").fetchone()[0], "waiting_provider")
+        clear_verified_provider(self.data, "codex")
+        parked = self.store.db.execute("SELECT * FROM memory_reviews WHERE id=?", (daily["id"],)).fetchone()
+        service.advance_review(self.store, parked)
+        service.advance_review(self.store, parked)
+        child = self.store.db.execute("SELECT * FROM memory_reviews WHERE state='pending'").fetchone()
+        self.assertEqual(child["attempt"], daily["attempt"])
+        self.assertEqual(self.store.db.execute("SELECT seen FROM daily_review_pages WHERE review_id=? AND page=?",
+                                              (daily["id"], first["next_page"])).fetchone()[0], 0)
+        _, _, resumed = self.start_daily_batch(child)
+        self.assertEqual(resumed["page"], first["next_page"])
+
     def test_quota_gate_and_manual_dream_during_cooldown(self):
         from provider_notice import record_provider_issue, clear_provider_notice
         from unittest.mock import Mock
@@ -758,10 +798,10 @@ class MemoryReviewTests(unittest.TestCase):
             self.assertEqual(manual["id"], auto["id"])
             service.stopped.wait.side_effect = [False, True]
             service.dispatch()
-            self.assertEqual(service.advance_review.call_args.args[1]["id"], manual["id"])
+            service.advance_review.assert_not_called()
         clear_provider_notice(self.data)
-        self.assertTrue(service.background_quota_exhausted(now))
-        self.assertFalse(service.background_quota_exhausted(now + 86400))
+        self.assertTrue(service.background_provider_paused(now))
+        self.assertFalse(service.background_provider_paused(now + 86400))
         self.store.db.execute("UPDATE memory_reviews SET state='needs_review', first_attempt=?", (now,))
         self.source("新增")
         self.assertIsNone(review.next_review(self.store, self.data, now + 1800))
