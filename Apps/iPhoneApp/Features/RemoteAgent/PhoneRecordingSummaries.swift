@@ -2,6 +2,7 @@ import Foundation
 import Observation
 import MoMoAgentClient
 import MoMoArchive
+import MoMoContracts
 
 /// A phone outbox/cache only. Accepted jobs run to completion on Mac without a phone connection.
 @MainActor @Observable
@@ -17,7 +18,7 @@ final class PhoneRecordingSummaries {
     @ObservationIgnored private let expectedConnection: AgentConnection
     @ObservationIgnored private let diskWriter = SummaryDiskWriter()
     @ObservationIgnored private var persistGeneration: UInt64 = 0
-    @ObservationIgnored private var saved: State
+    private var saved: State
     @ObservationIgnored private var hydrated = true
     @ObservationIgnored private var hydrateTask: Task<Void, Error>?
     @ObservationIgnored private var hydrationError: Error?
@@ -27,6 +28,8 @@ final class PhoneRecordingSummaries {
     @ObservationIgnored private var lastValidatedToken: ArchiveStore.TimelineRevisionToken?
     @ObservationIgnored private var lastValidatedRevisions: Set<String> = []
     @ObservationIgnored private var idlePollStreak = 0
+    @ObservationIgnored private var pollAfter: [String: Date] = [:]
+    @ObservationIgnored private var lastHoldRead: [String: Date] = [:]
     nonisolated private static let terminalStates: Set<String> = ["done", "needs_review", "superseded"]
 
     nonisolated private static func isTerminal(_ state: String?) -> Bool {
@@ -174,6 +177,16 @@ final class PhoneRecordingSummaries {
         if let hydrationError { throw hydrationError }
     }
 
+    func waitingMessage(for revision: String) -> String? {
+        guard let receipt = saved.items[revision]?.receipt, !Self.isTerminal(receipt.state) else { return nil }
+        switch receipt.error {
+        case "quota": return String(localized: "模型额度已用完，恢复后会继续生成总结。")
+        case "auth": return String(localized: "模型授权已失效，在 Mac 上重新验证后会继续生成总结。")
+        case "rate_limit", "unavailable": return String(localized: "模型服务暂时不可用，稍后会继续生成总结。")
+        default: return nil
+        }
+    }
+
     func cachedSummaries(for revisions: [String]) -> [String: String] {
         var result: [String: String] = [:]
         for revision in revisions {
@@ -184,6 +197,36 @@ final class PhoneRecordingSummaries {
             }
         }
         return result
+    }
+
+    func loadCompletedSummaries(for windows: [TimelineWindow]) async throws {
+        try await ensureHydrated()
+        let completed = Set(saved.items.compactMap { $0.value.receipt?.state == "done" ? $0.key : nil })
+        let missing = await Task.detached(priority: .utility) {
+            windows.compactMap { window -> (TimelineWindow, String, String)? in
+                guard window.canSummarize else { return nil }
+                let revision = window.summaryRevision
+                guard !completed.contains(revision) else { return nil }
+                return (window, revision, ContentHash.sha256(Data(window.text.utf8)))
+            }
+        }.value
+        guard !missing.isEmpty else { return }
+        for start in stride(from: 0, to: missing.count, by: 256) {
+            try Task.checkCancellation()
+            let batch = missing[start..<min(start + 256, missing.count)]
+            let revisions = Dictionary(batch.map { ($0.1, $0.2) }, uniquingKeysWith: { first, _ in first })
+            let results = try await client.completedRecordingSummaries(libraryID: saved.libraryID, revisions: revisions)
+            try Task.checkCancellation()
+            guard !results.isEmpty else { continue }
+            var updated = saved
+            for (window, revision, fingerprint) in batch {
+                guard let match = results[fingerprint], !match.text.isEmpty else { continue }
+                let receipt = RemoteSummaryReceipt(id: match.id, revision: revision, text: match.text)
+                updated.items[revision] = Item(window: window, receipt: receipt)
+            }
+            try await commitAsync(updated)
+            onChanged?()
+        }
     }
 
     func summaries(for windows: [TimelineWindow]) async throws -> [String: String] {
@@ -242,6 +285,8 @@ final class PhoneRecordingSummaries {
     }
     func requestRefresh() {
         idlePollStreak = 0
+        let cutoff = Date().addingTimeInterval(-45)
+        pollAfter = pollAfter.filter { (lastHoldRead[$0.key] ?? .distantPast) > cutoff }
         refresh()
     }
 
@@ -271,7 +316,7 @@ final class PhoneRecordingSummaries {
         try await ensureHydrated()
         var pendingWindows: [String: TimelineWindow] = [:]
         for (revision, item) in saved.items where !Self.isTerminal(item.receipt?.state) {
-            if let window = item.window {
+            if let window = item.window, pollAfter[revision, default: .distantPast] <= Date() {
                 pendingWindows[revision] = window
             }
         }
@@ -321,6 +366,16 @@ final class PhoneRecordingSummaries {
                 guard receipt.revision == revision, item.receipt == nil || item.receipt?.id == receipt.id,
                       ["pending", "running", "waiting_provider", "done", "needs_review", "superseded"].contains(receipt.state),
                       receipt.state != "done" || receipt.text?.isEmpty == false else { throw AgentClientError.invalidResponse }
+                if let deadline = receipt.retry_at {
+                    lastHoldRead[revision] = Date()
+                    pollAfter[revision] = max(Date().addingTimeInterval(45), min(Date().addingTimeInterval(300), Date(timeIntervalSince1970: deadline)))
+                } else if ["quota", "auth", "rate_limit", "unavailable"].contains(receipt.error ?? "") {
+                    lastHoldRead[revision] = Date()
+                    pollAfter[revision] = Date().addingTimeInterval(60)
+                } else {
+                    lastHoldRead[revision] = nil
+                    pollAfter[revision] = nil
+                }
                 // Re-validate against SQLite ONLY when archive.sqlite actually mutated while the
                 // network request was in flight, avoiding N redundant full timelineDay rebuilds.
                 let tokenAfter = try await archive.timelineRevisionToken()

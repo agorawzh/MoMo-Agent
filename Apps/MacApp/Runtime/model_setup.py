@@ -19,7 +19,7 @@ if sys.flags.isolated:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from momo_agent import SOURCE, profile_directory, atomic_private, child_environment, read_connection
-from provider_notice import classify_provider_issue, clear_provider_notice
+from provider_notice import classify_provider_issue, clear_verified_provider
 
 PROVIDERS = {"codex": "openai-codex", "claude": "anthropic"}
 
@@ -211,24 +211,29 @@ def verify_and_save(data: Path, provider: str, model: str) -> dict:
     if not model or len(model) > 200 or any(c.isspace() for c in model):
         raise ModelSetupError("请选择模型后继续。")
     credentials = resolve_credentials(provider, model)
+    probe_started = time.time()
     probe(provider, model, credentials)
     file = profile_directory(data) / "config.yaml"
     config = load_config(data)
+    cleared = clear_verified_provider(data, provider, probe_started=probe_started)
     # Subscription routing comes from the selected provider, never from a previous custom API URL.
     config["model"] = {"provider": PROVIDERS[provider], "default": model}
     atomic_private(file, json.dumps(config, ensure_ascii=False, indent=2) + "\n")
-    clear_provider_notice(data)
-    return {"provider": provider, "connected": True, "models": [model], "loginAvailable": True}
+    return {"clearedNoticeID": cleared, "provider": provider, "connected": True, "models": [model], "loginAvailable": True}
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("status", "login", "verify"))
-    parser.add_argument("--provider", choices=tuple(PROVIDERS), required=True)
+    parser.add_argument("command", choices=("status", "login", "verify", "custom-verified"))
+    parser.add_argument("--provider", choices=(*PROVIDERS, "api"), required=True)
     parser.add_argument("--model", default="")
     parser.add_argument("--flow", choices=("device", "browser"), default="device")
     parser.add_argument("--data-dir", type=Path, required=True)
+    parser.add_argument("--base-url")
+    parser.add_argument("--probe-started", type=float)
     args = parser.parse_args()
+    if (args.provider == "api") != (args.command == "custom-verified") or (args.command == "custom-verified" and not (args.base_url and args.probe_started)):
+        parser.error("custom-verified requires a verified API endpoint")
     data = args.data_dir.expanduser().resolve()
     read_connection(data)
     environment = child_environment(data)
@@ -251,7 +256,10 @@ def main() -> int:
         # Third-party libraries may print URLs or account metadata. Only the fixed result
         # schema reaches Swift; diagnostic output stays in the private local log.
         with contextlib.redirect_stdout(sys.stderr):
-            if args.command == "verify":
+            if args.command == "custom-verified":
+                cleared = clear_verified_provider(data, "custom", base_url=args.base_url, probe_started=args.probe_started)
+                result = {"provider": "api", "connected": True, "models": [], "loginAvailable": False, "clearedNoticeID": cleared}
+            elif args.command == "verify":
                 result = verify_and_save(data, args.provider, args.model)
             else:
                 result = account(args.provider) if args.command == "status" else login(args.provider, authorize, args.flow)

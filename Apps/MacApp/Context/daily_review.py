@@ -223,7 +223,7 @@ def _reconcile_pending_source_jobs_in_transaction(store):
 def enqueue(store, data, now, manual=False):
     with store.write():
         active = store.db.execute("""
-            SELECT * FROM memory_reviews WHERE kind='dream' AND state IN ('pending','running')
+            SELECT * FROM memory_reviews WHERE kind='dream' AND state IN ('pending','running','waiting_provider')
             AND (first_attempt IS NOT NULL OR json_extract(input,'$.daily')=1)
             ORDER BY rowid LIMIT 1
         """).fetchone()
@@ -290,7 +290,7 @@ def enqueue(store, data, now, manual=False):
         # Prune orphaned pages left behind by old finished/superseded reviews.
         store.db.execute("""DELETE FROM daily_review_pages WHERE review_id NOT IN (
             SELECT COALESCE(json_extract(input,'$.snapshot_id'), id) FROM memory_reviews
-            WHERE state IN ('pending','running')
+            WHERE state IN ('pending','running','waiting_provider')
         )""")
 
         while chat:
@@ -390,9 +390,9 @@ def read_page(store, review_id, page, completed_page=None):
 def previous_writes(store, job):
     count, targets = 0, set()
     home = memory_home(store.directory.parent)
-    while job is not None and job["attempt"]:
+    while job is not None:
         parent = json.loads(job["input"]).get("retry_of")
-        if not parent:
+        if not parent and job["attempt"]:
             # Pending retries from older versions carried only a deterministic ID.
             parents = store.db.execute("SELECT id FROM memory_reviews WHERE state='retrying' AND attempt=?",
                                        (job["attempt"] - 1,))
@@ -404,8 +404,7 @@ def previous_writes(store, job):
             count += 1
             targets.update(receipt[key] for key in ("path", "from_path", "target", "source_id")
                            if isinstance(receipt.get(key), str))
-        job = store.db.execute("SELECT * FROM memory_reviews WHERE id=? AND attempt=?",
-                               (parent, job["attempt"] - 1)).fetchone()
+        job = store.db.execute("SELECT * FROM memory_reviews WHERE id=?", (parent,)).fetchone()
     return count, sorted(targets)
 
 
@@ -445,7 +444,7 @@ def prompt(store, job):
     scope = review.DREAM_INSTRUCTION if not evidence["has_more_batches"] else (
         "本批为中间证据页：跳过纯背景音乐/短视频噪音，按需更新涉及的 `journal/`、`people/` 与 `projects/`；全局盘点留给末批。"
     )
-    if job["attempt"]:
+    if job["attempt"] or payload.get("retry_of"):
         instruction += "这是中断后的续跑。先核对之前已落盘的写入与目标笔记；保留已完成的修改。"
         _, targets = previous_writes(store, job)
         if targets:

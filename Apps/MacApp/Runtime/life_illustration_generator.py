@@ -20,6 +20,7 @@ for _candidate in (
         sys.path.insert(0, str(_candidate))
 
 from momo_agent import credentials_directory, profile_directory
+from provider_notice import background_provider_request, check_stream_failure, require_background_provider
 from superagent_runtime import resolve_superagent_llm
 
 SCENE_POLICY = '''为 MoMo Agent 的生活插画提炼真实场景，只输出两行中文内容，不输出 Markdown 或指令。
@@ -313,7 +314,7 @@ class CodexIllustrationGenerator:
         if use_tools:
             from agent.auxiliary_client import _CodexCompletionsAdapter
 
-            with self.client(llm) as client:
+            with background_provider_request(self.data, "openai-codex"), self.client(llm) as client:
                 if hasattr(client, '_client') or hasattr(client, 'post'):
                     completions = _CodexCompletionsAdapter(client, llm['model_id'])
                     messages = [
@@ -322,6 +323,7 @@ class CodexIllustrationGenerator:
                     ]
                     result = ''
                     for step in range(4):
+                        require_background_provider(self.data, "openai-codex")
                         resp = completions.create(
                             model=llm['model_id'],
                             messages=messages,
@@ -359,11 +361,12 @@ class CodexIllustrationGenerator:
                         raise ValueError('Scene extraction did not return a complete bounded brief')
                     return result
 
-        with self.client(llm) as client:
+        with background_provider_request(self.data, "openai-codex"), self.client(llm) as client:
             with client.responses.create(model=llm['model_id'], instructions=SCENE_POLICY,
                     input=[{'role': 'user', 'content': evidence}], store=False, stream=True) as stream:
                 chunks, completed = [], False
                 for event in stream:
+                    check_stream_failure(event)
                     if event.type == 'response.output_text.delta':
                         chunks.append(event.delta)
                     elif event.type == 'response.completed':
@@ -416,37 +419,30 @@ class CodexIllustrationGenerator:
         return self.text('从全部摘录选一个有证据的具体瞬间，提炼单幅小插画简报：\n' + combined, allow_memory_tools=True)
 
     def generate(self, brief, request_id, remember_response):
-        from openai import APIStatusError
         llm = self.resolve()
         reference = base64.b64encode(Path(__file__).with_name('momo_character_reference.png').read_bytes()).decode('ascii')
         result = None
-        try:
-            with self.client(llm) as client:
-                with client.responses.create(model=llm['model_id'], instructions=ART_POLICY,
-                        input=[{'role': 'user', 'content': [
-                            {'type': 'input_image', 'image_url': 'data:image/png;base64,' + reference},
-                            {'type': 'input_text', 'text': brief}]}],
-                        tools=[{'type': 'image_generation', 'size': '1024x1024', 'quality': 'medium',
-                                'background': 'transparent', 'output_format': 'png'}],
-                        tool_choice={'type': 'image_generation'}, store=False, stream=True,
-                        extra_headers={'X-Client-Request-Id': request_id}) as stream:
-                    for event in stream:
-                        if event.type == 'response.created':
-                            remember_response(event.response.id)
-                        elif event.type == 'response.output_item.done':
-                            item = event.item
-                            if (getattr(item, 'type', None) == 'image_generation_call'
-                                    or str(getattr(item, 'id', '')).startswith('ig_')) and getattr(item, 'result', None):
-                                result = base64.b64decode(item.result, validate=True)
-                                break  # output_item.done already contains the complete generated PNG.
-                        elif event.type in ('response.failed', 'response.incomplete', 'error') and result is None:
-                            raise RuntimeError('Image stream did not complete')
-        except APIStatusError as error:
-            from provider_notice import record_provider_issue
-            record_provider_issue(self.data, error, provider=llm['dsh_provider'], status_code=error.status_code)
-            if error.status_code == 429:
-                raise ImageRejected('Image service temporarily rejected admission') from None
-            raise
+        with background_provider_request(self.data, "openai-codex"), self.client(llm) as client:
+            with client.responses.create(model=llm['model_id'], instructions=ART_POLICY,
+                    input=[{'role': 'user', 'content': [
+                        {'type': 'input_image', 'image_url': 'data:image/png;base64,' + reference},
+                        {'type': 'input_text', 'text': brief}]}],
+                    tools=[{'type': 'image_generation', 'size': '1024x1024', 'quality': 'medium',
+                            'background': 'transparent', 'output_format': 'png'}],
+                    tool_choice={'type': 'image_generation'}, store=False, stream=True,
+                    extra_headers={'X-Client-Request-Id': request_id}) as stream:
+                for event in stream:
+                    check_stream_failure(event)
+                    if event.type == 'response.created':
+                        remember_response(event.response.id)
+                    elif event.type == 'response.output_item.done':
+                        item = event.item
+                        if (getattr(item, 'type', None) == 'image_generation_call'
+                                or str(getattr(item, 'id', '')).startswith('ig_')) and getattr(item, 'result', None):
+                            result = base64.b64decode(item.result, validate=True)
+                            break  # output_item.done already contains the complete generated PNG.
+                    elif event.type in ('response.failed', 'response.incomplete', 'error') and result is None:
+                        raise RuntimeError('Image stream did not complete')
         if not result:
             raise RuntimeError('Image stream returned no image')
         return result
@@ -462,7 +458,6 @@ class CodexIllustrationGenerator:
         request_id: str | None = None,
     ) -> bytes:
         """Generate a 1536x1024 text-free editorial magazine cover using the signed-in Codex subscription."""
-        from openai import APIStatusError
         llm = self.resolve()
         lines = [
             f'Article title: {str(title or "").strip()[:180]}',
@@ -478,39 +473,33 @@ class CodexIllustrationGenerator:
         brief = '\n'.join(lines)
         req_id = (request_id or f'reading-cover-{abs(hash(title)) % 10_000_000}').strip()
         result = None
-        try:
-            with self.client(llm) as client:
-                with client.responses.create(
-                    model=llm['model_id'],
-                    instructions=READING_COVER_POLICY,
-                    input=[{'role': 'user', 'content': [{'type': 'input_text', 'text': brief}]}],
-                    tools=[{
-                        'type': 'image_generation',
-                        'size': '1536x1024',
-                        'quality': 'medium',
-                        'background': 'opaque',
-                        'output_format': 'png',
-                    }],
-                    tool_choice={'type': 'image_generation'},
-                    store=False,
-                    stream=True,
-                    extra_headers={'X-Client-Request-Id': req_id},
-                ) as stream:
-                    for event in stream:
-                        if event.type == 'response.output_item.done':
-                            item = event.item
-                            if (getattr(item, 'type', None) == 'image_generation_call'
-                                    or str(getattr(item, 'id', '')).startswith('ig_')) and getattr(item, 'result', None):
-                                result = base64.b64decode(item.result, validate=True)
-                                break
-                        elif event.type in ('response.failed', 'response.incomplete', 'error') and result is None:
-                            raise RuntimeError('Reading cover image stream did not complete')
-        except APIStatusError as error:
-            from provider_notice import record_provider_issue
-            record_provider_issue(self.data, error, provider=llm['dsh_provider'], status_code=error.status_code)
-            if error.status_code == 429:
-                raise ImageRejected('Image service temporarily rejected reading cover admission') from None
-            raise
+        with background_provider_request(self.data, "openai-codex"), self.client(llm) as client:
+            with client.responses.create(
+                model=llm['model_id'],
+                instructions=READING_COVER_POLICY,
+                input=[{'role': 'user', 'content': [{'type': 'input_text', 'text': brief}]}],
+                tools=[{
+                    'type': 'image_generation',
+                    'size': '1536x1024',
+                    'quality': 'medium',
+                    'background': 'opaque',
+                    'output_format': 'png',
+                }],
+                tool_choice={'type': 'image_generation'},
+                store=False,
+                stream=True,
+                extra_headers={'X-Client-Request-Id': req_id},
+            ) as stream:
+                for event in stream:
+                    check_stream_failure(event)
+                    if event.type == 'response.output_item.done':
+                        item = event.item
+                        if (getattr(item, 'type', None) == 'image_generation_call'
+                                or str(getattr(item, 'id', '')).startswith('ig_')) and getattr(item, 'result', None):
+                            result = base64.b64decode(item.result, validate=True)
+                            break
+                    elif event.type in ('response.failed', 'response.incomplete', 'error') and result is None:
+                        raise RuntimeError('Reading cover image stream did not complete')
         if not result:
             raise RuntimeError('Reading cover image stream returned no image')
         return result

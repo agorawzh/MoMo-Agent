@@ -1032,7 +1032,12 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                     cstore.close()
 
                 ingested = await (await client.post("/momo/v1/proactive/ingest", headers=auth, json={})).json()
-                self.assertEqual(ingested["count"], 1)
+                self.assertEqual(ingested["count"], 0)
+                self.assertTrue(gateway._transcript_scan_deferred)
+                from provider_notice import clear_verified_provider
+                clear_verified_provider(data, gateway._background_provider())
+                self.assertEqual(len(gateway.flush_pending_transcripts(force=True)), 1)
+                self.assertEqual(gateway.flush_pending_transcripts(force=True), [])
 
                 polled2 = await (
                     await client.get(f"/momo/internal/superagent/triggers?after={polled['next_cursor']}", headers=bridge_headers)

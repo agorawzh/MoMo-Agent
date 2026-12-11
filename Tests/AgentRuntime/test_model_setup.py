@@ -331,7 +331,13 @@ class ModelSetupTests(unittest.TestCase):
         with patch.object(setup, 'resolve_credentials', return_value={'api_key': 'sk-ant-oat01-x', 'base_url': 'https://api.anthropic.com'}), \
                 patch.object(setup, 'probe'):
             setup.verify_and_save(self.data, 'claude', 'claude-sonnet-4-6')
-        self.assertIsNone(pn.read_provider_notice(self.data, now=1705.0))
+        self.assertEqual(pn.read_provider_notice(self.data, now=1705.0)["id"], first["id"])
+        self.assertIsNotNone(pn.background_provider_hold(self.data, "codex", now=1705))
+        with patch.object(setup, "resolve_credentials", return_value={"api_key": "test"}), patch.object(setup, "probe"):
+            result = setup.verify_and_save(self.data, "codex", "test-model")
+        self.assertEqual(result["clearedNoticeID"], first["id"])
+        self.assertIsNone(pn.background_provider_hold(self.data, "codex", now=1705))
+        self.assertIsNone(pn.read_provider_notice(self.data, now=1705))
         fresh = pn.record_provider_issue(self.data, 'insufficient_quota', provider='codex', now=1710.0)
         self.assertNotEqual(first['id'], fresh['id'])
 

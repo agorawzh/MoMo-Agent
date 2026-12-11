@@ -636,6 +636,7 @@ final class DesktopModel {
         defer { busy = nil }
         do {
             modelConnectionCancelled = false
+            let verified: DesktopModelAccount
             if modelProvider == .api {
                 guard !modelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                       let url = URL(string: providerURL), url.user == nil, url.password == nil, url.query == nil, url.fragment == nil, url.host != nil,
@@ -644,7 +645,9 @@ final class DesktopModel {
                 let file = profileDirectory.appendingPathComponent("config.yaml")
                 var config = await readProfileConfiguration(from: file)
                 config["model"] = ["provider": "custom", "default": modelName, "base_url": providerURL, "context_length": 128000]
+                let probeStarted = Date()
                 try await verifyModel(url: url)
+                verified = try await modelCommand("custom-verified", provider: .api, verifiedEndpoint: (url, probeStarted))
                 try privateWrite(try JSONSerialization.data(withJSONObject: config, options: [.prettyPrinted, .sortedKeys]), to: file)
                 if !providerKey.isEmpty {
                     let envFile = profileDirectory.appendingPathComponent(".env")
@@ -653,11 +656,13 @@ final class DesktopModel {
                     try privateWrite(Data((lines.joined(separator: "\n") + "\nOPENAI_API_KEY=" + providerKey + "\n").utf8), to: envFile); providerKey = ""
                 }
             } else {
-                applyModelAccount(try await modelCommand("verify", provider: modelProvider), updateSelection: false)
+                verified = try await modelCommand("verify", provider: modelProvider)
+                applyModelAccount(verified, updateSelection: false)
                 guard !modelConnectionCancelled else { return }
             }
-            try? FileManager.default.removeItem(at: dataDirectory.appendingPathComponent("runtime/provider-notice.json"))
-            taskStore?.clearProviderNotice()
+            if let cleared = verified.clearedNoticeID, taskStore?.providerNotice?.id == cleared {
+                taskStore?.clearProviderNotice()
+            }
             if agentProcess?.isRunning == true || status?.agentOnline == true {
                 stopAgent()
                 for _ in 0..<25 where agentProcess?.isRunning == true || status?.agentOnline == true {

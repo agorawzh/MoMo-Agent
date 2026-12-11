@@ -33,6 +33,95 @@ class SummaryQuotaTests(unittest.TestCase):
         return summary.enqueue(self.store, {"library_id": self.library, "window_id": f"{window}-0",
                                "revision": digest(text), "text": text}, auto_background=auto)
 
+    def test_stream_errors_keep_codes_and_reset_units_without_leaking_payload(self):
+        import provider_notice as pn
+        from types import SimpleNamespace
+        now = 1_800_000_000
+        for factor in (1, 1000, 1_000_000, 1_000_000_000):
+            reset = (now + 3600) * factor
+            error = {"code": "usage_limit_reached", "resets_at": reset}
+            for event in ({"type": "error", "error": error},
+                          SimpleNamespace(type="response.failed", response=SimpleNamespace(error=error)),
+                          SimpleNamespace(type="error", error=SimpleNamespace(model_dump_json=lambda: json.dumps(error))),
+                          {"type": "error", "error": {"code": error["code"]}, "resets_at": reset}):
+                with self.assertRaises(RuntimeError) as raised:
+                    pn.check_stream_failure(event)
+                self.assertNotIn("usage_limit", str(raised.exception))
+                self.assertEqual(pn.background_issue_kind(raised.exception), "quota")
+                self.assertEqual(pn._provider_deadline(raised.exception, now), now + 3600)
+        pn.record_background_hold(self.data, {"code": "usage_limit_reached", "resets_at": now + 20 * 86400},
+                                  provider="codex", now=now)
+        self.assertEqual(pn.background_provider_hold(self.data, "codex", now)["until"], now + 86400)
+
+    def test_invalid_holds_disk_errors_and_monotonic_backoff(self):
+        import provider_notice as pn
+        path = pn._holds_path(self.data)
+        path.parent.mkdir(exist_ok=True)
+        for malformed in ({"kind": "quota"}, {"kind": [], "until": 101}, {"kind": "quota", "until": "101"}):
+            path.write_text(json.dumps({"anthropic": malformed}))
+            self.assertIsNone(pn.background_provider_hold(self.data, "claude", 100))
+        pn.record_background_hold(self.data, "model_unavailable", provider="codex", now=100)
+        pn.record_provider_issue(self.data, "HTTP 429", provider="codex", now=101)
+        self.assertEqual(pn.background_provider_hold(self.data, "codex", 102)["until"], 400)
+        with patch.object(pn, "_write_private_json", side_effect=PermissionError()):
+            self.assertEqual(pn.record_provider_issue(self.data, "HTTP 401", provider="claude")["kind"], "auth")
+
+    def test_verified_probe_does_not_clear_a_newer_failure_or_revive_legacy_banner(self):
+        import provider_notice as pn
+        pn.record_provider_issue(self.data, "usage_limit_reached", provider="codex", now=90)
+        pn.record_provider_issue(self.data, "model_unavailable", provider="codex", now=110)
+        self.assertIsNone(pn.clear_verified_provider(self.data, "codex", probe_started=100))
+        self.assertIsNotNone(pn.background_provider_hold(self.data, "codex", now=111))
+        pn.clear_verified_provider(self.data, "codex", probe_started=120)
+        self.assertIsNone(pn.background_provider_hold(self.data, "codex", now=121))
+
+    def test_verifying_new_endpoint_preserves_legacy_hold_on_previous_endpoint(self):
+        import provider_notice as pn
+        profile = self.data / "profile"
+        profile.mkdir()
+        (profile / "config.yaml").write_text('{"model":{"provider":"deepseek"}}')
+        path = pn._holds_path(self.data)
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps({"custom": {"kind": "quota", "until": time.time() + 3600}}))
+        pn.clear_verified_provider(self.data, "custom", base_url="https://qwen.test/v1")
+        self.assertIsNotNone(pn.background_provider_hold(self.data, "deepseek"))
+        self.assertIsNone(pn.background_provider_hold(self.data, pn.provider_scope(self.data, "custom", base_url="https://qwen.test/v1")))
+        self.assertNotIn("custom", json.loads(path.read_text()))
+
+    def test_revived_summary_reconciles_the_original_receipt(self):
+        first = self.enqueue("first")
+        self.store.db.execute("UPDATE recording_summaries SET state='running',run_id='known',first_attempt=10 WHERE id=?", (first["id"],))
+        self.enqueue("changed")
+        self.enqueue("first", auto=False)
+        job = summary.next_job(self.store)
+        self.assertTrue(json.loads(job["input"])["user_requested"])
+        req = Mock(return_value={"run_id": "known", "session_id": "momo-summary-" + summary.operation(job),
+                                 "status": "completed", "output": "original receipt"})
+        summary.advance(self.store, job, req)
+        req.assert_called_once_with("/v1/runs/known")
+        self.assertEqual(summary.read(self.store, first["id"])["state"], "done")
+
+    def test_first_oversized_escaped_part_then_daily_budget_and_readonly_lookup(self):
+        text = '"' * 32_000
+        job_id = self.enqueue(text)["id"]
+        job = summary.next_job(self.store)
+        prompt = summary.prompt(job)
+        self.assertGreater(len(prompt), summary.AUTO_INPUT_CHARS_PER_DAY)
+        with self.store.write():
+            self.assertTrue(summary.reserve_admission(self.store, job, prompt, time.time()))
+        self.enqueue("next", window=2)
+        self.store.db.execute("UPDATE recording_summaries SET state='done',result='fixture' WHERE id=?", (job_id,))
+        second = summary.next_job(self.store)
+        with self.store.write():
+            self.assertFalse(summary.reserve_admission(self.store, second, "next", time.time()))
+        before = self.store.db.total_changes
+        result = summary.completed_summaries(self.store, self.library, {digest("phone-revision"): digest(text), digest("missing"): digest("missing")})
+        self.assertEqual(result, {digest(text): {"id": job_id, "text": "fixture"}})
+        self.assertEqual(self.store.db.total_changes, before)
+        hold = {"kind": "quota", "until": time.time() + 86400}
+        receipt = summary.read(self.store, second["id"], hold=hold)
+        self.assertEqual((receipt["state"], receipt["error"], receipt["retry_at"]), ("pending", "quota", hold["until"]))
+
     def test_reset_and_provider_switch(self):
         t = 1_800_000_000
         end = t + 7 * 86400
@@ -130,7 +219,7 @@ class SummaryQuotaTests(unittest.TestCase):
         for item,msg in ((old,"额度已用完"),(latest,"额度已用完"),(generic,"execution_failed")):
             key = item["id"]
             self.store.db.execute("UPDATE recording_summaries SET state='needs_review', run_id=? WHERE id=?",(key,key))
-            bridge.db.execute("INSERT INTO api_runs VALUES(?,?,?,?,?,?,?,?,?)",(key,key,key,"","failed",None,msg,1,2))
+            bridge.db.execute("INSERT INTO api_runs(run_id,idempotency_key,session_id,input_text,status,output_text,error_text,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",(key,key,key,"","failed",None,msg,1,2))
         bridge.db.commit()
         summary.recover_provider_failures(self.store,self.data)
         summary.recover_provider_failures(self.store,self.data)
@@ -139,12 +228,78 @@ class SummaryQuotaTests(unittest.TestCase):
 
 
 class GatewayQuotaTests(unittest.IsolatedAsyncioTestCase):
+    async def test_named_custom_endpoint_switch_and_verified_recovery(self):
+        import provider_notice as pn
+        from context_server import ContextService
+        from superagent_runtime import resolve_superagent_llm
+
+        with tempfile.TemporaryDirectory() as temp:
+            data = Path(temp)
+            profile = data / "profile"
+            profile.mkdir()
+            gw = SuperAgentGateway.__new__(SuperAgentGateway)
+            gw.data, gw.api_key = data, "fixture"
+            gw.bridge = BridgeStore(data / "superagent/bridge.sqlite")
+            self.addCleanup(gw.bridge.close)
+            gw._execute_direct_api_run = AsyncMock()
+            ctx = ContextService.__new__(ContextService)
+            ctx.data = data
+            store = ContextStore(data / "context")
+            self.addCleanup(store.close)
+            summary.enqueue(store, {"library_id": str(uuid.uuid4()), "window_id": "1-0",
+                                    "revision": digest("text"), "text": "text"})
+
+            def configure(name, url=None):
+                model = {"provider": name, "default": "fixture"}
+                if url:
+                    model["base_url"] = url
+                (profile / "config.yaml").write_text(json.dumps({"model": model}))
+                llm = resolve_superagent_llm(data)
+                gw.dsh_provider = llm["dsh_provider"]
+                self.assertEqual(gw.dsh_provider, "momo-custom")
+                return pn.provider_scope(data, gw.dsh_provider, base_url=llm["base_url"])
+
+            async def post():
+                req = Mock(headers={"Authorization": "Bearer fixture", "Idempotency-Key": str(uuid.uuid4())})
+                req.json = AsyncMock(return_value={"input": "example", "session_id": "momo-summary-test"})
+                return (await gw.handle_post_run(req)).status
+
+            a = configure("deepseek")
+            gw._record_provider_issue("usage_limit_reached")
+            self.assertEqual(a, pn.provider_scope(data, "custom", base_url="https://API.DEEPSEEK.COM:443/v1/"))
+            for _ in range(3):
+                self.assertIsNone(summary.next_job(store, provider_blocked=ctx.background_provider_paused(time.time())))
+                self.assertEqual(await post(), 429)
+            self.assertEqual(store.db.execute("SELECT COUNT(*) FROM summary_admissions").fetchone()[0], 0)
+            gw._execute_direct_api_run.assert_not_awaited()
+            b = configure("custom", "https://model.test/qwen")
+            self.assertIsNotNone(summary.next_job(store, provider_blocked=ctx.background_provider_paused(time.time())))
+            self.assertEqual(await post(), 202)
+            self.assertNotEqual(b, pn.provider_scope(data, "custom", base_url="https://model.test/other"))
+            pn.record_provider_issue(data, "HTTP 401", provider=b)
+            configure("deepseek")
+            self.assertEqual(await post(), 429)
+            banner = pn.read_provider_notice(data)
+            pn.clear_verified_provider(data, "custom", base_url="https://api.deepseek.com/v1")
+            self.assertEqual(await post(), 202)
+            self.assertEqual(pn.read_provider_notice(data)["id"], banner["id"])
+            self.assertIsNotNone(pn.background_provider_hold(data, b))
+            self.assertNotIn("model.test", pn._holds_path(data).read_text())
+
     async def test_automatic_schedulers_share_the_active_provider_circuit(self):
         with tempfile.TemporaryDirectory() as temp:
             gateway = SuperAgentGateway.__new__(SuperAgentGateway)
             gateway.data = Path(temp)
             gateway.dsh_provider = "codex"
             record_provider_issue(gateway.data, "usage_limit_reached", provider="codex")
+            gateway.api_key = "fixture"
+            for handler in (gateway.handle_regenerate_briefing, gateway.handle_refresh_today_todos,
+                            gateway.handle_refresh_interest_reading, gateway.handle_generate_weekly_wrapped):
+                denied = await handler(Mock(headers={}))
+                self.assertEqual(denied.status, 401)
+                response = await handler(Mock(headers={"Authorization": "Bearer fixture"}))
+                self.assertEqual(response.status, 429)
+                self.assertEqual(json.loads(response.body)["error"], {"code": "provider_wait", "kind": "quota"})
             self.assertIsNone(await gateway._deliver_morning_briefing())
             self.assertIsNone(gateway._schedule_today_todos("2026-12-10"))
             self.assertIsNone(gateway._schedule_interest_reading("2026-12-10"))

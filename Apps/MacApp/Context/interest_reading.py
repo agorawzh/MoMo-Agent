@@ -2609,6 +2609,7 @@ def _make_subscribed_cover_generator(
         log.debug("CodexIllustrationGenerator unavailable for reading covers", exc_info=True)
         return None
 
+    from provider_notice import BackgroundProviderPaused
     gen = CodexIllustrationGenerator(data_dir)
     try:
         avail = gen.availability()
@@ -2629,6 +2630,8 @@ def _make_subscribed_cover_generator(
                 topic_slug=str(item.get("topic_slug") or ""),
                 request_id=f"reading-cover-{item_id}",
             )
+        except BackgroundProviderPaused:
+            raise
         except Exception as exc:
             log.warning("Subscribed cover generation failed for %s: %s", item_id, exc)
             return None
@@ -2658,13 +2661,19 @@ def fill_missing_covers(
         return 0
 
     filled = 0
+    from provider_notice import BackgroundProviderPaused
+    paused = threading.Event()
     update_lock = threading.Lock()
 
     def _run_one(idx: int) -> tuple[int, str | None]:
-        if stop is not None and stop.is_set():
+        if paused.is_set() or (stop is not None and stop.is_set()):
             return idx, None
         item = items[idx]
-        raw_bytes = cover_generator(item)
+        try:
+            raw_bytes = cover_generator(item)
+        except BackgroundProviderPaused:
+            paused.set()
+            return idx, None
         if not raw_bytes:
             return idx, None
         item_id = str(item.get("id") or f"item_{idx}")
@@ -3178,12 +3187,13 @@ def _run_llm_curator_loop(
     stop: threading.Event | None = None,
 ) -> str:
     """Run a bounded multi-turn tool loop using MoMo's configured LLM provider."""
-    from provider_notice import require_background_provider
+    from provider_notice import background_provider_request, provider_scope, require_background_provider
     from superagent_runtime import resolve_superagent_llm
 
     llm = resolve_superagent_llm(data_dir)
     provider = llm["dsh_provider"]
-    require_background_provider(data_dir, provider)
+    scope = provider_scope(data_dir, provider, base_url=llm["base_url"])
+    require_background_provider(data_dir, scope)
     model_id = llm["model_id"]
 
     messages: list[dict[str, Any]] = [
@@ -3269,7 +3279,7 @@ def _run_llm_curator_loop(
         return [x for x in ordered if x is not None]
 
     def check_stop() -> None:
-        require_background_provider(data_dir, provider)
+        require_background_provider(data_dir, scope)
         if stop is not None and stop.is_set():
             raise RuntimeError("interest reading generation cancelled")
 
@@ -3279,7 +3289,7 @@ def _run_llm_curator_loop(
 
         token = llm["env"].get("ANTHROPIC_OAUTH_TOKEN") or llm["env"]["MOMO_LLM_API_KEY"]
         is_oauth = _is_oauth_token(token)
-        with build_anthropic_client(token, llm["base_url"], timeout=90) as client:
+        with background_provider_request(data_dir, scope), build_anthropic_client(token, llm["base_url"], timeout=90) as client:
             for round_idx in range(max_rounds):
                 check_stop()
                 tools_for_turn = _CURATOR_TOOLS if round_idx < max_rounds - 1 else None
@@ -3342,7 +3352,7 @@ def _run_llm_curator_loop(
         provider == "openai-codex"
         or (urllib.parse.urlsplit(str(llm.get("base_url") or "")).hostname or "").lower() == "api.openai.com"
     )
-    with client_ctx as client:
+    with background_provider_request(data_dir, scope), client_ctx as client:
         if use_responses_api:
             from agent.auxiliary_client import _CodexCompletionsAdapter
 
@@ -3630,12 +3640,13 @@ def build_today_todos_prompt(
 
 def _call_configured_llm_oneshot(data_dir: Path, prompt: str) -> str:
     """Single-turn LLM completion reusing MoMo's configured provider."""
-    from provider_notice import check_stream_failure, require_background_provider
+    from provider_notice import background_provider_request, check_stream_failure, provider_scope, require_background_provider
     from superagent_runtime import resolve_superagent_llm
 
     llm = resolve_superagent_llm(data_dir)
     provider = llm["dsh_provider"]
-    require_background_provider(data_dir, provider)
+    scope = provider_scope(data_dir, provider, base_url=llm["base_url"])
+    require_background_provider(data_dir, scope)
     model_id = llm["model_id"]
 
     if provider == "openai-codex":
@@ -3649,7 +3660,7 @@ def _call_configured_llm_oneshot(data_dir: Path, prompt: str) -> str:
         if transport is not None:
             kwargs["http_client"] = transport
         apply_required_codex_headers(kwargs, access_token=token, base_url=llm["base_url"])
-        with OpenAI(**kwargs) as client:
+        with background_provider_request(data_dir, scope), OpenAI(**kwargs) as client:
             with client.responses.create(
                 model=model_id,
                 instructions="Follow the user prompt accurately and output strict JSON only.",
@@ -3678,13 +3689,13 @@ def _call_configured_llm_oneshot(data_dir: Path, prompt: str) -> str:
             is_oauth=_is_oauth_token(token),
             base_url=llm["base_url"],
         )
-        with build_anthropic_client(token, llm["base_url"], timeout=60) as client:
+        with background_provider_request(data_dir, scope), build_anthropic_client(token, llm["base_url"], timeout=60) as client:
             resp = client.messages.create(**kwargs)
         return "".join(getattr(block, "text", "") for block in resp.content).strip()
 
     from openai import OpenAI
 
-    with OpenAI(api_key=llm["env"]["MOMO_LLM_API_KEY"], base_url=llm["base_url"], timeout=60, max_retries=0) as client:
+    with background_provider_request(data_dir, scope), OpenAI(api_key=llm["env"]["MOMO_LLM_API_KEY"], base_url=llm["base_url"], timeout=60, max_retries=0) as client:
         resp = client.chat.completions.create(
             model=model_id,
             messages=[{"role": "user", "content": prompt}],

@@ -696,12 +696,10 @@ def resolve_superagent_llm(data: Path) -> dict:
                 "providers_config": {"anthropic": provider_entry},
             }
 
-        base_url = str(model_cfg.get("base_url") or dotenv.get("OPENAI_BASE_URL") or "").strip()
+        from provider_notice import custom_base_url
+        base_url = custom_base_url(provider, model_cfg, dotenv)
         if not base_url:
-            if provider == "deepseek":
-                base_url = "https://api.deepseek.com/v1"
-            else:
-                raise ValueError("A custom provider requires model.base_url")
+            raise ValueError("A custom provider requires model.base_url")
         api_key = (
             dotenv.get("OPENAI_API_KEY")
             or dotenv.get("DEEPSEEK_API_KEY")
@@ -862,6 +860,7 @@ def prepare_dsh_instance(
         "dsh_provider": llm["dsh_provider"],
         "model_id": llm["model_id"],
         "llm_env": llm["env"],
+        "base_url": llm["base_url"],
     }
 
 

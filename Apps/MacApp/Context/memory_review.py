@@ -693,7 +693,7 @@ def next_review(store, data, now):
     # Frozen work is already admitted. The daily interval applies to fresh
     # snapshots, while retries keep their own bounded backoff across restarts.
     pending = store.db.execute("""SELECT * FROM memory_reviews WHERE state='pending' AND first_attempt IS NULL
-        AND json_extract(input,'$.daily')=1 AND (attempt>0 OR json_extract(input,'$.continuation_of') IS NOT NULL)
+        AND json_extract(input,'$.daily')=1 AND (attempt>0 OR json_extract(input,'$.retry_of') IS NOT NULL OR json_extract(input,'$.continuation_of') IS NOT NULL)
         ORDER BY rowid LIMIT 1""").fetchone()
     if pending:
         return pending if now >= json.loads(pending["input"]).get("retry_after", 0) else None
@@ -812,14 +812,16 @@ def recover_empty_legacy(store, home):
         set_state(store, "v2_migrated", True)
 
 
-def status(store):
+def status(store, *, provider_blocked=False):
     latest = store.db.execute("SELECT kind,state,result,finished,error FROM memory_reviews ORDER BY rowid DESC LIMIT 1").fetchone()
     updates = store.db.execute("SELECT MAX(json_extract(result,'$.completed_at')) FROM (SELECT result FROM jobs WHERE state='done' UNION ALL SELECT result FROM memory_reviews WHERE state='done') WHERE json_extract(result,'$.outcome')='updated'").fetchone()[0]
     return {"enabled": True, "automatic_interval_seconds": AUTOMATIC_INTERVAL, "dream_interval_seconds": DREAM_INTERVAL, "chat_idle_seconds": CHAT_IDLE_SECONDS,
             "last_updated": updates,
             "running": bool(store.db.execute("SELECT 1 FROM jobs WHERE state='running' UNION ALL SELECT 1 FROM memory_reviews WHERE state='running' LIMIT 1").fetchone()),
             "latest": dict(latest) if latest else None, "dream": state(store, "dream"),
-            "pending": store.db.execute("SELECT COUNT(*) FROM memory_reviews WHERE state IN ('pending','running')").fetchone()[0],
+            "provider_blocked": provider_blocked,
+            "pending": store.db.execute("SELECT COUNT(*) FROM memory_reviews WHERE state='running' OR (state='pending' AND ?)",
+                                        (not provider_blocked,)).fetchone()[0],
             "needs_review": store.db.execute("SELECT COUNT(*) FROM memory_reviews WHERE state='needs_review'").fetchone()[0]}
 
 
@@ -832,28 +834,33 @@ def handle_failed_run(store, table, job, snapshot):
         raise Conflict(str(error))
 
 
-def retry_completed(store, table, job, error):
+def retry_completed(store, table, job, error, *, provider_resume=False):
     """Retry only known terminal reviews; unknown admission/execution is never replayed."""
-    if table not in {'jobs', 'memory_reviews'} or job['attempt'] >= 2:
+    if table not in {'jobs', 'memory_reviews'} or (not provider_resume and job['attempt'] >= 2):
         return False
-    identity = str(uuid.uuid5(uuid.NAMESPACE_URL, job['id'] + ':retry'))
+    identity = str(uuid.uuid5(uuid.NAMESPACE_URL, job['id'] + (':provider-resume' if provider_resume else ':retry')))
     with store.write():
         job = store.db.execute(f'SELECT * FROM {table} WHERE id=?', (job['id'],)).fetchone()
-        changed = store.db.execute(f"UPDATE {table} SET state='retrying',error=? WHERE id=? AND state IN ('pending','running')", (str(error)[:500],job['id'])).rowcount
+        eligible = ("waiting_provider",) if provider_resume else ("pending", "running", "waiting_provider")
+        if not job or job["state"] not in eligible:
+            return True
+        changed = store.db.execute(f"UPDATE {table} SET state='retrying',error=? WHERE id=? AND state=?",
+                                   (str(error)[:500], job['id'], job["state"])).rowcount
         if not changed:
             return True
         if table == 'jobs':
             store.db.execute("INSERT OR IGNORE INTO jobs(id,source_id,source_revision,state,input,attempt) VALUES(?,?,?,'pending',?,?)",(identity,job['source_id'],job['source_revision'],job['input'],job['attempt']+1))
         else:
             payload = json.loads(job["input"])
-            payload.pop("manual_requested_at", None)
+            if not provider_resume:
+                payload.pop("manual_requested_at", None)
             if payload.get("daily"):
                 snapshot = payload.setdefault("snapshot_id", job["id"])
                 payload["resume_after"] = job["checkpoint_page"]
                 store.db.execute("UPDATE daily_review_pages SET seen=0 WHERE review_id=? AND seen=1 AND page>?",
                                  (snapshot, job["checkpoint_page"]))
             payload["retry_of"] = job["id"]
-            payload["retry_after"] = time.time() + (300 if job["attempt"] == 0 else 900)
+            payload["retry_after"] = 0 if provider_resume else time.time() + (300 if job["attempt"] == 0 else 900)
             store.db.execute("""INSERT INTO memory_reviews(id,kind,input,attempt,checkpoint_page)
-                VALUES(?,?,?,?,?)""", (identity, job["kind"], canonical(payload), job["attempt"]+1, job["checkpoint_page"]))
+                VALUES(?,?,?,?,?)""", (identity, job["kind"], canonical(payload), job["attempt"] + (0 if provider_resume else 1), job["checkpoint_page"]))
     return True

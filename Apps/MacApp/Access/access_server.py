@@ -243,7 +243,7 @@ class AccessService:
                 '/context/v1/sources',
                 '/context/v1/source',
                 '/context/v1/memories',
-                '/context/v1/summaries',
+                '/context/v1/summaries', '/context/v1/summaries/lookup',
                 '/context/v1/life-illustrations/manifest',
                 '/context/v1/audio/chunks/batch-status',
             } and response.status == 200:
@@ -421,6 +421,7 @@ def public_application(service):
               '/momo/v1/briefing/editions',
               '/momo/v1/briefing/edition',
               '/context/v1/sources', '/context/v1/source', '/context/v1/memories',
+              '/context/v1/summaries', '/context/v1/summaries/lookup',
               '/context/v1/health', '/context/v1/phone-sources', '/context/v1/device-telemetry',
               '/context/v1/audio/chunks', '/context/v1/audio/chunks/batch',
               '/context/v1/audio/chunks/batch-status', '/context/v1/audio/stream', '/context/v1/audio/clip',

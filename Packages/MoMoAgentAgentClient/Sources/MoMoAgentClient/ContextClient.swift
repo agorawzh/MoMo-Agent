@@ -94,6 +94,7 @@ public struct MemoryReviewStatus: Codable, Sendable, Equatable {
     public struct Dream: Codable, Sendable, Equatable { public let at: Double }
     public let enabled: Bool
     public let running: Bool
+    public var providerBlocked: Bool? = nil
     public let lastUpdated: Double?
     public let pending: Int
     public let needsReview: Int
