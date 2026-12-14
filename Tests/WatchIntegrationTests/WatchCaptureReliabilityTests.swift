@@ -380,6 +380,32 @@ final class WatchCaptureReliabilityTests: XCTestCase {
         ])
     }
 
+    func testSilentWatchFileQueueKeepsBoundedRecoveryOnlyForActionableAudio() {
+        let full = LinkSubmissionState.bulkMaximumOutstandingFiles
+        XCTAssertEqual(WatchTransportPolicy.fileBacklogRecheckDelay(hasActionableAudio: true, hasAdmittedAudio: true,
+            outstandingFileCount: full, peerAvailable: true, interactive: true), 45)
+        XCTAssertEqual(WatchTransportPolicy.fileBacklogRecheckDelay(hasActionableAudio: true, hasAdmittedAudio: true,
+            outstandingFileCount: full, peerAvailable: true, interactive: false), 300)
+        XCTAssertNil(WatchTransportPolicy.fileBacklogRecheckDelay(hasActionableAudio: false, hasAdmittedAudio: false,
+            outstandingFileCount: full, peerAvailable: false, interactive: true))
+        XCTAssertEqual(WatchTransportPolicy.fileBacklogRecheckDelay(hasActionableAudio: true, hasAdmittedAudio: true,
+            outstandingFileCount: full, peerAvailable: false, interactive: true), 300)
+        XCTAssertNil(WatchTransportPolicy.fileBacklogRecheckDelay(hasActionableAudio: true, hasAdmittedAudio: false,
+            outstandingFileCount: 0, peerAvailable: true, interactive: true))
+    }
+
+    func testMissingReconciliationResponseWaitsForTheRoundAndSubmissionGrace() {
+        let foreground = WatchTransportPolicy.reconciliationTiming(interactive: true)
+        XCTAssertFalse(foreground.isDue(now: 89, lastRoundAt: 0, oldestSubmissionAt: nil))
+        XCTAssertTrue(foreground.isDue(now: 90, lastRoundAt: 0, oldestSubmissionAt: nil))
+        XCTAssertFalse(foreground.isDue(now: 90, lastRoundAt: 0, oldestSubmissionAt: 30))
+        XCTAssertTrue(foreground.isDue(now: 120, lastRoundAt: 0, oldestSubmissionAt: 30))
+
+        let background = WatchTransportPolicy.reconciliationTiming(interactive: false)
+        XCTAssertFalse(background.isDue(now: 299, lastRoundAt: 0, oldestSubmissionAt: nil))
+        XCTAssertTrue(background.isDue(now: 300, lastRoundAt: 0, oldestSubmissionAt: nil))
+    }
+
     func testWatchTransportPolicyReservesWiFiAndCoalescesUnattendedControls() {
         // Wi-Fi bulk sync never wakes for single steady-state chunks, even while peer is viewing.
         XCTAssertFalse(WatchTransportPolicy.shouldTriggerLocalBulkSync(interactive: true, pendingChunkCount: 0, phonePendingReceiptCount: 0))

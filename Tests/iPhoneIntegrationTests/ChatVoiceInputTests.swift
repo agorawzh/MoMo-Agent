@@ -2640,6 +2640,257 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
         store.background()
     }
 
+    func testDockedKeyboardDecouplesContentHostResizeAndImportsImageFromFileURL() async throws {
+        let (window, origRoot) = try activeWindow()
+        defer { window.rootViewController = origRoot }
+
+        let controller = NativeComposerController()
+        let bridge = ComposerHostBridge()
+        var reportedInsets: [CGFloat] = []
+        bridge.onBottomInsetChange = { inset in reportedInsets.append(inset) }
+
+        let dockVC = ChatKeyboardDockedViewController(
+            store: nil,
+            composerController: controller,
+            bridge: bridge,
+            content: Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
+        )
+        window.rootViewController = dockVC
+        window.makeKeyAndVisible()
+        dockVC.view.layoutIfNeeded()
+
+        let contentView = try XCTUnwrap(dockVC.children.first?.view)
+        let baselineContentSize = contentView.bounds.size
+        let baselineComposerMaxY = dockVC.composerBar.frame.maxY
+        XCTAssertGreaterThan(baselineContentSize.height, 200)
+
+        XCTAssertTrue(dockVC.composerBar.textView.becomeFirstResponder())
+        let bounds = window.bounds
+        let postFrame = { (name: Notification.Name, height: CGFloat) in
+            let end = CGRect(x: 0, y: bounds.maxY - height, width: bounds.width, height: height)
+            NotificationCenter.default.post(
+                name: name,
+                object: nil,
+                userInfo: [
+                    UIResponder.keyboardFrameEndUserInfoKey: NSValue(cgRect: end),
+                    UIResponder.keyboardAnimationDurationUserInfoKey: 0.0,
+                    UIResponder.keyboardAnimationCurveUserInfoKey: UInt(7),
+                ]
+            )
+        }
+
+        // WeType 75pt cold-boot dock bar: must NOT resize contentHost and must NOT emit bottom-inset JS IPC.
+        postFrame(UIResponder.keyboardWillShowNotification, 75)
+        dockVC.view.layoutIfNeeded()
+        XCTAssertEqual(contentView.bounds.size.height, baselineContentSize.height, accuracy: 0.5, "contentHost must never resize during 75pt WeType dock")
+        try await Task.sleep(for: .milliseconds(210))
+        XCTAssertTrue(reportedInsets.isEmpty, "75pt WeType dock must hold bottom-inset JS IPC: \(reportedInsets)")
+
+        // WeType full expand + IME panel switch (361 -> 320 -> 361): composerBar moves, contentHost NEVER resizes,
+        // and rapid panel changes coalesce into a single settled bottom inset.
+        postFrame(UIResponder.keyboardWillChangeFrameNotification, 361)
+        dockVC.view.layoutIfNeeded()
+        XCTAssertEqual(contentView.bounds.size.height, baselineContentSize.height, accuracy: 0.5, "contentHost must stay fixed height at 361pt keyboard")
+        XCTAssertLessThan(dockVC.composerBar.frame.maxY, baselineComposerMaxY - 120, "composerBar must lift above 361pt keyboard")
+
+        postFrame(UIResponder.keyboardWillChangeFrameNotification, 320)
+        dockVC.view.layoutIfNeeded()
+        postFrame(UIResponder.keyboardWillChangeFrameNotification, 361)
+        dockVC.view.layoutIfNeeded()
+        XCTAssertEqual(contentView.bounds.size.height, baselineContentSize.height, accuracy: 0.5, "contentHost must stay fixed height across 361 -> 320 -> 361 IME panel changes")
+
+        try await Task.sleep(for: .milliseconds(240))
+        XCTAssertEqual(reportedInsets.count, 1, "Rapid 361 -> 320 -> 361 transitions should coalesce into one settled bottom inset: \(reportedInsets)")
+        XCTAssertGreaterThan(reportedInsets.last ?? 0, 120)
+
+        // Hide resets composerBar and bottom inset cleanly while contentHost remains fixed.
+        NotificationCenter.default.post(
+            name: UIResponder.keyboardWillHideNotification,
+            object: nil,
+            userInfo: [UIResponder.keyboardAnimationDurationUserInfoKey: 0.0]
+        )
+        dockVC.view.layoutIfNeeded()
+        XCTAssertEqual(contentView.bounds.size.height, baselineContentSize.height, accuracy: 0.5)
+        XCTAssertEqual(reportedInsets.last ?? -1, 0, accuracy: 0.5)
+        dockVC.composerBar.textView.resignFirstResponder()
+
+        // Verify zero-copy file URL image importer produces both 1536px JPEG and 160px preview.
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 640, height: 480))
+        let imgData = renderer.jpegData(withCompressionQuality: 0.85) { ctx in
+            UIColor.systemTeal.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 640, height: 480))
+        }
+        let tempFile = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).jpg")
+        try imgData.write(to: tempFile)
+        defer { try? FileManager.default.removeItem(at: tempFile) }
+
+        let imported = try ClientAttachmentImporter.image(at: tempFile, name: "sample.jpg")
+        XCTAssertEqual(imported.kind, .image)
+        XCTAssertNotNil(imported.data)
+        XCTAssertNotNil(imported.preview)
+        XCTAssertLessThanOrEqual(imported.preview?.count ?? .max, imported.data?.count ?? 0)
+    }
+
+    func testPhoneSourcesSyncCoalescesPerKindChangesAndSkipsUnchangedDigestUploads() async throws {
+        @MainActor final class FakeSourcesReader: PhoneSourcesReading {
+            var onChange: (() -> Void)?
+            var onKindsChanged: ((Set<PhoneSourceKind>) -> Void)?
+            var readCounts: [PhoneSourceKind: Int] = [:]
+            var recordsByKind: [PhoneSourceKind: [PhoneSourceSnapshot.Record]] = [
+                .calendar: [.init(id: "cal-1", title: "Standup", sourceName: "Work", start: 1000, end: 2000)],
+                .visits: [.init(id: "vis-1", title: "Home", sourceName: "CoreLocation visits", start: 500, end: 900)],
+            ]
+            func authorization(_ kind: PhoneSourceKind) -> String { "enabled" }
+            func authorize(_ kind: PhoneSourceKind) async throws {}
+            func setVisitsEnabled(_ enabled: Bool) throws {}
+            func requestBackgroundVisits() {}
+            func read(_ kind: PhoneSourceKind, from: Date, to: Date) async throws -> [PhoneSourceSnapshot.Record] {
+                readCounts[kind, default: 0] += 1
+                return recordsByKind[kind] ?? []
+            }
+        }
+
+        actor CountingSourcesTransport: AgentTransport {
+            nonisolated let requiresExclusiveRouting = true
+            var uploadedKinds: [PhoneSourceKind] = []
+            func open(_ request: URLRequest) async throws -> AgentByteStream? {
+                let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
+                let snapshot = try decoder.decode(PhoneSourceSnapshot.self, from: request.httpBody ?? Data())
+                uploadedKinds.append(snapshot.kind)
+                let receipt = try JSONSerialization.data(withJSONObject: [
+                    "device_id": snapshot.deviceId,
+                    "kind": snapshot.kind.rawValue,
+                    "revision": snapshot.revision
+                ])
+                return AgentByteStream(status: 200, contentType: "application/json", chunks: AsyncThrowingStream {
+                    $0.yield(receipt); $0.finish()
+                })
+            }
+            func uploads() -> [PhoneSourceKind] { uploadedKinds }
+        }
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("sources-coalesce-\(UUID())")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let reader = FakeSourcesReader()
+        let transport = CountingSourcesTransport()
+        let connection = AgentConnection(
+            workspaceID: UUID(), assistantID: UUID(), instanceID: UUID(),
+            baseURL: URL(string: "http://127.0.0.1:8765")!,
+            dataURL: URL(string: "http://127.0.0.1:8765/context")!
+        )
+        let sync = try PhoneSourcesSync(
+            directory: dir, deviceID: UUID(), connection: connection,
+            key: "fixture", transport: transport, reader: reader
+        )
+        await sync.enable(.calendar)
+        await sync.enable(.visits)
+        let initialUploads = await transport.uploads()
+        XCTAssertEqual(initialUploads, [.calendar, .visits])
+
+        // skipIfUnchanged: true must skip redundant POST when snapshot content digest is identical.
+        await sync.refresh(.calendar, skipIfUnchanged: true)
+        let afterUnchanged = await transport.uploads()
+        XCTAssertEqual(afterUnchanged.count, 2, "Unchanged snapshot must not redundantly POST /phone-sources")
+
+        // Mutating calendar content must trigger an upload even with skipIfUnchanged: true.
+        reader.recordsByKind[.calendar] = [.init(id: "cal-2", title: "Review", sourceName: "Work", start: 3000, end: 4000)]
+        await sync.refresh(.calendar, skipIfUnchanged: true)
+        let afterChanged = await transport.uploads()
+        XCTAssertEqual(afterChanged, [.calendar, .visits, .calendar])
+
+        // Coalesced per-kind change storm: 5 rapid calendar notifications must ONLY refresh .calendar
+        // once (never .visits), and skip upload when content didn't change.
+        sync.foreground()
+        defer { sync.background() }
+        let visitsReadsBefore = reader.readCounts[.visits, default: 0]
+        let calReadsBefore = reader.readCounts[.calendar, default: 0]
+        for _ in 0..<5 {
+            reader.onKindsChanged?([.calendar])
+        }
+        try await Task.sleep(for: .milliseconds(1900))
+        XCTAssertEqual(reader.readCounts[.visits, default: 0], visitsReadsBefore, "Calendar notification must never trigger a .visits read")
+        XCTAssertEqual(reader.readCounts[.calendar, default: 0], calReadsBefore + 1, "5 rapid calendar notifications must coalesce into 1 read")
+        let uploadsAfterStorm = await transport.uploads()
+        XCTAssertEqual(uploadsAfterStorm.count, 3, "Coalesced no-op read must not upload unchanged calendar data")
+    }
+
+    func testPhoneHealthSyncSkipsUnchangedNormalizedSnapshotUploads() async throws {
+        @MainActor final class FakeHealthReader: PhoneHealthReading {
+            var available: Bool { true }
+            var stepsValue: Double = 4200
+            func authorize() async throws {}
+            func read(now: Date, start: Date, calendar: Calendar) async throws -> [HealthSnapshot.Observation] {
+                let dayStart = calendar.startOfDay(for: now)
+                return [
+                    .init(metric: "steps", unit: "count", value: stepsValue, start: dayStart, end: now,
+                          sourceName: "Apple Health · 每日合计", sourceBundle: "com.apple.Health")
+                ]
+            }
+        }
+
+        actor CountingHealthTransport: AgentTransport {
+            nonisolated let requiresExclusiveRouting = true
+            var count = 0
+            func open(_ request: URLRequest) async throws -> AgentByteStream? {
+                count += 1
+                let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
+                let snapshot = try decoder.decode(HealthSnapshot.self, from: request.httpBody ?? Data())
+                let receipt = try JSONSerialization.data(withJSONObject: [
+                    "device_id": snapshot.deviceId,
+                    "revision": snapshot.revision
+                ])
+                return AgentByteStream(status: 200, contentType: "application/json", chunks: AsyncThrowingStream {
+                    $0.yield(receipt); $0.finish()
+                })
+            }
+            func uploads() -> Int { count }
+        }
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("health-digest-\(UUID())")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let reader = FakeHealthReader()
+        let transport = CountingHealthTransport()
+        let connection = AgentConnection(
+            workspaceID: UUID(), assistantID: UUID(), instanceID: UUID(),
+            baseURL: URL(string: "http://127.0.0.1:8765")!,
+            dataURL: URL(string: "http://127.0.0.1:8765/context")!
+        )
+        let sync = try PhoneHealthSync(
+            directory: dir, deviceID: UUID(), connection: connection,
+            key: "fixture", transport: transport, reader: reader
+        )
+        await sync.enable()
+        let count1 = await transport.uploads()
+        XCTAssertEqual(count1, 1)
+
+        // Even as `now` advances (changing daily bucket `end`), identical step value must skip upload.
+        try await Task.sleep(for: .milliseconds(50))
+        await sync.refresh(skipIfUnchanged: true)
+        let count2 = await transport.uploads()
+        XCTAssertEqual(count2, 1, "Unchanged normalized health snapshot must not redundantly POST /context/v1/health")
+
+        // When steps increase, skipIfUnchanged: true must upload the updated snapshot.
+        reader.stepsValue = 4500
+        await sync.refresh(skipIfUnchanged: true)
+        let count3 = await transport.uploads()
+        XCTAssertEqual(count3, 2, "Changed health metric must upload immediately")
+    }
+
+    func testComposerUITextViewDisablesSpellCheckAndInlinePredictionForFastCJKBackspace() {
+        let tv = ComposerUITextView(frame: CGRect(x: 0, y: 0, width: 260, height: 44), textContainer: nil)
+        XCTAssertNil(tv.textLayoutManager, "ComposerUITextView must keep TextKit 1 (NSLayoutManager)")
+        XCTAssertEqual(tv.autocorrectionType, .default)
+        XCTAssertEqual(tv.spellCheckingType, .no)
+        if #available(iOS 17.0, *) {
+            XCTAssertEqual(tv.inlinePredictionType, .no)
+        }
+        XCTAssertEqual(tv.fittedBoxHeight(forWidth: 260), tv.minBoxHeight)
+    }
+
     private func switchTabs(
         _ sequence: [Int],
         tbc: UITabBarController,

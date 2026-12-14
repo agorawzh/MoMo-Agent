@@ -1,6 +1,10 @@
 {
   "identifier": "momo-mac-speech-coreml-v1",
   "baseURL": "https://huggingface.co/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML/resolve/ef0558726e736ebb1dbea3fb45bcadb4457df124/",
+  "fallbackBaseURLs": [
+    "https://www.modelscope.cn/models/asdjlkasjdasd/MoMo-Agent-Mac-Speech-CoreML/resolve/0153de4092a908d14efac4be23872de1bfd0181b/",
+    "https://hf-mirror.com/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML/resolve/ef0558726e736ebb1dbea3fb45bcadb4457df124/"
+  ],
   "files": [
     {
       "path": "SileroVAD/silero_vad_config.json",

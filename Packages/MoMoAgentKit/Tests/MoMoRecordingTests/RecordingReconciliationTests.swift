@@ -176,6 +176,11 @@ import MoMoContracts
         #expect(try await reopened.pendingChunks().isEmpty)
         #expect(try await reopened.pendingChunkBatch(after: 0).isEmpty)
         #expect(try await !reopened.hasLocalSyncPayload(excluding: []))
+        // A reported pending row alone is not actionable, even after the user flushes audio.
+        let end = try await reopened.audioTransferBatchEnd(force: true)
+        #expect(try await reopened.pendingChunkBatch(after: 0, through: end).isEmpty)
+        #expect(try await reopened.nextAudioBatchDelay() == nil)
+        #expect(try await reopened.confirmedReceipt(chunkID: chunk.envelope.manifest.chunkID) == nil)
         #expect(try ContentHash.sha256(fileAt: chunk.audioURL) == chunk.envelope.manifest.audioSHA256)
         #expect(try await reopened.queueSummary(sessionID: fixture.envelope.manifest.sessionID).pendingChunkCount == 1)
     }

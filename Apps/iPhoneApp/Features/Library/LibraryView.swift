@@ -416,8 +416,13 @@ struct LibraryView: View {
                 readingStates.snapshot = snapshot
                 let layoutChanged = abs(old.viewportWidth - snapshot.viewportWidth) > 0.5
                     || abs(old.contentWidth - snapshot.contentWidth) > 0.5
-                if layoutChanged, snapshot.viewportWidth > 0, snapshot.contentWidth >= snapshot.viewportWidth {
-                    syncPagerToSelectedDayIfNeeded()
+                if (layoutChanged || readingStates.pendingDaysSync),
+                   snapshot.viewportWidth > 0, snapshot.contentWidth >= snapshot.viewportWidth {
+                    // Defer scrollTo outside the active onScrollGeometryChange transaction so SwiftUI
+                    // never drops the scroll update or stalls LazyHStack materialization on day prepends.
+                    Task { @MainActor in
+                        syncPagerToSelectedDayIfNeeded()
+                    }
                 }
                 updatePagerStuckState()
             }
@@ -428,7 +433,14 @@ struct LibraryView: View {
             .onChange(of: isTabSelected) { _, selected in
                 if selected {
                     if readingStates.pendingDaysSync || !isPagerAligned(to: timeline.selectedDay) {
-                        syncPagerToSelectedDayIfNeeded()
+                        Task { @MainActor in
+                            syncPagerToSelectedDayIfNeeded()
+                        }
+                    }
+                    if timeline.snapshots[timeline.selectedDay] == nil && !timeline.loading.contains(timeline.selectedDay) {
+                        Task { @MainActor in
+                            await timeline.load(timeline.selectedDay)
+                        }
                     }
                 } else {
                     isPagerStuck = false
@@ -569,9 +581,38 @@ struct LibraryView: View {
 
     private func isPagerAligned(to day: TimelineDay) -> Bool {
         guard timeline.days.count > 1 else { return true }
-        return readingStates.snapshot.viewportWidth > 1
+        let width = readingStates.snapshot.viewportWidth
+        let expectedContentWidth = CGFloat(timeline.days.count) * width
+        return width > 1
+            && abs(readingStates.snapshot.contentWidth - expectedContentWidth) <= 1.5
             && readingStates.snapshot.isAligned
             && readingStates.nearestDay(in: timeline.days) == day
+    }
+
+    private func scrollPager(to day: TimelineDay, animated: Bool = false) {
+        let days = timeline.days
+        let width = readingStates.snapshot.viewportWidth
+        let contentWidth = readingStates.snapshot.contentWidth
+        let applyScroll: () -> Void
+        if width > 1,
+           let index = days.firstIndex(of: day),
+           contentWidth >= CGFloat(days.count) * width - 1.5 {
+            readingStates.pendingDaysSync = false
+            let targetX = CGFloat(index) * width
+            if let currentX = page.point?.x, abs(currentX - targetX) <= 0.5 {
+                applyScroll = { page.scrollTo(id: day, anchor: .leading) }
+            } else {
+                applyScroll = { page.scrollTo(x: targetX) }
+            }
+        } else {
+            readingStates.pendingDaysSync = true
+            applyScroll = { page.scrollTo(id: day, anchor: .leading) }
+        }
+        if animated && !reduceMotion {
+            withAnimation(.smooth(duration: 0.25)) { applyScroll() }
+        } else {
+            applyScroll()
+        }
     }
 
     private func syncPagerToSelectedDayIfNeeded() {
@@ -583,9 +624,11 @@ struct LibraryView: View {
             readingStates.pendingDaysSync = true
             return
         }
-        readingStates.pendingDaysSync = false
-        guard !isPagerAligned(to: timeline.selectedDay) else { return }
-        page.scrollTo(id: timeline.selectedDay, anchor: .leading)
+        guard !isPagerAligned(to: timeline.selectedDay) else {
+            readingStates.pendingDaysSync = false
+            return
+        }
+        scrollPager(to: timeline.selectedDay)
     }
 
     private func updatePagerStuckState() {
@@ -603,8 +646,7 @@ struct LibraryView: View {
             timeline.select(target)
         }
         if readingStates.pendingDaysSync {
-            readingStates.pendingDaysSync = false
-            page.scrollTo(id: timeline.selectedDay, anchor: .leading)
+            scrollPager(to: timeline.selectedDay)
         }
     }
 
@@ -621,9 +663,7 @@ struct LibraryView: View {
         }
         readingStates.pendingDaysSync = false
         isPagerStuck = false
-        withAnimation(reduceMotion ? nil : .smooth(duration: 0.25)) {
-            page.scrollTo(id: target, anchor: .leading)
-        }
+        scrollPager(to: target, animated: true)
     }
 
     private func select(_ day: TimelineDay) {
@@ -637,9 +677,7 @@ struct LibraryView: View {
         let adjacent = day == timeline.selectedDay.adding(days: 1) || day == timeline.selectedDay.adding(days: -1)
         readingStates.pagerInteracted = false
         timeline.select(day)
-        withAnimation(reduceMotion || !adjacent ? nil : .smooth(duration: 0.25)) {
-            page.scrollTo(id: day, anchor: .leading)
-        }
+        scrollPager(to: day, animated: adjacent)
     }
     private func choose(_ day: TimelineDay) { select(day); choosingDate = false }
     private func openRecording(_ id: UUID) {

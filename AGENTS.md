@@ -138,7 +138,7 @@ MoMo Agent 要成为持续了解用户、围绕用户目标提供帮助的个人
 
 ## Agent 运行时
 
-MoMo 使用 DeepSeek Harness 和 SuperAgent 作为唯一的 Agent 运行时。旧安装的配置、授权和记忆继续从其原目录读取。
+MoMo 通过 `Apps/MacApp/Runtime/backends/` 可插拔运行时抽象支持多后端路由：Codex、Claude 与 Custom API 默认继续使用 DeepSeek Harness（DSH）与 SuperAgent；用户也可按需选用自包含的 Antigravity ACP（`backends/agy/`）作为可选后端。详细架构取舍与边界见 [可插拔运行时与 AGY 后端 ADR](docs/adr/pluggable-runtime-backends-and-agy.md)。旧安装的配置、授权和记忆继续从其原目录读取。
 
 ## Git 工作流
 

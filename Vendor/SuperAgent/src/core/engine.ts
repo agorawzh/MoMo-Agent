@@ -199,8 +199,8 @@ export class Engine {
     this.repo.atomic(() => { this.assignments.read(ticketId, inputIds) })
   }
   /** The Executor's fact that a turn of the worker of the Assignment that runs the ticket ended, after a report too. */
-  turnEnded(ticketId: string, assignmentId: string): void {
-    this.repo.atomic(() => { this.assignments.turnEnded(ticketId, assignmentId) })
+  turnEnded(ticketId: string, assignmentId: string, exhausted = false): boolean {
+    return this.repo.atomic(() => this.assignments.turnEnded(ticketId, assignmentId, exhausted))
   }
   /** The Executor's fact that delivering Inputs to the Assignment that runs the ticket failed; the ticket shows it until a delivery succeeds. */
   deliveryFailed(ticketId: string, assignmentId: string, error: string): void {

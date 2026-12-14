@@ -15,6 +15,18 @@ python3 -B Tests/Support/run-agent-runtime-tests.py Tests/AgentRuntime/test_supe
 - Sets `PYTHONDONTWRITEBYTECODE=1` and `-B` so test runs stay free of `__pycache__` clutter.
 - Keep `Tests/Support/run-agent-runtime-tests.py` as the single source of truth for CI test coverage (`.github/workflows/ci.yml` delegates to it).
 
+## Web Chat Renderer & Brand Motion (`node`)
+
+Run the zero-dependency Node.js tests covering `Apps/iPhoneApp/Features/Assistant/Rendering/Web/` (`vendor/marked.js`, `chat-core.js`, `chat-localization.js`, `brand-motion.js`, and the `chat.js` raw-HTML / `momo-choices` parser boundary) via:
+
+```sh
+node Tests/Support/chat-renderer-core.test.cjs
+node Tests/Support/chat-localization.test.cjs
+node Tests/Support/brand-motion.test.cjs
+```
+
+- Runs in `<0.3s` with no build step or package install, and executes in `.github/workflows/ci.yml` alongside `Vendor/SuperAgent`.
+
 ## `Vendor/SuperAgent` in a Fresh Worktree
 
 1. **Install dependencies offline** (avoids network fetches and finishes in ~1s from the local pnpm store):
@@ -33,9 +45,9 @@ python3 -B Tests/Support/run-agent-runtime-tests.py Tests/AgentRuntime/test_supe
 
 ## Swift Packages & App Builds in a Fresh Worktree
 
-- **`Packages/MoMoAgentAgentClient`** has no binary vendor dependencies and runs standalone in any worktree:
+- **`Packages/MoMoAgentAgentClient`** runs standalone without local symlinks, though `Package.swift` resolves `stasel/WebRTC` (`155.0.0`, ~45 MB binary XCFramework). Pass `--cache-path` when running across multiple worktrees to reuse downloaded SwiftPM artifacts:
   ```sh
-  swift test --package-path Packages/MoMoAgentAgentClient
+  swift test --package-path Packages/MoMoAgentAgentClient --cache-path ~/Library/Caches/org.swift.swiftpm
   ```
 - **`Packages/MoMoAgentKit`** (`MoMoRecordingTests`, `MoMoLinkTests`, `MoMoArchiveTests`, `MoMoContractsTests`) depends on local gitignored XCFrameworks in `Vendor/SherpaOnnx/Binaries` (`ios.xcframework`, `macos.xcframework`). Symlink them from the primary checkout before running `swift test`:
   ```sh
@@ -44,3 +56,11 @@ python3 -B Tests/Support/run-agent-runtime-tests.py Tests/AgentRuntime/test_supe
   ```
 - **Xcode iOS / macOS / watchOS builds** also require gitignored `Vendor/TailscaleKit/Build` (plus `libtailscale*.a` and `libtailscale_ios.h`, or rebuilding via `Vendor/TailscaleKit/Makefile`) and `Models` when bundling ASR weights. Symlink `Vendor/TailscaleKit/Build` and `Models` from the primary checkout as needed (`Vendor/SherpaOnnx/.gitignore`, `Vendor/TailscaleKit/.gitignore`, and root `.gitignore` ignore both directories and symlinks).
 - **Clean up before finishing**: remove temporary symlinks and SPM `.build` / `DerivedData` directories inside temporary worktrees once verification completes.
+
+## Android Client (`Apps/AndroidApp/`)
+
+- Runs JVM unit tests and Android Lint via Gradle (JDK 17 + Android SDK required locally; automated on `ubuntu-latest` by `.github/workflows/android-ci.yml` for changes to `Apps/AndroidApp/**` or `Apps/MacApp/Access/relay_crypto.py`):
+  ```sh
+  Apps/AndroidApp/gradlew -p Apps/AndroidApp :app:testDebugUnitTest :app:lintDebug
+  ```
+- Static Android invariants (Release cleartext/redirect guard, `strings.xml` multi-locale key/placeholder parity, `onRenderProcessGone` Compose `key(...)` remounting, and `markdown-document.js` `momoagent://` URI allowlist parity) run with zero SDK dependencies via `python3 -B Tests/Support/check-architecture-invariants.py`.

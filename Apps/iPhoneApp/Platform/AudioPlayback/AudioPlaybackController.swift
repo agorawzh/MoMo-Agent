@@ -57,6 +57,9 @@ final class AudioPlaybackController {
     @ObservationIgnored private var waveformBackfillCount = 0
     @ObservationIgnored private var waveformBackfillPage: [WaveformPreparationEntry] = []
     @ObservationIgnored private var preparationGeneration = UUID()
+    /// Pacing interval between historical backfill waveform decodes so background backfill
+    /// never saturates `AudioConverterService.HighCapacity` OOP XPC while the app is foregrounded.
+    @ObservationIgnored var backfillPacingDelay: Duration = .milliseconds(120)
 
     init(archive: ArchiveStore, audioSession: PlaybackAudioSession = PlaybackAudioSession()) {
         self.archive = archive
@@ -118,13 +121,14 @@ final class AudioPlaybackController {
                         continue
                     }
                     let entry: WaveformPreparationEntry
+                    var isBackfill = false
                     if !self.pendingWaveformChunks.isEmpty {
                         let id = self.pendingWaveformChunks.removeFirst()
                         guard let received = try await self.archive.waveformPreparationEntry(chunkID: id) else { continue }
                         entry = received
                     } else {
                         if self.waveformBackfillPage.isEmpty {
-                            guard !self.waveformBackfillComplete, self.waveformBackfillCount < 16_384 else { return }
+                            guard !self.waveformBackfillComplete, self.waveformBackfillCount < 2_048 else { return }
                             let page = try await self.archive.waveformPreparationPage(beforeRowID: self.waveformBackfillCursor, cacheGeneration: try await self.waveformCache.preparationIdentity())
                             try Task.checkCancellation()
                             if page.isEmpty { self.waveformBackfillComplete = true; return }
@@ -133,6 +137,7 @@ final class AudioPlaybackController {
                         }
                         entry = self.waveformBackfillPage.removeFirst()
                         self.waveformBackfillCount += 1
+                        isBackfill = true
                     }
                     selectedEntry = true
                     selectedChunkID = entry.timeline.parts.first?.manifest.chunkID
@@ -140,7 +145,11 @@ final class AudioPlaybackController {
                     _ = try await self.waveformCache.waveform(for: PlaybackTimeline(entry.timeline), archive: self.archive, requirePersistence: true)
                     try Task.checkCancellation()
                     try await self.archive.completeWaveformPreparation(entry, cacheGeneration: self.waveformCache.preparationIdentity())
-                    await Task.yield()
+                    if isBackfill, self.backfillPacingDelay > .zero {
+                        try await Task.sleep(for: self.backfillPacingDelay)
+                    } else {
+                        await Task.yield()
+                    }
                 } catch is CancellationError {
                     if let target = selectedTarget, !self.pendingWaveformTargets.contains(target), self.pendingWaveformTargets.count < 64 {
                         self.pendingWaveformTargets.append(target)

@@ -19,9 +19,11 @@ actor PlaybackWaveformCache {
         let count: Int64
         let file: PlaybackPreviewFileStamp
     }
+    private static let maxDiskEntries = 2_048
     private var entries: [Key: [Float]] = [:]
     private var recency: [Key] = []
     private var writesSincePrune = 0
+    private var hasCheckedInitialPrune = false
     private var preparationGeneration: UUID?
     private var persistedKeys: Set<Key> = []
     private let directory: URL?
@@ -238,15 +240,16 @@ actor PlaybackWaveformCache {
 
     private func pruneDisk() {
         do {
-            guard let directory, writesSincePrune >= 256 else { return }
+            guard let directory, !hasCheckedInitialPrune || writesSincePrune >= 256 else { return }
+            hasCheckedInitialPrune = true
             writesSincePrune = 0
             let files = try FileManager.default.contentsOfDirectory(at: directory,
                 includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles])
                 .filter { $0.pathExtension == "json" || $0.pathExtension == "wfm" }
-            if files.count > 16_384 {
+            if files.count > Self.maxDiskEntries {
                 let ordered = try files.map { ($0, try $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate ?? .distantPast) }
                     .sorted { $0.1 < $1.1 }
-                for (file, _) in ordered.prefix(files.count - 16_384) { try FileManager.default.removeItem(at: file) }
+                for (file, _) in ordered.prefix(files.count - Self.maxDiskEntries) { try FileManager.default.removeItem(at: file) }
             }
         } catch { logger.notice("Optional waveform disk cache unavailable") }
     }

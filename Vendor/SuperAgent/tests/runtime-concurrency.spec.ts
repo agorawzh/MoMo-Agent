@@ -503,6 +503,44 @@ describe('a worker whose work runs in the background', () => {
     await vi.waitFor(() => expect(latestAssignment(h.runtime.store.tickets.get(one.ticket.id)!)?.report).toMatchObject({ state: 'waiting',
       summary: 'Subagents still ran 30 minutes after the worker\'s turn ended.' }))
   })
+  it('ends an exhausted direct chat without inventing a result or restarting, but preserves confirmation', async () => {
+    const settings = h.runtime.store.settings()
+    h.runtime.store.saveSettings({ ...settings, policy: { ...settings.policy, sources: { ...settings.policy.sources,
+      momo: { allowed: [{ id: 'owner' }], admission: {} },
+    } } })
+    for (const scenario of ['blocked', 'question', 'progress', 'silent', 'followup']) {
+      const waiting = scenario === 'blocked' || scenario === 'question'
+      const thread = `chat:settlement-${scenario}`
+      const origin = momoTrigger({ cursor: thread, id: thread, stream: 'chat', thread_id: thread,
+        actor_id: 'owner', human: true, addressed: 'direct', at: '2026-11-15T09:10:00Z', text: '帮我复核发布结果', reply_allowed: true,
+      }, 'http://127.0.0.1:18787')
+      const one = await h.acceptedTicket(origin)
+      const read = () => h.runtime.store.tickets.get(one.ticket.id)!
+      if (waiting) await h.runTool(one.sessionId, 'orchestrator_report', {
+        state: scenario === 'question' ? 'progress' : 'blocked', summary: 'Approval pending', human_action: '继续吗？', question_for_trigger_id: origin.id,
+      })
+      else if (scenario === 'progress') await h.runTool(one.sessionId, 'orchestrator_report', { state: 'progress', summary: 'Unverified work' })
+      else if (scenario === 'followup') {
+        h.runtime.receive(momoTrigger({ cursor: 'later', id: 'later', stream: 'chat', thread_id: thread,
+          actor_id: 'owner', human: true, addressed: 'direct', at: '2026-11-15T09:11:00Z', text: '进度呢？', reply_allowed: true,
+        }, 'http://127.0.0.1:18787'))
+        await h.runtime.idle()
+        h.step(one.sessionId)
+        await Promise.resolve()
+        expect(read().inputs).toContainEqual(expect.objectContaining({ triggerId: 'momo:later', readAt: expect.any(String) }))
+      }
+      idle(one.sessionId)
+      await vi.waitFor(() => {
+        if (waiting) expect(latestAssignment(read())?.idleAt).toBeDefined()
+        else expect(read().ended).toMatchObject({ outcome: 'failed', reason: 'workerResultMissing' })
+      })
+      h.runtime.executor.resume()
+      await h.runtime.idle()
+      expect(read().assignments).toHaveLength(1)
+      if (waiting) { expect(read().attention?.question).toBe('继续吗？'); expect(read().ended).toBeUndefined() }
+      else expect(h.runtime.store.receipts.replied(origin.channel!)).toBe(false)
+    }
+  })
   it('authorizes and relays an answer when a worker goes idle after an unanswered attached MoMo chat follow-up', async () => {
     const settings = h.runtime.store.settings()
     h.runtime.store.saveSettings({ ...settings, policy: { ...settings.policy, sources: { ...settings.policy.sources,

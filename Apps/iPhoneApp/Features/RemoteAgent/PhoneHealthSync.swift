@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Observation
 import MoMoAgentClient
@@ -11,11 +12,58 @@ final class PhoneHealthSync {
         var pending: HealthSnapshot?
         var lastSynced: Date?
         var hasReadableData = false
+        var lastSyncedDigest: String? = nil
     }
     private actor HealthDiskWriter {
         func write(_ state: State, to url: URL) throws {
             let data = try JSONEncoder().encode(state)
             try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        }
+
+        func contentDigest(
+            state: String,
+            timezone: String,
+            observations: [HealthSnapshot.Observation],
+            sleepSessions: [HealthSnapshot.SleepSession],
+            workouts: [HealthSnapshot.WorkoutSummary],
+            activitySummaries: [HealthSnapshot.ActivityRingSummary]
+        ) -> String {
+            struct NormalizedObservation: Encodable {
+                let metric: String
+                let unit: String
+                let roundedValue: Int64
+                let startMillis: Int64
+                let sourceBundle: String
+            }
+            struct Payload: Encodable {
+                let state: String
+                let timezone: String
+                let observations: [NormalizedObservation]
+                let sleepSessions: [HealthSnapshot.SleepSession]
+                let workouts: [HealthSnapshot.WorkoutSummary]
+                let activitySummaries: [HealthSnapshot.ActivityRingSummary]
+            }
+            let normalizedObs = observations.map { obs in
+                NormalizedObservation(
+                    metric: obs.metric,
+                    unit: obs.unit,
+                    roundedValue: Int64((obs.value * 1000.0).rounded()),
+                    startMillis: Int64((obs.start * 1000.0).rounded()),
+                    sourceBundle: obs.sourceBundle
+                )
+            }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            let payload = Payload(
+                state: state,
+                timezone: timezone,
+                observations: normalizedObs,
+                sleepSessions: sleepSessions,
+                workouts: workouts,
+                activitySummaries: activitySummaries
+            )
+            let data = (try? encoder.encode(payload)) ?? Data()
+            return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         }
     }
     @ObservationIgnored private let file: URL
@@ -51,9 +99,14 @@ final class PhoneHealthSync {
 
     func foreground() {
         guard polling == nil else { return }
-        polling = Task { [weak self] in
+        polling = Task(priority: .utility) { [weak self] in
             while !Task.isCancelled {
-                await self?.refresh()
+                guard let self else { return }
+                let recentlySynced = self.state.pending == nil
+                    && self.state.lastSynced.map { Date().timeIntervalSince($0) < 60 } == true
+                if !recentlySynced {
+                    await self.refresh(skipIfUnchanged: true)
+                }
                 do { try await Task.sleep(for: .seconds(300)) } catch { return }
             }
         }
@@ -99,6 +152,7 @@ final class PhoneHealthSync {
         defer { isSyncing = false }
         do {
             var next = state; next.enabled = false; next.revision += 1; next.hasReadableData = false
+            next.lastSyncedDigest = nil
             next.pending = snapshot(revision: next.revision, state: "disabled", observations: [])
             try await commit(next)
             do {
@@ -114,7 +168,7 @@ final class PhoneHealthSync {
         } catch { failure = enabled ? String(localized: "无法保存设置，尚未停用，请重试。") : String(localized: "已停止采集，连接 Mac 后将移除健康副本。") }
     }
 
-    func refresh() async {
+    func refresh(skipIfUnchanged: Bool = false) async {
         guard !isSyncing, state.enabled || state.pending != nil else { return }
         isSyncing = true
         defer { isSyncing = false }
@@ -137,6 +191,7 @@ final class PhoneHealthSync {
                     // Drop poisoned or superseded pending snapshot so a single rejected payload never wedges sync forever.
                     var recovered = state
                     recovered.pending = nil
+                    recovered.lastSyncedDigest = nil
                     if code == 409 {
                         recovered.revision = max(recovered.revision + 1, Int64(Date().timeIntervalSince1970))
                     }
@@ -152,6 +207,22 @@ final class PhoneHealthSync {
                 catch is CancellationError { throw CancellationError() }
                 catch { result = PhoneHealthReadResult(); status = "temporarily_unavailable" }
                 try Task.checkCancellation()
+                let digest = await diskWriter.contentDigest(
+                    state: status,
+                    timezone: calendar.timeZone.identifier,
+                    observations: result.observations,
+                    sleepSessions: result.sleepSessions,
+                    workouts: result.workouts,
+                    activitySummaries: result.activitySummaries
+                )
+                try Task.checkCancellation()
+                if skipIfUnchanged,
+                   state.pending == nil,
+                   state.lastSynced != nil,
+                   state.lastSyncedDigest == digest {
+                    failure = status == "temporarily_unavailable" ? String(localized: "暂时无法读取健康数据，请解锁手机后重试。") : nil
+                    return
+                }
                 var next = state; next.revision += 1
                 next.pending = .init(
                     device: deviceID,
@@ -167,7 +238,7 @@ final class PhoneHealthSync {
                 )
                 try await commit(next)
                 do {
-                    try await deliverPending()
+                    try await deliverPending(digest: digest)
                 } catch let AgentClientError.http(code, _, _, _) where code == 409 {
                     var bumped = state
                     bumped.revision = max(bumped.revision + 1, Int64(Date().timeIntervalSince1970))
@@ -184,7 +255,7 @@ final class PhoneHealthSync {
                         activitySummaries: result.activitySummaries
                     )
                     try await commit(bumped)
-                    try await deliverPending()
+                    try await deliverPending(digest: digest)
                 }
                 failure = status == "temporarily_unavailable" ? String(localized: "暂时无法读取健康数据，请解锁手机后重试。") : nil
             } else { failure = nil }
@@ -207,14 +278,30 @@ final class PhoneHealthSync {
         return .init(device: deviceID, revision: revision, state: state, observedAt: now, windowStart: now,
                      timezone: TimeZone.current.identifier, observations: observations)
     }
-    private func deliverPending() async throws {
+    private func deliverPending(digest: String? = nil) async throws {
         guard let pending = state.pending else { return }
         try await client.syncHealth(pending)
+        let resolvedDigest: String?
+        if let digest {
+            resolvedDigest = digest
+        } else if pending.state == "disabled" {
+            resolvedDigest = nil
+        } else {
+            resolvedDigest = await diskWriter.contentDigest(
+                state: pending.state,
+                timezone: pending.timezone,
+                observations: pending.observations,
+                sleepSessions: pending.sleepSessions,
+                workouts: pending.workouts,
+                activitySummaries: pending.activitySummaries
+            )
+        }
         var next = state; next.pending = nil; next.lastSynced = Date()
         next.hasReadableData = !pending.observations.isEmpty
             || !pending.sleepSessions.isEmpty
             || !pending.workouts.isEmpty
             || !pending.activitySummaries.isEmpty
+        next.lastSyncedDigest = resolvedDigest
         try await commit(next)
     }
     private func commit(_ next: State) async throws {

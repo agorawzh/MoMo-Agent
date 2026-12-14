@@ -396,6 +396,7 @@ export class Tickets extends EnginePart {
   private newAssignment(ticket: Ticket): Assignment {
     const assignment: Assignment = { id: key('assignment', ticket.id, String(ticket.assignments.length)), state: 'pending', createdAt: this.now() }
     ticket.assignments.push(assignment)
+    delete ticket.chatResultReplyId
     delete ticket.delivery
     return assignment
   }

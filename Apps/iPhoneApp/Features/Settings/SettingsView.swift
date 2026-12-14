@@ -34,9 +34,9 @@ struct SettingsView: View {
                     settingsLink("连接器", symbol: "link", value: "邮件与飞书", id: "settings.connectors") {
                         PhoneConnectorsView(remoteAgent: remoteAgent)
                     }
-                    settingsLink("通知", symbol: "bell", value: remoteAgent.notifications.title, id: "settings.notifications") {
-                        PhoneNotificationSettings(notifications: remoteAgent.notifications)
-                    }
+                }
+                settingsLink("通知", symbol: "bell", value: remoteAgent.notifications.title, id: "settings.notifications") {
+                    PhoneNotificationSettings(notifications: remoteAgent.notifications, paired: remoteAgent.connection != nil)
                 }
             }
             if remoteAgent.deviceTelemetry != nil || remoteAgent.health != nil || remoteAgent.sources != nil || remoteAgent.sourcesFailure != nil {
@@ -171,26 +171,39 @@ extension AudioRetentionPolicy {
 
 private struct PhoneNotificationSettings: View {
     let notifications: PhoneNotifications
+    let paired: Bool
+    @Environment(\.scenePhase) private var scenePhase
+
     var body: some View {
         Form {
             Section {
                 LabeledContent("通知状态") { Text(LocalizedStringKey(notifications.title)) }
-                if notifications.status?.configured == true {
-                    Toggle("接收通知", isOn: Binding(
-                        get: { notifications.status?.enabled == true && notifications.allowed },
-                        set: { enabled in Task { if enabled { await notifications.enable() } else { await notifications.disable() } } }
-                    ))
-                    .disabled(notifications.busy)
-                    .accessibilityIdentifier("settings.notifications.enabled")
+                Toggle("接收通知", isOn: Binding(
+                    get: { notifications.isOn },
+                    set: { enabled in Task { if enabled { await notifications.enable() } else { await notifications.disable() } } }
+                ))
+                .disabled(notifications.busy || notifications.needsSystemSettings)
+                .accessibilityIdentifier("settings.notifications.enabled")
+                if notifications.needsSystemSettings {
+                    Button("打开系统设置") { Task { await notifications.enable() } }
+                        .disabled(notifications.busy)
                 }
                 if notifications.busy { ProgressView().controlSize(.small) }
             } footer: {
-                if notifications.status?.configured == false { Text("Mac 尚未配置推送服务") }
+                if !paired {
+                    Text("配对 Mac 后才能接收推送通知。")
+                } else if let status = notifications.status {
+                    if !status.configured { Text("Mac 尚未配置推送服务") }
+                } else {
+                    Text("暂未获取 Mac 的推送状态。")
+                }
             }
         }
         .navigationTitle("通知")
         .navigationBarTitleDisplayMode(.inline)
-        .task { await notifications.refresh() }
+        .task(id: scenePhase) {
+            if scenePhase == .active { await notifications.refresh() }
+        }
     }
 }
 

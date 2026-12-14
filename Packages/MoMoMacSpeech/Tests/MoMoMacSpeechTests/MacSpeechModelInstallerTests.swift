@@ -12,23 +12,26 @@ private final class MockModelURLProtocol: URLProtocol {
 
     private static let lock = NSLock()
     private nonisolated(unsafe) static var assets: [String: Asset] = [:]
-    private nonisolated(unsafe) static var requestLog: [(path: String, range: String?)] = []
+    private nonisolated(unsafe) static var hostAssets: [String: [String: Asset]] = [:]
+    private nonisolated(unsafe) static var requestLog: [(host: String, path: String, range: String?)] = []
 
-    static func reset(assets: [String: Asset]) {
+    static func reset(assets: [String: Asset], hostAssets: [String: [String: Asset]] = [:]) {
         lock.lock()
         self.assets = assets
+        self.hostAssets = hostAssets
         self.requestLog = []
         lock.unlock()
     }
 
-    static func recordedRequests() -> [(path: String, range: String?)] {
+    static func recordedRequests() -> [(host: String, path: String, range: String?)] {
         lock.lock()
         defer { lock.unlock() }
         return requestLog
     }
 
     override class func canInit(with request: URLRequest) -> Bool {
-        request.url?.host == "mac-speech-models.test"
+        guard let host = request.url?.host else { return false }
+        return host == "mac-speech-models.test" || host.hasSuffix(".mac-speech-models.test")
     }
 
     override class func canonicalRequest(for request: URLRequest) -> URLRequest {
@@ -40,12 +43,13 @@ private final class MockModelURLProtocol: URLProtocol {
             client?.urlProtocol(self, didFailWithError: URLError(.badURL))
             return
         }
+        let host = url.host ?? ""
         let name = url.path.hasPrefix("/release/") ? String(url.path.dropFirst("/release/".count)) : url.lastPathComponent
         let rangeHeader = request.value(forHTTPHeaderField: "Range")
 
         Self.lock.lock()
-        Self.requestLog.append((name, rangeHeader))
-        let asset = Self.assets[name]
+        Self.requestLog.append((host, name, rangeHeader))
+        let asset = Self.hostAssets[host]?[name] ?? Self.assets[name]
         Self.lock.unlock()
 
         guard let asset else {
@@ -110,6 +114,20 @@ final class MacSpeechModelInstallerTests: XCTestCase {
             catalog.baseURL.absoluteString.hasPrefix("https://huggingface.co/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML/resolve/"),
             "Unexpected baseURL: \(catalog.baseURL)"
         )
+        XCTAssertTrue(
+            catalog.fallbackBaseURLs.first?.absoluteString.hasPrefix("https://www.modelscope.cn/models/asdjlkasjdasd/MoMo-Agent-Mac-Speech-CoreML/resolve/") == true,
+            "Expected ModelScope as primary China mirror in bundled catalog: \(catalog.fallbackBaseURLs)"
+        )
+        XCTAssertTrue(
+            catalog.fallbackBaseURLs.contains {
+                $0.absoluteString.hasPrefix("https://hf-mirror.com/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML/resolve/")
+            },
+            "Expected hf-mirror.com fallback in bundled catalog: \(catalog.fallbackBaseURLs)"
+        )
+        XCTAssertEqual(catalog.orderedBaseURLs(for: .official, regionCode: "CN").first?.host, "huggingface.co")
+        XCTAssertEqual(catalog.orderedBaseURLs(for: .chinaMirror, regionCode: "US").first?.host, "www.modelscope.cn")
+        XCTAssertEqual(catalog.orderedBaseURLs(for: .automatic, regionCode: "CN").first?.host, "www.modelscope.cn")
+        XCTAssertEqual(catalog.orderedBaseURLs(for: .automatic, regionCode: "US").first?.host, "huggingface.co")
         XCTAssertEqual(catalog.files.count, 39)
         XCTAssertTrue(catalog.files.first?.path.hasPrefix("SileroVAD/") == true)
         XCTAssertTrue(catalog.files.contains { $0.path == "ReDimNet2Plus/ReDimNet2Plus.mlmodelc/weights/weight.bin" })
@@ -141,6 +159,15 @@ final class MacSpeechModelInstallerTests: XCTestCase {
             files: [MacSpeechModelCatalog.File(path: "../evil.bin", asset: "evil.bin", byteCount: 12, sha256: goodHash)]
         )
         XCTAssertThrowsError(try traversalCatalog.validate())
+
+        // Invalid fallback URL rejected
+        let httpFallbackCatalog = MacSpeechModelCatalog(
+            identifier: "test",
+            baseURL: URL(string: "https://example.com/models/")!,
+            fallbackBaseURLs: [URL(string: "http://mirror.example.com/models/")!],
+            files: [validFile]
+        )
+        XCTAssertThrowsError(try httpFallbackCatalog.validate())
 
         // Invalid SHA-256 rejected
         let badHashCatalog = MacSpeechModelCatalog(
@@ -256,6 +283,119 @@ final class MacSpeechModelInstallerTests: XCTestCase {
 
         XCTAssertFalse(FileManager.default.fileExists(atPath: tempRoot.appendingPathComponent("MOSSCoreML/x.bin").path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: tempRoot.appendingPathComponent(".downloads/MOSSCoreML__x.bin.partial").path))
+    }
+
+    func testInstallerFailsOverAcrossMirrorsAndSticksToHealthyMirror() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mac-speech-mirror-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let dataA = Data((0..<80).map { UInt8(($0 * 3) % 251) })
+        let dataB = Data((0..<50).map { UInt8(($0 * 11) % 251) })
+        let primaryURL = URL(string: "https://primary.mac-speech-models.test/release/")!
+        let mirrorURL = URL(string: "https://mirror.mac-speech-models.test/release/")!
+        let catalog = MacSpeechModelCatalog(
+            identifier: "test-mirror",
+            baseURL: primaryURL,
+            fallbackBaseURLs: [mirrorURL],
+            files: [
+                .init(path: "SileroVAD/a.bin", asset: "SileroVAD/a.bin", byteCount: Int64(dataA.count), sha256: Self.sha256(dataA)),
+                .init(path: "ReDimNet2Plus/b.bin", asset: "ReDimNet2Plus/b.bin", byteCount: Int64(dataB.count), sha256: Self.sha256(dataB)),
+            ]
+        )
+
+        MockModelURLProtocol.reset(
+            assets: [:],
+            hostAssets: [
+                "primary.mac-speech-models.test": [
+                    "SileroVAD/a.bin": .init(data: Data(), ignoreRange: false, overrideStatusCode: 503),
+                    "ReDimNet2Plus/b.bin": .init(data: Data(), ignoreRange: false, overrideStatusCode: 503),
+                ],
+                "mirror.mac-speech-models.test": [
+                    "SileroVAD/a.bin": .init(data: dataA, ignoreRange: false, overrideStatusCode: nil),
+                    "ReDimNet2Plus/b.bin": .init(data: dataB, ignoreRange: false, overrideStatusCode: nil),
+                ],
+            ]
+        )
+
+        final class HostRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var hosts: [String] = []
+            func append(_ host: String) {
+                lock.lock(); hosts.append(host); lock.unlock()
+            }
+            func snapshot() -> [String] {
+                lock.lock(); defer { lock.unlock() }; return hosts
+            }
+        }
+        let hosts = HostRecorder()
+
+        let installer = try MacSpeechModelInstaller(
+            catalog: catalog,
+            modelsRoot: tempRoot,
+            source: .official,
+            session: Self.makeSession(),
+            rangeBytes: 40,
+            minimumFreeHeadroomBytes: 0,
+            maxChunkAttempts: 1
+        )
+
+        try await installer.install(onProgress: { progress in
+            if !progress.sourceHost.isEmpty {
+                hosts.append(progress.sourceHost)
+            }
+        })
+
+        XCTAssertEqual(try Data(contentsOf: tempRoot.appendingPathComponent("SileroVAD/a.bin")), dataA)
+        XCTAssertEqual(try Data(contentsOf: tempRoot.appendingPathComponent("ReDimNet2Plus/b.bin")), dataB)
+
+        // Primary failed once on first chunk of asset A; all subsequent chunks including asset B must stick to mirror.
+        let reqs = MockModelURLProtocol.recordedRequests()
+        XCTAssertEqual(reqs.filter { $0.host == "primary.mac-speech-models.test" }.count, 1)
+        XCTAssertEqual(reqs.filter { $0.host == "mirror.mac-speech-models.test" && $0.path == "ReDimNet2Plus/b.bin" }.count, 2)
+        XCTAssertTrue(hosts.snapshot().contains("mirror.mac-speech-models.test"))
+    }
+
+    func testInstallerFallsBackToMirrorWhenPrimaryServesCorruptChecksum() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mac-speech-corrupt-fallback-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let goodData = Data("expected-valid-payload-123456".utf8)
+        let badData = Data("tampered-wrong-payload-999999".utf8)
+        let catalog = MacSpeechModelCatalog(
+            identifier: "test-corrupt-fallback",
+            baseURL: URL(string: "https://primary.mac-speech-models.test/release/")!,
+            fallbackBaseURLs: [URL(string: "https://mirror.mac-speech-models.test/release/")!],
+            files: [
+                .init(path: "MOSSCoreML/x.bin", asset: "MOSSCoreML/x.bin", byteCount: Int64(goodData.count), sha256: Self.sha256(goodData)),
+            ]
+        )
+
+        MockModelURLProtocol.reset(
+            assets: [:],
+            hostAssets: [
+                "primary.mac-speech-models.test": [
+                    "MOSSCoreML/x.bin": .init(data: badData, ignoreRange: true, overrideStatusCode: nil),
+                ],
+                "mirror.mac-speech-models.test": [
+                    "MOSSCoreML/x.bin": .init(data: goodData, ignoreRange: true, overrideStatusCode: nil),
+                ],
+            ]
+        )
+
+        let installer = try MacSpeechModelInstaller(
+            catalog: catalog,
+            modelsRoot: tempRoot,
+            source: .official,
+            session: Self.makeSession(),
+            rangeBytes: 64,
+            minimumFreeHeadroomBytes: 0,
+            maxChunkAttempts: 1
+        )
+
+        try await installer.install()
+        XCTAssertEqual(try Data(contentsOf: tempRoot.appendingPathComponent("MOSSCoreML/x.bin")), goodData)
     }
 
     func testCoreMLBundleManagerRejectsEmptyDirectoriesAndProvidesActionableError() throws {

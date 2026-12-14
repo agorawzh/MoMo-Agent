@@ -52,11 +52,11 @@ if os.environ.get("MOMO_MEMORY_ONLY") != "1":
         runtime = str(Path(__file__).resolve().parents[1] / 'Runtime')
         if runtime not in sys.path:
             sys.path.insert(0, runtime)
-        from life_illustration_generator import CodexIllustrationGenerator
+        from life_illustration_generator import create_illustration_generator
         data = Path(os.environ['MOMO_CONTEXT_DIRECTORY']).parent
         queue = LifeIllustrations(data)
         try:
-            return dict(settings=queue.settings(CodexIllustrationGenerator(data).availability()), **queue.status(after, limit))
+            return dict(settings=queue.settings(create_illustration_generator(data).availability()), **queue.status(after, limit))
         finally:
             queue.close()
 

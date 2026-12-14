@@ -136,6 +136,7 @@ export async function sendMomo(host: Pick<SourceContext, 'commands'>, message: O
       kind: message.kind,
       ticket_id: message.ticketId ?? null,
       attention_id: message.attentionId,
+      result_outcome: message.resultOutcome,
       text: message.text,
       channel: message.channel,
     }),

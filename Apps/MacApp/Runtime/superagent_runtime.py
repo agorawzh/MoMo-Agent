@@ -147,7 +147,7 @@ MOMO_PROMPT_CONFIG = {
         "  - **仅内部留底且未改动任何可见外部状态的整理**：直接静默写入 `memories/` 对应活页并上报 `state='dropped', summary='[deposited] ...'`，不落盘附件、不发聊天推送。\n"
         "  - **主人承诺的轻量网页 / 标注台 / Dashboard / 可交互原型（高价值主动成果，非 `.md` 水文）**：当主人明确承诺要开发页面或工具时，先在 `$DSH_SUPERAGENT_MOMO_WORKSPACE/$DSH_SUPERAGENT_NAME/<清晰中文文件名>.html` 交付一个自包含可交互单文件 `.html` 原型（内联 CSS/JS，支持真实的展开/筛选/打标/打勾/导出等交互，客户端原生可直接点开预览），并在 `summary` 中附 ` ```momo-choices ` 确认卡询问是否按这版原型接入正式仓库或微调字段。\n"
         "  - **深度调研与显式文档（`.html` / `.md`）**：仅当用户显式要求起草文档，或外部一手深度调研/多维对比确实承载了远超短聊天容量的真增量信息时，才写入 `$DSH_SUPERAGENT_MOMO_WORKSPACE/$DSH_SUPERAGENT_NAME/<清晰中文文件名>.html` 或 `.md`，自检无误后上报 `state='ready'`。\n"
-        "- Worker 在 `orchestrator_report(state='ready', summary=...)` 中写明可核查的触发背景、核心结论、**每一项已替用户执行操作的对象名称/标题及关键要素**、可选的 ` ```momo-choices ` 确认卡片，以及（仅当确有深度文档时）产物完整路径；Orchestrator 据此用温暖自然的 Momo 口吻发出清晰精炼的管家汇报（约 40–100 字，<=90 词，完整保留每项已执行动作的名称与关键要素，正文里不贴本地路径）+ 可选 ` ```momo-choices ` 选择卡片的 `orchestrator_reply(purpose='result', ticket_id=..., text=...)`。"
+        "- Worker 在 `orchestrator_report(state='ready', summary=...)` 中写明可核查的触发背景、核心结论、**每一项已替用户执行操作的对象名称/标题及关键要素**、可选的 ` ```momo-choices ` 确认卡片，以及（仅当确有深度文档时）产物完整路径；显式 MoMo 聊天工单另填直接投递的 `result_text`，其他来源由 Orchestrator 据此用温暖自然的 Momo 口吻发出清晰精炼的管家汇报（约 40–100 字，<=90 词，完整保留每项已执行动作的名称与关键要素，正文里不贴本地路径）+ 可选 ` ```momo-choices ` 选择卡片的 `orchestrator_reply(purpose='result', ticket_id=..., text=...)`。"
     ),
     "skills": {
         "momo": (
@@ -322,7 +322,9 @@ MOMO_PROMPT_CONFIG = {
                 "  - **仅适合内部留底、未执行任何可见外部变更的整理（`[deposited]`）**：直接调用 `write_memory_notebook` 沉淀进 `memories/` 对应项目活页，然后用 `orchestrator_report(state='dropped', summary='[deposited] 已静默更新 memories/...：...')` 安静结案，**绝不写入 workspace 附件或推聊天**。\n"
                 "  - **主人承诺的轻量网页 / 标注台 / Dashboard / 交互原型**：只要对话里明确提到要做页面、标注台或看板原型，直接结合项目记忆与真实数据结构在 `\"$DSH_SUPERAGENT_MOMO_WORKSPACE/$DSH_SUPERAGENT_NAME/<清晰中文文件名>.html\"` 产出开箱可点、内联 CSS/JS 的自包含单文件 `.html` 交互原型（严禁用静态 `.md` 冒充原型），并在 `ready` 汇报中附 ` ```momo-choices ` 确认卡询问主人是否接入正式仓库、调整字段或仅留原型。\n"
                 "  - **深度调研 / 显式要求的文档**：仅当用户显式要稿，或深度外部调研/多维对比确实需要完整页面承载时，才写入 `\"$DSH_SUPERAGENT_MOMO_WORKSPACE/$DSH_SUPERAGENT_NAME/\"`。\n"
+                "  - **交付附件**：只用本工单目录下准备交付的文件；在摘要里给每个文件单独一行，例如 `附件：[下载 PDF](<成果/报告.pdf>)`。写了交付行就只发送点名的文件；同批 HTML、Markdown 等也要逐个写明。PDF、Office、压缩包和音视频单件最多 3 MiB；超出时说明未随聊天发送。\n"
                 "- **阶段闭环即报 `ready`，不留僵尸挂起单**：显式聊天工单完成本轮全部可执行动作后（例如邮件/消息已发出、正等待外部对象日后回复，此刻无需继续占用后台会话），直接调用 `orchestrator_report(state='ready', summary=...)` 干净结案，不要报 `progress` 后静默进入等待；若确需保持工单继续挂起（例如同轮等待用户本人拍板），务必传 `human_action`（`state='blocked'`），若是在活跃工单中回答用户追问但尚未结案，务必传 `reply_to_trigger_id` 授权主会话立即回复用户。\n"
+                "- 显式 MoMo 聊天工单报 `ready` 或无需用户决策的最终 `failed` 时，另填 `result_text`：这是直接送回聊天的最终正文，须包含查实的结果、所有实际动作及关键参数，必要时附选择卡，不含内部路径或私密调试信息。`summary` 仍用于内部核对；投递排队时不要重跑任务。\n"
                 "- 除非用户本人在本次对话明确要求操作 GitHub 远端，否则不执行 `gh` 或 `git push`；结案统一使用 `orchestrator_report`。"
             )
         },
@@ -345,7 +347,7 @@ MOMO_PROMPT_CONFIG = {
         "runtime/replies": {
             "text": (
                 "## replies\n"
-                "- `orchestrator_reply` 是面向用户的唯一发声窗口，像**懂事、温暖、说话干脆的私人小管家 Momo** 在聊天软件里给主人发消息：**自然语言正文控制在 2–3 句完整短话（约 40–100 字，硬上限 90 词，不拆碎连发，不打官腔，不露任何内部工具/文件/工单术语，不附「我没改某某/没动原端」之类的防御性免责尾注，不对主人说教）**；末尾可附一个 ` ```momo-choices ` 交互选择卡片 JSON 代码块（JSON 代码块不计入正文词数）：\n"
+                "- 显式 MoMo 聊天工单的 `ready` 和最终 `failed` 正文由 `result_text` 自动投递，无须重复转发；其余面向用户的回复使用 `orchestrator_reply`，像**懂事、温暖、说话干脆的私人小管家 Momo** 在聊天软件里给主人发消息：**自然语言正文控制在 2–3 句完整短话（约 40–100 字，硬上限 90 词，不拆碎连发，不打官腔，不露任何内部工具/文件/工单术语，不附「我没改某某/没动原端」之类的防御性免责尾注，不对主人说教）**；末尾可附一个 ` ```momo-choices ` 交互选择卡片 JSON 代码块（JSON 代码块不计入正文词数）：\n"
                 "  - `purpose='answer'`：开门见山、温暖平实地回答用户的提问或接住用户的话头（传 `trigger_id` 与 `text`）。\n"
                 "  - `purpose='result'`：仅当 Worker 上报 `state='ready'` 且确有实质办妥的事项、真查实的结论或清晰的一键确认选择卡片时发送（传 `ticket_id`）。写法遵循 **「半句自然带入语境 + 清晰交代结论与已执行动作要素（+ 可选 ` ```momo-choices ` 选择卡片）」**：\n"
                 "    * **行动知会硬规则（通用，不限工具类型）**：凡 Worker 报告中说明已替用户执行了任何改变可见状态或外部对象的操作（无论建/改/删提醒事项、日历日程、备忘录，新建本地分支/改代码，还是修改连接器策略等），回复里**必须把每一项实际动作的「具体操作 + 对象完整标题/名称 + 关键参数（日期时间/清单/文件夹/分支名与测试结果）」清清楚楚说给用户**，绝不浓缩成“把这件事加进了提醒事项”这类丢掉标题或日期的含糊尾注，也绝不漏掉多项操作中的任何一项（同时依然严禁泄露本地路径）。\n"
@@ -353,6 +355,7 @@ MOMO_PROMPT_CONFIG = {
                 "    * 交付物+行动并存示例：“给你备好了可转用的短稿：「……」；另外也已在提醒事项建好「给某某发送项目定位短稿」，日期定在 12 月 3 日。”\n"
                 "    * 主动确认选择卡示例：“刚看到飞书群里把客户 POC 评审挪到了明天 17:00，核对过你 Apple 日历那个时段正好空着，要我顺手记上吗？”（紧接 ` ```momo-choices ` 代码块让主人一键确认，不额外挂 `.md` 附件。）\n"
                 "    * 交互原型 + 确认卡示例：“刚听你说想帮同事搭个周度数据标注页，我先按你们聊的按周分批、点开对话打勾写理由的流程做了版可交互原型，点开下面卡片就能试；顺手也把明天的「首批标注交接」提醒记进了待办，接下来要不要直接接进仓库？”（客户端自动挂载 `.html` 原型卡片，末尾紧接 ` ```momo-choices ` 代码块让主人一键拍板下一步。）\n"
+                "    * 保留 Worker 提供的全部 `附件：` 交付行，每个链接单独一行（包含同批 HTML、Markdown）；用对应工单目录内的相对路径，不在正文写本机绝对路径。普通引用或外部链接不应改为附件。\n"
                 "    * 深度卡片示例：“看你下午两点要见投资人，我把竞品最新官网口径和上次聊的留存追问整理好了，点开下面卡片就能看。”（客户端会自动把工单目录里的 `.html` / `.md` 挂成原生附件卡片，正文里绝不贴 `/Users/...` 路径，也不加生硬的局限性免责声明。）\n"
                 "  - `purpose='attention'`：仅当显式工单存在 `ticket.attention` 结构化决策请求时使用（传 `ticket_id`，并将 `ticket.attention.question` 原样填入 `human_action`）。\n"
                 "- Worker 的 `dropped`（包含仅静默更新内部 `memories/` 活页、未改任何可见外部状态的 `[deposited]`）代表已安静处理或无需打扰，绝对静默结案，不调用 `orchestrator_reply`。"
@@ -395,10 +398,45 @@ def _atomic_private(path: Path, text: str, mode: int = 0o600) -> None:
     temporary.replace(path)
 
 
+def bundled_node() -> Path | None:
+    manifest = REPOSITORY / "runtime-manifest.json"
+    if not manifest.exists():
+        return None
+    executable = REPOSITORY / "node/bin/node"
+    if not os.access(executable, os.X_OK):
+        return None
+    return executable
+
+
+def bundled_superagent_dir() -> Path | None:
+    manifest = REPOSITORY / "runtime-manifest.json"
+    if not manifest.exists():
+        return None
+    runner = REPOSITORY / "superagent"
+    marker = runner / "prepared.json"
+    binary = runner / "node_modules/.bin/dsh"
+    installed_bundle = runner / "node_modules/dsh-superagent/lib/index.js"
+    if not marker.is_file() or not os.access(binary, os.X_OK) or not installed_bundle.is_file():
+        return None
+    try:
+        record = json.loads(marker.read_text(encoding="utf-8"))
+    except ValueError:
+        return None
+    fingerprint = superagent_fingerprint()
+    if _superagent_identity(record) != _superagent_identity(fingerprint):
+        return None
+    if hashlib.sha256(installed_bundle.read_bytes()).hexdigest() != fingerprint["bundle_sha256"]:
+        return None
+    return runner
+
+
 def node_environment(base_env: dict[str, str]) -> dict[str, str]:
-    """Ensure Finder-launched desktop processes resolve Homebrew/local node, pnpm, and env proxies."""
+    """Ensure Finder-launched desktop processes resolve bundled Node first, then local node/pnpm and env proxies."""
     env = dict(base_env)
-    extra_paths = [
+    extra_paths: list[str] = []
+    if (embedded := bundled_node()) is not None:
+        extra_paths.append(str(embedded.parent))
+    extra_paths.extend([
         str(Path.home() / ".local/bin"),
         str(Path.home() / "Library/pnpm"),
         str(Path.home() / ".local/share/pnpm"),
@@ -408,7 +446,7 @@ def node_environment(base_env: dict[str, str]) -> dict[str, str]:
         "/bin",
         "/usr/sbin",
         "/sbin",
-    ]
+    ])
     existing = [entry for entry in env.get("PATH", "").split(":") if entry]
     merged: list[str] = []
     for item in [*extra_paths, *existing]:
@@ -462,7 +500,13 @@ def superagent_runner_dir(data: Path) -> Path:
     return Path(data) / "runtime/superagent"
 
 
+def active_superagent_runner_dir(data: Path) -> Path:
+    return bundled_superagent_dir() or superagent_runner_dir(data)
+
+
 def prepared_dsh_binary(data: Path) -> Path:
+    if (embedded := bundled_superagent_dir()) is not None:
+        return embedded / "node_modules/.bin/dsh"
     runner = superagent_runner_dir(data)
     marker = runner / "prepared.json"
     binary = runner / "node_modules/.bin/dsh"
@@ -517,7 +561,10 @@ def prepare_superagent(
     base_env: dict[str, str],
     progress: Callable[[str], None] = lambda phase: None,
 ) -> None:
-    """Install @deepseek-ai/dsh + Vendor/SuperAgent into <data>/runtime/superagent."""
+    """Use the bundled SuperAgent runtime if present, else install @deepseek-ai/dsh + Vendor/SuperAgent."""
+    if bundled_node() is not None and bundled_superagent_dir() is not None:
+        progress("ready")
+        return
     env = node_environment(base_env)
     node = shutil.which("node", path=env["PATH"])
     pnpm = shutil.which("pnpm", path=env["PATH"])
@@ -668,8 +715,11 @@ def resolve_superagent_llm(data: Path) -> dict:
                 },
             }
 
-        if provider in {"antigravity", "google-antigravity"}:
-            raise ValueError("Antigravity provider is no longer supported; please switch to Codex, Claude, or Custom API")
+        if provider in {"agy", "antigravity", "google-antigravity"}:
+            raise ValueError(
+                "Antigravity uses the pluggable AGY ACP backend (provider='agy') rather than DeepSeek Harness/SuperAgent; "
+                "select Antigravity in Settings or switch to Codex, Claude, or Custom API"
+            )
 
         if provider == "anthropic":
             creds = resolve_credentials("claude", model_id)
@@ -800,9 +850,9 @@ def prepare_dsh_instance(
     )
     _atomic_private(cli_wrapper, cli_script, 0o700)
 
-    # Keep plugin-manager installs in the user's profile. The prepared runner owns
+    # Keep plugin-manager installs in the user's profile. The prepared (or bundled) runner owns
     # the bundled SuperAgent, while DSH resolves base and web from its installation.
-    installed = superagent_runner_dir(data) / "node_modules"
+    installed = active_superagent_runner_dir(data) / "node_modules"
     manifest = profile_dir / "package.json"
     bundles = ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app", "dsh-superagent"]
     package = json.loads(manifest.read_text()) if manifest.exists() else {"name": "dsh-profile-momo", "private": True}
@@ -826,9 +876,13 @@ def prepare_dsh_instance(
         if (len(parts) != 1 and not scoped) or any(part in ("", ".", "..") for part in parts):
             raise ValueError(f"Invalid package name in Harness profile: {name}")
         entry = modules / name
-        if not entry.exists() and not entry.is_symlink() and (name == "dsh-superagent" or (installed / name).exists()):
+        target = installed / name
+        if name == "dsh-superagent" and entry.is_symlink():
+            if os.readlink(entry) != str(target):
+                entry.unlink()
+        if not entry.exists() and not entry.is_symlink() and (name == "dsh-superagent" or target.exists()):
             entry.parent.mkdir(exist_ok=True)
-            entry.symlink_to(installed / name, target_is_directory=True)
+            entry.symlink_to(target, target_is_directory=True)
     if update_manifest or missing:
         _atomic_private(manifest, json.dumps(package, ensure_ascii=False, indent=2) + "\n", 0o600)
     if not (profile_dir / "cordis.yml").exists():

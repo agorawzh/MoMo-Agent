@@ -5,10 +5,11 @@ Runs in <100ms with zero external dependencies. Intended for local verification 
 """
 from __future__ import annotations
 
-from pathlib import Path
 import ast
+from pathlib import Path
 import re
 import sys
+import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[2]
 FAILURES: list[str] = []
@@ -22,9 +23,475 @@ def read(rel: str) -> str:
     return path.read_text(encoding="utf-8")
 
 
+def _extract_brace_block(source: str, open_brace_idx: int) -> tuple[str, int] | None:
+    """Return `(block_text, close_brace_idx)` starting at `{`, skipping comments and strings."""
+    if open_brace_idx < 0 or open_brace_idx >= len(source) or source[open_brace_idx] != "{":
+        return None
+    depth = 0
+    i = open_brace_idx
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        if ch == "/" and i + 1 < n and source[i + 1] == "/":
+            nl = source.find("\n", i + 2)
+            i = n if nl == -1 else nl + 1
+            continue
+        if ch == "/" and i + 1 < n and source[i + 1] == "*":
+            end = source.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+            continue
+        if ch == '"':
+            i += 1
+            while i < n:
+                if source[i] == "\\":
+                    i += 2
+                    continue
+                if source[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return source[open_brace_idx : i + 1], i
+        i += 1
+    return None
+
+
+def _phone_notifications_open_restores_final_target(source: str) -> bool:
+    """Verify PhoneNotifications.open(_:) restores route.pending for kind == \"final\" taps too."""
+    open_match = re.search(r"\bfunc\s+open\s*\([^)]*\)\s*\{", source)
+    if not open_match:
+        return False
+    extracted = _extract_brace_block(source, open_match.end() - 1)
+    if not extracted:
+        return False
+    open_body, _ = extracted
+    final_match = re.search(r'\bif\s+[^\n{]*target\.kind\s*==\s*"final"[^\n{]*\{', open_body)
+    if not final_match:
+        return "restoreTarget()" in open_body
+    final_extracted = _extract_brace_block(open_body, final_match.end() - 1)
+    if not final_extracted:
+        return False
+    final_branch, final_end = final_extracted
+    rest = open_body[final_end + 1 :]
+    else_match = re.match(r"\s*else\s*\{", rest)
+    if not else_match:
+        return "restoreTarget()" in open_body
+    else_extracted = _extract_brace_block(rest, else_match.end() - 1)
+    if not else_extracted:
+        return False
+    _, else_end = else_extracted
+    after_if_else = rest[else_end + 1 :]
+    return "restoreTarget()" in final_branch or "restoreTarget()" in after_if_else
+
+
+def _find_android_cleartext_guard_violations(network_security_xml: str, agent_api_kt: str) -> list[str]:
+    """Require network-level cleartext guard + disabled redirects if Release XML allows cleartext."""
+    try:
+        root = ET.fromstring(network_security_xml)
+    except ET.ParseError as exc:
+        return [f"network_security_config.xml: invalid XML ({exc})"]
+    base_cfg = root.find("base-config")
+    cleartext_permitted = (
+        base_cfg is not None
+        and base_cfg.attrib.get("cleartextTrafficPermitted", "false").lower() == "true"
+    )
+    if not cleartext_permitted:
+        return []
+    violations: list[str] = []
+    if ".addNetworkInterceptor(" not in agent_api_kt:
+        violations.append(
+            "AgentApi.kt: Release network_security_config.xml permits cleartext at base-config, "
+            "so cleartext guard must be registered via .addNetworkInterceptor(...) (not application-level .addInterceptor)"
+        )
+    if ".followRedirects(false)" not in agent_api_kt or ".followSslRedirects(false)" not in agent_api_kt:
+        violations.append(
+            "AgentApi.kt: Release network_security_config.xml permits cleartext at base-config, "
+            "so OkHttpClient must disable .followRedirects(false) and .followSslRedirects(false) to prevent HTTPS->HTTP downgrade"
+        )
+    return violations
+
+
+_ANDROID_PRINTF_RE = re.compile(r"%(?:(\d+)\$)?[-+#0 ,(]*\d*(?:\.\d+)?[bBhHsScCdoxXeEfgGaAtT]")
+
+
+def _find_android_strings_violations(res_root: Path) -> list[str]:
+    """Validate XML integrity, duplicate keys, locale parity, printf placeholders, and unquoted edge whitespace."""
+    base_path = res_root / "values/strings.xml"
+    if not base_path.is_file():
+        return [f"Missing Android base strings file: {base_path}"]
+    violations: list[str] = []
+
+    def _parse(path: Path) -> dict[str, list[str]] | None:
+        rel = str(path.relative_to(res_root.parent))
+        try:
+            tree = ET.parse(path)
+        except ET.ParseError as exc:
+            violations.append(f"{rel}: invalid XML ({exc})")
+            return None
+        entries: dict[str, list[str]] = {}
+        for elem in tree.getroot().findall("string"):
+            name = elem.attrib.get("name", "")
+            if not name:
+                violations.append(f"{rel}: <string> missing name attribute")
+                continue
+            if name in entries:
+                violations.append(f"{rel}: duplicate string key '{name}'")
+            text = "".join(elem.itertext())
+            if text and (text[0].isspace() or text[-1].isspace()) and not (
+                text.startswith('"') and text.endswith('"')
+            ):
+                violations.append(f"{rel}: key '{name}' has unquoted leading/trailing whitespace stripped by AAPT2")
+            formatted = elem.attrib.get("formatted", "true").lower() != "false"
+            specs = sorted(m.group(0) for m in _ANDROID_PRINTF_RE.finditer(text.replace("%%", ""))) if formatted else []
+            entries[name] = specs
+        return entries
+
+    base_entries = _parse(base_path)
+    if base_entries is None:
+        return violations
+    for locale_path in sorted(res_root.glob("values-*/strings.xml")):
+        rel = str(locale_path.relative_to(res_root.parent))
+        locale_entries = _parse(locale_path)
+        if locale_entries is None:
+            continue
+        missing = sorted(set(base_entries) - set(locale_entries))
+        extra = sorted(set(locale_entries) - set(base_entries))
+        if missing:
+            violations.append(f"{rel}: missing {len(missing)} key(s) from values/strings.xml (e.g. {missing[:5]})")
+        if extra:
+            violations.append(f"{rel}: {len(extra)} extra key(s) absent from values/strings.xml (e.g. {extra[:5]})")
+        mismatched = [
+            key for key in sorted(set(base_entries) & set(locale_entries))
+            if base_entries[key] != locale_entries[key]
+        ]
+        if mismatched:
+            violations.append(f"{rel}: printf placeholder mismatch on {len(mismatched)} key(s) (e.g. {mismatched[:5]})")
+    return violations
+
+
+def _find_android_webview_violations(android_java_root: Path, markdown_doc_js: str) -> list[str]:
+    """Verify Android WebView onRenderProcessGone remounts via Compose key() and DOMPurify allows emitted momoagent:// links."""
+    violations: list[str] = []
+    uri_re_match = re.search(r"ALLOWED_URI_REGEXP\s*:\s*/(.+)/([a-z]*)", markdown_doc_js)
+    compiled_uri_re: re.Pattern[str] | None = None
+    if uri_re_match:
+        pattern_src = uri_re_match.group(1).replace(r"\/", "/")
+        flags = re.IGNORECASE if "i" in uri_re_match.group(2) else 0
+        try:
+            compiled_uri_re = re.compile(pattern_src, flags)
+        except re.error as exc:
+            violations.append(f"markdown-document.js: failed to compile ALLOWED_URI_REGEXP ({exc})")
+    else:
+        violations.append("markdown-document.js: missing DOMPurify ALLOWED_URI_REGEXP")
+
+    if not android_java_root.is_dir():
+        return violations
+    for kt_file in sorted(android_java_root.rglob("*.kt")):
+        rel = str(kt_file.relative_to(android_java_root.parent.parent))
+        text = kt_file.read_text(encoding="utf-8")
+        if "override fun onRenderProcessGone(" in text and not re.search(r"\bkey\s*\(", text):
+            violations.append(
+                f"{rel}: implements onRenderProcessGone without Compose key(...) remounting (crashed WebViews stay blank)"
+            )
+        if compiled_uri_re is not None:
+            for host in sorted(set(re.findall(r"\]\(momoagent://([a-z0-9_-]+)/", text))):
+                probe = f"momoagent://{host}/probe"
+                if not compiled_uri_re.search(probe):
+                    violations.append(
+                        f"{rel}: emits markdown link '{probe}' that markdown-document.js ALLOWED_URI_REGEXP strips"
+                    )
+    return violations
+
+
 def check(condition: bool, message: str) -> None:
     if not condition:
         FAILURES.append(message)
+
+
+_SENSITIVE_DATA_VAR_NAMES = frozenset({
+    "data",
+    "_data",
+    "data_dir",
+    "_data_dir",
+    "agent_data",
+    "_agent_data",
+    "momo_data",
+    "_momo_data",
+})
+_SENSITIVE_DATA_ATTR_NAMES = frozenset({"data", "data_dir", "_data", "_data_dir"})
+
+
+def _ast_references_data_root(node: ast.AST, tainted_vars: frozenset[str] = frozenset()) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Name) and (sub.id in _SENSITIVE_DATA_VAR_NAMES or sub.id in tainted_vars):
+            return True
+        if isinstance(sub, ast.Attribute) and sub.attr in _SENSITIVE_DATA_ATTR_NAMES:
+            return True
+    return False
+
+
+def _extract_assigned_names(target: ast.AST) -> list[str]:
+    names: list[str] = []
+    if isinstance(target, ast.Name):
+        names.append(target.id)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            names.extend(_extract_assigned_names(elt))
+    elif isinstance(target, ast.Starred):
+        names.extend(_extract_assigned_names(target.value))
+    return names
+
+
+def _walk_without_nested_stmts(node: ast.AST):
+    yield node
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, ast.stmt):
+            continue
+        yield from _walk_without_nested_stmts(child)
+
+
+def _find_unsafe_add_dir_violations(source: str, rel: str) -> list[str]:
+    """AST-based check ensuring `backends/agy/` never passes data roots via `add_dirs=` or `--add-dir`.
+
+    Tracks bare sensitive data-dir names (`data`, `data_dir`, `agent_data`, `momo_data`),
+    chained attribute accesses (`self.gateway.data`, `gw.data_dir`), intra-function local
+    variable aliases (`dirs = (self.data,); ... add_dirs=dirs`), and raw `--add-dir` flags.
+    """
+    tree = ast.parse(source, filename=rel)
+    docstring_ids: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
+            first = node.body[0]
+            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+                docstring_ids.add(id(first.value))
+
+    violations: list[str] = []
+    is_acp_client = rel.endswith("/acp_client.py") or rel == "acp_client.py"
+
+    def _is_add_dirs_target(target: ast.AST) -> bool:
+        return (
+            (isinstance(target, ast.Name) and target.id in ("add_dirs", "_add_dirs"))
+            or (isinstance(target, ast.Attribute) and target.attr in ("add_dirs", "_add_dirs"))
+        )
+
+    def _inspect_block(stmts: list[ast.stmt], tainted: set[str]) -> None:
+        for idx, stmt in enumerate(stmts):
+            if isinstance(stmt, ast.ClassDef):
+                _inspect_block(stmt.body, set())
+                continue
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                # Inherit outer tainted locals so closures aliasing outer data roots are caught too.
+                _inspect_block(stmt.body, set(tainted))
+                continue
+
+            stmt_nodes = list(_walk_without_nested_stmts(stmt))
+            cur_tainted = frozenset(tainted)
+
+            # 1. Check `add_dirs=` keyword args, walrus aliases, and list `.append`/`.extend` tainting.
+            for node in stmt_nodes:
+                if isinstance(node, ast.NamedExpr) and _ast_references_data_root(node.value, cur_tainted):
+                    tainted.add(node.target.id)
+                    cur_tainted = frozenset(tainted)
+                elif isinstance(node, ast.Call):
+                    for kw in node.keywords:
+                        if kw.arg == "add_dirs" and _ast_references_data_root(kw.value, cur_tainted):
+                            lineno = getattr(kw, "lineno", node.lineno)
+                            violations.append(
+                                f"{rel}:L{lineno}: add_dirs= must NEVER reference data roots (exposes api-key/auth.json/.env)"
+                            )
+                    if (
+                        isinstance(node.func, ast.Attribute)
+                        and node.func.attr in ("append", "extend")
+                        and isinstance(node.func.value, ast.Name)
+                        and any(_ast_references_data_root(arg, cur_tainted) for arg in node.args)
+                    ):
+                        tainted.add(node.func.value.id)
+                        cur_tainted = frozenset(tainted)
+
+            # 2. Check direct assignments to `add_dirs`/`_add_dirs` AND propagate local aliases.
+            if isinstance(stmt, ast.Assign):
+                targets = [t for tgt in stmt.targets for t in (tgt.elts if isinstance(tgt, (ast.Tuple, ast.List)) else (tgt,))]
+                rhs_tainted = _ast_references_data_root(stmt.value, cur_tainted)
+                if rhs_tainted:
+                    if any(_is_add_dirs_target(t) for t in targets):
+                        violations.append(
+                            f"{rel}:L{stmt.lineno}: assignment to add_dirs must NEVER reference data roots"
+                        )
+                    for tgt in stmt.targets:
+                        tainted.update(_extract_assigned_names(tgt))
+            elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+                rhs_tainted = _ast_references_data_root(stmt.value, cur_tainted)
+                if rhs_tainted:
+                    if _is_add_dirs_target(stmt.target):
+                        violations.append(
+                            f"{rel}:L{stmt.lineno}: assignment to add_dirs must NEVER reference data roots"
+                        )
+                    tainted.update(_extract_assigned_names(stmt.target))
+            elif isinstance(stmt, ast.AugAssign):
+                rhs_tainted = _ast_references_data_root(stmt.value, cur_tainted)
+                if rhs_tainted:
+                    if _is_add_dirs_target(stmt.target):
+                        violations.append(
+                            f"{rel}:L{stmt.lineno}: assignment to add_dirs must NEVER reference data roots"
+                        )
+                    tainted.update(_extract_assigned_names(stmt.target))
+
+            # 3. Check every non-docstring `"--add-dir"` literal in the statement (and paired next statement).
+            add_dir_nodes = [
+                n
+                for n in stmt_nodes
+                if isinstance(n, ast.Constant)
+                and isinstance(n.value, str)
+                and "--add-dir" in n.value
+                and id(n) not in docstring_ids
+            ]
+            if add_dir_nodes:
+                lineno = getattr(add_dir_nodes[0], "lineno", getattr(stmt, "lineno", 0))
+                if not is_acp_client:
+                    violations.append(
+                        f"{rel}:L{lineno}: raw '--add-dir' literal outside acp_client.py is forbidden; use add_dirs=()"
+                    )
+                else:
+                    next_stmt_nodes = list(_walk_without_nested_stmts(stmts[idx + 1])) if idx + 1 < len(stmts) else []
+                    tainted_now = frozenset(tainted)
+                    if any(_ast_references_data_root(n, tainted_now) for n in (*stmt_nodes, *next_stmt_nodes)):
+                        violations.append(
+                            f"{rel}:L{lineno}: '--add-dir' must NEVER pass data roots"
+                        )
+
+            # 4. Recurse into nested control-flow statement blocks sharing this scope's local taint set.
+            for attr in ("body", "orelse", "finalbody"):
+                sub = getattr(stmt, attr, None)
+                if isinstance(sub, list) and sub and all(isinstance(x, ast.stmt) for x in sub):
+                    _inspect_block(sub, tainted)
+            if isinstance(stmt, ast.Try):
+                for handler in stmt.handlers:
+                    _inspect_block(handler.body, tainted)
+            elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
+                for case in stmt.cases:
+                    _inspect_block(case.body, tainted)
+
+    _inspect_block(tree.body, set())
+    return violations
+
+
+def _collect_docstring_ids(tree: ast.AST) -> set[int]:
+    ids: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
+            first = node.body[0]
+            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+                ids.add(id(first.value))
+    return ids
+
+
+def _find_class_ast(tree: ast.Module, class_name: str) -> ast.ClassDef | None:
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == class_name:
+            return node
+    return None
+
+
+def _find_func_ast(
+    tree: ast.Module,
+    func_name: str,
+    *,
+    class_name: str | None = None,
+) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
+    body = tree.body
+    if class_name is not None:
+        cls = _find_class_ast(tree, class_name)
+        if cls is None:
+            return None
+        body = cls.body
+    for node in body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == func_name:
+            return node
+    return None
+
+
+def _expr_contains_str_literal(expr: ast.AST, target: str) -> bool:
+    if isinstance(expr, ast.Constant) and expr.value == target:
+        return True
+    if isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
+        return any(isinstance(elt, ast.Constant) and elt.value == target for elt in expr.elts)
+    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id in {"frozenset", "set", "tuple"}:
+        return any(_expr_contains_str_literal(arg, target) for arg in expr.args)
+    return False
+
+
+def _ast_has_str_compare(node: ast.AST, target: str) -> bool:
+    """Return True iff `node` performs an actual AST equality/membership compare against `target`."""
+    for sub in ast.walk(node):
+        if not isinstance(sub, ast.Compare):
+            continue
+        if not any(isinstance(op, (ast.Eq, ast.NotEq, ast.In, ast.NotIn)) for op in sub.ops):
+            continue
+        if _expr_contains_str_literal(sub.left, target) or any(
+            _expr_contains_str_literal(comp, target) for comp in sub.comparators
+        ):
+            return True
+    return False
+
+
+def _ast_has_call(
+    node: ast.AST,
+    func_name: str,
+    *,
+    required_keywords: dict[str, object] | None = None,
+    required_kw_names: set[str] | None = None,
+    attr_only: bool = False,
+) -> bool:
+    for sub in ast.walk(node):
+        if not isinstance(sub, ast.Call):
+            continue
+        matched = False
+        if isinstance(sub.func, ast.Attribute) and sub.func.attr == func_name:
+            matched = True
+        elif not attr_only and isinstance(sub.func, ast.Name) and sub.func.id == func_name:
+            matched = True
+        if not matched:
+            continue
+        kw_map = {kw.arg: kw.value for kw in sub.keywords if kw.arg is not None}
+        if required_kw_names and not required_kw_names.issubset(kw_map):
+            continue
+        if required_keywords:
+            ok = True
+            for k, expected in required_keywords.items():
+                val_node = kw_map.get(k)
+                if not (isinstance(val_node, ast.Constant) and val_node.value is expected):
+                    ok = False
+                    break
+            if not ok:
+                continue
+        return True
+    return False
+
+
+def _ast_contains_non_docstring_str(node: ast.AST, needle: str) -> bool:
+    doc_ids = _collect_docstring_ids(node)
+    for sub in ast.walk(node):
+        if (
+            isinstance(sub, ast.Constant)
+            and isinstance(sub.value, str)
+            and id(sub) not in doc_ids
+            and needle in sub.value
+        ):
+            return True
+    return False
+
+
+def _ast_references_ident(node: ast.AST, ident: str) -> bool:
+    return any(
+        (isinstance(sub, ast.Name) and sub.id == ident)
+        or (isinstance(sub, ast.Attribute) and sub.attr == ident)
+        for sub in ast.walk(node)
+    )
 
 
 def main() -> int:
@@ -37,7 +504,12 @@ def main() -> int:
           "context_server.py: HTTP 416 response must send explicit Content-Length for HTTP/1.1 keep-alive")
 
     # Direct background OpenAI clients must give retry ownership to the durable queue.
-    for file in ("Runtime/superagent_gateway.py", "Context/interest_reading.py", "Runtime/life_illustration_generator.py"):
+    for file in (
+        "Runtime/superagent_gateway.py",
+        "Runtime/backends/direct_http/oneshot.py",
+        "Context/interest_reading.py",
+        "Runtime/life_illustration_generator.py",
+    ):
         module = ast.parse(read("Apps/MacApp/" + file))
         for node in ast.walk(module):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "OpenAI":
@@ -159,6 +631,25 @@ def main() -> int:
               f"TailnetDiagnostics.swift: missing route category for {route}")
         check(f"'{route}'" in access or f'"{route}"' in access,
               f"access_server.py: missing phone-link.log route for {route}")
+
+    # 8b. Dynamic bijection: every exact static route in TailnetDiagnostics.category(_:) must match
+    #     access_server.py public_application routes (and vice versa), preventing one-sided observability drift.
+    m_diag_cat = re.search(r"static func category\(_ url: URL\?\) -> String\? \{([\s\S]*?)^\s*default:", diag, re.M)
+    m_access_routes = re.search(r"routes = \{([\s\S]*?)\}", access)
+    check(bool(m_diag_cat and m_access_routes),
+          "TailnetDiagnostics.swift / access_server.py: could not locate route observability allowlists")
+    if m_diag_cat and m_access_routes:
+        diag_exact = set(re.findall(r'case "(/[^"]+)":', m_diag_cat.group(1)))
+        access_exact = set(re.findall(r"""['"](/[^'"]+)['"]""", m_access_routes.group(1)))
+        check(len(diag_exact) >= 20 and diag_exact == access_exact,
+              f"TailnetDiagnostics.swift vs access_server.py route observability mismatch: "
+              f"only_in_swift={sorted(diag_exact - access_exact)}, only_in_mac={sorted(access_exact - diag_exact)}")
+
+    # 8c. Chat renderer raw-HTML escape invariant: marked.use must keep escaping raw HTML tokens so
+    #     model output cannot inject live <pre><code class="language-momo-choices"> or raw DOM tags.
+    chat_js_early = read("Apps/iPhoneApp/Features/Assistant/Rendering/Web/chat.js")
+    check("html(token) { return escape(token.text); }" in chat_js_early,
+          "chat.js: marked renderer must escape raw HTML tokens via html(token) { return escape(token.text); }")
 
     # 9. Retention reclaim must require verified upload_state = 'uploaded' + remote_sha256 + j.state = 'complete'
     retention = read("Packages/MoMoAgentKit/Sources/MoMoArchive/Retention.swift")
@@ -355,6 +846,11 @@ def main() -> int:
                 )
             # Strip single-line comments before scanning for active .maintainFramerate usage
             code_only = "\n".join(ln.split("//", 1)[0] for ln in text.splitlines())
+            if "normalizedHTML" in code_only:
+                for match in re.finditer(r"func\s+normalizedHTML\s*\(\s*_\s+(\w+)\s*:\s*String\s*\)[^{]*\{(.*?)\n    \}", code_only, re.S):
+                    source, body = match.groups()
+                    check(not re.search(rf"\b{source}\s*\.\s*(?:lowercased|range|trimmingCharacters)\s*\(", body),
+                          f"{rel}: inspect a bounded HTML header before scanning for preview metadata")
             if ".maintainFramerate" in code_only:
                 FAILURES.append(
                     f"{rel}: must not use .maintainFramerate degradation preference (crushes crisp desktop text to 360p under RTT jitter)"
@@ -416,8 +912,13 @@ def main() -> int:
           and "isScrollEnabled = shouldScroll" not in composer_surface
           and "supportsAdaptiveImageGlyph = false" in composer_surface
           and "guard !isMarked else { return }" in composer_surface
-          and "private func scheduleFocus(" in composer_surface,
-          "ComposerSurface.swift: iOS composer must be pure UIKit NativeChatComposerBarView with TextKit 1 NSLayoutManager, zero composerHost UIHostingController/sizingOptions, zero closestPosition override or layoutSubviews height loop, strict markedTextRange isolation, permanent isScrollEnabled=true, disabled adaptive image glyphs, and deferred programmatic focus")
+          and "private func scheduleFocus(" in composer_surface
+          and "contentBottomConstraint" in composer_surface
+          and "contentHost.view.bottomAnchor.constraint(equalTo: composerBar.topAnchor" not in composer_surface
+          and "preferredAssetRepresentationMode = .current" in composer_surface
+          and "withThrowingTaskGroup" in composer_surface
+          and "addAttachmentsAsync(" in composer_surface,
+          "ComposerSurface.swift: iOS composer must be pure UIKit NativeChatComposerBarView with TextKit 1 NSLayoutManager, decoupled contentHost (no keyboard/composer frame resize), concurrent native-format photo import, off-MainActor addAttachmentsAsync, zero composerHost UIHostingController/sizingOptions, zero closestPosition override or layoutSubviews height loop, strict markedTextRange isolation, permanent isScrollEnabled=true, disabled adaptive image glyphs, and deferred programmatic focus")
     check("NonFocusableAvatarWKWebView" in personal_agent_brand
           and "override var canBecomeFirstResponder: Bool { false }" in personal_agent_brand,
           "PersonalAgentBrand.swift: iOS Avatar WKWebView must refuse firstResponder so it never competes with ComposerUITextView")
@@ -599,8 +1100,9 @@ def main() -> int:
           and "(self.pendingCount > 0 || self.failedCount > 0)" in uploader,
           "MacAudioUploadStore & AudioUploadCoordinator: must memoize upload counts/unsettled-empty by revision, binary-search transcript anchors, and skip idle pendingMacAudioUploads polls")
     check("private var foregroundPollInterval: Duration" in phone_notifications
-          and ".seconds(300)" in phone_notifications,
-          "PhoneNotifications.swift: must relax settled foreground push polling to 300s")
+          and ".seconds(300)" in phone_notifications
+          and _phone_notifications_open_restores_final_target(phone_notifications),
+          "PhoneNotifications.swift: must relax settled foreground push polling to 300s and call restoreTarget() for kind == \"final\" taps too")
     check("private actor HealthDiskWriter" in health_sync_swift
           and "private actor SourcesDiskWriter" in sources_sync_swift
           and "private actor TelemetryDiskWriter" in sources_sync_swift
@@ -1189,6 +1691,284 @@ def main() -> int:
         and "lastHasStoreForAttachmentButton" in composer_surface_swift,
         "ComposerSurface.swift: must hold onCompose/Avatar pause during WeType 75pt dock-only boot (releasing on didShow/didChangeFrame >= 120 or dockBootMaxWait), keep attachment constraint updates idempotent, and preserve trailing text arriving during Send",
     )
+
+    # 33. Horizontal day-pager prepend anti-blank alignment + fresh-install audio restore & gzip invariants
+    check(
+        "expectedContentWidth" in library_view_swift
+        and "page.scrollTo(x: targetX)" in library_view_swift
+        and "Task { @MainActor in\n                        syncPagerToSelectedDayIfNeeded()" in library_view_swift
+        and "expectedContentWidth" in today_view_swift
+        and "scrollPosition.scrollTo(x: targetX)" in today_view_swift,
+        "LibraryView & TodayMagazineView: horizontal day pagers must verify contentWidth against days.count, defer geometry sync off-frame, and align via deterministic scrollTo(x:) when earlier days are prepended",
+    )
+    speech_client_swift = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/SpeechBackendClient.swift")
+    check(
+        "try? await client.sourceAudioChunks(" not in uploader
+        and "fetchRemoteAudioChunksForRestore(" in uploader
+        and "macRestoredPlaceholderSessions(" in uploader
+        and "upgradeRestoredSessionAudioChunks(" in uploader
+        and "public func sourceAudioChunks(sourceID: String, timeout: TimeInterval = 30)" in speech_client_swift
+        and "bypassDataChannel: true" in speech_client_swift.split("public func sourceAudioChunks(")[1][:400],
+        "AudioUploadCoordinator & SpeechBackendClient: sourceAudioChunks must set explicit timeout + bypassDataChannel, never swallow cancellation/transport failures via try?, and self-heal unverified placeholder sessions",
+    )
+    check(
+        "path == '/context/v1/audio/chunks' and request.method == 'GET'" in access,
+        "access_server.py: GET /context/v1/audio/chunks must enable gzip compression so full-day chunk lists stay well below Relay 512 KB cap",
+    )
+
+    # 34. Pluggable AGY ACP security invariants & momo_cli.py allow_abbrev=False enforcement
+    agy_acp = read("Apps/MacApp/Runtime/backends/agy/acp_client.py")
+    m_build_cmd = re.search(r"def _build_command\(self\)\s*->\s*list\[str\]:[\s\S]{0,1600}?\n        return cmd", agy_acp)
+    check(
+        bool(
+            m_build_cmd
+            and '"--sandbox"' in m_build_cmd.group(0)
+            and '"--disable-telemetry"' in m_build_cmd.group(0)
+            and '"--include-default-customizations=false"' in m_build_cmd.group(0)
+        ),
+        "backends/agy/acp_client.py: _build_command() must always include --sandbox, --disable-telemetry, and --include-default-customizations=false",
+    )
+    agy_dir = ROOT / "Apps/MacApp/Runtime/backends/agy"
+    for py_file in sorted(agy_dir.glob("*.py")):
+        rel = py_file.relative_to(ROOT).as_posix()
+        try:
+            FAILURES.extend(_find_unsafe_add_dir_violations(py_file.read_text(encoding="utf-8"), rel))
+        except SyntaxError as exc:
+            FAILURES.append(f"{rel}: syntax error during AST add_dirs invariant check: {exc}")
+    agy_policies = read("Apps/MacApp/Runtime/backends/agy/policies.py")
+    m_ro_tools = re.search(r"MOMO_MCP_READONLY_TOOLS\s*:\s*frozenset\[str\]\s*=\s*frozenset\(\{[\s\S]*?\}\)", agy_policies)
+    check(
+        bool(m_ro_tools and "momo_read_daily_evidence" not in m_ro_tools.group(0)),
+        "backends/agy/policies.py: MOMO_MCP_READONLY_TOOLS must NOT expose momo_read_daily_evidence (strictly confined to active momo-review-* Dream sessions)",
+    )
+    try:
+        pol_ast = ast.parse(agy_policies, filename="policies.py")
+        acp_ast = ast.parse(agy_acp, filename="acp_client.py")
+        img_policy_cls = _find_class_ast(pol_ast, "ImageGeneratorOnlyPolicy")
+        img_policy_eval = _find_func_ast(pol_ast, "evaluate", class_name="ImageGeneratorOnlyPolicy")
+        reexported_in_acp = any(
+            isinstance(n, ast.ImportFrom)
+            and (n.module or "").endswith("policies")
+            and any(alias.name == "ImageGeneratorOnlyPolicy" for alias in n.names)
+            for n in ast.walk(acp_ast)
+        )
+        check(
+            bool(
+                img_policy_cls is not None
+                and img_policy_eval is not None
+                and _ast_has_str_compare(img_policy_eval, "invoke_subagent")
+                and _ast_has_str_compare(img_policy_eval, "image-generator")
+                and _ast_has_call(img_policy_eval, "_pick_option_id", required_keywords={"allow": True})
+                and not _ast_contains_non_docstring_str(img_policy_cls, "allow_always")
+                and reexported_in_acp
+            ),
+            "backends/agy/policies.py + acp_client.py: ImageGeneratorOnlyPolicy.evaluate must enforce AST comparisons on 'invoke_subagent' and 'image-generator' via _pick_option_id(allow=True), never select allow_always, and be re-exported by acp_client.py",
+        )
+    except SyntaxError as exc:
+        FAILURES.append(f"backends/agy/policies.py or acp_client.py: syntax error during AST invariant check: {exc}")
+
+    agy_illust = read("Apps/MacApp/Runtime/backends/agy/illustrations.py")
+    try:
+        illust_ast = ast.parse(agy_illust, filename="illustrations.py")
+        fn_owned = _find_func_ast(illust_ast, "_is_turn_owned_brain_path")
+        fn_validate = _find_func_ast(illust_ast, "_validate_brain_image_path")
+        fn_open = _find_func_ast(illust_ast, "_open_verified_brain_image")
+        fn_scan = _find_func_ast(illust_ast, "_scan_new_brain_images")
+        fn_scene = _find_func_ast(illust_ast, "_extract_scene_text", class_name="AgyIllustrationGenerator")
+        fn_prepare = _find_func_ast(illust_ast, "prepare", class_name="AgyIllustrationGenerator")
+        fn_turn = _find_func_ast(illust_ast, "_run_image_subagent_turn", class_name="AgyIllustrationGenerator")
+
+        owned_checks_depth = fn_owned is not None and any(
+            isinstance(n, ast.Compare)
+            and any(isinstance(c, ast.Constant) and c.value == 2 for c in (n.left, *n.comparators))
+            and _ast_has_call(n, "len")
+            for n in ast.walk(fn_owned)
+        )
+        open_has_bare_unlink = fn_open is not None and any(
+            isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Attribute)
+            and n.func.attr == "unlink"
+            and not any(kw.arg == "dir_fd" for kw in n.keywords)
+            for n in ast.walk(fn_open)
+        )
+
+        check(
+            bool(
+                fn_owned is not None
+                and _ast_has_call(fn_owned, "relative_to", attr_only=True)
+                and owned_checks_depth
+                and _ast_references_ident(fn_owned, "slug")
+                and _ast_references_ident(fn_owned, "owned_dirs")
+            ),
+            "backends/agy/illustrations.py: _is_turn_owned_brain_path must enforce relative_to(brain_root), depth >= 2, and slug/owned_dirs ownership check",
+        )
+        check(
+            bool(
+                fn_validate is not None
+                and _ast_has_call(fn_validate, "is_relative_to", attr_only=True)
+                and _ast_has_call(fn_validate, "is_symlink", attr_only=True)
+                and _ast_has_call(
+                    fn_validate,
+                    "_is_turn_owned_brain_path",
+                    required_kw_names={"slug", "owned_dirs"},
+                )
+            ),
+            "backends/agy/illustrations.py: _validate_brain_image_path must enforce is_relative_to, is_symlink rejection, and _is_turn_owned_brain_path(slug=..., owned_dirs=...)",
+        )
+        check(
+            bool(
+                fn_open is not None
+                and _ast_has_call(fn_open, "is_relative_to", attr_only=True)
+                and _ast_has_call(
+                    fn_open,
+                    "_is_turn_owned_brain_path",
+                    required_kw_names={"slug", "owned_dirs"},
+                )
+                and _ast_has_call(fn_open, "open", required_kw_names={"dir_fd"}, attr_only=True)
+                and _ast_references_ident(fn_open, "O_NOFOLLOW")
+                and _ast_references_ident(fn_open, "O_DIRECTORY")
+                and _ast_has_call(
+                    fn_open,
+                    "stat",
+                    required_keywords={"follow_symlinks": False},
+                    required_kw_names={"dir_fd"},
+                    attr_only=True,
+                )
+                and _ast_has_call(fn_open, "unlink", required_kw_names={"dir_fd"}, attr_only=True)
+                and not open_has_bare_unlink
+            ),
+            "backends/agy/illustrations.py: _open_verified_brain_image must enforce dir_fd + O_DIRECTORY + O_NOFOLLOW walk, _is_turn_owned_brain_path, and (dev, ino)-verified dir_fd os.unlink without bare unlink()",
+        )
+        check(
+            bool(
+                fn_scan is not None
+                and _ast_has_call(
+                    fn_scan,
+                    "_is_turn_owned_brain_path",
+                    required_kw_names={"slug", "owned_dirs"},
+                )
+            ),
+            "backends/agy/illustrations.py: _scan_new_brain_images must strictly gate fallback candidates via _is_turn_owned_brain_path",
+        )
+        check(
+            bool(
+                fn_scene is not None
+                and _ast_has_call(fn_scene, "McpOnlyPolicy")
+                and _ast_has_call(fn_scene, "EphemeralMcpHttpServer")
+                and _ast_has_call(fn_scene, "background_provider_request")
+                and fn_prepare is not None
+                and _ast_has_call(fn_prepare, "_acquire_image_lock", attr_only=True)
+                and fn_turn is not None
+                and _ast_has_call(fn_turn, "ImageGeneratorOnlyPolicy")
+                and _ast_has_call(fn_turn, "background_provider_request")
+                and _ast_has_call(fn_turn, "_acquire_image_lock", attr_only=True)
+                and _ast_has_call(fn_turn, "_extract_owned_brain_dirs")
+                and _ast_has_call(fn_turn, "_validate_brain_image_path")
+                and _ast_has_call(fn_turn, "_read_decode_and_cleanup_brain_image")
+                and not _ast_contains_non_docstring_str(illust_ast, "allow_always")
+            ),
+            "backends/agy/illustrations.py: AgyIllustrationGenerator must enforce ImageGeneratorOnlyPolicy, EphemeralMcpHttpServer + McpOnlyPolicy, single-concurrency lock across prepare/generate, background_provider_request cooldowns, and turn ownership without allow_always",
+        )
+    except SyntaxError as exc:
+        FAILURES.append(f"backends/agy/illustrations.py: syntax error during AST invariant check: {exc}")
+    momo_cli_src = read("Apps/MacApp/Runtime/momo_cli.py")
+    try:
+        momo_cli_ast = ast.parse(momo_cli_src, filename="momo_cli.py")
+        parser_calls = 0
+        subparser_calls = 0
+        missing_abbrev: list[str] = []
+        for node in ast.walk(momo_cli_ast):
+            if not isinstance(node, ast.Call):
+                continue
+            fn_name = (
+                node.func.attr
+                if isinstance(node.func, ast.Attribute)
+                else (node.func.id if isinstance(node.func, ast.Name) else "")
+            )
+            if fn_name not in ("ArgumentParser", "add_parser"):
+                continue
+            if fn_name == "ArgumentParser":
+                parser_calls += 1
+            else:
+                subparser_calls += 1
+            has_false = any(
+                kw.arg == "allow_abbrev" and isinstance(kw.value, ast.Constant) and kw.value.value is False
+                for kw in node.keywords
+            )
+            if not has_false:
+                missing_abbrev.append(f"{fn_name}@L{node.lineno}")
+        check(
+            parser_calls >= 1 and subparser_calls >= 20 and not missing_abbrev,
+            f"momo_cli.py: ArgumentParser and every sub.add_parser() must explicitly set allow_abbrev=False (missing: {missing_abbrev})",
+        )
+    except SyntaxError as exc:
+        FAILURES.append(f"momo_cli.py: syntax error during AST invariant check: {exc}")
+
+    # 35. Inline source-link non-blocking submission, non-transient retry stop & anchored failed-message ordering
+    prepare_submission_body = phone_context_sync.split("func prepareSubmission(", 1)[1].split("func tombstoneMacSession(", 1)[0]
+    android_conv_store = read("Apps/AndroidApp/app/src/main/java/com/momoagent/android/remote/ConversationStore.kt")
+    check(
+        "throw SyncError.sourceChanged" not in prepare_submission_body
+        and "if source.receipt == nil" in prepare_submission_body
+        and "(!task.needsReview && connectionState != .unavailable)" not in remote_store
+        and "(!task.deliveryFailed || task.backgroundMessageIDs != nil)" in remote_store,
+        "PhoneContextSync & RemoteTaskStore: inline momoagent://source/ links in text must never throw SyncError.sourceChanged or redundantly re-POST synced sources, and deliverPending must never auto-retry permanently failed tasks",
+    )
+    check(
+        "var afterMessageSeq: Int? = nil" in remote_store
+        and "insertedFailedBuckets" in chat_snapshot
+        and "func failedInsertionIndex(" in chat_snapshot
+        and "val afterMessageSeq: Int? = null" in android_conv_store
+        and "insertedFailedBuckets" in android_conv_store,
+        "RemoteTaskStore + ChatRenderSnapshot + Android ConversationStore: failed outbox messages must anchor via afterMessageSeq (with chronological fallback) instead of appending below newer confirmed messages",
+    )
+
+    # 36. First-principles iOS concurrency hygiene: zero blocking FFI on Swift cooperative pool,
+    #     nonisolated Tailnet streaming, off-MainActor HealthKit collection queries, feedback-loop-free
+    #     PhoneSources sync, and zero per-keystroke Task allocation in RemoteTaskStore.setDraft
+    tailscale_node_swift = read("Vendor/TailscaleKit/swift/TailscaleKit/TailscaleNode.swift")
+    check(
+        "Task.detached" not in tailscale_node_swift
+        and "TsnetMoMoStreamOpenAsync(" in tailscale_node_swift
+        and "TsnetMoMoStreamReadAsync(" in tailscale_node_swift
+        and "blockingFFIQueue" in tailscale_node_swift
+        and "//export TsnetMoMoStreamOpenAsync" in direct_go
+        and "//export TsnetMoMoStreamReadAsync" in direct_go
+        and "private nonisolated static func makeDirectChunkStream(" in embedded_tailnet
+        and "TailscaleNode.create(" in embedded_tailnet,
+        "TailscaleKit & EmbeddedTailnet: must never run blocking CGo FFI inside Task.detached on Swift's cooperative pool; hot-path streams must use goroutine-backed async callbacks and nonisolated chunk unfolding",
+    )
+    sources_read_body = phone_sources_reader.split("func read(", 1)[1].split("private nonisolated static func queryCalendarRecords", 1)[0]
+    check(
+        "updateMonitoring()" not in sources_read_body
+        and "guard didAppend else { return }" in phone_sources_reader
+        and "lastLocationRequestAt" in phone_sources_reader
+        and "lastSyncedDigest" in sources_sync_swift
+        and "handleSourceChange(" in sources_sync_swift,
+        "PhoneSourcesReader & PhoneSourcesSync: read(.visits) must not call updateMonitoring(), didUpdateLocations must only notify on actual appends, and PhoneSourcesSync must coalesce per-kind changes with content-digest idempotency",
+    )
+    check(
+        "private nonisolated static func readSnapshotOffMain(" in health_reader_swift
+        and "HKStatisticsCollectionQuery(" in health_reader_swift
+        and "lastSyncedDigest" in health_sync_swift
+        and "draftSaveWorkItem: DispatchWorkItem?" in remote_store
+        and "draftSaveTask" not in remote_store,
+        "PhoneHealthReader/Sync & RemoteTaskStore: HealthKit reads must run off MainActor via HKStatisticsCollectionQuery with digest idempotency, and RemoteTaskStore.setDraft must debounce via DispatchWorkItem without per-keystroke Task allocation",
+    )
+
+    # 37. Android transport security, multi-locale strings.xml parity, and WebView recovery/sanitizer parity
+    android_net_sec = read("Apps/AndroidApp/app/src/main/res/xml/network_security_config.xml")
+    android_agent_api = read("Apps/AndroidApp/app/src/main/java/com/momoagent/android/data/AgentApi.kt")
+    android_markdown_js = read("Apps/AndroidApp/app/src/main/assets/chat/markdown-document.js")
+    for violation in _find_android_cleartext_guard_violations(android_net_sec, android_agent_api):
+        FAILURES.append(f"Android cleartext security: {violation}")
+    for violation in _find_android_strings_violations(ROOT / "Apps/AndroidApp/app/src/main/res"):
+        FAILURES.append(f"Android strings.xml parity: {violation}")
+    for violation in _find_android_webview_violations(
+        ROOT / "Apps/AndroidApp/app/src/main/java",
+        android_markdown_js,
+    ):
+        FAILURES.append(f"Android WebView contract: {violation}")
 
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)

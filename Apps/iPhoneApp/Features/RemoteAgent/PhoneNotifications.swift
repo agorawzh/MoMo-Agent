@@ -7,7 +7,11 @@ import MoMoAgentClient
 @MainActor @Observable
 final class PhoneNotifications {
     private(set) var authorization: UNAuthorizationStatus = .notDetermined
-    private(set) var status: AgentPushStatus?
+    private var lastStatus: (clientID: UUID, value: AgentPushStatus)?
+    var status: AgentPushStatus? {
+        guard let lastStatus, agent?.connection != nil, lastStatus.clientID == agent?.desktopClientID else { return nil }
+        return lastStatus.value
+    }
     private(set) var busy = false
     private(set) var navigationRevision = 0
     private(set) var route = AgentNotificationRoute()
@@ -28,18 +32,21 @@ final class PhoneNotifications {
     @ObservationIgnored private var registeredID: UUID?
     @ObservationIgnored private var refreshing = false
     @ObservationIgnored private var revokePending = UserDefaults.standard.bool(forKey: "notifications.revokePending")
-    @ObservationIgnored private var enabled = UserDefaults.standard.object(forKey: "notifications.enabled") as? Bool ?? true
+    private var enabled = UserDefaults.standard.object(forKey: "notifications.enabled") as? Bool ?? true
     @ObservationIgnored private var polling: Task<Void,Never>?
     @ObservationIgnored private var failureReceiptIdentity: UUID?
     @ObservationIgnored private var reportedFailures: Set<String> = []
     @ObservationIgnored private var reportingFailures: Set<String> = []
     private var center: UNUserNotificationCenter { .current() }
     var title: String {
-        if status?.configured != true { return String(localized: "暂未启用") }
         if !enabled || authorization == .denied { return String(localized: "已关闭") }
-        return status?.registered == true ? String(localized: "已开启") : String(localized: "未开启")
+        if status?.configured != true { return String(localized: "暂未启用") }
+        return isOn && status?.registered == true ? String(localized: "已开启") : String(localized: "未开启")
     }
-    var allowed: Bool { authorization == .authorized || authorization == .provisional || authorization == .ephemeral }
+    private var allowed: Bool { authorization == .authorized || authorization == .provisional || authorization == .ephemeral }
+    // The switch represents this iPhone's consent, not the Mac's registration receipt.
+    var isOn: Bool { enabled && allowed }
+    var needsSystemSettings: Bool { authorization == .denied }
 
     func start() {
         Task {
@@ -83,12 +90,13 @@ final class PhoneNotifications {
         UIApplication.shared.registerForRemoteNotifications()
     }
     func refresh() async {
-        guard !refreshing, let agent, agent.store?.canContactServer != false, let client = agent.desktopClient else { return }
+        authorization = await center.notificationSettings().authorizationStatus
+        registerIfNeeded()
+        guard !Task.isCancelled, !refreshing, let agent, agent.store?.canContactServer != false, let client = agent.desktopClient else { return }
         refreshing = true
         let identity = agent.desktopClientID
         defer { refreshing = false }
-        authorization = await center.notificationSettings().authorizationStatus
-        registerIfNeeded()
+        var obtainedStatus = false
         do {
             if revokePending || !enabled || authorization == .denied {
                 try await client.revokePush()
@@ -98,29 +106,32 @@ final class PhoneNotifications {
             }
             let found = try await client.pushStatus()
             guard !Task.isCancelled, identity == agent.desktopClientID else { return }
-            status = found
+            obtainedStatus = true
+            lastStatus = (identity, found)
             if allowed && enabled, let token, registeredID != registrationID || found.enabled == false {
                 guard let topic = Bundle.main.bundleIdentifier,
-                      ["com.momoagent.ios", "com.momoagent.ios.beta"].contains(topic),
+                      ["com.xiyee.momoagent.ios", "com.momoagent.ios", "com.momoagent.ios.beta"].contains(topic),
                       let environment = Bundle.main.object(forInfoDictionaryKey: "MoMoPushEnvironment") as? String,
                       ["development","production"].contains(environment) else { return }
                 let registration = registrationID
                 let result = try await client.registerPush(token: token, registrationID: registration,
                     topic: topic, environment: environment)
                 guard !Task.isCancelled, identity == agent.desktopClientID else { return }
-                registeredID = registration; status = result
+                registeredID = registration; lastStatus = (identity, result)
             }
             await restoreTarget()
         } catch {
             // Push availability never replaces chat errors; only a proven revoked pairing stops its requests.
-            guard identity == agent.desktopClientID else { return }
+            guard !Task.isCancelled, identity == agent.desktopClientID else { return }
+            if !obtainedStatus { lastStatus = nil }
             if case AgentClientError.http(401, _, _, _) = error { agent.store?.recordConnectionFailure(error); route.clear() }
         }
     }
     func enable() async {
-        guard !busy, status?.configured == true else { return }
+        guard !busy else { return }
         busy = true; defer { busy = false }
-        if authorization == .denied {
+        authorization = await center.notificationSettings().authorizationStatus
+        if needsSystemSettings {
             if let url = URL(string: UIApplication.openSettingsURLString) { await UIApplication.shared.open(url) }
             return
         }
@@ -145,9 +156,14 @@ final class PhoneNotifications {
         focusedTarget = target
         navigationRevision += 1
         Task {
-            guard let agent else { return }
+            guard let agent, let store = agent.store, target.matches(store.connection) else { return }
             agent.connectionManager.wakeIfBackedOff()
-            await agent.store?.refresh(userInitiated: true)
+            if target.kind == "final" {
+                agent.prewarmForLaunch()
+                await store.catchUpInbox(throughMessageID: target.messageID)
+            } else {
+                await store.refresh(userInitiated: true)
+            }
             await restoreTarget()
         }
     }

@@ -125,17 +125,23 @@ def verify_only(output_dir: Path, catalog: dict) -> int:
     return 0
 
 
-def resolve_base_url(catalog_base_url: str, base_url_override: str | None) -> str:
+def resolve_base_urls(catalog: dict, base_url_override: str | None) -> list[str]:
     if base_url_override:
-        return base_url_override.rstrip("/") + "/"
+        return [base_url_override.rstrip("/") + "/"]
+    catalog_base_url = str(catalog["baseURL"])
     hf_endpoint = os.environ.get("HF_ENDPOINT", "").strip().rstrip("/")
     if hf_endpoint and catalog_base_url.startswith("https://huggingface.co/"):
-        return hf_endpoint + catalog_base_url[len("https://huggingface.co"):]
-    return catalog_base_url.rstrip("/") + "/"
+        return [hf_endpoint + catalog_base_url[len("https://huggingface.co"):]]
+    urls: list[str] = []
+    for raw in [catalog_base_url] + list(catalog.get("fallbackBaseURLs") or []):
+        normalized = str(raw).rstrip("/") + "/"
+        if normalized not in urls:
+            urls.append(normalized)
+    return urls
 
 
 def prepare(output_dir: Path, catalog: dict, base_url_override: str | None = None) -> None:
-    base_url = resolve_base_url(str(catalog["baseURL"]), base_url_override)
+    base_urls = resolve_base_urls(catalog, base_url_override)
     output_dir.mkdir(parents=True, exist_ok=True)
     staging_dir = output_dir / ".downloads"
     staging_dir.mkdir(parents=True, exist_ok=True)
@@ -143,6 +149,7 @@ def prepare(output_dir: Path, catalog: dict, base_url_override: str | None = Non
     files = catalog["files"]
     total_bytes = sum(int(e["byteCount"]) for e in files)
     done_bytes = 0
+    active_idx = 0
 
     for idx, entry in enumerate(files, start=1):
         rel = str(entry["path"])
@@ -157,19 +164,30 @@ def prepare(output_dir: Path, catalog: dict, base_url_override: str | None = Non
             continue
 
         partial = staging_dir / f"{asset.replace('/', '__')}.partial"
-        url = base_url + asset
-        print(f"[{idx}/{len(files)}] Downloading {rel} ({size / (1024 * 1024):.2f} MiB)...")
-        download_asset(url, partial, size)
-
-        actual_size = partial.stat().st_size if partial.exists() else -1
-        if actual_size != size:
-            partial.unlink(missing_ok=True)
-            raise ValueError(f"Size mismatch for {rel}: expected {size}, got {actual_size}")
-
-        actual_sha = sha256_file(partial)
-        if actual_sha != expected_sha:
-            partial.unlink(missing_ok=True)
-            raise ValueError(f"SHA-256 mismatch for {rel}: expected {expected_sha}, got {actual_sha}")
+        last_err: Exception | None = None
+        for offset in range(len(base_urls)):
+            source_idx = (active_idx + offset) % len(base_urls)
+            url = base_urls[source_idx] + asset
+            print(f"[{idx}/{len(files)}] Downloading {rel} ({size / (1024 * 1024):.2f} MiB) from {base_urls[source_idx]}...")
+            try:
+                download_asset(url, partial, size)
+                actual_size = partial.stat().st_size if partial.exists() else -1
+                if actual_size != size:
+                    partial.unlink(missing_ok=True)
+                    raise ValueError(f"Size mismatch for {rel}: expected {size}, got {actual_size}")
+                actual_sha = sha256_file(partial)
+                if actual_sha != expected_sha:
+                    partial.unlink(missing_ok=True)
+                    raise ValueError(f"SHA-256 mismatch for {rel}: expected {expected_sha}, got {actual_sha}")
+                active_idx = source_idx
+                last_err = None
+                break
+            except Exception as exc:
+                last_err = exc
+                if offset + 1 < len(base_urls):
+                    print(f"[{idx}/{len(files)}] Mirror failed ({exc}), trying fallback mirror...", file=sys.stderr)
+        if last_err is not None:
+            raise last_err
 
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(partial), str(target))

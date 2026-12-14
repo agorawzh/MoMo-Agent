@@ -404,7 +404,8 @@ struct TodayMagazineView: View {
                 pager.snapshot = newSnap
                 let layoutChanged = abs(oldSnap.viewportWidth - newSnap.viewportWidth) > 0.5
                     || abs(oldSnap.contentWidth - newSnap.contentWidth) > 0.5
-                if layoutChanged, newSnap.viewportWidth > 0, newSnap.contentWidth >= newSnap.viewportWidth {
+                if (layoutChanged || pager.pendingDaysSync),
+                   newSnap.viewportWidth > 0, newSnap.contentWidth >= newSnap.viewportWidth {
                     // Defer scrollTo outside the active onScrollGeometryChange transaction so SwiftUI
                     // never logs "tried to update multiple times per frame" or stalls layout mid-scroll.
                     Task { @MainActor in
@@ -493,9 +494,39 @@ struct TodayMagazineView: View {
     #if os(iOS)
     private func isPagerAligned(to day: String, in days: [String]) -> Bool {
         guard days.count > 1 else { return true }
-        return pager.snapshot.viewportWidth > 1
+        let width = pager.snapshot.viewportWidth
+        let expectedContentWidth = CGFloat(days.count) * width
+        return width > 1
+            && abs(pager.snapshot.contentWidth - expectedContentWidth) <= 1.5
             && pager.snapshot.isAligned
             && pager.nearestDay(in: days) == day
+    }
+
+    private func scrollPager(to day: String, in days: [String], animated: Bool = false, snappy: Bool = false) {
+        let width = pager.snapshot.viewportWidth
+        let contentWidth = pager.snapshot.contentWidth
+        let applyScroll: () -> Void
+        if width > 1,
+           let index = days.firstIndex(of: day),
+           contentWidth >= CGFloat(days.count) * width - 1.5 {
+            pager.pendingDaysSync = false
+            let targetX = CGFloat(index) * width
+            if let currentX = scrollPosition.point?.x, abs(currentX - targetX) <= 0.5 {
+                applyScroll = { scrollPosition.scrollTo(id: day, anchor: .leading) }
+            } else {
+                applyScroll = { scrollPosition.scrollTo(x: targetX) }
+            }
+        } else {
+            pager.pendingDaysSync = true
+            applyScroll = { scrollPosition.scrollTo(id: day, anchor: .leading) }
+        }
+        if animated && !reduceMotion {
+            withAnimation(snappy ? .snappy(duration: 0.28) : .smooth(duration: 0.25)) {
+                applyScroll()
+            }
+        } else {
+            applyScroll()
+        }
     }
 
     private func syncPagerToActiveDayIfNeeded(in days: [String]) {
@@ -507,9 +538,11 @@ struct TodayMagazineView: View {
             pager.pendingDaysSync = true
             return
         }
-        pager.pendingDaysSync = false
-        guard !isPagerAligned(to: activeDay, in: days) else { return }
-        scrollPosition.scrollTo(id: activeDay, anchor: .leading)
+        guard !isPagerAligned(to: activeDay, in: days) else {
+            pager.pendingDaysSync = false
+            return
+        }
+        scrollPager(to: activeDay, in: days)
     }
 
     private func updatePagerStuckState() {
@@ -540,8 +573,7 @@ struct TodayMagazineView: View {
             }
         }
         if pager.pendingDaysSync {
-            pager.pendingDaysSync = false
-            scrollPosition.scrollTo(id: activeDay, anchor: .leading)
+            scrollPager(to: activeDay, in: days)
         }
     }
 
@@ -559,9 +591,7 @@ struct TodayMagazineView: View {
         }
         pager.pendingDaysSync = false
         isPagerStuck = false
-        withAnimation(reduceMotion ? nil : .smooth(duration: 0.25)) {
-            scrollPosition.scrollTo(id: target, anchor: .leading)
-        }
+        scrollPager(to: target, in: days, animated: true)
     }
     #endif
 
@@ -572,13 +602,7 @@ struct TodayMagazineView: View {
         pager.pendingDaysSync = false
         isPagerStuck = false
         pagedDay = targetDay
-        if animated && !reduceMotion {
-            withAnimation(.snappy(duration: 0.28)) {
-                scrollPosition.scrollTo(id: targetDay, anchor: .leading)
-            }
-        } else {
-            scrollPosition.scrollTo(id: targetDay, anchor: .leading)
-        }
+        scrollPager(to: targetDay, in: chronologicalDays, animated: animated, snappy: true)
         Task { await store.selectDay(targetDay) }
         #else
         Task { await store.selectDay(targetDay) }

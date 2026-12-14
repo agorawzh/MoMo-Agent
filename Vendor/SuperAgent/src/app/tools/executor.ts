@@ -2,7 +2,7 @@
 import { z } from 'zod'
 import { momoComputerTools } from './momo-computer.ts'
 import { momoPimTools } from './momo-pim.ts'
-import { liveTicket, type EngineForExecutor, type Ticket } from '../../core/index.ts'
+import { explicitMomoChat, liveTicket, type EngineForExecutor, type Ticket } from '../../core/index.ts'
 import { IM_WORDS } from '../../infra/text.ts'
 import { claimPull, readPull } from '../../sources/github-pull.ts'
 import type { SourceContext } from '../../sources/host.ts'
@@ -81,6 +81,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
       schema: z.object({
         state: z.enum(['progress', 'ready', 'blocked', 'failed', 'dropped']),
         summary: z.string().min(1),
+        result_text: z.string().trim().min(1).max(8000).optional().describe('For explicit MoMo chat: required for ready, optional for a final failed report without an open question. This is the final message the owner sees; include verified actions, limitations, and any choice card, but no internal paths, diagnostics, or secrets.'),
         human_action: z.string().trim().min(1).max(1000).nullish().describe('One concrete question for a person, also with state=progress; omit to keep the pending one, null to clear it.'),
         question_for_trigger_id: z.string().optional().describe('With human_action: the human message that raised the question, which is asked where that person wrote.'),
         pr_number: z.number().int().positive().nullish().describe(`The ticket's PR: its source PR, or one by ${host.github.deployment.github.login} from a branch named after this ticket (DSH_SUPERAGENT_NAME).`),
@@ -89,12 +90,17 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
       execute: async (args, signal) => {
         const current = host.store.tickets.get(ticketId)
         if (!current || !liveTicket(current)) throw new Error('Ticket ended (PR was closed or work finished); do not resume it')
-        if (current.mandate.strength === 'explicit' && (args.state === 'blocked' || args.state === 'failed')
-          && !args.human_action && !(current.attention && args.human_action === undefined) && !args.reply_to_trigger_id) {
-          const origin = host.store.triggers.get(current.origin.triggerId)
-          if (origin?.human && origin.channel?.source === 'momo' && origin.channel.address.stream === 'chat') {
-            throw new Error(`The person is waiting in chat. Diagnose what you can. If you need their input, put one question they can answer here in human_action. If no input is needed, give the verified partial result and blocker in summary with reply_to_trigger_id=${origin.id}.`)
-          }
+        const origin = host.store.triggers.get(current.origin.triggerId)
+        const explicitChat = explicitMomoChat(current, origin)
+        const waiting = args.human_action || (current.attention && args.human_action === undefined)
+        const chatResult = explicitChat && (args.state === 'ready' || (args.state === 'failed' && !waiting && !!args.result_text))
+        if (chatResult && !args.result_text) {
+          throw new Error('The task is not closed yet. Report ready again with result_text for the owner; do not repeat the work.')
+        }
+        if (args.result_text && !chatResult) throw new Error('result_text is only for ready or final failed on explicit MoMo chat tickets')
+        if (explicitChat && !chatResult && (args.state === 'blocked' || args.state === 'failed')
+          && !waiting && !args.reply_to_trigger_id) {
+          throw new Error(`The person is waiting in chat. Diagnose what you can. If you need their input, put one question they can answer here in human_action. If no input is needed, give the verified partial result and blocker in summary with reply_to_trigger_id=${current.origin.triggerId}.`)
         }
         const pull = args.pr_number != null ? await readPull(host.github, args.pr_number, signal) : undefined
         // Claim the PR, record the report, and queue the relay atomically so a rejected PR claim or invalid report leaves no partial state, and a recorded report always reaches the main Session.
@@ -102,9 +108,16 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
           const refused = pull && claimPull(host.github, ticketId, pull)
           if (refused) throw new Error(refused)
           const report = { state: args.state, summary: args.summary, ...(args.human_action !== undefined ? { question: args.human_action } : {}),
+            ...(chatResult && args.state === 'failed' ? { finalFailure: true } : {}),
             ...(args.question_for_trigger_id ? { askedBy: args.question_for_trigger_id } : {}),
-            ...(args.reply_to_trigger_id ? { answers: args.reply_to_trigger_id } : {}) }
+            ...(args.reply_to_trigger_id && !chatResult ? { answers: args.reply_to_trigger_id } : {}) }
           const updated = host.engine.report(ticketId, report)
+          // Commit the final reply with the report. A model relay is not a delivery receipt.
+          if (args.result_text) {
+            const reply = host.engine.reply({ purpose: 'result', ticketId, text: args.result_text, durableChatResult: true })
+            host.store.tickets.save({ ...updated, chatResultReplyId: reply.id })
+            return { reported: true, notification: 'chat_outbox', delivery: reply.status }
+          }
           const relay = reportRelay(updated, report)
           if (relay) host.sessions.relay(relay.id, relay.text)
           const notification = relay ? 'orchestrator' : 'internal_only'

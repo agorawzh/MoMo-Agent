@@ -12,6 +12,10 @@ spec = importlib.util.spec_from_file_location("momo_agent", ROOT / "Apps/MacApp/
 runtime = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runtime)
 
+sa_spec = importlib.util.spec_from_file_location("superagent_runtime", ROOT / "Apps/MacApp/Runtime/superagent_runtime.py")
+sa_runtime = importlib.util.module_from_spec(sa_spec)
+sa_spec.loader.exec_module(sa_runtime)
+
 
 class BundledRuntimeTests(unittest.TestCase):
     def test_offline_bundle_uses_its_interpreter_and_preserves_existing_data(self):
@@ -26,10 +30,10 @@ class BundledRuntimeTests(unittest.TestCase):
             (root / "runtime-manifest.json").write_text(json.dumps(manifest))
             data = Path(tmp) / "data"
             runtime.initialize(data, 19000)
-            (data / "runtime/engine.json").write_text('{"engine":"hermes","proactive_mode":"auto"}\n')
+            (data / "runtime/engine.json").write_text('{"engine":"superagent","proactive_mode":"auto"}\n')
             before = {str(p.relative_to(data)): p.read_bytes() for p in data.rglob("*") if p.is_file()}
             with patch.object(runtime, "REPOSITORY", root), patch.object(runtime, "fingerprint", return_value=fingerprint), \
-                    patch.object(runtime, "prepare_access") as install, patch.object(runtime.subprocess, "run") as child:
+                    patch.object(runtime, "prepare_python_packages") as install, patch.object(runtime.subprocess, "run") as child:
                 runtime._prepare_base_python(data)
                 self.assertEqual(runtime.prepared_python(data), executable)
                 install.assert_not_called()
@@ -44,6 +48,40 @@ class BundledRuntimeTests(unittest.TestCase):
             executable.unlink()
             with patch.object(runtime, "REPOSITORY", root), self.assertRaises(ValueError):
                 runtime.prepared_python(data)
+
+    def test_offline_bundle_superagent_prepares_without_system_node_or_pnpm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "Moved App/AgentRuntime"
+            root.mkdir(parents=True)
+            (root / "runtime-manifest.json").write_text('{"schema_version":1}\n')
+            node_bin = root / "node/bin/node"
+            node_bin.parent.mkdir(parents=True)
+            node_bin.write_text("#!/bin/sh\n")
+            node_bin.chmod(0o755)
+            dsh_bin = root / "superagent/node_modules/.bin/dsh"
+            dsh_bin.parent.mkdir(parents=True)
+            dsh_bin.write_text("#!/bin/sh\n")
+            dsh_bin.chmod(0o755)
+            bundle_src = ROOT / "Vendor/SuperAgent/lib/index.js"
+            installed_bundle = root / "superagent/node_modules/dsh-superagent/lib/index.js"
+            installed_bundle.parent.mkdir(parents=True)
+            installed_bundle.write_bytes(bundle_src.read_bytes())
+            fp = sa_runtime.superagent_fingerprint()
+            marker = {k: v for k, v in fp.items() if k != "source"}
+            (root / "superagent/prepared.json").write_text(json.dumps(marker))
+            data = Path(tmp) / "data"
+            runtime.initialize(data, 19001)
+            phases = []
+            with patch.object(sa_runtime, "REPOSITORY", root), \
+                    patch.object(sa_runtime.shutil, "which", return_value=None), \
+                    patch.object(sa_runtime.subprocess, "run") as run_mock:
+                sa_runtime.prepare_superagent(data, {"PATH": "/usr/bin:/bin"}, progress=phases.append)
+                self.assertEqual(sa_runtime.prepared_dsh_binary(data), dsh_bin)
+                env = sa_runtime.node_environment({"PATH": "/usr/bin:/bin"})
+                self.assertTrue(env["PATH"].startswith(str(node_bin.parent) + ":"))
+                run_mock.assert_not_called()
+            self.assertEqual(phases, ["ready"])
+            self.assertFalse((data / "runtime/superagent").exists())
 
 
 class RuntimeTests(unittest.TestCase):
@@ -122,24 +160,9 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(runtime.profile_directory(self.data), self.data / "hermes")
         self.assertFalse(profile.exists())
 
-    def test_network_dependency_upgrade_preserves_agent_fingerprint_and_identity(self):
-        connection = runtime.initialize(self.data, 8765)
-        (self.data / 'runtime/engine.json').write_text('{"engine":"hermes","proactive_mode":"auto"}\n')
-        executable = self.data / 'runtime/venv/bin/python'; executable.parent.mkdir(parents=True); executable.touch()
-        record = runtime.fingerprint(); record.pop('access_lock_sha256')
-        marker = self.data / 'runtime/prepared.json'; marker.write_text(json.dumps(record))
-        phases = []
-        with patch.object(runtime, 'prepare_access') as install:
-            runtime._prepare_base_python(self.data, progress=phases.append)
-            install.assert_called_once_with(self.data)
-        self.assertEqual(['connection', 'ready'], phases)
-        self.assertEqual(runtime.fingerprint(), json.loads(marker.read_text()))
-        self.assertEqual(connection, runtime.read_connection(self.data))
-        self.assertEqual(executable, runtime.prepared_python(self.data))
-
     def prepared_fixture(self):
         runtime.initialize(self.data, 8765)
-        (self.data / 'runtime/engine.json').write_text('{"engine":"hermes","proactive_mode":"auto"}\n')
+        (self.data / 'runtime/engine.json').write_text('{"engine":"superagent","proactive_mode":"auto"}\n')
         executable = self.data / 'runtime/venv/bin/python'
         executable.parent.mkdir(parents=True)
         executable.write_bytes(b'existing interpreter')
@@ -154,10 +177,9 @@ class RuntimeTests(unittest.TestCase):
         memory = self.data / 'profile/MEMORY.md'
         memory.write_text('User-owned memory remains unchanged.')
         preserved = {p: p.read_bytes() for p in self.data.rglob('*') if p.is_file() and p != marker}
-        # Starting directly after an app update must work even before maintenance.
         self.assertEqual(executable, runtime.prepared_python(self.data))
         phases = []
-        with patch.object(runtime, 'prepare_access') as install:
+        with patch.object(runtime, 'prepare_python_packages') as install:
             runtime._prepare_base_python(self.data, progress=phases.append)
             runtime._prepare_base_python(self.data, progress=phases.append)
             install.assert_not_called()
@@ -166,71 +188,43 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(0o600, marker.stat().st_mode & 0o777)
         self.assertEqual(preserved, {p: p.read_bytes() for p in preserved})
 
-    def test_source_move_does_not_hide_actual_agent_dependency_changes(self):
+    def test_upstream_commit_change_rejects_stale_source_venv(self):
         _, marker, record = self.prepared_fixture()
-        for field in ['lock_sha256', 'manifest_sha256', 'upstream_commit', 'extras']:
-            with self.subTest(field=field):
-                changed = dict(record); changed[field] = 'different'
-                marker.write_text(json.dumps(changed))
-                with patch.object(runtime, 'prepare_access') as install:
-                    with self.assertRaises(ValueError): runtime.prepared_python(self.data)
-                    with self.assertRaisesRegex(ValueError, 'Agent dependencies changed'):
-                        runtime._prepare_base_python(self.data)
-                    install.assert_not_called()
-                self.assertEqual(changed, json.loads(marker.read_text()))
+        changed = dict(record, upstream_commit='different')
+        marker.write_text(json.dumps(changed))
+        with patch.object(runtime, 'prepare_python_packages') as install:
+            with self.assertRaises(ValueError):
+                runtime.prepared_python(self.data)
+            with self.assertRaisesRegex(ValueError, 'Agent dependencies changed'):
+                runtime._prepare_base_python(self.data)
+            install.assert_not_called()
+        self.assertEqual(changed, json.loads(marker.read_text()))
 
-    def test_source_move_and_network_upgrade_keep_failure_retryable(self):
-        _, marker, record = self.prepared_fixture()
-        record['access_lock_sha256'] = 'older-adapter'
-        marker.write_text(json.dumps(record))
-        with patch.object(runtime, 'prepare_access', side_effect=OSError('offline')):
-            with self.assertRaises(OSError): runtime._prepare_base_python(self.data)
-        self.assertEqual(record, json.loads(marker.read_text()))
-        with self.assertRaises(ValueError): runtime.prepared_python(self.data)
-        with patch.object(runtime, 'prepare_access') as install:
-            runtime._prepare_base_python(self.data)
-            install.assert_called_once_with(self.data)
-        self.assertEqual(runtime.fingerprint(), json.loads(marker.read_text()))
-
-    def test_existing_source_environment_upgrades_claude_and_retries_after_failure(self):
+    def test_runtime_lock_upgrade_in_place_keeps_failure_retryable(self):
         executable, marker, record = self.prepared_fixture()
-        record["extras"] = ["mcp", "messaging"]
+        record['runtime_lock_sha256'] = 'older-lock'
         marker.write_text(json.dumps(record))
-        with (
-            patch.object(runtime, "child_environment", return_value={}),
-            patch.object(runtime.subprocess, "run", side_effect=OSError("offline")),
-            self.assertRaises(OSError),
-        ):
-            runtime._prepare_base_python(self.data)
+        with patch.object(runtime, 'prepare_python_packages', side_effect=OSError('offline')):
+            with self.assertRaises(OSError):
+                runtime._prepare_base_python(self.data)
         self.assertEqual(record, json.loads(marker.read_text()))
-        with (
-            patch.object(runtime, "child_environment", return_value={}),
-            patch.object(runtime.subprocess, "run") as sync,
-            patch.object(runtime, "prepare_access"),
-        ):
-            runtime._prepare_base_python(self.data)
-        self.assertIn("anthropic", sync.call_args.args[0])
-        self.assertIn("--inexact", sync.call_args.args[0])
-        self.assertEqual(runtime.prepared_python(self.data), executable)
+        with self.assertRaises(ValueError):
+            runtime.prepared_python(self.data)
+        phases = []
+        with patch.object(runtime, 'prepare_python_packages') as install:
+            runtime._prepare_base_python(self.data, progress=phases.append)
+            install.assert_called_once_with(self.data, executable=executable)
+        self.assertEqual(['connection', 'ready'], phases)
+        self.assertEqual(runtime.fingerprint(), json.loads(marker.read_text()))
 
     def test_missing_python_is_not_accepted_after_a_source_move(self):
         executable, marker, record = self.prepared_fixture()
         executable.unlink()
-        with self.assertRaises(ValueError): runtime.prepared_python(self.data)
-        with self.assertRaises(ValueError): runtime._prepare_base_python(self.data)
+        with self.assertRaises(ValueError):
+            runtime.prepared_python(self.data)
+        with self.assertRaises(ValueError):
+            runtime._prepare_base_python(self.data)
         self.assertEqual(record, json.loads(marker.read_text()))
-
-    def test_failed_network_upgrade_does_not_mark_environment_prepared(self):
-        runtime.initialize(self.data, 8765)
-        executable = self.data / 'runtime/venv/bin/python'; executable.parent.mkdir(parents=True); executable.touch()
-        record = runtime.fingerprint(); record.pop('access_lock_sha256')
-        marker = self.data / 'runtime/prepared.json'; marker.write_text(json.dumps(record))
-        phases = []
-        with patch.object(runtime, 'prepare_access', side_effect=OSError('offline')):
-            with self.assertRaises(OSError): runtime._prepare_base_python(self.data, progress=phases.append)
-        self.assertEqual(['connection'], phases)
-        self.assertEqual(record, json.loads(marker.read_text()))
-        with self.assertRaises(ValueError): runtime.prepared_python(self.data)
 
 
 if __name__ == "__main__":

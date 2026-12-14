@@ -2,7 +2,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import { Setup } from '../src/app/setup.ts'
 import { candidateCard } from '../src/app/links.ts'
@@ -16,7 +16,7 @@ import { MomoConfigSchema, SOURCE, momoKind, momoThreadContext, momoTrigger, pol
 import { SourceRegistry } from '../src/sources/registry.ts'
 import type { SourceContext } from '../src/sources/host.ts'
 import type { ReceiveResult, Thread, Trigger } from '../src/core/index.ts'
-import { testMachine } from './fixtures/deployment.ts'
+import { testDeployment, testMachine } from './fixtures/deployment.ts'
 
 const emptyThread = (id: string): Thread => ({
   key: `momo:${id}`,
@@ -148,6 +148,16 @@ describe('momoKind policy and loopback bridge', () => {
     const offPolicy = settingsPolicy(offSettings, offSources)
     expect(offPolicy.gate(recording, participatingThread, [])).toMatchObject({ admissible: false })
     expect(offPolicy.gate(transcriptTrigger, emptyThread('transcript:rec-1'), [])).toMatchObject({ admissible: false })
+  })
+
+  it('passes the stored outcome of a delayed result to the gateway', async () => {
+    const commands = new Commands(() => testDeployment({ stateDir: dir }), {}, new AbortController().signal)
+    const send = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json({ status: 'sent' }))
+    try {
+      await sendMomo({ commands }, { id: 'result', kind: 'reply', ticketId: 'one', text: '未修改。',
+        resultOutcome: 'failed', channel: { source: 'momo', thread: 'chat:one', address: { messageId: 'first' } } })
+      expect(JSON.parse(String(send.mock.calls[0]?.[1]?.body))).toMatchObject({ id: 'result', result_outcome: 'failed' })
+    } finally { send.mockRestore() }
   })
 
   it('polls triggers, reads thread context, and posts outbound messages with bridge secret', async () => {

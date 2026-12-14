@@ -45,6 +45,48 @@ public typealias IPAddresses = (ip4: String?, ip6: String?)
 /// compiler checked thread-safe Swift 6.
 public actor TailscaleNode {
 
+    /// Dedicated non-cooperative concurrent queue for synchronous/blocking CGo control FFI calls.
+    /// Swift Concurrency's cooperative thread pool has a small fixed width (matching CPU core count)
+    /// and must NEVER be blocked by synchronous C/Go calls.
+    private static let blockingFFIQueue = DispatchQueue(
+        label: "com.tailscale.kit.blocking-ffi",
+        qos: .utility,
+        attributes: .concurrent
+    )
+
+    private nonisolated static func runBlockingFFI<T: Sendable>(
+        qos: DispatchQoS = .utility,
+        _ work: @escaping @Sendable () throws -> T
+    ) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            blockingFFIQueue.async(qos: qos) {
+                do {
+                    continuation.resume(returning: try work())
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private nonisolated static func runBlockingFFI<T: Sendable>(
+        qos: DispatchQoS = .utility,
+        _ work: @escaping @Sendable () -> T
+    ) async -> T {
+        await withCheckedContinuation { continuation in
+            blockingFFIQueue.async(qos: qos) {
+                continuation.resume(returning: work())
+            }
+        }
+    }
+
+    /// Asynchronously constructs and starts a `TailscaleNode` off Swift Concurrency's cooperative pool.
+    public nonisolated static func create(config: Configuration, logger: LogSink?) async throws -> TailscaleNode {
+        try await runBlockingFFI(qos: .userInitiated) {
+            try TailscaleNode(config: config, logger: logger)
+        }
+    }
+
     /// Process-wide outbound control/DERP proxy. Tailnet application traffic
     /// continues to use the node's authenticated private SOCKS transport.
     public nonisolated static func configureProxy(mode: String, address: String = "") throws {
@@ -118,10 +160,10 @@ public actor TailscaleNode {
         self.tailscale = nil
         loopbackConfig = nil
         logger?.log("Closing Tailscale: \(handle)")
-        let (res, errMsg): (Int32, String) = await Task.detached {
+        let (res, errMsg): (Int32, String) = await Self.runBlockingFFI {
             let code = tailscale_close(handle)
             return (code, code == 0 ? "" : "tailscale_close failed (\(code))")
-        }.value
+        }
         guard res == 0 else {
             throw TailscaleError.fromPosixErrCode(res, errMsg)
         }
@@ -166,10 +208,10 @@ public actor TailscaleNode {
 
     public func logout() async throws {
         guard let handle = tailscale else { throw TailscaleError.badInterfaceHandle }
-        let (result, errMsg): (Int32, String) = await Task.detached {
+        let (result, errMsg): (Int32, String) = await Self.runBlockingFFI {
             let code = TsnetMoMoLogout(handle)
             return (code, code == 0 ? "" : handle.getErrorMessage())
-        }.value
+        }
         guard result == 0 else { throw TailscaleError.fromPosixErrCode(result, errMsg) }
     }
 
@@ -187,7 +229,7 @@ public actor TailscaleNode {
     /// without restarting the underlying tsnet.Server.
     public func ensureClientProxy(forceRebind: Bool = false) async throws -> ClientProxyConfig {
         guard let handle = tailscale else { throw TailscaleError.badInterfaceHandle }
-        return try await Task.detached {
+        return try await Self.runBlockingFFI(qos: .userInitiated) {
             let addrBuf = UnsafeMutablePointer<Int8>.allocate(capacity: 64)
             let tokBuf = UnsafeMutablePointer<Int8>.allocate(capacity: 33)
             defer {
@@ -199,20 +241,20 @@ public actor TailscaleNode {
                 throw TailscaleError.fromPosixErrCode(res, handle.getErrorMessage())
             }
             return ClientProxyConfig(address: String(cString: addrBuf), token: String(cString: tokBuf))
-        }.value
+        }
     }
 
     /// Triggers Tailscale's in-memory foreground wake sequence (rebind + restun + optional DERP break)
     /// and flushes idle upstream connections without tearing down the node.
     public func wake(breakDERP: Bool = false) async {
         guard let handle = tailscale else { return }
-        _ = await Task.detached { TsnetMoMoWake(handle, breakDERP ? 1 : 0) }.value
+        _ = await Self.runBlockingFFI { TsnetMoMoWake(handle, breakDERP ? 1 : 0) }
     }
 
     /// Runs a LocalAPI ping (`disco` or `TSMP`) through tsnet's in-memory LocalClient.
     public func ping(peer: String, kind: String, timeoutMs: Int32 = 3000) async throws -> Data {
         guard let handle = tailscale else { throw TailscaleError.badInterfaceHandle }
-        return try await Task.detached {
+        return try await Self.runBlockingFFI {
             var out: UnsafeMutablePointer<CChar>?
             let res = TsnetMoMoPing(handle, peer, kind, timeoutMs, &out)
             guard res == 0, let out else {
@@ -220,13 +262,13 @@ public actor TailscaleNode {
             }
             defer { free(out) }
             return Data(bytes: out, count: strlen(out))
-        }.value
+        }
     }
 
     /// Starts interactive login through tsnet's in-memory LocalClient (no loopback TCP socket).
     public func startLoginInteractiveInMemory() async throws {
         guard let handle = tailscale else { throw TailscaleError.badInterfaceHandle }
-        let res = await Task.detached { TsnetMoMoLoginInteractive(handle) }.value
+        let res = await Self.runBlockingFFI(qos: .userInitiated) { TsnetMoMoLoginInteractive(handle) }
         guard res == 0 else {
             throw TailscaleError.fromPosixErrCode(res, handle.getErrorMessage())
         }
@@ -279,32 +321,60 @@ public actor TailscaleNode {
             }
         }
 
+        private var isClosed: Bool {
+            lock.withLock { streamID == nil }
+        }
+
+        private final class ReadContinuationBox: @unchecked Sendable {
+            let continuation: CheckedContinuation<Data?, Error>
+            let stream: DirectHTTPStream
+            init(_ continuation: CheckedContinuation<Data?, Error>, stream: DirectHTTPStream) {
+                self.continuation = continuation
+                self.stream = stream
+            }
+        }
+
         public func readChunk(maxBytes: Int = 65536) async throws -> Data? {
             let id: Int32? = lock.withLock { streamID }
             guard let id else { return nil }
             let cap = max(1024, min(maxBytes, 256 * 1024))
             return try await withTaskCancellationHandler {
-                try await Task.detached(priority: .userInitiated) {
-                    var buffer = Data(count: cap)
-                    let result: Int32 = buffer.withUnsafeMutableBytes { raw in
-                        guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return -5 }
-                        return TsnetMoMoStreamRead(id, ptr, cap)
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data?, Error>) in
+                    let box = ReadContinuationBox(continuation, stream: self)
+                    let ctx = Unmanaged.passRetained(box).toOpaque()
+                    TsnetMoMoStreamReadAsync(id, cap, ctx) { rawCtx, result, dataPtr in
+                        guard let rawCtx else {
+                            if let dataPtr { free(dataPtr) }
+                            return
+                        }
+                        let box = Unmanaged<ReadContinuationBox>.fromOpaque(rawCtx).takeRetainedValue()
+                        if result > 0, let dataPtr {
+                            let data = Data(bytesNoCopy: dataPtr, count: Int(result), deallocator: .free)
+                            box.continuation.resume(returning: data)
+                            return
+                        }
+                        if let dataPtr { free(dataPtr) }
+                        if result == 0 {
+                            box.continuation.resume(returning: nil)
+                            return
+                        }
+                        if result == -6, box.stream.isClosed {
+                            box.continuation.resume(throwing: CancellationError())
+                            return
+                        }
+                        box.continuation.resume(throwing: TailscaleNode.mapDirectError(result))
                     }
-                    if result > 0 {
-                        buffer.count = Int(result)
-                        return buffer
-                    }
-                    if result == 0 {
-                        return nil
-                    }
-                    if result == -6, (Task.isCancelled || self.lock.withLock { self.streamID == nil }) {
-                        throw CancellationError()
-                    }
-                    throw TailscaleNode.mapDirectError(result)
-                }.value
+                }
             } onCancel: {
                 self.close()
             }
+        }
+    }
+
+    private final class OpenStreamContinuationBox: @unchecked Sendable {
+        let continuation: CheckedContinuation<DirectHTTPStream, Error>
+        init(_ continuation: CheckedContinuation<DirectHTTPStream, Error>) {
+            self.continuation = continuation
         }
     }
 
@@ -357,31 +427,40 @@ public actor TailscaleNode {
             throw TailscaleNode.mapDirectError(preallocID)
         }
         let stream = try await withTaskCancellationHandler {
-            try await Task.detached(priority: .userInitiated) {
-                var metaPtr: UnsafeMutablePointer<CChar>?
-                let streamID: Int32
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<DirectHTTPStream, Error>) in
+                let box = OpenStreamContinuationBox(continuation)
+                let ctx = Unmanaged.passRetained(box).toOpaque()
+                let callback: TsnetMoMoStreamOpenCallback = { rawCtx, streamID, metaPtr in
+                    defer {
+                        if let metaPtr { free(metaPtr) }
+                    }
+                    guard let rawCtx else {
+                        if streamID > 0 { _ = TsnetMoMoStreamClose(streamID) }
+                        return
+                    }
+                    let box = Unmanaged<OpenStreamContinuationBox>.fromOpaque(rawCtx).takeRetainedValue()
+                    guard streamID > 0, let metaPtr else {
+                        box.continuation.resume(throwing: TailscaleNode.mapDirectError(streamID))
+                        return
+                    }
+                    do {
+                        let metaData = Data(bytes: metaPtr, count: strlen(metaPtr))
+                        let metadata = try JSONDecoder().decode(DirectHTTPMetadata.self, from: metaData)
+                        box.continuation.resume(returning: DirectHTTPStream(streamID: streamID, metadata: metadata))
+                    } catch {
+                        _ = TsnetMoMoStreamClose(streamID)
+                        box.continuation.resume(throwing: error)
+                    }
+                }
                 if let bodyCopy, !bodyCopy.isEmpty {
-                    streamID = bodyCopy.withUnsafeBytes { raw in
+                    bodyCopy.withUnsafeBytes { raw in
                         let ptr = raw.bindMemory(to: UInt8.self).baseAddress
-                        return TsnetMoMoStreamOpenWithID(handle, preallocID, jsonString, ptr, bodyCopy.count, &metaPtr)
+                        TsnetMoMoStreamOpenAsync(handle, preallocID, jsonString, ptr, bodyCopy.count, ctx, callback)
                     }
                 } else {
-                    streamID = TsnetMoMoStreamOpenWithID(handle, preallocID, jsonString, nil, 0, &metaPtr)
+                    TsnetMoMoStreamOpenAsync(handle, preallocID, jsonString, nil, 0, ctx, callback)
                 }
-                guard streamID > 0, let metaPtr else {
-                    if let metaPtr { free(metaPtr) }
-                    throw TailscaleNode.mapDirectError(streamID)
-                }
-                defer { free(metaPtr) }
-                do {
-                    let metaData = Data(bytes: metaPtr, count: strlen(metaPtr))
-                    let metadata = try JSONDecoder().decode(DirectHTTPMetadata.self, from: metaData)
-                    return DirectHTTPStream(streamID: streamID, metadata: metadata)
-                } catch {
-                    _ = TsnetMoMoStreamClose(streamID)
-                    throw error
-                }
-            }.value
+            }
         } onCancel: {
             _ = TsnetMoMoStreamClose(preallocID)
         }
@@ -396,7 +475,7 @@ public actor TailscaleNode {
     public func resetLane(_ lane: String? = nil) async {
         guard let handle = tailscale else { return }
         let target = lane ?? "*"
-        _ = await Task.detached { TsnetMoMoResetLane(handle, target) }.value
+        _ = await Self.runBlockingFFI { TsnetMoMoResetLane(handle, target) }
     }
 
     /// Brings up the Tailscale server
@@ -410,9 +489,8 @@ public actor TailscaleNode {
         }
 
         logger?.log("Bringing Tailscale up :\(tailscale)")
-        // up() is locking pending successful login.  Run in a detached task so we
-        // don't block the actor.
-        let res = await Task.detached { tailscale_up(tailscale) }.value
+        // up() blocks until login/startup completes; run off Swift's cooperative pool.
+        let res = await Self.runBlockingFFI { tailscale_up(tailscale) }
 
         guard res == 0 else {
             throw TailscaleError.fromPosixErrCode(res, tailscale.getErrorMessage())
@@ -435,7 +513,7 @@ public actor TailscaleNode {
         guard let handle = tailscale else {
             throw TailscaleError.badInterfaceHandle
         }
-        return try await Task.detached(priority: .utility) {
+        return try await Self.runBlockingFFI {
             var out: UnsafeMutablePointer<CChar>?
             let res = tailscale_status_json(handle, &out)
             guard res == 0, let out else {
@@ -443,7 +521,7 @@ public actor TailscaleNode {
             }
             defer { free(out) }
             return Data(bytes: out, count: strlen(out))
-        }.value
+        }
     }
 
     /// Tears down the Tailscale server.
@@ -472,21 +550,18 @@ public actor TailscaleNode {
     /// @returns An ipV4 and ipV5 address tuple
     /// @throws TailscaleError on failure
     public func addrs() async throws -> IPAddresses {
-        guard let tailscale else {
+        guard let handle = tailscale else {
             throw TailscaleError.badInterfaceHandle
         }
-
-        let buf = UnsafeMutablePointer<Int8>.allocate(capacity: 128)
-        defer {
-            buf.deallocate()
+        let ipList: String = try await Self.runBlockingFFI {
+            let buf = UnsafeMutablePointer<Int8>.allocate(capacity: 128)
+            defer { buf.deallocate() }
+            let res = tailscale_getips(handle, buf, 128)
+            guard res == 0 else {
+                throw TailscaleError.fromPosixErrCode(res, handle.getErrorMessage())
+            }
+            return String(cString: buf)
         }
-        let res = tailscale_getips(tailscale, buf, 128)
-
-        guard res == 0 else {
-            throw TailscaleError.fromPosixErrCode(res, tailscale.getErrorMessage())
-        }
-
-        let ipList = String(cString: buf)
         return ipList.toIPPair()
     }
 

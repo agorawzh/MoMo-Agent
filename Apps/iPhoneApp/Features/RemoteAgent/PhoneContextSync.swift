@@ -418,7 +418,7 @@ final class PhoneContextSync {
     func foreground() {
         guard polling == nil, !authenticationRequired else { return }
         recordingSummaries?.foreground()
-        polling = Task { [weak self] in
+        polling = Task(priority: .utility) { [weak self] in
             while !Task.isCancelled {
                 await self?.refreshMemories(minimumInterval: 10)
                 let interval = self?.foregroundPollInterval ?? .seconds(45)
@@ -537,7 +537,7 @@ final class PhoneContextSync {
             return
         }
         let owner = UUID(); reviewGeneration = owner
-        reviewTask = Task { [weak self] in
+        reviewTask = Task(priority: .utility) { [weak self] in
             guard let self else { return }
             defer { if self.reviewGeneration == owner { self.reviewTask = nil } }
             await self.refreshMemoryReview(owner: owner)
@@ -706,7 +706,8 @@ final class PhoneContextSync {
         try await ensureSourcesHydrated()
         let macOwnedSessions = (try? await archive.macAuthoritativeSessionIDs()) ?? []
         for reference in attachments.compactMap(\.recording) {
-            guard reference.libraryID == archive.libraryInstanceID else { throw RemoteTaskStore.StoreError.recordingReferenceChanged }
+            let allMacOwned = !reference.sessions.isEmpty && reference.sessions.allSatisfy { macOwnedSessions.contains($0.sessionID) }
+            guard reference.libraryID == archive.libraryInstanceID || allMacOwned else { throw RemoteTaskStore.StoreError.recordingReferenceChanged }
             for selection in reference.sessions {
                 // Mac already owns authoritative transcripts for Mac-transcribed sessions.
                 if macOwnedSessions.contains(selection.sessionID) { continue }
@@ -731,29 +732,42 @@ final class PhoneContextSync {
                 }
             }
         }
+        guard hasSourceLinks else { return }
         let expression = try NSRegularExpression(pattern: "momoagent://source/[^\\s)\\]>]+")
+        var syncedInlineSessions: Set<UUID> = []
         for match in expression.matches(in: input, range: NSRange(input.startIndex..., in: input)) {
-            guard let range = Range(match.range, in: input), let url = URLComponents(string: String(input[range])) else { throw SyncError.sourceChanged }
-            let parts = url.path.split(separator: "/"), query = url.queryItems ?? []
-            guard parts.count == 2, let session = UUID(uuidString: String(parts[0])), let span = UUID(uuidString: String(parts[1])),
-                  let version = query.first(where: { $0.name == "version" })?.value.flatMap(Int64.init),
-                  let generation = query.first(where: { $0.name == "generation" })?.value.flatMap(Int64.init) else { throw SyncError.sourceChanged }
+            guard let range = Range(match.range, in: input),
+                  let url = URLComponents(string: String(input[range])) else { continue }
+            let parts = url.path.split(separator: "/")
+            guard let firstPart = parts.first, let session = UUID(uuidString: String(firstPart)) else { continue }
+            guard syncedInlineSessions.insert(session).inserted else { continue }
             if macOwnedSessions.contains(session) { continue }
-            let recording = try await archive.recordingSummary(sessionID: session)
-            let source = try await stage(recording)
-            guard source.envelope.version >= version, source.envelope.generation == generation,
-                  source.envelope.spans.contains(where: { $0.id == span.uuidString.lowercased() }) else { throw SyncError.sourceChanged }
-            try await deliver(source)
+            do {
+                let recording = try await archive.recordingSummary(sessionID: session)
+                let source = try await stage(recording)
+                if source.receipt == nil {
+                    try await deliver(source)
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if AgentTransportFailure.isCancelled(error) { throw CancellationError() }
+                // Inline `momoagent://source/...` links in free-form text (Today todos, quoted replies,
+                // memory excerpts) are best-effort sync hints, never strict recording attachments:
+                // missing query params, Mac-owned/deleted sessions, or updated transcripts must never
+                // block sending the user's message.
+                continue
+            }
         }
     }
 
     /// Sends a deletion tombstone to Mac for a deleted Mac-authoritative recording so Mac removes it too.
     /// Increments `generation` (matching `SourceEnvelope.tombstone()`) so explicit user deletion always
     /// supersedes any concurrent speaker-relabel version bumps on Mac.
-    func tombstoneMacSession(_ sessionID: UUID, generation: Int64, version: Int64, recordedAt: Date) async {
+    func tombstoneMacSession(_ sessionID: UUID, generation: Int64, version: Int64, recordedAt: Date, libraryID: UUID? = nil) async {
         let nextGen = max(1, generation) + 1
         let tombstone = SourceEnvelope(
-            library: archive.libraryInstanceID,
+            library: libraryID ?? archive.libraryInstanceID,
             session: sessionID,
             device: deviceID,
             generation: nextGen,

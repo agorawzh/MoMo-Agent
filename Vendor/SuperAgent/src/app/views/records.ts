@@ -139,6 +139,8 @@ export function threadFacts(store: Store, thread: Thread) {
 }
 export type ThreadFactsView = ReturnType<typeof threadFacts>
 export const ticketLine = (view: Snapshot, ticket: Ticket) => ({ ...ticketSummary(ticket),
+  ...ticket.chatResultReplyId ? { resultDelivery: view.store.replyStatus(ticket.chatResultReplyId) } : {},
+  ...ticket.ended?.outcome === 'failed' && ticket.answers?.length ? { pendingAnswerTriggerIds: ticket.answers } : {},
   threads: view.threadsOf(ticket.id).map(thread => threadFacts(view.store, thread)) })
 export function threadTitle(store: Pick<Store, 'read'>, thread: Thread): string {
   const label = attribute(thread.meta.label)

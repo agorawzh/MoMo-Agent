@@ -1,0 +1,18 @@
+# Minimal Python runtime dependencies for MoMo Agent's Mac backend.
+# Excludes unused upstream Hermes CLI/TUI, messaging bots (Discord/Telegram/Slack/Matrix),
+# browser/document parsers (nemo-relay, pillow-heif, firecrawl-anydoc, cdp-use, resvg-py), etc.
+aiohttp==3.14.3
+aiortc==1.15.0
+anthropic==0.87.0
+certifi==2026.5.20
+cryptography==50.0.1
+httpx==0.28.1
+mcp==2.3.0
+openai==2.24.0
+packaging==26.0
+pillow==12.3.0
+psutil==7.2.2
+python-dotenv==1.2.2
+requests==2.33.0
+ruamel.yaml==0.18.16
+truststore==0.10.4

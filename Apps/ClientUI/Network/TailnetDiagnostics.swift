@@ -244,13 +244,15 @@ final class TailnetDiagnostics: @unchecked Sendable {
         case "/context/v1/life-illustrations/manifest": return "sticker-manifest"
         case "/context/v1/audio/stream": return "audio-stream"
         case "/context/v1/transcription/status": return "transcription-status"
-        case "/context/v1/summaries", "/context/v1/summaries/lookup": return "recording-summaries"
+        case "/context/v1/summaries": return "recording-summaries"
+        case "/context/v1/summaries/lookup": return "recording-summaries"
         case "/context/v1/sources": return "sources"
         case "/context/v1/source": return "source-text"
         case "/context/v1/memories": return "memories"
         case "/context/v1/health": return "health"
         case "/context/v1/phone-sources": return "phone-sources"
         case "/context/v1/device-telemetry": return "device-telemetry"
+        case "/context/v1/keyboard-diag": return "keyboard-diag"
         default:
             if path.hasPrefix("/momo/v1/briefing/reading/image/") { return "interest-reading-image" }
             if path.hasPrefix("/desktop/") {

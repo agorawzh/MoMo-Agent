@@ -17,7 +17,7 @@ from aiohttp import web
 logging.getLogger('httpx').setLevel(logging.WARNING)
 logging.getLogger('httpcore').setLevel(logging.WARNING)
 TOPIC = 'com.momoagent.ios.beta'
-TOPICS = frozenset((TOPIC, 'com.momoagent.ios'))
+TOPICS = frozenset((TOPIC, 'com.momoagent.ios', 'com.xiyee.momoagent.ios'))
 COPY = {'final':'MoMo 有新回复','failed':'有一件事未完成','needs_input':'MoMo 需要你的确认'}
 
 
@@ -57,9 +57,10 @@ class APNs:
             self.token = self.jwt.encode({'iss':self.team,'iat':int(self.token_at)},self.key,algorithm='ES256',headers={'kid':self.key_id})
         return self.token
 
-    async def send(self, device, payload):
+    async def send(self, device, payload, preview=None):
         base = 'https://api.sandbox.push.apple.com' if self.environment=='development' else 'https://api.push.apple.com'
-        body = {'aps':{'content-available':1,'alert':{'title':'MoMo','body':COPY[payload['kind']]},'sound':'default','thread-id':payload['conversation_id']},'momo':payload}
+        alert_body = preview if isinstance(preview, str) and preview else COPY[payload['kind']]
+        body = {'aps':{'content-available':1,'alert':{'title':'MoMo','body':alert_body},'sound':'default','thread-id':payload['conversation_id']},'momo':payload}
         collapse = hashlib.sha256((payload['conversation_id']+payload['kind']).encode()).hexdigest()
         for attempt in range(2):
             response = await self.client.post(base+'/3/device/'+device['token'],json=body,headers={
@@ -147,9 +148,17 @@ class Gateway:
         except (ValueError,KeyError,TypeError): return web.json_response({'error':'invalid_request'},status=400)
 
     async def notify(self, instance, value):
-        if set(value)!={'device_id','revision','payload'}: raise ValueError('Invalid notification')
+        keys = set(value)
+        if not {'device_id','revision','payload'} <= keys or keys - {'device_id','revision','payload','preview'}:
+            raise ValueError('Invalid notification')
         ident=value['device_id']; uuid.UUID(ident)
         if type(value['revision']) is not int or value['revision']<1: raise ValueError('Invalid revision')
+        preview = None
+        if 'preview' in value and value['preview'] is not None:
+            if not isinstance(value['preview'], str) or len(value['preview']) > 200:
+                raise ValueError('Invalid preview')
+            cleaned = re.sub(r'[\x00-\x1f\x7f]', ' ', value['preview']).strip()
+            preview = cleaned or None
         payload=value['payload']
         required={'v','kind','instance_id','assistant_id','conversation_id','run_id','delivery_id'}
         optional={'message_id','control_id','execution_generation'}
@@ -160,7 +169,9 @@ class Gateway:
         if payload['kind']=='final' and not payload.get('message_id'): raise ValueError('Missing message locator')
         if payload['kind']=='needs_input' and not (payload.get('control_id') and payload.get('execution_generation')): raise ValueError('Missing control locator')
         uuid.UUID(payload['delivery_id']); uuid.UUID(payload['assistant_id'])
-        fingerprint=hashlib.sha256(json.dumps({'device_id':ident,'payload':payload},sort_keys=True,separators=(',',':')).encode()).hexdigest()
+        fp_obj = {'device_id':ident,'payload':payload}
+        if preview is not None: fp_obj['preview'] = preview
+        fingerprint=hashlib.sha256(json.dumps(fp_obj,sort_keys=True,separators=(',',':')).encode()).hexdigest()
         lock=self.locks.setdefault((instance,payload['delivery_id']),asyncio.Lock())
         async with lock:
             old=self.db.execute('SELECT * FROM deliveries WHERE instance=? AND id=?',(instance,payload['delivery_id'])).fetchone()
@@ -173,7 +184,11 @@ class Gateway:
             if now-window>=60: window,count=now,0
             if count>=60: return {'state':'retry','retry_after':60}
             self.rate[instance]=(window,count+1)
-            try: result=await asyncio.wait_for(self.provider.send(dict(device),payload),12)
+            try:
+                if preview is not None:
+                    result=await asyncio.wait_for(self.provider.send(dict(device),payload,preview=preview),12)
+                else:
+                    result=await asyncio.wait_for(self.provider.send(dict(device),payload),12)
             except Exception: result={'state':'retry','retry_after':60}
             state=result.get('state','retry')
             with self.db:

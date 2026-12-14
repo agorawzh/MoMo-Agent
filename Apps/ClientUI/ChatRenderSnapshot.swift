@@ -197,10 +197,22 @@ struct ChatRenderSnapshot: Encodable, Equatable, Sendable {
             guard !blocks.isEmpty else { return nil }
             return Message(id: "\(turnID):streaming", turnID: turnID, role: "assistant", state: "streaming", blocks: blocks, sentAtMs: sentAtMs)
         }
-        let timeline: [(Date, Message)] = store.tasks.filter { task in
+        struct LocalTimelineRow {
+            let date: Date
+            let isOutbox: Bool
+            let isFailedOutbox: Bool
+            let afterMessageSeq: Int?
+            let taskCreatedAtMs: Double?
+            let message: Message
+        }
+        let sharedSessionID = store.conversation?.sessionID
+        let timeline: [LocalTimelineRow] = store.tasks.filter { task in
             !confirmedOperations.contains(task.id) && !(task.run.map { confirmedRuns.contains($0.runID) } ?? false)
-        }.flatMap { task -> [(Date, Message)] in
+        }.flatMap { task -> [LocalTimelineRow] in
             let turn = task.id.uuidString
+            let isOutbox = sharedSessionID != nil && task.sessionID == sharedSessionID
+            let isFailedOutbox = isOutbox && task.deliveryFailed
+            let taskCreatedAtMs = Self.epochMilliseconds(task.createdAt)
             var rows: [(Date, Message)] = []
             if task.backgroundMessageIDs == nil && !(task.steeringRecovered == true && task.deliveryFailure == .recordingReferenceChanged) {
                 let deliveryAction: String? = switch task.deliveryFailure {
@@ -217,7 +229,7 @@ struct ChatRenderSnapshot: Encodable, Equatable, Sendable {
                     blocks.append(.init(id: turn + ":input", type: "text", text: task.input))
                 }
                 rows.append((task.createdAt, Message(id: turn + ":user", turnID: turn, role: "user", state: "complete",
-                blocks: blocks, sentAtMs: Self.epochMilliseconds(task.createdAt),
+                blocks: blocks, sentAtMs: taskCreatedAtMs,
                 delivery: task.deliveryFailed ? "failed" : receipt(runID: task.run?.runID, operationID: task.id), deliveryError: task.lastError, deliveryAction: deliveryAction)))
             }
             for (index, text) in (task.reply?.messages ?? []).enumerated() {
@@ -242,7 +254,16 @@ struct ChatRenderSnapshot: Encodable, Equatable, Sendable {
                 rows.append((task.finishedAt ?? task.createdAt, Message(id: turn + ":status", turnID: turn + ":status", role: "system", state: "complete",
                     blocks: [.init(id: turn + ":status", type: "text", text: text)])))
             }
-            return rows
+            return rows.map {
+                LocalTimelineRow(
+                    date: $0.0,
+                    isOutbox: isOutbox,
+                    isFailedOutbox: isFailedOutbox,
+                    afterMessageSeq: task.afterMessageSeq,
+                    taskCreatedAtMs: taskCreatedAtMs,
+                    message: $0.1
+                )
+            }
         }
         let displayed = store.displayMessages
         hasOlderMessages = store.hasOlderMessages
@@ -276,7 +297,10 @@ struct ChatRenderSnapshot: Encodable, Equatable, Sendable {
                 }
             }
             var committed: [Message] = []
+            var rowAnchors: [CommittedHistoryCache.RowAnchor] = []
             committed.reserveCapacity(displayed.count)
+            rowAnchors.reserveCapacity(displayed.count)
+            var lastEffectiveSentAtMs: Double? = nil
             for row in displayed {
                 let outgoing = row.role == "user" ? row.operationID?.uuidString : nil
                 let attachments = row.attachments ?? (row.operationID.flatMap { tasksByID[$0]?.attachments }) ?? []
@@ -296,14 +320,22 @@ struct ChatRenderSnapshot: Encodable, Equatable, Sendable {
                 } else {
                     Self.epochMilliseconds(seconds: row.createdAt)
                 }
+                let effectiveSentAtMs = rowSentAtMs ?? Self.epochMilliseconds(seconds: row.createdAt) ?? lastEffectiveSentAtMs
+                if let effectiveSentAtMs { lastEffectiveSentAtMs = effectiveSentAtMs }
                 committed.append(Message(id: outgoing.map { $0 + ":user" } ?? row.id, turnID: outgoing ?? (row.role == "system" ? row.id : row.runID ?? row.id),
                     role: row.role, state: "complete", blocks: blocks, sentAtMs: rowSentAtMs,
                     delivery: row.role == "user" ? receipt(runID: row.runID, operationID: row.operationID,
                         messageState: row.deliveryState, serverConfirmed: true) : nil))
+                rowAnchors.append(.init(
+                    seq: row.sourceSession == nil ? row.seq : nil,
+                    isCurrentSession: row.sourceSession == nil,
+                    sentAtMs: effectiveSentAtMs
+                ))
             }
             baseHistory = CommittedHistoryCache.Entry(
                 key: cacheKey,
                 committedRows: committed,
+                rowAnchors: rowAnchors,
                 lastDisplayIndexByRun: lastIdxByRun,
                 assistantCountByRun: asstCountByRun
             )
@@ -332,10 +364,17 @@ struct ChatRenderSnapshot: Encodable, Equatable, Sendable {
             }
         }
         var remoteRows = baseHistory.committedRows
+        var remoteAnchors = baseHistory.rowAnchors
         if !liveInsertions.isEmpty {
             liveInsertions.sort { $0.afterIndex > $1.afterIndex }
             for insertion in liveInsertions {
+                let baseAnchor = remoteAnchors[insertion.afterIndex]
                 remoteRows.insert(insertion.message, at: insertion.afterIndex + 1)
+                remoteAnchors.insert(.init(
+                    seq: baseAnchor.seq,
+                    isCurrentSession: baseAnchor.isCurrentSession,
+                    sentAtMs: insertion.message.sentAtMs ?? baseAnchor.sentAtMs
+                ), at: insertion.afterIndex + 1)
             }
         }
         for run in store.sharedRuns where !run.isTerminal && !renderedLiveRuns.contains(run.runID) && tasksByRunID[run.runID] == nil {
@@ -343,14 +382,62 @@ struct ChatRenderSnapshot: Encodable, Equatable, Sendable {
                let live = liveStreamingMessage(turnID: run.runID, reply: reply,
                                                sentAtMs: Self.epochMilliseconds(seconds: run.createdAt)) {
                 remoteRows.append(live)
+                remoteAnchors.append(.init(seq: nil, isCurrentSession: true, sentAtMs: live.sentAtMs))
             }
         }
-        let localRows = timeline.enumerated().sorted {
-            $0.element.0 == $1.element.0 ? $0.offset < $1.offset : $0.element.0 < $1.element.0
-        }.map { $0.element.1 }
-        let outbox = Set(store.tasks.filter { $0.sessionID == store.conversation?.sessionID }.map { $0.id.uuidString })
-        // Server sequence is authoritative even when a device or wall clock moves.
-        messages = localRows.filter { !outbox.contains($0.turnID) } + remoteRows + localRows.filter { outbox.contains($0.turnID) }
+        let sortedLocal = timeline.enumerated().sorted {
+            $0.element.date == $1.element.date ? $0.offset < $1.offset : $0.element.date < $1.element.date
+        }.map(\.element)
+        var legacyLocalRows: [Message] = []
+        var insertedFailedBuckets: [Int: [Message]] = [:]
+        var tailOutboxRows: [Message] = []
+        func failedInsertionIndex(for entry: LocalTimelineRow) -> Int {
+            if let anchorSeq = entry.afterMessageSeq {
+                if let lastBeforeOrAt = remoteAnchors.lastIndex(where: { anchor in
+                    !anchor.isCurrentSession || (anchor.seq != nil && anchor.seq! <= anchorSeq)
+                }) {
+                    return lastBeforeOrAt + 1
+                }
+                return 0
+            }
+            if let createdMs = entry.taskCreatedAtMs,
+               let firstNewer = remoteAnchors.firstIndex(where: { anchor in
+                   anchor.isCurrentSession && (anchor.sentAtMs.map { $0 > createdMs } ?? false)
+               }) {
+                return firstNewer
+            }
+            return remoteRows.count
+        }
+        for entry in sortedLocal {
+            if !entry.isOutbox {
+                legacyLocalRows.append(entry.message)
+            } else if entry.isFailedOutbox {
+                let index = failedInsertionIndex(for: entry)
+                if index < remoteRows.count {
+                    insertedFailedBuckets[index, default: []].append(entry.message)
+                } else {
+                    tailOutboxRows.append(entry.message)
+                }
+            } else {
+                tailOutboxRows.append(entry.message)
+            }
+        }
+        // Server sequence is authoritative for pending/confirmed messages; failed deliveries stay
+        // anchored at their original timeline slot instead of sinking below later messages.
+        var mergedRemoteRows: [Message]
+        if insertedFailedBuckets.isEmpty {
+            mergedRemoteRows = remoteRows
+        } else {
+            mergedRemoteRows = []
+            mergedRemoteRows.reserveCapacity(remoteRows.count + insertedFailedBuckets.values.reduce(0) { $0 + $1.count })
+            for index in 0..<remoteRows.count {
+                if let bucket = insertedFailedBuckets[index] {
+                    mergedRemoteRows.append(contentsOf: bucket)
+                }
+                mergedRemoteRows.append(remoteRows[index])
+            }
+        }
+        messages = legacyLocalRows + mergedRemoteRows + tailOutboxRows
         if messages.last(where: { $0.role == "user" })?.delivery != "read" { waitingForReply = false }
     }
     init(sessionID: UUID?, messages: [AgentChatMessage], busy: Bool, stopped: Bool = false,
@@ -389,9 +476,15 @@ struct ChatRenderSnapshot: Encodable, Equatable, Sendable {
         let displayRevision: UInt64
         let userSignature: Int
     }
+    struct RowAnchor {
+        let seq: Int?
+        let isCurrentSession: Bool
+        let sentAtMs: Double?
+    }
     struct Entry {
         let key: Key
         let committedRows: [ChatRenderSnapshot.Message]
+        let rowAnchors: [RowAnchor]
         let lastDisplayIndexByRun: [String: Int]
         let assistantCountByRun: [String: Int]
     }

@@ -3,6 +3,7 @@ import AVFoundation
 import SwiftUI
 import UniformTypeIdentifiers
 import MoMoAgentClient
+import MoMoMacSpeech
 
 private final class MacSampleClipDelegate: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
     var onFinish: (@Sendable () -> Void)?
@@ -208,13 +209,18 @@ struct DesktopVoiceprintsAndSpeechView: View {
 
     @ViewBuilder
     private var modelDownloadRow: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
             switch model.speechHost.downloadState {
-            case .downloading(let received, let total, _):
+            case .downloading(let received, let total, _, let sourceHost):
                 let fraction = total > 0 ? min(1.0, max(0.0, Double(received) / Double(total))) : 0.0
-                HStack {
+                HStack(spacing: 8) {
                     Text("正在下载 Mac 语音与声纹模型")
                         .font(.callout.weight(.medium))
+                    if !sourceHost.isEmpty {
+                        Text(sourceHost)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     Spacer()
                     Text("\(Self.formatByteCount(received)) / \(Self.formatByteCount(total))")
                         .font(.caption.monospacedDigit())
@@ -228,11 +234,16 @@ struct DesktopVoiceprintsAndSpeechView: View {
                 ProgressView(value: fraction)
                     .progressViewStyle(.linear)
 
-            case .verifying(let received, let total, _):
-                HStack {
+            case .verifying(let received, let total, _, let sourceHost):
+                HStack(spacing: 8) {
                     ProgressView().controlSize(.mini)
                     Text("正在校验语音模型完整性…")
                         .font(.callout.weight(.medium))
+                    if !sourceHost.isEmpty {
+                        Text(sourceHost)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     Spacer()
                     Text("\(Self.formatByteCount(received)) / \(Self.formatByteCount(total))")
                         .font(.caption.monospacedDigit())
@@ -240,7 +251,7 @@ struct DesktopVoiceprintsAndSpeechView: View {
                 }
 
             case .failed(let message):
-                HStack(alignment: .firstTextBaseline) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Mac 语音模型下载失败")
                             .font(.callout.weight(.medium))
@@ -250,17 +261,20 @@ struct DesktopVoiceprintsAndSpeechView: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
+                    Button(model.speechHost.alternateSourceActionTitle) {
+                        model.speechHost.retryWithAlternateSource()
+                    }
                     Button("重试下载") {
                         model.speechHost.ensureModelsDownloaded()
                     }
                 }
 
             case .idle:
-                HStack(alignment: .firstTextBaseline) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("缺少 Mac CoreML 语音模型")
                             .font(.callout.weight(.medium))
-                        Text("缺少：\(model.speechHost.missingModelNames.joined(separator: "、"))（约 1.33 GB，下载后自动启用本地转录与声纹）")
+                        Text("缺少：\(model.speechHost.missingModelNames.joined(separator: "、"))（约 \(Self.formatByteCount(model.speechHost.catalogTotalBytes))，下载后自动启用本地转录与声纹）")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -270,6 +284,16 @@ struct DesktopVoiceprintsAndSpeechView: View {
                     }
                 }
             }
+
+            Picker("下载源", selection: Binding(
+                get: { model.speechHost.downloadSource },
+                set: { next in model.speechHost.selectDownloadSource(next) }
+            )) {
+                Text("自动（优先可用源）").tag(MacSpeechModelDownloadSource.automatic)
+                Text("国内镜像（魔搭 / hf-mirror）").tag(MacSpeechModelDownloadSource.chinaMirror)
+                Text("Hugging Face 官方").tag(MacSpeechModelDownloadSource.official)
+            }
+            .controlSize(.small)
         }
         .padding(.vertical, 2)
     }

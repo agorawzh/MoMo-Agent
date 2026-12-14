@@ -2,8 +2,8 @@
 // Gmail clients are supplied by the user in Settings; no shared OAuth credentials ship in the app.
 
 // Shared by iPhone and Watch. Update both values before delivering a new app.
-MARKETING_VERSION = 0.8.33
-CURRENT_PROJECT_VERSION = 155
+MARKETING_VERSION = 0.8.39
+CURRENT_PROJECT_VERSION = 165
 
 MOMO_PHONE_BUNDLE_ID = com.momoagent.ios
 MOMO_MAC_BUNDLE_ID = com.momoagent.mac.dev

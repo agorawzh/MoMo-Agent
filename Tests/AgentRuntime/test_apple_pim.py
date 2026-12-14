@@ -268,7 +268,7 @@ class ApplePIMTests(unittest.IsolatedAsyncioTestCase):
                     "superagent_gateway.dsh_api_request",
                     side_effect=lambda port, method, path, payload=None, timeout=8.0: (recovery_calls.append((path, payload["recover"])) or {"outcome": "retried" if payload["recover"] else "failed"}),
                 ):
-                    gateway._recover_interrupted_tickets(
+                    await gateway._recover_interrupted_tickets(
                         {"paused": False},
                         [
                             {
@@ -319,6 +319,7 @@ class ApplePIMTests(unittest.IsolatedAsyncioTestCase):
                 atts = collect_deliverable_attachments(
                     f"完整文件见 `{report_path}`。",
                     allowed_roots=[data / "workspace"],
+                    extra_dirs=[ticket_dir],
                     source_key="space-test",
                 )
                 self.assertIsNotNone(atts)

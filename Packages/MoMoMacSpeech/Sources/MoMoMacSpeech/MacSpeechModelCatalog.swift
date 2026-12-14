@@ -1,6 +1,16 @@
 import CryptoKit
 import Foundation
 
+/// Preferred source strategy for downloading the pinned Mac CoreML speech bundle.
+/// All sources remain cryptographically verified against the app-pinned SHA-256 catalog.
+public enum MacSpeechModelDownloadSource: String, CaseIterable, Codable, Identifiable, Sendable {
+    case automatic
+    case chinaMirror
+    case official
+
+    public var id: String { rawValue }
+}
+
 /// Immutable, app-pinned catalog for the Mac CoreML speech bundle (`speech-coreml-v1`).
 /// Remote servers cannot change destination paths, byte counts, or SHA-256 checksums.
 public struct MacSpeechModelCatalog: Codable, Equatable, Sendable {
@@ -22,16 +32,76 @@ public struct MacSpeechModelCatalog: Codable, Equatable, Sendable {
 
     public let identifier: String
     public let baseURL: URL
+    public let fallbackBaseURLs: [URL]
     public let files: [File]
 
     public var totalBytes: Int64 {
         files.reduce(0) { $0 + $1.byteCount }
     }
 
-    public init(identifier: String, baseURL: URL, files: [File]) {
+    /// Deduplicated list of all pinned base URLs (`baseURL` followed by `fallbackBaseURLs`).
+    public var allBaseURLs: [URL] {
+        var seen: Set<String> = []
+        var result: [URL] = []
+        for url in [baseURL] + fallbackBaseURLs {
+            if seen.insert(url.absoluteString).inserted {
+                result.append(url)
+            }
+        }
+        return result
+    }
+
+    public var hasFallbackMirrors: Bool {
+        allBaseURLs.count > 1
+    }
+
+    public init(
+        identifier: String,
+        baseURL: URL,
+        fallbackBaseURLs: [URL] = [],
+        files: [File]
+    ) {
         self.identifier = identifier
         self.baseURL = baseURL
+        self.fallbackBaseURLs = fallbackBaseURLs
         self.files = files
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case identifier
+        case baseURL
+        case fallbackBaseURLs
+        case files
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.identifier = try container.decode(String.self, forKey: .identifier)
+        self.baseURL = try container.decode(URL.self, forKey: .baseURL)
+        self.fallbackBaseURLs = try container.decodeIfPresent([URL].self, forKey: .fallbackBaseURLs) ?? []
+        self.files = try container.decode([File].self, forKey: .files)
+    }
+
+    /// Returns candidate pinned base URLs ordered for the selected source strategy.
+    /// Every returned URL is guaranteed to come from `allBaseURLs` so fallback remains available.
+    public func orderedBaseURLs(
+        for source: MacSpeechModelDownloadSource,
+        regionCode: String? = Locale.current.region?.identifier
+    ) -> [URL] {
+        let all = allBaseURLs
+        guard all.count > 1 else { return all }
+        let mirrors = Array(all.dropFirst())
+        switch source {
+        case .official:
+            return all
+        case .chinaMirror:
+            return mirrors + [all[0]]
+        case .automatic:
+            if regionCode?.uppercased() == "CN" {
+                return mirrors + [all[0]]
+            }
+            return all
+        }
     }
 
     public static func bundled() throws -> MacSpeechModelCatalog {
@@ -57,14 +127,20 @@ public struct MacSpeechModelCatalog: Codable, Equatable, Sendable {
             value.count == 64 && value.unicodeScalars.allSatisfy(hex.contains)
         }
 
+        func isValidBaseURL(_ url: URL) -> Bool {
+            url.scheme == "https"
+                && url.host != nil
+                && url.user == nil
+                && url.password == nil
+                && url.query == nil
+                && url.fragment == nil
+                && url.absoluteString.hasSuffix("/")
+        }
+
+        let candidates = [baseURL] + fallbackBaseURLs
         guard isSafeComponent(identifier),
-              baseURL.scheme == "https",
-              baseURL.host != nil,
-              baseURL.user == nil,
-              baseURL.password == nil,
-              baseURL.query == nil,
-              baseURL.fragment == nil,
-              baseURL.absoluteString.hasSuffix("/"),
+              candidates.count <= 8,
+              candidates.allSatisfy(isValidBaseURL),
               !files.isEmpty,
               files.count <= 64,
               Set(files.map(\.path)).count == files.count,
@@ -116,10 +192,11 @@ public enum MacSpeechModelInstallerError: Error, LocalizedError, Equatable, Send
     }
 }
 
-/// Resumable, SHA-256 verified downloader for the Mac CoreML speech bundle (`speech-coreml-v1`).
-/// Downloads files in catalog order (`SileroVAD` -> `ReDimNet2Plus` -> `MOSSCoreML`) into a hidden
-/// `.downloads/` staging directory using bounded HTTP Range chunks and atomically moves each file
-/// into place only after its pinned SHA-256 matches.
+/// Resumable, multi-mirror, SHA-256 verified downloader for the Mac CoreML speech bundle (`speech-coreml-v1`).
+/// Downloads files in catalog order (`SileroVAD` -> `ReDimNet2Plus` -> `MOSSCoreML` -> `AudioSetAST`) into
+/// a hidden `.downloads/` staging directory using bounded HTTP Range chunks, automatically failing over across
+/// pinned mirror URLs and sticking to the working mirror, and atomically moves each file into place only after
+/// its pinned SHA-256 matches.
 public actor MacSpeechModelInstaller {
     public struct Progress: Equatable, Sendable {
         public let receivedBytes: Int64
@@ -128,6 +205,25 @@ public actor MacSpeechModelInstaller {
         public let totalFiles: Int
         public let currentFile: String
         public let validating: Bool
+        public let sourceHost: String
+
+        public init(
+            receivedBytes: Int64,
+            totalBytes: Int64,
+            completedFiles: Int,
+            totalFiles: Int,
+            currentFile: String,
+            validating: Bool,
+            sourceHost: String = ""
+        ) {
+            self.receivedBytes = receivedBytes
+            self.totalBytes = totalBytes
+            self.completedFiles = completedFiles
+            self.totalFiles = totalFiles
+            self.currentFile = currentFile
+            self.validating = validating
+            self.sourceHost = sourceHost
+        }
 
         public var fractionCompleted: Double {
             guard totalBytes > 0 else { return 1.0 }
@@ -136,31 +232,76 @@ public actor MacSpeechModelInstaller {
     }
 
     private let catalog: MacSpeechModelCatalog
+    private let candidateBaseURLs: [URL]
     private let modelsRoot: URL
     private let session: URLSession
+    private let ownsSession: Bool
     private let rangeBytes: Int64
     private let minimumFreeHeadroomBytes: Int64
     private let maxChunkAttempts: Int
+    private let requestTimeout: TimeInterval
     private var downloading = false
+
+    public static func makeDefaultSession(
+        requestTimeout: TimeInterval = 25,
+        resourceTimeout: TimeInterval = 600
+    ) -> URLSession {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = requestTimeout
+        cfg.timeoutIntervalForResource = resourceTimeout
+        cfg.waitsForConnectivity = false
+        cfg.httpMaximumConnectionsPerHost = 2
+        return URLSession(configuration: cfg)
+    }
 
     public init(
         catalog: MacSpeechModelCatalog,
         modelsRoot: URL = CoreMLBundleManager.defaultModelsRoot,
-        session: URLSession = .shared,
+        source: MacSpeechModelDownloadSource = .automatic,
+        preferredBaseURLs: [URL]? = nil,
+        session: URLSession? = nil,
         rangeBytes: Int64 = 32 * 1_024 * 1_024,
         minimumFreeHeadroomBytes: Int64 = 64 * 1_024 * 1_024,
-        maxChunkAttempts: Int = 3
+        maxChunkAttempts: Int = 3,
+        requestTimeout: TimeInterval = 25
     ) throws {
         try catalog.validate()
-        guard rangeBytes > 0, rangeBytes <= 64 * 1_024 * 1_024 else {
+        guard rangeBytes > 0, rangeBytes <= 64 * 1_024 * 1_024, requestTimeout > 0 else {
             throw MacSpeechModelInstallerError.invalidCatalog
         }
+        let allowed = Set(catalog.allBaseURLs.map(\.absoluteString))
+        let resolvedURLs: [URL]
+        if let preferredBaseURLs {
+            guard !preferredBaseURLs.isEmpty,
+                  preferredBaseURLs.allSatisfy({ allowed.contains($0.absoluteString) }) else {
+                throw MacSpeechModelInstallerError.invalidCatalog
+            }
+            var seen: Set<String> = []
+            resolvedURLs = preferredBaseURLs.filter { seen.insert($0.absoluteString).inserted }
+        } else {
+            resolvedURLs = catalog.orderedBaseURLs(for: source)
+        }
+
         self.catalog = catalog
+        self.candidateBaseURLs = resolvedURLs
         self.modelsRoot = modelsRoot
-        self.session = session
+        if let session {
+            self.session = session
+            self.ownsSession = false
+        } else {
+            self.session = Self.makeDefaultSession(requestTimeout: requestTimeout)
+            self.ownsSession = true
+        }
         self.rangeBytes = rangeBytes
         self.minimumFreeHeadroomBytes = max(0, minimumFreeHeadroomBytes)
         self.maxChunkAttempts = max(1, maxChunkAttempts)
+        self.requestTimeout = requestTimeout
+    }
+
+    deinit {
+        if ownsSession {
+            session.invalidateAndCancel()
+        }
     }
 
     /// Returns files that are missing, wrong size, or fail SHA-256 verification.
@@ -218,7 +359,8 @@ public actor MacSpeechModelInstaller {
                 completedFiles: catalog.files.count,
                 totalFiles: catalog.files.count,
                 currentFile: "",
-                validating: false
+                validating: false,
+                sourceHost: ""
             ))
             return modelsRoot
         }
@@ -234,6 +376,7 @@ public actor MacSpeechModelInstaller {
 
         var completedBytes: Int64 = 0
         var completedFiles = 0
+        var activeSourceIndex = 0
         let totalBytes = catalog.totalBytes
         let totalFiles = catalog.files.count
 
@@ -250,76 +393,98 @@ public actor MacSpeechModelInstaller {
                     completedFiles: completedFiles,
                     totalFiles: totalFiles,
                     currentFile: file.path,
-                    validating: false
+                    validating: false,
+                    sourceHost: ""
                 ))
                 continue
             }
 
             let partial = stagingDir.appendingPathComponent(Self.stagingFilename(for: file.asset))
-            var offset = (try? Self.fileSize(at: partial)) ?? 0
-            if offset > file.byteCount {
-                try? fm.removeItem(at: partial)
-                offset = 0
-            }
+            var verified = false
+            var triedMirrorCount = 0
 
-            onProgress?(Progress(
-                receivedBytes: min(totalBytes, completedBytes + offset),
-                totalBytes: totalBytes,
-                completedFiles: completedFiles,
-                totalFiles: totalFiles,
-                currentFile: file.path,
-                validating: false
-            ))
-
-            while offset < file.byteCount {
+            while !verified {
                 try Task.checkCancellation()
-                let end = min(file.byteCount, offset + rangeBytes) - 1
-                let chunkResult = try await downloadChunkWithRetry(
-                    file: file,
-                    offset: offset,
-                    end: end,
-                    completedBeforeFile: completedBytes,
-                    completedFiles: completedFiles,
-                    onProgress: onProgress
-                )
-                defer { try? fm.removeItem(at: chunkResult.tempURL) }
-                try Task.checkCancellation()
-
-                if chunkResult.isCompleteFile {
-                    if fm.fileExists(atPath: partial.path) {
-                        try fm.removeItem(at: partial)
-                    }
-                    try fm.moveItem(at: chunkResult.tempURL, to: partial)
-                    offset = file.byteCount
-                } else {
-                    try Self.appendFile(from: chunkResult.tempURL, to: partial, expectedOffset: offset)
-                    offset = end + 1
+                var offset = (try? Self.fileSize(at: partial)) ?? 0
+                if offset > file.byteCount {
+                    try? fm.removeItem(at: partial)
+                    offset = 0
                 }
 
+                let initialHost = candidateBaseURLs[activeSourceIndex].host ?? ""
                 onProgress?(Progress(
                     receivedBytes: min(totalBytes, completedBytes + offset),
                     totalBytes: totalBytes,
                     completedFiles: completedFiles,
                     totalFiles: totalFiles,
                     currentFile: file.path,
-                    validating: false
+                    validating: false,
+                    sourceHost: initialHost
                 ))
-            }
 
-            onProgress?(Progress(
-                receivedBytes: min(totalBytes, completedBytes + file.byteCount),
-                totalBytes: totalBytes,
-                completedFiles: completedFiles,
-                totalFiles: totalFiles,
-                currentFile: file.path,
-                validating: true
-            ))
+                while offset < file.byteCount {
+                    try Task.checkCancellation()
+                    let end = min(file.byteCount, offset + rangeBytes) - 1
+                    let chunkResult = try await downloadChunkWithFailover(
+                        file: file,
+                        offset: offset,
+                        end: end,
+                        activeSourceIndex: activeSourceIndex,
+                        completedBeforeFile: completedBytes,
+                        completedFiles: completedFiles,
+                        onProgress: onProgress
+                    )
+                    defer { try? fm.removeItem(at: chunkResult.tempURL) }
+                    try Task.checkCancellation()
 
-            try Task.checkCancellation()
-            let actualHash = try Self.sha256Hex(of: partial)
-            guard actualHash == file.sha256 else {
-                try? fm.removeItem(at: partial)
-                throw MacSpeechModelInstallerError.fileMismatch(file.path)
+                    activeSourceIndex = chunkResult.sourceIndex
+
+                    if chunkResult.isCompleteFile {
+                        if fm.fileExists(atPath: partial.path) {
+                            try fm.removeItem(at: partial)
+                        }
+                        try fm.moveItem(at: chunkResult.tempURL, to: partial)
+                        offset = file.byteCount
+                    } else {
+                        try Self.appendFile(from: chunkResult.tempURL, to: partial, expectedOffset: offset)
+                        offset = end + 1
+                    }
+
+                    onProgress?(Progress(
+                        receivedBytes: min(totalBytes, completedBytes + offset),
+                        totalBytes: totalBytes,
+                        completedFiles: completedFiles,
+                        totalFiles: totalFiles,
+                        currentFile: file.path,
+                        validating: false,
+                        sourceHost: candidateBaseURLs[activeSourceIndex].host ?? ""
+                    ))
+                }
+
+                let validatingHost = candidateBaseURLs[activeSourceIndex].host ?? ""
+                onProgress?(Progress(
+                    receivedBytes: min(totalBytes, completedBytes + file.byteCount),
+                    totalBytes: totalBytes,
+                    completedFiles: completedFiles,
+                    totalFiles: totalFiles,
+                    currentFile: file.path,
+                    validating: true,
+                    sourceHost: validatingHost
+                ))
+
+                try Task.checkCancellation()
+                let actualHash = try Self.sha256Hex(of: partial)
+                if actualHash == file.sha256 {
+                    verified = true
+                } else {
+                    try? fm.removeItem(at: partial)
+                    triedMirrorCount += 1
+                    if triedMirrorCount < candidateBaseURLs.count {
+                        activeSourceIndex = (activeSourceIndex + 1) % candidateBaseURLs.count
+                    } else {
+                        throw MacSpeechModelInstallerError.fileMismatch(file.path)
+                    }
+                }
             }
 
             try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -337,7 +502,8 @@ public actor MacSpeechModelInstaller {
                 completedFiles: completedFiles,
                 totalFiles: totalFiles,
                 currentFile: file.path,
-                validating: false
+                validating: false,
+                sourceHost: candidateBaseURLs[activeSourceIndex].host ?? ""
             ))
         }
 
@@ -345,17 +511,19 @@ public actor MacSpeechModelInstaller {
         return modelsRoot
     }
 
-    // MARK: - Chunk Download
+    // MARK: - Chunk Download with Multi-Mirror Failover
 
     private struct ChunkDownloadResult {
         let tempURL: URL
         let isCompleteFile: Bool
+        let sourceIndex: Int
     }
 
-    private func downloadChunkWithRetry(
+    private func downloadChunkWithFailover(
         file: MacSpeechModelCatalog.File,
         offset: Int64,
         end: Int64,
+        activeSourceIndex: Int,
         completedBeforeFile: Int64,
         completedFiles: Int,
         onProgress: (@Sendable (Progress) -> Void)?
@@ -363,60 +531,71 @@ public actor MacSpeechModelInstaller {
         var lastError: Error?
         let totalBytes = catalog.totalBytes
         let totalFiles = catalog.files.count
+        let sourceCount = candidateBaseURLs.count
 
-        for attempt in 1...maxChunkAttempts {
-            try Task.checkCancellation()
-            do {
-                let assetURL = Self.assetURL(baseURL: catalog.baseURL, asset: file.asset)
-                var request = URLRequest(
-                    url: assetURL,
-                    cachePolicy: .reloadIgnoringLocalCacheData,
-                    timeoutInterval: 120
-                )
-                request.setValue("bytes=\(offset)-\(end)", forHTTPHeaderField: "Range")
-                request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        for round in 1...maxChunkAttempts {
+            for offsetIdx in 0..<sourceCount {
+                try Task.checkCancellation()
+                let sourceIdx = (activeSourceIndex + offsetIdx) % sourceCount
+                let baseURL = candidateBaseURLs[sourceIdx]
+                let host = baseURL.host ?? ""
 
-                let progressDelegate = ChunkProgressDelegate { written, isPartial in
-                    guard let onProgress else { return }
-                    let base = completedBeforeFile + (isPartial ? offset : 0)
-                    onProgress(Progress(
-                        receivedBytes: min(totalBytes, base + written),
-                        totalBytes: totalBytes,
-                        completedFiles: completedFiles,
-                        totalFiles: totalFiles,
-                        currentFile: file.path,
-                        validating: false
-                    ))
-                }
-
-                let (tempURL, response) = try await session.download(for: request, delegate: progressDelegate)
                 do {
-                    guard let http = response as? HTTPURLResponse else {
-                        throw MacSpeechModelInstallerError.invalidResponse(statusCode: nil, asset: file.asset)
+                    let assetURL = Self.assetURL(baseURL: baseURL, asset: file.asset)
+                    var request = URLRequest(
+                        url: assetURL,
+                        cachePolicy: .reloadIgnoringLocalCacheData,
+                        timeoutInterval: requestTimeout
+                    )
+                    request.setValue("bytes=\(offset)-\(end)", forHTTPHeaderField: "Range")
+                    request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+
+                    let progressDelegate = ChunkProgressDelegate { written, isPartial in
+                        guard let onProgress else { return }
+                        let base = completedBeforeFile + (isPartial ? offset : 0)
+                        onProgress(Progress(
+                            receivedBytes: min(totalBytes, base + written),
+                            totalBytes: totalBytes,
+                            completedFiles: completedFiles,
+                            totalFiles: totalFiles,
+                            currentFile: file.path,
+                            validating: false,
+                            sourceHost: host
+                        ))
                     }
-                    let count = try Self.fileSize(at: tempURL) ?? -1
-                    if http.statusCode == 200 && count == file.byteCount {
-                        return ChunkDownloadResult(tempURL: tempURL, isCompleteFile: true)
+
+                    let (tempURL, response) = try await session.download(for: request, delegate: progressDelegate)
+                    do {
+                        guard let http = response as? HTTPURLResponse else {
+                            throw MacSpeechModelInstallerError.invalidResponse(statusCode: nil, asset: file.asset)
+                        }
+                        let count = try Self.fileSize(at: tempURL) ?? -1
+                        if http.statusCode == 200 && count == file.byteCount {
+                            return ChunkDownloadResult(tempURL: tempURL, isCompleteFile: true, sourceIndex: sourceIdx)
+                        }
+                        let expectedLen = end - offset + 1
+                        let expectedRange = "bytes \(offset)-\(end)/\(file.byteCount)"
+                        let contentRange = http.value(forHTTPHeaderField: "Content-Range")
+                        if (http.statusCode == 206 || (http.statusCode == 200 && contentRange == expectedRange)),
+                           count == expectedLen,
+                           contentRange == expectedRange {
+                            return ChunkDownloadResult(tempURL: tempURL, isCompleteFile: false, sourceIndex: sourceIdx)
+                        }
+                        throw MacSpeechModelInstallerError.invalidResponse(statusCode: http.statusCode, asset: file.asset)
+                    } catch {
+                        try? FileManager.default.removeItem(at: tempURL)
+                        throw error
                     }
-                    let expectedLen = end - offset + 1
-                    let expectedRange = "bytes \(offset)-\(end)/\(file.byteCount)"
-                    let contentRange = http.value(forHTTPHeaderField: "Content-Range")
-                    if http.statusCode == 206 && count == expectedLen && contentRange == expectedRange {
-                        return ChunkDownloadResult(tempURL: tempURL, isCompleteFile: false)
-                    }
-                    throw MacSpeechModelInstallerError.invalidResponse(statusCode: http.statusCode, asset: file.asset)
+                } catch is CancellationError {
+                    throw CancellationError()
                 } catch {
-                    try? FileManager.default.removeItem(at: tempURL)
-                    throw error
+                    lastError = error
                 }
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                lastError = error
-                if attempt < maxChunkAttempts {
-                    let delayNs = UInt64(attempt) * 1_000_000_000
-                    try await Task.sleep(nanoseconds: delayNs)
-                }
+            }
+
+            if round < maxChunkAttempts {
+                let delayNs = UInt64(round) * 1_000_000_000
+                try await Task.sleep(nanoseconds: delayNs)
             }
         }
         throw lastError ?? MacSpeechModelInstallerError.invalidResponse(statusCode: nil, asset: file.asset)

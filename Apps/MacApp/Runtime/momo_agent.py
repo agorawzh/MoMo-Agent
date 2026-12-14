@@ -23,8 +23,7 @@ REPOSITORY = Path(__file__).resolve().parents[3]
 SOURCE = REPOSITORY / "Vendor" / "HermesAgent"
 UPSTREAM = REPOSITORY / "Vendor" / "HermesAgent.UPSTREAM.json"
 DEFAULT_DATA = Path.home() / "Library/Application Support/MoMoAgent/Agent"
-# The pinned upstream groups the aiohttp API adapter under messaging.
-REQUIRED_EXTRAS = ["mcp", "messaging", "anthropic"]
+RUNTIME_LOCK = REPOSITORY / "Apps/MacApp/Runtime/requirements.lock"
 ACCESS_LOCK = REPOSITORY / "Apps/MacApp/Access/requirements.lock"
 
 
@@ -143,11 +142,9 @@ def child_environment(data: Path) -> dict[str, str]:
 def fingerprint() -> dict:
     upstream = json.loads(UPSTREAM.read_text(encoding="utf-8"))
     return {
-        "source": str(SOURCE), "upstream_commit": upstream["commit"],
-        "lock_sha256": hashlib.sha256((SOURCE / "uv.lock").read_bytes()).hexdigest(),
-        "manifest_sha256": hashlib.sha256((SOURCE / "pyproject.toml").read_bytes()).hexdigest(),
-        "extras": REQUIRED_EXTRAS,
-        "access_lock_sha256": hashlib.sha256(ACCESS_LOCK.read_bytes()).hexdigest(),
+        "source": str(SOURCE),
+        "upstream_commit": upstream["commit"],
+        "runtime_lock_sha256": hashlib.sha256(RUNTIME_LOCK.read_bytes()).hexdigest(),
     }
 
 
@@ -184,10 +181,10 @@ def dependency_identity(record: dict) -> dict:
 def prepare(data: Path, progress: Callable[[str], None] = lambda phase: None) -> None:
     if str(RUNTIME_DIR) not in sys.path:
         sys.path.insert(0, str(RUNTIME_DIR))
-    from superagent_runtime import prepare_superagent
+    from backends import AutoBackend
 
     _prepare_base_python(data, lambda phase: progress(phase) if phase != "ready" else None)
-    prepare_superagent(data, child_environment(data), progress=progress)
+    AutoBackend.from_config(data).prepare(data, child_environment(data), progress=progress)
 
 
 def _prepare_base_python(data: Path, progress: Callable[[str], None] = lambda phase: None) -> None:
@@ -196,9 +193,9 @@ def _prepare_base_python(data: Path, progress: Callable[[str], None] = lambda ph
         progress("ready")
         return
     marker = data / "runtime/prepared.json"
+    expected = fingerprint()
     if marker.exists():
         record = json.loads(marker.read_text(encoding="utf-8"))
-        expected = fingerprint()
         if dependency_identity(record) == dependency_identity(expected):
             prepared_python(data)
             if record != expected:
@@ -206,62 +203,44 @@ def _prepare_base_python(data: Path, progress: Callable[[str], None] = lambda ph
             progress("ready")
             print("Runtime dependencies already prepared for this source")
             return
-        # Support the previous source extras and access-adapter upgrades in place.
-        previous = {k: v for k, v in dependency_identity(record).items() if k != "access_lock_sha256"}
-        current = {k: v for k, v in dependency_identity(expected).items() if k != "access_lock_sha256"}
-        add_claude = previous.get("extras") == ["mcp", "messaging"]
-        if add_claude:
-            previous["extras"] = REQUIRED_EXTRAS
         executable = data / "runtime/venv/bin/python"
-        if previous != current or not executable.is_file():
+        if not executable.is_file():
             raise ValueError("Agent dependencies changed; prepare a new runtime directory")
-        if add_claude:
-            progress("agent")
-            env = child_environment(data)
-            env["UV_PROJECT_ENVIRONMENT"] = str(executable.parents[1].resolve())
-            # Keep access-adapter packages while adding the locked Claude dependencies.
-            subprocess.run(["uv", "sync", "--frozen", "--inexact", "--no-install-project",
-                            "--project", str(SOURCE), "--python", str(executable),
-                            *[arg for extra in REQUIRED_EXTRAS for arg in ("--extra", extra)]],
-                           env=env, check=True)
+        # Allow upgrading an existing source venv when only the locked Python requirements changed.
+        if record.get("upstream_commit") != expected["upstream_commit"]:
+            raise ValueError("Agent dependencies changed; prepare a new runtime directory")
         progress("connection")
-        prepare_access(data)
+        prepare_python_packages(data, executable=executable)
         atomic_private(marker, json.dumps(expected, indent=2) + "\n")
         progress("ready")
-        print("Updated network adapter dependencies")
+        print("Updated Python runtime dependencies")
         return
     if sys.version_info[:2] != (3, 14):
         raise ValueError("Prepare requires Python 3.14: uv run --no-project --python 3.14 ...")
-    environment = child_environment(data)
-    os.environ.clear()
-    os.environ.update(environment)
-    sys.path.insert(0, str(SOURCE))
-    import pm
-
+    uv = shutil.which("uv")
+    if uv is None:
+        raise ValueError("uv is required to prepare Python dependencies")
+    venv = data / "runtime/venv"
     progress("agent")
-    pm.build_environment(
-        source=SOURCE, out=data / "runtime/venv", python=Path(sys.executable),
-        extras=REQUIRED_EXTRAS, no_install_project=True, frozen=True, explicit=True,
-        terminal_progress=True,
-    )
+    subprocess.run([uv, "venv", "--clear", "--python", str(Path(sys.executable)), str(venv)],
+                   env=child_environment(data), check=True)
+    executable = venv / "bin/python"
     progress("connection")
-    prepare_access(data)
-    write_private(marker, json.dumps(fingerprint(), indent=2) + "\n")
+    prepare_python_packages(data, executable=executable)
+    write_private(marker, json.dumps(expected, indent=2) + "\n")
     progress("ready")
     print("Prepared MoMo Python dependencies")
 
 
-def prepare_access(data: Path) -> None:
-    sys.path.insert(0, str(SOURCE))
-    from pm.terminal_progress import run_with_progress
+def prepare_python_packages(data: Path, *, executable: Path | None = None) -> None:
     uv = shutil.which("uv")
     if uv is None:
-        raise ValueError("uv is required to prepare the network adapter")
-    executable = str(data / "runtime/venv/bin/python")
-    result = run_with_progress([uv, "pip", "install", "--python", executable, "--no-deps", "--require-hashes",
-                    "-r", str(ACCESS_LOCK)], env=child_environment(data))
-    result.check_returncode()
-    subprocess.run([uv, "pip", "check", "--python", executable], check=True, env=child_environment(data))
+        raise ValueError("uv is required to prepare Python dependencies")
+    python_bin = str(executable or (data / "runtime/venv/bin/python"))
+    env = child_environment(data)
+    subprocess.run([uv, "pip", "install", "--python", python_bin, "--no-deps", "--require-hashes",
+                    "-r", str(RUNTIME_LOCK)], env=env, check=True)
+    subprocess.run([uv, "pip", "check", "--python", python_bin], env=env, check=True)
 
 
 def serve(data: Path) -> None:
@@ -291,10 +270,14 @@ def gateway(data: Path) -> None:
 def run_gateway(data: Path) -> None:
     if str(RUNTIME_DIR) not in sys.path:
         sys.path.insert(0, str(RUNTIME_DIR))
-    from superagent_gateway import run_superagent_gateway
+    from backends import AutoBackend
 
-    run_superagent_gateway(data, read_connection(data), python_executable=Path(sys.executable),
-                           base_env=child_environment(data))
+    AutoBackend.from_config(data).run_gateway(
+        data,
+        read_connection(data),
+        python_executable=Path(sys.executable),
+        base_env=child_environment(data),
+    )
 
 
 def atomic_private(path: Path, text: str) -> None:
@@ -325,18 +308,20 @@ def status(data: Path) -> None:
 def engine_command(data: Path, *, set_engine: str | None = None, proactive: str | None = None) -> None:
     if str(RUNTIME_DIR) not in sys.path:
         sys.path.insert(0, str(RUNTIME_DIR))
+    from backends import AutoBackend
     from runtime_engine import read_engine_config, write_engine_config
     from superagent_runtime import prepared_dsh_binary
 
     read_connection(data)
     cfg = write_engine_config(data, engine=set_engine, proactive_mode=proactive) if (set_engine or proactive) else read_engine_config(data)
+    active_backend = AutoBackend.from_config(data).name
     superagent_ok = False
     try:
         prepared_dsh_binary(data)
         superagent_ok = True
     except Exception:
         superagent_ok = False
-    print(json.dumps({**cfg, "superagent_prepared": superagent_ok},
+    print(json.dumps({**cfg, "active_backend": active_backend, "superagent_prepared": superagent_ok},
                      ensure_ascii=False, indent=2))
 
 
@@ -346,8 +331,13 @@ def main() -> None:
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA)
     parser.add_argument("--port", type=int, default=8765, help="Local API port for init")
     parser.add_argument("--progress", action="store_true", help="Emit preparation phase events for the desktop app")
-    parser.add_argument("--engine", choices=["superagent"], default=None, help="Select active agent engine")
-    parser.add_argument("--proactive", choices=["auto", "observe", "off"], default=None, help="SuperAgent proactive mode")
+    parser.add_argument(
+        "--engine",
+        choices=["superagent"],
+        default=None,
+        help="Legacy engine config value (runtime backend is selected from profile/config.yaml model.provider)",
+    )
+    parser.add_argument("--proactive", choices=["auto", "observe", "off"], default=None, help="Proactive evaluation mode")
     args = parser.parse_args()
     data = args.data_dir.expanduser().resolve()
     try:

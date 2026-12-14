@@ -27,7 +27,7 @@ jobs:
           python-version: "3.14"
 
       - name: Run static architecture invariants
-        run: python3 Tests/Support/check-architecture-invariants.py
+        run: python3 -B Tests/Support/check-architecture-invariants.py
 
       - name: Install minimal runtime test dependencies
         run: python3 -m pip install --quiet aiohttp aiortc cryptography pillow openai rich pyyaml ruamel.yaml
@@ -69,3 +69,9 @@ jobs:
           pnpm --dir Vendor/SuperAgent build
           git diff --exit-code -- 'Vendor/SuperAgent/lib/*.js'
           test -z "$(git status --porcelain -- 'Vendor/SuperAgent/lib/*.js')"
+
+      - name: Run Web chat renderer & brand motion tests
+        run: |
+          node Tests/Support/chat-renderer-core.test.cjs
+          node Tests/Support/chat-localization.test.cjs
+          node Tests/Support/brand-motion.test.cjs

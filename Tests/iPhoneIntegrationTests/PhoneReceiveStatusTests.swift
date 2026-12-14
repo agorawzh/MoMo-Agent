@@ -858,6 +858,32 @@ final class PhoneReceiveStatusTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(changedCount, 2)
         XCTAssertLessThanOrEqual(changedCount, 6)
     }
+
+    func testChatTabSuspendsWaveformPreparationUntilTranscriptsTabOpens() async throws {
+        let fixture = try await Fixture()
+        let coordinator = fixture.coordinator()
+        let agent = try PhoneRemoteAgent(directory: fixture.root.appendingPathComponent("remote"), archive: fixture.archive, deviceID: fixture.receiver)
+        let playback = AudioPlaybackController(archive: fixture.archive)
+        playback.backfillPacingDelay = .zero
+        let runtime = try PhoneRuntime(archive: fixture.archive, remoteAgent: agent,
+            playback: playback, receiver: coordinator,
+            transport: nil, deviceID: fixture.receiver)
+
+        // While Chat tab is active, cold-start foreground must never launch waveform backfill decoding.
+        runtime.setActiveTabIsChat(true)
+        await runtime.foreground()
+        XCTAssertNil(playback.waveformPreparation,
+                     "Waveform background backfill must stay suspended while Chat tab is active")
+
+        // Switching to Transcripts resumes deferred library presentation and waveform preparation.
+        runtime.setActiveTabIsChat(false)
+        await runtime.refreshLibraryOnAppear()
+        // Wait for any started waveform task or suspend cleanly on switching back to Chat.
+        runtime.setActiveTabIsChat(true)
+        XCTAssertNil(playback.waveformPreparation,
+                     "Returning to Chat tab must suspend active waveform preparation immediately")
+        await runtime.background()
+    }
 }
 
 private actor PhoneReceiptRecoverySleeper {

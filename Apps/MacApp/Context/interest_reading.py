@@ -2598,31 +2598,40 @@ def prune_old_briefing_images(image_dir: Path, *, max_age_days: int = IMAGE_RETE
 
 def _make_subscribed_cover_generator(
     data_dir: Path,
+    *,
+    stop: threading.Event | None = None,
 ) -> Callable[[dict[str, Any]], bytes | None] | None:
-    """Build a cover-image generator backed by the user's signed-in Codex subscription, or None if unavailable."""
+    """Build a cover-image generator backed by the active subscription backend (Codex or Antigravity), or None if unavailable."""
+    import inspect
+
     runtime_dir = Path(__file__).resolve().parents[1] / "Runtime"
     if runtime_dir.is_dir() and str(runtime_dir) not in sys.path:
         sys.path.insert(0, str(runtime_dir))
     try:
-        from life_illustration_generator import CodexIllustrationGenerator
+        from life_illustration_generator import create_illustration_generator
     except Exception:
-        log.debug("CodexIllustrationGenerator unavailable for reading covers", exc_info=True)
+        log.debug("Illustration generator factory unavailable for reading covers", exc_info=True)
         return None
 
     from provider_notice import BackgroundProviderPaused
-    gen = CodexIllustrationGenerator(data_dir)
+    gen = create_illustration_generator(data_dir)
     try:
         avail = gen.availability()
     except Exception:
-        log.debug("Checking Codex subscription availability for reading covers failed", exc_info=True)
+        log.debug("Checking subscription availability for reading covers failed", exc_info=True)
         return None
     if not avail.get("supported"):
         return None
 
+    supports_stop = False
+    if stop is not None:
+        with contextlib.suppress(TypeError, ValueError):
+            supports_stop = "stop" in inspect.signature(gen.generate_reading_cover).parameters
+
     def _generate_one(item: dict[str, Any]) -> bytes | None:
         item_id = str(item.get("id") or "").strip() or "item"
         try:
-            return gen.generate_reading_cover(
+            kwargs: dict[str, Any] = dict(
                 title=str(item.get("title") or ""),
                 hook=str(item.get("hook") or ""),
                 reason=str(item.get("reason") or ""),
@@ -2630,6 +2639,9 @@ def _make_subscribed_cover_generator(
                 topic_slug=str(item.get("topic_slug") or ""),
                 request_id=f"reading-cover-{item_id}",
             )
+            if supports_stop and stop is not None:
+                kwargs["stop"] = stop
+            return gen.generate_reading_cover(**kwargs)
         except BackgroundProviderPaused:
             raise
         except Exception as exc:
@@ -3175,6 +3187,12 @@ def _parse_json_object(raw_text: str) -> dict[str, Any]:
     return {}
 
 
+def _ensure_runtime_path() -> None:
+    runtime_dir = Path(__file__).resolve().parents[1] / "Runtime"
+    if runtime_dir.is_dir() and str(runtime_dir) not in sys.path:
+        sys.path.insert(0, str(runtime_dir))
+
+
 def _run_llm_curator_loop(
     data_dir: Path,
     system_prompt: str,
@@ -3186,220 +3204,20 @@ def _run_llm_curator_loop(
     max_rounds: int = 6,
     stop: threading.Event | None = None,
 ) -> str:
-    """Run a bounded multi-turn tool loop using MoMo's configured LLM provider."""
-    from provider_notice import background_provider_request, provider_scope, require_background_provider
-    from superagent_runtime import resolve_superagent_llm
+    """Run a bounded multi-turn tool loop using MoMo's configured runtime backend."""
+    _ensure_runtime_path()
+    from backends import AutoBackend
 
-    llm = resolve_superagent_llm(data_dir)
-    provider = llm["dsh_provider"]
-    scope = provider_scope(data_dir, provider, base_url=llm["base_url"])
-    require_background_provider(data_dir, scope)
-    model_id = llm["model_id"]
-
-    messages: list[dict[str, Any]] = [
-        {"role": "system", "content": system_prompt},
-        {"role": "user", "content": user_prompt},
-    ]
-
-    def run_single_tool(name: str, raw_args: Any) -> str:
-        if isinstance(raw_args, str):
-            try:
-                args = json.loads(raw_args) if raw_args.strip() else {}
-            except Exception:
-                args = {}
-        elif isinstance(raw_args, dict):
-            args = raw_args
-        else:
-            args = {}
-
-        clean_name = name[5:] if name.startswith("mcp__") else name
-        try:
-            if clean_name == "web_search":
-                query = str(args.get("query") or "").strip()
-                limit = int(args.get("limit") or 6)
-                res = search_fn(query, limit)
-                # Trim long descriptions and collect verified URLs.
-                web_items = (res.get("data") or {}).get("web") if isinstance(res, dict) else None
-                compact: list[dict[str, Any]] = []
-                if isinstance(web_items, list):
-                    for item in web_items[:limit]:
-                        if not isinstance(item, dict):
-                            continue
-                        u = str(item.get("url") or "").strip()
-                        if is_valid_direct_url(u):
-                            discovered_urls.add(u)
-                            compact.append({
-                                "title": str(item.get("title") or "")[:200],
-                                "url": u,
-                                "snippet": str(item.get("description") or item.get("snippet") or "")[:500],
-                            })
-                return json.dumps({"success": bool(compact), "results": compact}, ensure_ascii=False)
-
-            if clean_name == "web_extract":
-                urls = args.get("urls") or []
-                if isinstance(urls, str):
-                    urls = [urls]
-                char_limit = int(args.get("char_limit") or 6000)
-                res = extract_fn([str(u) for u in urls], char_limit)
-                out_entries: list[dict[str, Any]] = []
-                for entry in (res.get("results") or []) if isinstance(res, dict) else []:
-                    if not isinstance(entry, dict):
-                        continue
-                    u = str(entry.get("url") or "").strip()
-                    if is_valid_direct_url(u):
-                        discovered_urls.add(u)
-                    content = str(entry.get("content") or "")
-                    if len(content) > 4500:
-                        content = content[:4500] + "\n...[truncated]"
-                    out_entries.append({
-                        "url": u,
-                        "title": str(entry.get("title") or "")[:200],
-                        "content": content,
-                        "error": entry.get("error"),
-                    })
-                return json.dumps({"results": out_entries}, ensure_ascii=False)
-
-            return json.dumps({"error": f"Unknown tool: {clean_name}"}, ensure_ascii=False)
-        except Exception as exc:
-            return json.dumps({"error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False)
-
-    def run_tools_parallel(calls: list[tuple[str, str, Any]]) -> list[tuple[str, str, str]]:
-        if len(calls) == 1:
-            cid, cname, cargs = calls[0]
-            return [(cid, cname, run_single_tool(cname, cargs))]
-        ordered: list[tuple[str, str, str] | None] = [None] * len(calls)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(calls))) as pool:
-            fmap = {
-                pool.submit(run_single_tool, cname, cargs): (idx, cid, cname)
-                for idx, (cid, cname, cargs) in enumerate(calls)
-            }
-            for fut in concurrent.futures.as_completed(fmap):
-                idx, cid, cname = fmap[fut]
-                ordered[idx] = (cid, cname, fut.result())
-        return [x for x in ordered if x is not None]
-
-    def check_stop() -> None:
-        require_background_provider(data_dir, scope)
-        if stop is not None and stop.is_set():
-            raise RuntimeError("interest reading generation cancelled")
-
-    if provider == "anthropic":
-        from agent.anthropic_adapter import build_anthropic_client, build_anthropic_kwargs, create_anthropic_message
-        from agent.anthropic_credentials import _is_oauth_token
-
-        token = llm["env"].get("ANTHROPIC_OAUTH_TOKEN") or llm["env"]["MOMO_LLM_API_KEY"]
-        is_oauth = _is_oauth_token(token)
-        with background_provider_request(data_dir, scope), build_anthropic_client(token, llm["base_url"], timeout=90) as client:
-            for round_idx in range(max_rounds):
-                check_stop()
-                tools_for_turn = _CURATOR_TOOLS if round_idx < max_rounds - 1 else None
-                kwargs = build_anthropic_kwargs(
-                    model=model_id,
-                    messages=messages,
-                    tools=tools_for_turn,
-                    max_tokens=4096,
-                    reasoning_config={"enabled": False},
-                    is_oauth=is_oauth,
-                    base_url=llm["base_url"],
-                )
-                resp = create_anthropic_message(client, kwargs)
-                text_blocks = [getattr(b, "text", "") for b in resp.content if getattr(b, "type", None) == "text"]
-                tool_uses = [b for b in resp.content if getattr(b, "type", None) == "tool_use"]
-                if not tool_uses or round_idx == max_rounds - 1:
-                    return "".join(text_blocks).strip()
-                messages.append({
-                    "role": "assistant",
-                    "content": "".join(text_blocks) or None,
-                    "tool_calls": [
-                        {
-                            "id": b.id,
-                            "type": "function",
-                            "function": {
-                                "name": b.name[5:] if b.name.startswith("mcp__") else b.name,
-                                "arguments": json.dumps(getattr(b, "input", {}) or {}, ensure_ascii=False),
-                            },
-                        }
-                        for b in tool_uses
-                    ],
-                })
-                batch = [(b.id, b.name, getattr(b, "input", {}) or {}) for b in tool_uses]
-                for cid, cname, result_str in run_tools_parallel(batch):
-                    messages.append({
-                        "role": "tool",
-                        "tool_call_id": cid,
-                        "name": cname[5:] if cname.startswith("mcp__") else cname,
-                        "content": result_str,
-                    })
-            return ""
-
-    from openai import OpenAI
-
-    if provider == "openai-codex":
-        from agent.codex_headers import apply_required_codex_headers
-        from agent.process_bootstrap import build_keepalive_http_client
-
-        token = llm["env"]["MOMO_LLM_API_KEY"]
-        client_kwargs: dict[str, Any] = dict(api_key=token, base_url=llm["base_url"], timeout=90, max_retries=0)
-        transport = build_keepalive_http_client(base_url=llm["base_url"])
-        if transport is not None:
-            client_kwargs["http_client"] = transport
-        apply_required_codex_headers(client_kwargs, access_token=token, base_url=llm["base_url"])
-        client_ctx = OpenAI(**client_kwargs)
-    else:
-        client_ctx = OpenAI(api_key=llm["env"]["MOMO_LLM_API_KEY"], base_url=llm["base_url"], timeout=90, max_retries=0)
-
-    use_responses_api = (
-        provider == "openai-codex"
-        or (urllib.parse.urlsplit(str(llm.get("base_url") or "")).hostname or "").lower() == "api.openai.com"
+    return AutoBackend.from_config(Path(data_dir)).run_curator_loop(
+        Path(data_dir),
+        system_prompt,
+        user_prompt,
+        search_fn=search_fn,
+        extract_fn=extract_fn,
+        discovered_urls=discovered_urls,
+        max_rounds=max_rounds,
+        stop=stop,
     )
-    with background_provider_request(data_dir, scope), client_ctx as client:
-        if use_responses_api:
-            from agent.auxiliary_client import _CodexCompletionsAdapter
-
-            completions = _CodexCompletionsAdapter(client, model_id)
-        else:
-            completions = client.chat.completions
-
-        for round_idx in range(max_rounds):
-            check_stop()
-            tools_for_turn = _CURATOR_TOOLS if round_idx < max_rounds - 1 else None
-            create_kwargs: dict[str, Any] = dict(model=model_id, messages=messages, timeout=90)
-            if tools_for_turn:
-                create_kwargs["tools"] = tools_for_turn
-            resp = completions.create(**create_kwargs)
-            msg = resp.choices[0].message
-            tool_calls = getattr(msg, "tool_calls", None) or []
-            if not tool_calls or round_idx == max_rounds - 1:
-                return (getattr(msg, "content", None) or "").strip()
-            messages.append({
-                "role": "assistant",
-                "content": getattr(msg, "content", None),
-                "tool_calls": [
-                    {
-                        "id": tc.id,
-                        "type": "function",
-                        "function": {
-                            "name": tc.function.name,
-                            "arguments": tc.function.arguments or "{}",
-                        },
-                        **(
-                            {"extra_content": extra}
-                            if (extra := getattr(tc, "extra_content", None)) is not None
-                            else {}
-                        ),
-                    }
-                    for tc in tool_calls
-                ],
-            })
-            batch = [(tc.id, tc.function.name, tc.function.arguments or "{}") for tc in tool_calls]
-            for cid, cname, result_str in run_tools_parallel(batch):
-                messages.append({
-                    "role": "tool",
-                    "tool_call_id": cid,
-                    "name": cname,
-                    "content": result_str,
-                })
-        return ""
 
 
 # ── End-to-End Orchestrator ────────────────────────────────────────────────────
@@ -3486,7 +3304,7 @@ def generate_interest_reading(
     # Fall back to subscribed-account editorial cover generation for any card that lacked a real cover photo.
     resolved_cover_gen = cover_generator
     if resolved_cover_gen is None and llm_runner is None:
-        resolved_cover_gen = _make_subscribed_cover_generator(base)
+        resolved_cover_gen = _make_subscribed_cover_generator(base, stop=stop)
 
     if verified and resolved_cover_gen is not None and (stop is None or not stop.is_set()):
         filled = fill_missing_covers(
@@ -3518,7 +3336,7 @@ def backfill_missing_reading_covers(
     status, raw_items = store.load_raw_edition_items(target_day)
     if status != "ready" or not raw_items:
         return 0
-    resolved_cover_gen = cover_generator or _make_subscribed_cover_generator(base)
+    resolved_cover_gen = cover_generator or _make_subscribed_cover_generator(base, stop=stop)
     if resolved_cover_gen is None:
         return 0
     return fill_missing_covers(
@@ -3639,68 +3457,19 @@ def build_today_todos_prompt(
 
 
 def _call_configured_llm_oneshot(data_dir: Path, prompt: str) -> str:
-    """Single-turn LLM completion reusing MoMo's configured provider."""
-    from provider_notice import background_provider_request, check_stream_failure, provider_scope, require_background_provider
-    from superagent_runtime import resolve_superagent_llm
+    """Single-turn LLM completion reusing MoMo's configured runtime backend."""
+    _ensure_runtime_path()
+    from backends import AutoBackend, OneshotRequest
 
-    llm = resolve_superagent_llm(data_dir)
-    provider = llm["dsh_provider"]
-    scope = provider_scope(data_dir, provider, base_url=llm["base_url"])
-    require_background_provider(data_dir, scope)
-    model_id = llm["model_id"]
-
-    if provider == "openai-codex":
-        from openai import OpenAI
-        from agent.codex_headers import apply_required_codex_headers
-        from agent.process_bootstrap import build_keepalive_http_client
-
-        token = llm["env"]["MOMO_LLM_API_KEY"]
-        kwargs: dict[str, Any] = dict(api_key=token, base_url=llm["base_url"], timeout=60, max_retries=0)
-        transport = build_keepalive_http_client(base_url=llm["base_url"])
-        if transport is not None:
-            kwargs["http_client"] = transport
-        apply_required_codex_headers(kwargs, access_token=token, base_url=llm["base_url"])
-        with background_provider_request(data_dir, scope), OpenAI(**kwargs) as client:
-            with client.responses.create(
-                model=model_id,
-                instructions="Follow the user prompt accurately and output strict JSON only.",
-                input=[{"role": "user", "content": prompt}],
-                store=False,
-                stream=True,
-            ) as stream:
-                chunks: list[str] = []
-                for event in stream:
-                    check_stream_failure(event)
-                    if event.type == "response.output_text.delta":
-                        chunks.append(event.delta)
-                return "".join(chunks).strip()
-
-    if provider == "anthropic":
-        from agent.anthropic_adapter import build_anthropic_client, build_anthropic_kwargs
-        from agent.anthropic_credentials import _is_oauth_token
-
-        token = llm["env"].get("ANTHROPIC_OAUTH_TOKEN") or llm["env"]["MOMO_LLM_API_KEY"]
-        kwargs = build_anthropic_kwargs(
-            model=model_id,
-            messages=[{"role": "user", "content": prompt}],
-            tools=None,
+    runner = AutoBackend.from_config(Path(data_dir)).oneshot_runner(Path(data_dir))
+    return runner.complete(
+        OneshotRequest(
+            prompt=prompt,
+            instructions="Follow the user prompt accurately and output strict JSON only.",
             max_tokens=2048,
-            reasoning_config={"enabled": False},
-            is_oauth=_is_oauth_token(token),
-            base_url=llm["base_url"],
+            timeout_seconds=60.0,
         )
-        with background_provider_request(data_dir, scope), build_anthropic_client(token, llm["base_url"], timeout=60) as client:
-            resp = client.messages.create(**kwargs)
-        return "".join(getattr(block, "text", "") for block in resp.content).strip()
-
-    from openai import OpenAI
-
-    with background_provider_request(data_dir, scope), OpenAI(api_key=llm["env"]["MOMO_LLM_API_KEY"], base_url=llm["base_url"], timeout=60, max_retries=0) as client:
-        resp = client.chat.completions.create(
-            model=model_id,
-            messages=[{"role": "user", "content": prompt}],
-        )
-        return (resp.choices[0].message.content or "").strip()
+    ).text
 
 
 def generate_today_todos(
