@@ -45,14 +45,25 @@ class ConversationEvents:
             self.db.execute('INSERT OR REPLACE INTO conversation_event_state VALUES(?,?)', (key, encoded))
             self.append(kind, payload)
 
-    def after(self, cursor, limit=100):
+    def after(self, cursor, limit=100, *, max_payload_bytes=6 * 1024 * 1024):
         result = []
-        for row in self.db.execute('SELECT * FROM conversation_events WHERE cursor>? ORDER BY cursor LIMIT ?', (cursor, limit)):
-            value = dict(conversation_id=self.conversation_id, cursor=row['cursor'], kind=row['kind'], **json.loads(row['payload']))
-            if 'run_event' in value:
-                # Native per-run counters can restart. The durable conversation sequence cannot.
-                value['run_event']['seq'] = row['cursor']
-            result.append(value)
+        size = 0
+        rows = self.db.execute('SELECT * FROM conversation_events WHERE cursor>? ORDER BY cursor LIMIT ?', (cursor, limit))
+        try:
+            for row in rows:
+                payload = row['payload']
+                payload_bytes = len(payload.encode())
+                # Send an indivisible legacy event alone; resume from the last event actually sent.
+                if result and size + payload_bytes > max_payload_bytes:
+                    break
+                size += payload_bytes
+                value = dict(conversation_id=self.conversation_id, cursor=row['cursor'], kind=row['kind'], **json.loads(payload))
+                if 'run_event' in value:
+                    # Native per-run counters can restart. The durable conversation sequence cannot.
+                    value['run_event']['seq'] = row['cursor']
+                result.append(value)
+        finally:
+            rows.close()
         return result
 
     def publish_ephemeral(self, kind, payload):

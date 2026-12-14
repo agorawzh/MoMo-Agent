@@ -293,6 +293,33 @@ def _wrap_receipt(op: str, raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _unknown_outcome(op: str) -> dict[str, Any]:
+    return _wrap_receipt(
+        op,
+        {
+            "ok": False,
+            "state": "outcome_unknown",
+            "error": "无法确认操作是否已生效。请先查询对应的 Apple 应用核对结果，不要直接重试。",
+        },
+    )
+
+
+def _is_native_write_receipt(result: Any, kind: str) -> bool:
+    if not isinstance(result, dict) or not isinstance(result.get("actionID"), str) or not result["actionID"]:
+        return False
+    resource = result.get("resource")
+    if not isinstance(resource, dict) or resource.get("kind") != kind or not isinstance(resource.get("fields"), dict):
+        return False
+    if result.get("ok") is True:
+        return result.get("state") == "succeeded" and isinstance(resource.get("id"), str) and bool(resource["id"])
+    return (
+        result.get("ok") is False
+        and result.get("state") in ("failed", "needs_permission", "needs_clarification")
+        and isinstance(result.get("error"), str)
+        and bool(result["error"])
+    )
+
+
 class ApplePIM:
     """Unified PIM gateway using MoMo Agent.app's native EventKit/Notes driver with JXA CLI fallback."""
 
@@ -316,6 +343,7 @@ class ApplePIM:
                 res = await res
             return _wrap_receipt(op, dict(res))
 
+        kind = PIM_WRITE_OPS.get(op)
         sock = Path(socket_path(self.data))
         if sock.exists() and (self.data / "api-key").is_file():
             try:
@@ -323,15 +351,26 @@ class ApplePIM:
                     self.data,
                     {"op": "pim", "actor": "agent", "pim_op": op, "args": clean_args},
                 )
-                if "error" in result and "actionID" not in result:
-                    if op in PIM_WRITE_OPS:
-                        return _wrap_receipt(op, {"ok": False, "state": "failed", "error": result["error"]})
-                    raise RuntimeError(str(result["error"]))
-                return _wrap_receipt(op, result)
-            except (OSError, asyncio.TimeoutError):
-                pass
+            except (OSError, asyncio.TimeoutError, ValueError):
+                # This shared IPC helper does not distinguish connect failures from failures after sending.
+                if kind:
+                    return _unknown_outcome(op)
+            else:
+                if kind:
+                    # Untyped host errors can also be emitted after a write, e.g. while serializing Notes.
+                    return result if _is_native_write_receipt(result, kind) else _unknown_outcome(op)
+                if isinstance(result, dict):
+                    if "error" in result and "actionID" not in result:
+                        raise RuntimeError(str(result["error"]))
+                    if type(result.get("ok")) is bool:
+                        return result
 
-        raw = await asyncio.to_thread(self._run_fallback_jxa, op, clean_args)
+        try:
+            raw = await asyncio.to_thread(self._run_fallback_jxa, op, clean_args)
+        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
+            if kind:
+                return _unknown_outcome(op)
+            raise
         return _wrap_receipt(op, raw)
 
     def call_sync(self, op: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -357,7 +396,17 @@ class ApplePIM:
                     "error": "请在 Mac「系统设置 -> 隐私与安全性」中允许访问提醒事项 / 日历 / 备忘录。",
                 }
             raise RuntimeError(err or f"osascript exited with code {proc.returncode}")
-        parsed = json.loads(proc.stdout or "{}")
-        if parsed.get("ok") is False and op not in PIM_WRITE_OPS:
-            raise RuntimeError(str(parsed.get("error") or "PIM query failed"))
+        parsed = json.loads(proc.stdout)
+        if not isinstance(parsed, dict) or type(parsed.get("ok")) is not bool:
+            raise ValueError("Invalid PIM fallback response")
+        if parsed["ok"] is False:
+            if op not in PIM_WRITE_OPS:
+                raise RuntimeError(str(parsed.get("error") or "PIM query failed"))
+            if not isinstance(parsed.get("error"), str) or not parsed["error"]:
+                raise ValueError("Missing PIM fallback error")
+        elif op in PIM_WRITE_OPS:
+            item = parsed.get("item")
+            item_id = item.get("id") if isinstance(item, dict) else None
+            if parsed.get("state") != "succeeded" or not isinstance(item_id, str) or not item_id:
+                raise ValueError("Missing PIM fallback mutation receipt")
         return parsed

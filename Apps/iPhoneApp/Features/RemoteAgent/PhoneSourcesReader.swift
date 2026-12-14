@@ -8,6 +8,7 @@ import MoMoAgentClient
 /// EventKit is read-only here. Visits use the system's low-power arrival/departure service.
 @MainActor final class PhoneSourcesReader: NSObject, PhoneSourcesReading, CLLocationManagerDelegate {
     var onChange: (() -> Void)?
+    var onKindsChanged: ((Set<PhoneSourceKind>) -> Void)?
     private let events = EKEventStore()
     private let location = CLLocationManager()
     private let geocoder = CLGeocoder()
@@ -24,6 +25,8 @@ import MoMoAgentClient
     private let file: URL
     private var visits: [PhoneSourceSnapshot.Record] = []
     private var enabled = false
+    private var monitoringActive = false
+    private var lastLocationRequestAt: Date?
     private var locationFailed = false
     private var visitAccessWaiter: CheckedContinuation<Void, Error>?
     private static let alwaysPromptedKey = "momo.location.didRequestAlwaysAuthorization"
@@ -45,7 +48,19 @@ import MoMoAgentClient
         location.delegate = self
         NotificationCenter.default.addObserver(self, selector: #selector(eventsChanged), name: .EKEventStoreChanged, object: events)
     }
-    @objc nonisolated private func eventsChanged() { Task { @MainActor [weak self] in self?.onChange?() } }
+    private func notifyChanged(_ kinds: Set<PhoneSourceKind>) {
+        if let onKindsChanged {
+            onKindsChanged(kinds)
+        } else {
+            onChange?()
+        }
+    }
+
+    @objc nonisolated private func eventsChanged() {
+        Task { @MainActor [weak self] in
+            self?.notifyChanged([.calendar, .reminders])
+        }
+    }
 
     func canPromptAuthorization(_ kind: PhoneSourceKind) -> Bool {
         switch kind {
@@ -124,6 +139,8 @@ import MoMoAgentClient
             locationFailed = false
             updateMonitoring()
         } else {
+            monitoringActive = false
+            lastLocationRequestAt = nil
             location.stopMonitoringVisits()
             location.stopMonitoringSignificantLocationChanges()
             geocoder.cancelGeocode()
@@ -131,68 +148,86 @@ import MoMoAgentClient
             try saveVisits()
         }
     }
+
+    func foregroundVisitsIfEnabled() {
+        guard enabled else { return }
+        locationFailed = false
+        updateMonitoring()
+    }
+
     private func updateMonitoring() {
         if enabled && ["enabled", "foreground_only"].contains(authorization(.visits)) {
-            location.startMonitoringVisits()
-            if CLLocationManager.significantLocationChangeMonitoringAvailable() {
-                location.startMonitoringSignificantLocationChanges()
+            if !monitoringActive {
+                monitoringActive = true
+                location.startMonitoringVisits()
+                if CLLocationManager.significantLocationChangeMonitoringAvailable() {
+                    location.startMonitoringSignificantLocationChanges()
+                }
             }
+            let now = Date()
             let latestStart = visits.compactMap(\.start).max() ?? 0
-            if visits.isEmpty || Date().timeIntervalSince1970 - latestStart > 1800 {
+            let needsFreshFix = visits.isEmpty || now.timeIntervalSince1970 - latestStart > 1800
+            let cooledDown = lastLocationRequestAt.map { now.timeIntervalSince($0) > 1800 } ?? true
+            if needsFreshFix && cooledDown {
+                lastLocationRequestAt = now
                 location.requestLocation()
             }
         } else {
+            monitoringActive = false
             location.stopMonitoringVisits()
             location.stopMonitoringSignificantLocationChanges()
         }
     }
-    func read(_ kind: PhoneSourceKind, from: Date, to: Date) async throws -> [PhoneSourceSnapshot.Record] {
-        if kind == .visits {
-            locationFailed = false
-            if enabled { updateMonitoring() }
+
+    private nonisolated static func validateAndSort(_ records: [PhoneSourceSnapshot.Record]) throws -> [PhoneSourceSnapshot.Record] {
+        // Refuse an oversized snapshot rather than silently dropping user data.
+        guard records.count <= 2000, records.allSatisfy({ ($0.title?.utf8.count ?? 0) <= 8192 && $0.sourceName.utf8.count <= 1024 }) else {
+            throw ReadError.tooManyRecords
         }
+        return records.sorted { ($0.start ?? 0, $0.id) < ($1.start ?? 0, $1.id) }
+    }
+
+    func read(_ kind: PhoneSourceKind, from: Date, to: Date) async throws -> [PhoneSourceSnapshot.Record] {
         guard ["enabled", "foreground_only"].contains(authorization(kind)) else { throw ReadError.denied }
-        let values: [PhoneSourceSnapshot.Record]
         switch kind {
         case .visits:
-            pruneVisits()
-            try saveVisits()
+            if pruneVisits() {
+                try saveVisits()
+            }
             let minTime = from.timeIntervalSince1970
             let maxTime = to.timeIntervalSince1970 + 250
             var seenIDs = Set<String>()
-            values = visits.filter { record in
+            let values = visits.filter { record in
                 guard seenIDs.insert(record.id).inserted else { return false }
                 let latest = max(record.start ?? 0, record.end ?? 0)
                 return latest >= minTime && latest <= maxTime
             }
+            return try Self.validateAndSort(values)
         case .calendar:
             nonisolated(unsafe) let store = events
-            values = await Self.queryCalendarRecords(using: store, queue: eventKitQueue, from: from, to: to)
+            let values = try await Self.queryCalendarRecords(using: store, queue: eventKitQueue, from: from, to: to)
             try Task.checkCancellation()
             guard authorization(kind) == "enabled" else { throw ReadError.denied }
+            return values
         case .reminders:
             // Include overdue and undated incomplete items; do not imply a seven-day due-date filter.
             nonisolated(unsafe) let store = events
-            let result = await Self.queryRemindersRecords(using: store)
+            let result = try await Self.queryRemindersRecords(using: store)
             try Task.checkCancellation()
             guard authorization(kind) == "enabled" else { throw ReadError.denied }
             guard let result else { throw ReadError.unavailable }
-            values = result
+            return result
         case .motion:
             guard CMMotionActivityManager.isActivityAvailable() else { throw ReadError.unavailable }
             guard CMMotionActivityManager.authorizationStatus() == .authorized else { throw ReadError.denied }
             let windowEnd = to
             let windowStart = max(from, windowEnd.addingTimeInterval(-86400))
             nonisolated(unsafe) let manager = motion
-            values = try await Self.queryMergedMotionRecords(using: manager, queue: motionQueue, from: windowStart, to: windowEnd)
+            let values = try await Self.queryMergedMotionRecords(using: manager, queue: motionQueue, from: windowStart, to: windowEnd)
             try Task.checkCancellation()
             guard authorization(.motion) == "enabled" else { throw ReadError.denied }
+            return values
         }
-        // Refuse an oversized snapshot rather than silently dropping user data.
-        guard values.count <= 2000, values.allSatisfy({ ($0.title?.utf8.count ?? 0) <= 8192 && $0.sourceName.utf8.count <= 1024 }) else {
-            throw ReadError.tooManyRecords
-        }
-        return values.sorted { ($0.start ?? 0, $0.id) < ($1.start ?? 0, $1.id) }
     }
 
     /// All Objective-C callback wrappers below MUST remain `nonisolated static` so Swift 6 never
@@ -203,11 +238,11 @@ import MoMoAgentClient
         queue: DispatchQueue,
         from start: Date,
         to end: Date
-    ) async -> [PhoneSourceSnapshot.Record] {
+    ) async throws -> [PhoneSourceSnapshot.Record] {
         // EKEventStore.events(matching:) performs synchronous XPC to calaccessd; run strictly off MainActor
         // so background calendar refreshes never stall scrolling on Today or Transcripts.
         nonisolated(unsafe) let unsafeStore = store
-        return await withCheckedContinuation { continuation in
+        return try await withCheckedThrowingContinuation { continuation in
             queue.async {
                 let predicate = unsafeStore.predicateForEvents(withStart: start, end: end, calendars: nil)
                 let records: [PhoneSourceSnapshot.Record] = unsafeStore.events(matching: predicate).map { event in
@@ -220,18 +255,30 @@ import MoMoAgentClient
                         allDay: event.isAllDay
                     )
                 }
-                continuation.resume(returning: records)
+                do {
+                    continuation.resume(returning: try Self.validateAndSort(records))
+                } catch {
+                    continuation.resume(throwing: error)
+                }
             }
         }
     }
 
-    private nonisolated static func queryRemindersRecords(using store: EKEventStore) async -> [PhoneSourceSnapshot.Record]? {
+    private nonisolated static func queryRemindersRecords(using store: EKEventStore) async throws -> [PhoneSourceSnapshot.Record]? {
         nonisolated(unsafe) let unsafeStore = store
         let predicate = unsafeStore.predicateForIncompleteReminders(withDueDateStarting: nil, ending: nil, calendars: nil)
-        return await withCheckedContinuation { continuation in
+        return try await withCheckedThrowingContinuation { continuation in
             unsafeStore.fetchReminders(matching: predicate) { reminders in
                 // Copy EventKit objects on their callback queue; only Sendable values cross actors.
-                continuation.resume(returning: reminders?.map(Self.reminderRecord))
+                guard let reminders else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                do {
+                    continuation.resume(returning: try Self.validateAndSort(reminders.map(Self.reminderRecord)))
+                } catch {
+                    continuation.resume(throwing: error)
+                }
             }
         }
     }
@@ -244,10 +291,11 @@ import MoMoAgentClient
     ) async throws -> [PhoneSourceSnapshot.Record] {
         let windowStart = start.timeIntervalSince1970
         let windowEnd = end.timeIntervalSince1970
-        return try await runMotionQuery(using: motion, queue: queue, from: start, to: end) { activities in
+        let merged = try await runMotionQuery(using: motion, queue: queue, from: start, to: end) { activities in
             let mapped = activities.map(Self.rawMotionSample)
             return Self.mergeMotionSamples(mapped, windowStart: windowStart, windowEnd: windowEnd)
         }
+        return try Self.validateAndSort(merged)
     }
 
     private nonisolated static func queryMotionSamples(
@@ -408,7 +456,9 @@ import MoMoAgentClient
             }
         }
     }
-    private func pruneVisits() {
+    @discardableResult
+    private func pruneVisits() -> Bool {
+        let beforeCount = visits.count
         let cutoff = Date.now.addingTimeInterval(-7 * 86400).timeIntervalSince1970
         visits.removeAll { ($0.end ?? $0.start ?? 0) < cutoff }
         visits.sort { ($0.start ?? $0.end ?? 0) < ($1.start ?? $1.end ?? 0) }
@@ -419,6 +469,7 @@ import MoMoAgentClient
             return true
         }
         if visits.count > 1800 { visits.removeFirst(visits.count - 1800) }
+        return visits.count != beforeCount
     }
     private func enrichVisit(_ record: PhoneSourceSnapshot.Record) async {
         guard enabled, !geocoder.isGeocoding, let latitude = record.latitude, let longitude = record.longitude else { return }
@@ -426,9 +477,9 @@ import MoMoAgentClient
             let places = try await geocoder.reverseGeocodeLocation(CLLocation(latitude: latitude, longitude: longitude))
             guard enabled, let index = visits.firstIndex(where: { $0.id == record.id }), let place = places.first else { return }
             let name = Self.formatVisitPlace(place)
-            guard !name.isEmpty else { return }
+            guard !name.isEmpty, visits[index].title != name else { return }
             visits[index].title = name
-            try saveVisits(); onChange?()
+            try saveVisits(); notifyChanged([.visits])
         } catch {
             // The visit's coordinates and times remain available when address lookup is offline.
         }
@@ -471,7 +522,7 @@ import MoMoAgentClient
                 geocoder.cancelGeocode(); visits = []
                 do { try saveVisits() } catch { locationFailed = true }
             }
-            updateMonitoring(); onChange?()
+            updateMonitoring(); notifyChanged([.visits])
         }
     }
     nonisolated func locationManager(_ manager: CLLocationManager, didVisit visit: CLVisit) {
@@ -490,7 +541,7 @@ import MoMoAgentClient
                                                     latitude: latitude, longitude: longitude, accuracy: accuracy)
             visits.removeAll { $0.id == id }; visits.append(record); pruneVisits()
             do { try saveVisits() } catch { locationFailed = true }
-            onChange?()
+            notifyChanged([.visits])
             if existingTitle == nil { await enrichVisit(record) }
         }
     }
@@ -508,6 +559,7 @@ import MoMoAgentClient
             guard let self, enabled, !records.isEmpty,
                   [.authorizedAlways, .authorizedWhenInUse].contains(location.authorizationStatus) else { return }
             locationFailed = false
+            var didAppend = false
             for record in records {
                 guard let latitude = record.latitude, let longitude = record.longitude, let timestamp = record.start else { continue }
                 if let prior = visits.filter({ $0.sourceName == "CoreLocation significant_change" }).max(by: { ($0.start ?? 0) < ($1.start ?? 0) }),
@@ -517,10 +569,12 @@ import MoMoAgentClient
                     if distance < 150 && abs(timestamp - priorTime) < 300 { continue }
                 }
                 visits.append(record)
+                didAppend = true
             }
+            guard didAppend else { return }
             pruneVisits()
             do { try saveVisits() } catch { locationFailed = true }
-            onChange?()
+            notifyChanged([.visits])
             if let newest = visits.last, newest.title == nil {
                 await enrichVisit(newest)
             }
@@ -530,9 +584,10 @@ import MoMoAgentClient
         if let clError = error as? CLError, clError.code == .denied {
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                self.monitoringActive = false
                 self.location.stopMonitoringVisits()
                 self.location.stopMonitoringSignificantLocationChanges()
-                self.onChange?()
+                self.notifyChanged([.visits])
             }
             return
         }

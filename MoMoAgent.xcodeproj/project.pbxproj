@@ -121,6 +121,7 @@
 		5C9B00124463F2ACFE57C19C /* RemoteTaskRecoveryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 24C91D431FD2ECDA02BD7000 /* RemoteTaskRecoveryView.swift */; };
 		5D9B17A6E14DB0D1B938BBC1 /* WatchWidgetStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 793058DF09CB0BFB46FE92CD /* WatchWidgetStore.swift */; };
 		5E581B41FC3D30A4C084C2F3 /* LifeIllustrationView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 81C803BED2EF1A3C4EF528A0 /* LifeIllustrationView.swift */; };
+		6066D9CAEDE8EABD9235E430 /* PhoneNotificationSettingsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6AA6CA1D1C67168F99D41DFE /* PhoneNotificationSettingsTests.swift */; };
 		632ABEE754AC8EEE251C048F /* MoMoContracts in Frameworks */ = {isa = PBXBuildFile; productRef = 0A7EB9D18D03C428C26A14A2 /* MoMoContracts */; };
 		635D6565C8CE05D2F9E2A5E6 /* PlaybackWaveformCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3DCEB6ECF34EE1DDCDBAD647 /* PlaybackWaveformCache.swift */; };
 		636C35BD0A8A3D5155DE4DAF /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 229B9461C8DA60EF74C1BE51 /* Assets.xcassets */; };
@@ -549,6 +550,7 @@
 		68F5387823E6081591479E62 /* ChatAttachmentImporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatAttachmentImporter.swift; sourceTree = "<group>"; };
 		6939B27AD0C7DC123856DBFE /* CaptureView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaptureView.swift; sourceTree = "<group>"; };
 		697141B9EA0144692D1870D6 /* PhoneAppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneAppDelegate.swift; sourceTree = "<group>"; };
+		6AA6CA1D1C67168F99D41DFE /* PhoneNotificationSettingsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneNotificationSettingsTests.swift; sourceTree = "<group>"; };
 		6AEB86C4A1FE4D251E7ADA23 /* LibraryModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryModel.swift; sourceTree = "<group>"; };
 		6D8D1BE3694C5AC5EA7E233D /* DesktopConnectors.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopConnectors.swift; sourceTree = "<group>"; };
 		70A3B272E04F79B4D69FA138 /* PhoneMacConnectionManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneMacConnectionManager.swift; sourceTree = "<group>"; };
@@ -1177,6 +1179,7 @@
 				201854A06BC832FE41A4032B /* PhoneLiveAgentJourneyTests.swift */,
 				9F75D5463AB120F61A835C25 /* PhoneLocalizationTests.swift */,
 				38E05E59EB06D5DB75EB5715 /* PhoneNavigationTests.swift */,
+				6AA6CA1D1C67168F99D41DFE /* PhoneNotificationSettingsTests.swift */,
 				7E9E8225F3F964C66826D42F /* PhonePlayerReducedMotionTests.swift */,
 				B9709D965B0651CB3DE0640E /* PhonePlayerVoiceOverTests.swift */,
 				0BBBE3012DC3697CACA35C40 /* PhoneRecordingJourneyTests.swift */,
@@ -2173,6 +2176,7 @@
 				D58C9E1C618F6C95B8F88E0F /* PhoneLiveAgentJourneyTests.swift in Sources */,
 				6DA15032F673173A17593B19 /* PhoneLocalizationTests.swift in Sources */,
 				DCC2D78F6ECEEB218F67A59E /* PhoneNavigationTests.swift in Sources */,
+				6066D9CAEDE8EABD9235E430 /* PhoneNotificationSettingsTests.swift in Sources */,
 				2DE206C003146B999989E723 /* PhonePlayerReducedMotionTests.swift in Sources */,
 				020D4097EBEC71229ECF0C63 /* PhonePlayerVoiceOverTests.swift in Sources */,
 				716EA654363555038B0837B9 /* PhoneRecordingJourneyTests.swift in Sources */,

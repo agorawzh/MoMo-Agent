@@ -121,6 +121,36 @@
         }
       }
     },
+    "NSHealthUpdateUsageDescription": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "配合 Apple Watch 连续录音维护系统健康会话以防止通话等中断导致录音停止，结束时自动丢弃，不会向「健康」写入体能训练或健康记录。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Supports the paired Apple Watch background HealthKit session during recording so phone calls do not stop capture. Sessions are always discarded on stop and never saved to Health."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ペアリングされた Apple Watch での録音中にバックグラウンドの HealthKit セッションを維持し、通話による録音停止を防ぎます。終了時に自動破棄され、ヘルスケアには保存されません。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "페어링된 Apple Watch 녹음 중 백그라운드 HealthKit 세션을 유지하여 통화로 인해 녹음이 중단되지 않도록 합니다. 종료 시 자동 폐기되며 건강 앱에 저장되지 않습니다."
+          }
+        }
+      }
+    },
     "NSMotionUsageDescription": {
       "extractionState": "manual",
       "generatesSymbol": false,

@@ -265,6 +265,36 @@ it('keeps a blocked direct chat actionable with a question or a verified partial
   expect(h.runtime.store.receipts.get(key('attention-reply', attention.id))).toMatchObject({ attentionId: attention.id, channel: origin.channel, text: question })
   await report({ state: 'failed', summary: '服务暂时不可用。上次核实的是两项。', human_action: null, reply_to_trigger_id: origin.id })
   expect(h.runtime.store.tickets.get(ticket.id)?.answers).toContain(origin.id)
+  expect(h.runtime.store.tickets.get(ticket.id)?.ended?.outcome).toBe('failed')
+  const view = async () => (await h.api('GET', `tickets/${ticket.id}`)).body
+  expect((await view()).pendingAnswerTriggerIds).toEqual([origin.id])
+  await h.runTool(h.runtime.masterId, 'orchestrator_reply', { purpose: 'answer', trigger_id: origin.id, text: '上次核实的是两项。' })
+  expect((await view()).resultDelivery).toBe('pending')
+  expect(h.runtime.store.receipts.get(h.runtime.store.tickets.get(ticket.id)!.chatResultReplyId!))
+    .toMatchObject({ resultOutcome: 'failed', channel: origin.channel, text: '上次核实的是两项。' })
+})
+
+it('commits the durable ready reply when a deferred unmerged close ends the ticket', async () => {
+  const settings = h.runtime.store.settings()
+  h.runtime.store.saveSettings({ ...settings, policy: { ...settings.policy, sources: { ...settings.policy.sources,
+    momo: { allowed: [{ id: 'owner' }], admission: {} },
+  } } })
+  const origin = momoTrigger({ cursor: '1', id: 'close', stream: 'chat', thread_id: 'chat:close',
+    actor_id: 'owner', human: true, addressed: 'direct', at: '2026-11-12T15:36:00Z', text: '复查 PR', reply_allowed: true,
+  }, 'http://127.0.0.1:18787')
+  const { ticket, sessionId } = await h.acceptedTicket(origin)
+  const pr = { source: 'github', id: '12' }
+  h.runtime.engine.bindThread(ticket.id, pr, true)
+  h.runtime.engine.threadClosed(pr, 'closed', '2020-01-01T00:00:00Z')
+  expect(h.runtime.store.tickets.get(ticket.id)?.ended).toBeUndefined()
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'checked', result_text: '已关闭，未合并。' })
+  const updated = h.runtime.store.tickets.get(ticket.id)!
+  expect(updated.ended?.outcome).toBe('closed')
+  expect(h.runtime.store.receipts.get(updated.chatResultReplyId!)).toMatchObject({
+    status: 'pending', channel: origin.channel, text: '已关闭，未合并。', resultOutcome: 'completed',
+  })
+  expect(() => h.runtime.engine.reply({ purpose: 'result', ticketId: ticket.id, text: 'duplicate' }))
+    .toThrow(new UserError('notReady'))
 })
 
 it('answers a MoMo follow-up in its own chat and preserves the worker’s exact authorization instructions', async () => {
@@ -313,13 +343,116 @@ it('routes a MoMo chat ticket closing result to the latest attached cross-thread
     kind: 'acknowledgement', channel: followup.channel, ticketId: ticket.id,
   })
   expect(h.runtime.store.receipts.replied(followup.channel!)).toBe(false)
-  await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Alex 已确认下午 1-2 点，日历已更新。' })
+  await h.runtime.idle()
+  h.step(sessionId)
+  await Promise.resolve()
+  const report = { state: 'ready', summary: 'Internal evidence: /private/fixture.log' }
   const resultText = 'Alex 确认了周一 1–2 点，我已把设计评审改到这个时间。'
-  await h.runTool(h.runtime.masterId, 'orchestrator_reply', { purpose: 'result', ticket_id: ticket.id, text: resultText })
-  expect(h.runtime.store.receipts.get(key('reply', ticket.id, resultText))).toMatchObject({
+  const send = (args: Record<string, unknown>) => h.runTool(sessionId, 'orchestrator_report', args)
+  await expect(send(report)).rejects.toThrow('result_text')
+  const reply = vi.spyOn(h.runtime.engine, 'reply').mockImplementationOnce(() => { throw new Error('outbox fault') })
+  try { await expect(send({ ...report, result_text: resultText })).rejects.toThrow('outbox fault') }
+  finally { reply.mockRestore() }
+  expect(h.runtime.store.tickets.get(ticket.id)?.ended).toBeUndefined()
+  expect(h.runtime.store.receipts.replied(followup.channel!)).toBe(false)
+  await expect(send({ ...report, result_text: resultText })).resolves.toMatchObject({ reported: true, notification: 'chat_outbox' })
+  expect(h.runtime.store.tickets.get(ticket.id)?.ended?.outcome).toBe('completed')
+  expect(h.relays(h.runtime.masterId).some(relay => relay.kind === 'worker_report' && relay.state === 'ready')).toBe(false)
+  const resultId = key('chat-result', ticket.id, followup.channel!.thread, followup.channel!.address.messageId ?? '')
+  expect(h.runtime.store.tickets.get(ticket.id)?.chatResultReplyId).toBe(resultId)
+  expect(h.runtime.store.receipts.get(resultId)).toMatchObject({
     kind: 'reply', channel: followup.channel, ticketId: ticket.id, text: resultText,
   })
+  const duplicate = '另一个措辞，不应重复发送。'
+  await h.runTool(h.runtime.masterId, 'orchestrator_reply', { purpose: 'result', ticket_id: ticket.id, text: duplicate })
+  expect(h.runtime.store.receipts.get(key('reply', ticket.id, duplicate))).toBeUndefined()
+  await h.runTool(h.runtime.masterId, 'orchestrator_reply', { purpose: 'answer', trigger_id: followup.id, text: duplicate })
+  expect(h.runtime.store.receipts.get(key('reply', followup.id, duplicate))).toBeUndefined()
   expect(h.runtime.store.receipts.replied(followup.channel!)).toBe(true)
+})
+
+it('keeps a failed answer authorized across resume without replacing the new assignment’s result', async () => {
+  const settings = h.runtime.store.settings()
+  h.runtime.store.saveSettings({ ...settings, policy: { ...settings.policy, sources: { ...settings.policy.sources,
+    momo: { allowed: [{ id: 'owner' }], admission: {} },
+  } } })
+  const chat = (id: string) => momoTrigger({ cursor: id, id, stream: 'chat', thread_id: 'chat:review',
+    actor_id: 'owner', human: true, addressed: 'direct', at: '2026-11-15T09:10:00Z', text: '再核对一次', reply_allowed: true,
+  }, 'http://127.0.0.1:18787')
+  const origin = chat('first')
+  const { ticket, sessionId } = await h.acceptedTicket(origin)
+  const read = () => h.runtime.store.tickets.get(ticket.id)!
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'failed', summary: 'internal', reply_to_trigger_id: origin.id })
+  h.runtime.receive(chat('second'))
+  await h.runtime.idle()
+  expect(read().ended).toBeUndefined()
+  h.step(sessionId)
+  await Promise.resolve()
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'checked', result_text: '已核对。' })
+  const second = read().chatResultReplyId!
+  const answer = (text: string) => h.runTool(h.runtime.masterId, 'orchestrator_reply', { purpose: 'answer', trigger_id: origin.id, text })
+  await answer('只核实了两项。')
+  await answer('重复转述')
+  const first = key('chat-result', ticket.id, origin.channel!.thread, origin.channel!.address.messageId!)
+  expect(h.runtime.store.receipts.get(first)).toMatchObject({ resultOutcome: 'failed', channel: origin.channel, text: '只核实了两项。' })
+  expect(read().answers).not.toContain(origin.id)
+  expect(read().chatResultReplyId).toBe(second)
+  expect(h.runtime.store.receipts.get(second)).toMatchObject({ resultOutcome: 'completed', channel: chat('second').channel })
+})
+
+it('resumes only on a new human turn and does not reuse the previous turn’s pending result', async () => {
+  const settings = h.runtime.store.settings()
+  h.runtime.store.saveSettings({ ...settings, policy: { ...settings.policy, sources: { ...settings.policy.sources,
+    momo: { allowed: [{ id: 'owner' }], admission: {} },
+  } } })
+  const chat = (id: string) => momoTrigger({ cursor: id, id, stream: 'chat', thread_id: 'chat:review',
+    actor_id: 'owner', human: true, addressed: 'direct', at: '2026-11-15T09:10:00Z', text: '再核对一次', reply_allowed: true,
+  }, 'http://127.0.0.1:18787')
+  const { ticket, sessionId } = await h.acceptedTicket(chat('first'))
+  const read = () => h.runtime.store.tickets.get(ticket.id)!
+  const ready = () => h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'checked', result_text: '已核对。' })
+  await ready()
+  const first = read().chatResultReplyId!
+  h.runtime.executor.resume()
+  await h.runtime.idle()
+  expect(read().assignments).toHaveLength(1)
+  h.runtime.receive(chat('second'))
+  await h.runtime.idle()
+  expect(read().assignments).toHaveLength(2)
+  expect(read().chatResultReplyId).toBeUndefined()
+  h.step(sessionId)
+  await Promise.resolve()
+  await ready()
+  expect(h.runtime.store.receipts.get(first)).toMatchObject({ channel: chat('first').channel, resultOutcome: 'completed' })
+  expect(h.runtime.store.receipts.get(read().chatResultReplyId!)?.channel).toEqual(chat('second').channel)
+})
+
+it('keeps a final failed result on the original chat when an unread message arrives and survives resume', async () => {
+  const settings = h.runtime.store.settings()
+  h.runtime.store.saveSettings({ ...settings, policy: { ...settings.policy, sources: { ...settings.policy.sources,
+    momo: { allowed: [{ id: 'owner' }], admission: {} },
+  } } })
+  const origin = momoTrigger({ cursor: '1', id: 'original', stream: 'chat', thread_id: 'chat:original',
+    actor_id: 'owner', human: true, addressed: 'direct', at: '2026-11-15T09:10:00Z', text: '检查日历', reply_allowed: true,
+  }, 'http://127.0.0.1:18787')
+  const { ticket, sessionId } = await h.acceptedTicket(origin)
+  const followup = momoTrigger({ cursor: '2', id: 'later', stream: 'chat', thread_id: 'chat:later',
+    actor_id: 'owner', human: true, addressed: 'direct', at: '2026-11-15T09:11:00Z', text: '进度？', reply_allowed: true,
+  }, 'http://127.0.0.1:18787')
+  h.runtime.store.triggers.save(followup)
+  await h.route({ kind: 'attach', trigger_id: followup.id, ticket_id: ticket.id, acknowledgement: '收到。' })
+  await h.runtime.idle()
+  const text = '日历服务未响应，尚未修改。'
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'failed', summary: 'Connection error /private/log', result_text: text })
+  h.runtime.executor.resume()
+  const updated = h.runtime.store.tickets.get(ticket.id)!
+  expect(updated.ended?.outcome).toBe('failed')
+  expect(updated.assignments).toHaveLength(1)
+  expect(h.runtime.store.receipts.get(updated.chatResultReplyId!)).toMatchObject({
+    status: 'pending', channel: origin.channel, text, resultOutcome: 'failed',
+  })
+  expect((await h.api('GET', `tickets/${ticket.id}`)).body.resultDelivery).toBe('pending')
+  expect(h.runtime.store.receipts.replied(followup.channel!)).toBe(false)
 })
 
 it('returns where a reply stands: sent, or dropped when its conversation can no longer receive it', async () => {

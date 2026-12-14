@@ -40,6 +40,7 @@ data class OutgoingMessage(
     val content: String,
     val attachments: List<AgentAttachment>,
     val createdAt: Double = System.currentTimeMillis() / 1_000.0,
+    val afterMessageSeq: Int? = null,
     val runID: String? = null,
     val failed: Boolean = false,
     val failure: String? = null,
@@ -180,7 +181,9 @@ class ConversationStore(
         val content = current.draft.trim()
         if (content.isEmpty() && current.attachments.isEmpty()) return
         val operationID = UUID.randomUUID().toString().lowercase()
-        val outgoing = OutgoingMessage(operationID, content, current.attachments)
+        val anchorSeq = current.messages.maxOfOrNull { it.seq }
+            ?: if (!current.loading) 0 else null
+        val outgoing = OutgoingMessage(operationID, content, current.attachments, afterMessageSeq = anchorSeq)
         if (savingDraft) return
         savingDraft = true
         scope.launch {
@@ -407,7 +410,8 @@ class ConversationStore(
 
     fun renderPayload(dark: Boolean, scale: Double, reduceMotion: Boolean, headerInset: Double = 0.0): String {
         val current = _state.value
-        val rendered = mutableListOf<RenderMessage>()
+        val remoteRows = mutableListOf<RenderMessage>()
+        val remoteAnchors = mutableListOf<Pair<Int, Double?>>()
         val confirmedAssistantRuns = current.messages
             .filter { it.role == "assistant" }
             .mapNotNull { it.runID }
@@ -415,16 +419,20 @@ class ConversationStore(
         for (message in current.messages) {
             if (message.role !in setOf("user", "assistant", "system")) continue
             val blocks = renderBlocks(message)
-            rendered += RenderMessage(
+            val sentAtMs = message.createdAt.takeIf { it > 0 }?.times(1_000)
+            remoteRows += RenderMessage(
                 id = message.id,
                 turnID = message.runID ?: if (message.role == "user") message.operationID ?: message.id else message.id,
                 role = message.role,
                 state = "complete",
                 blocks = blocks,
-                sentAtMs = message.createdAt.takeIf { it > 0 }?.times(1_000),
+                sentAtMs = sentAtMs,
                 delivery = if (message.role == "user") receipt(message) else null,
             )
+            remoteAnchors += message.seq to sentAtMs
         }
+        val insertedFailedBuckets = mutableMapOf<Int, MutableList<RenderMessage>>()
+        val tailOutgoing = mutableListOf<RenderMessage>()
         for (outgoing in current.outgoing) {
             if (current.messages.any { it.operationID == outgoing.operationID }) continue
             val blocks = buildList {
@@ -433,7 +441,7 @@ class ConversationStore(
                     add(RenderBlock(id = "${outgoing.operationID}:text", type = "text", text = outgoing.content))
                 }
             }
-            rendered += RenderMessage(
+            val row = RenderMessage(
                 id = "local-${outgoing.operationID}",
                 turnID = outgoing.operationID,
                 role = "user",
@@ -443,7 +451,31 @@ class ConversationStore(
                 delivery = if (outgoing.failed) "failed" else receipt(outgoing),
                 deliveryError = outgoing.failure,
             )
+            if (outgoing.failed) {
+                val anchorSeq = outgoing.afterMessageSeq
+                val index = if (anchorSeq != null) {
+                    val lastBeforeOrAt = remoteAnchors.indexOfLast { it.first <= anchorSeq }
+                    if (lastBeforeOrAt >= 0) lastBeforeOrAt + 1 else 0
+                } else {
+                    val createdMs = outgoing.createdAt * 1_000
+                    val firstNewer = remoteAnchors.indexOfFirst { (_, sentAtMs) -> sentAtMs != null && sentAtMs > createdMs }
+                    if (firstNewer >= 0) firstNewer else remoteRows.size
+                }
+                if (index < remoteRows.size) {
+                    insertedFailedBuckets.getOrPut(index) { mutableListOf() }.add(row)
+                } else {
+                    tailOutgoing += row
+                }
+            } else {
+                tailOutgoing += row
+            }
         }
+        val rendered = mutableListOf<RenderMessage>()
+        for (index in remoteRows.indices) {
+            insertedFailedBuckets[index]?.let { rendered += it }
+            rendered += remoteRows[index]
+        }
+        rendered += tailOutgoing
         for (run in current.runs.values) {
             val text = current.streaming[run.runID].orEmpty()
             if (text.isEmpty() || run.runID in confirmedAssistantRuns) continue

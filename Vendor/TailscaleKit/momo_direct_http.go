@@ -3,7 +3,23 @@ package main
 
 /*
 #include <errno.h>
+#include <stddef.h>
 #include <stdlib.h>
+
+typedef void (*momo_stream_open_cb)(void *ctx, int result, char *meta_json);
+typedef void (*momo_stream_read_cb)(void *ctx, int result, unsigned char *data);
+
+static inline void momo_invoke_stream_open_cb(void *cb, void *ctx, int result, char *meta_json) {
+	if (cb != NULL) {
+		((momo_stream_open_cb)cb)(ctx, result, meta_json);
+	}
+}
+
+static inline void momo_invoke_stream_read_cb(void *cb, void *ctx, int result, unsigned char *data) {
+	if (cb != NULL) {
+		((momo_stream_read_cb)cb)(ctx, result, data);
+	}
+}
 */
 import "C"
 import (
@@ -553,6 +569,138 @@ func TsnetMoMoStreamRead(streamID C.int, buf *C.uchar, bufLen C.size_t) C.int {
 		return code
 	}
 	return C.int(n)
+}
+
+var momoAsyncReadBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 64*1024)
+		return &b
+	},
+}
+
+func runAsyncDirectStreamOpen(sd C.int, preallocID C.int, reqStr string, bodyBytes []byte, cb func(result int, metaJSON []byte)) {
+	s := getServer(sd)
+	if s == nil {
+		if preallocID > 0 {
+			closeDirectHTTPStream(preallocID)
+		}
+		cb(int(momoDirectErrBadHandle), nil)
+		return
+	}
+	var spec momoDirectReq
+	if err := json.Unmarshal([]byte(reqStr), &spec); err != nil {
+		if preallocID > 0 {
+			closeDirectHTTPStream(preallocID)
+		}
+		s.recErr(err)
+		cb(int(momoDirectErrInvalid), nil)
+		return
+	}
+	bridge, err := getOrCreateClientBridge(sd, s)
+	if err != nil {
+		if preallocID > 0 {
+			closeDirectHTTPStream(preallocID)
+		}
+		s.recErr(err)
+		cb(int(momoDirectErrGeneric), nil)
+		return
+	}
+	id, meta, code, openErr := openDirectHTTPStreamWithID(sd, preallocID, bridge, spec, bodyBytes)
+	if openErr != nil {
+		s.recErr(openErr)
+		cb(int(code), nil)
+		return
+	}
+	encoded, err := json.Marshal(meta)
+	if err != nil {
+		closeDirectHTTPStream(id)
+		s.recErr(err)
+		cb(int(momoDirectErrGeneric), nil)
+		return
+	}
+	cb(int(id), encoded)
+}
+
+// TsnetMoMoStreamOpenAsync copies request arguments synchronously, returns immediately without
+// blocking the caller's thread, and runs the HTTP/2 or HTTP/1.1 RoundTrip on a lightweight Go
+// goroutine backed by Go's non-blocking netpoller. Invokes cb(ctx, streamIDOrErr, metaJSON)
+// exactly once; the caller takes ownership of metaJSON (when non-NULL) and must free() it.
+//
+//export TsnetMoMoStreamOpenAsync
+func TsnetMoMoStreamOpenAsync(sd C.int, preallocID C.int, reqJSON *C.char, body *C.uchar, bodyLen C.size_t, ctx unsafe.Pointer, cb unsafe.Pointer) {
+	if cb == nil {
+		if preallocID > 0 {
+			closeDirectHTTPStream(preallocID)
+		}
+		return
+	}
+	if reqJSON == nil {
+		if preallocID > 0 {
+			closeDirectHTTPStream(preallocID)
+		}
+		C.momo_invoke_stream_open_cb(cb, ctx, momoDirectErrInvalid, nil)
+		return
+	}
+	reqStr := C.GoString(reqJSON)
+	var bodyBytes []byte
+	if bodyLen > 0 && body != nil {
+		bodyBytes = C.GoBytes(unsafe.Pointer(body), C.int(bodyLen))
+	}
+	go runAsyncDirectStreamOpen(sd, preallocID, reqStr, bodyBytes, func(result int, metaJSON []byte) {
+		var metaPtr *C.char
+		if result > 0 && len(metaJSON) > 0 {
+			metaPtr = C.CString(string(metaJSON))
+		}
+		C.momo_invoke_stream_open_cb(cb, ctx, C.int(result), metaPtr)
+	})
+}
+
+// TsnetMoMoStreamReadAsync returns immediately without blocking the caller's thread, reading the
+// next chunk on a Go goroutine and invoking cb(ctx, bytesOrErr, data) exactly once. When
+// bytesOrErr > 0, data is a C.malloc'd buffer of that exact length owned by the caller (free()).
+//
+//export TsnetMoMoStreamReadAsync
+func TsnetMoMoStreamReadAsync(streamID C.int, maxBytes C.size_t, ctx unsafe.Pointer, cb unsafe.Pointer) {
+	if cb == nil {
+		return
+	}
+	if maxBytes == 0 {
+		C.momo_invoke_stream_read_cb(cb, ctx, momoDirectErrInvalid, nil)
+		return
+	}
+	capLen := int(maxBytes)
+	if capLen > 256*1024 {
+		capLen = 256 * 1024
+	}
+	go func() {
+		var pooled *[]byte
+		var buf []byte
+		if capLen <= 64*1024 {
+			pooled = momoAsyncReadBufPool.Get().(*[]byte)
+			buf = (*pooled)[:capLen]
+		} else {
+			buf = make([]byte, capLen)
+		}
+		n, code := readDirectHTTPStream(streamID, buf)
+		var outPtr *C.uchar
+		var result C.int
+		if code != 0 {
+			result = code
+		} else if n > 0 {
+			outPtr = (*C.uchar)(C.CBytes(buf[:n]))
+			if outPtr == nil {
+				result = momoDirectErrGeneric
+			} else {
+				result = C.int(n)
+			}
+		} else {
+			result = 0
+		}
+		if pooled != nil {
+			momoAsyncReadBufPool.Put(pooled)
+		}
+		C.momo_invoke_stream_read_cb(cb, ctx, result, outPtr)
+	}()
 }
 
 //export TsnetMoMoStreamClose

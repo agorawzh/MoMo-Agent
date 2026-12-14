@@ -2063,6 +2063,80 @@
         }
       }
     },
+    "Antigravity (Gemini 订阅)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Antigravity (Gemini Subscription)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Antigravity (Gemini 订阅)"
+          }
+        }
+      }
+    },
+    "Antigravity 当前额度已用完，恢复后自动继续。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Antigravity quota reached its limit. Generation will resume automatically once quota recovers."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Antigravity の利用上限に達しました。回復すると自動で再開します。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Antigravity 할당량에 도달했습니다. 복구되면 자동으로 재개됩니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Antigravity 当前额度已用完，恢复后自动继续。"
+          }
+        }
+      }
+    },
+    "Antigravity 订阅可用": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Available with an Antigravity subscription"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Antigravity サブスクリプションで利用可能"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Antigravity 구독으로 사용 가능"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Antigravity 订阅可用"
+          }
+        }
+      }
+    },
     "Apple Health · 每日合计": {
       "localizations": {
         "en": {
@@ -2150,6 +2224,35 @@
           "stringUnit": {
             "state": "translated",
             "value": "Claude 订阅暂不支持"
+          }
+        }
+      }
+    },
+    "Claude 订阅暂不支持，切换为 Codex 或 Antigravity 订阅后可用。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claude subscriptions do not support this feature. Switch to a Codex or Antigravity subscription to use it."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claude サブスクリプションは未対応です。Codex または Antigravity に切り替えると利用できます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claude 구독은 이 기능을 지원하지 않습니다. Codex 또는 Antigravity 구독으로 전환하면 사용할 수 있습니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claude 订阅暂不支持，切换为 Codex 或 Antigravity 订阅后可用。"
           }
         }
       }
@@ -2538,6 +2641,22 @@
             "value": "Mac 尚未连接。"
           }
         }
+      }
+    },
+    "配对 Mac 后才能接收推送通知。": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Pair with a Mac to receive push notifications." } },
+        "ja": { "stringUnit": { "state": "translated", "value": "プッシュ通知を受け取るには、Mac とペアリングしてください。" } },
+        "ko": { "stringUnit": { "state": "translated", "value": "푸시 알림을 받으려면 Mac과 페어링하세요." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "配对 Mac 后才能接收推送通知。" } }
+      }
+    },
+    "暂未获取 Mac 的推送状态。": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Mac push status is not available yet." } },
+        "ja": { "stringUnit": { "state": "translated", "value": "Mac のプッシュ通知の状態をまだ取得できていません。" } },
+        "ko": { "stringUnit": { "state": "translated", "value": "아직 Mac의 푸시 알림 상태를 확인하지 못했습니다." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "暂未获取 Mac 的推送状态。" } }
       }
     },
     "Mac 尚未配置推送服务": {
@@ -23857,6 +23976,35 @@
         }
       }
     },
+    "当前订阅额度已用完，恢复后自动继续。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Subscription quota reached its limit. Generation will resume automatically once quota recovers."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "サブスクリプションの利用上限に達しました。回復すると自動で再開します。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "구독 할당량에 도달했습니다. 복구되면 자동으로 재개됩니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前订阅额度已用完，恢复后自动继续。"
+          }
+        }
+      }
+    },
     "当前设备不支持": {
       "extractionState": "manual",
       "generatesSymbol": false,
@@ -36916,6 +37064,22 @@
         }
       }
     },
+    "未检测到本地 agy CLI，请先安装 Antigravity CLI 后再试。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local agy CLI not found. Install Antigravity CLI and try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未检测到本地 agy CLI，请先安装 Antigravity CLI 后再试。"
+          }
+        }
+      }
+    },
     "未检测到语音": {
       "extractionState": "manual",
       "generatesSymbol": false,
@@ -41903,6 +42067,22 @@
         }
       }
     },
+    "正在启动 Antigravity ACP…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Starting Antigravity ACP…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在启动 Antigravity ACP…"
+          }
+        }
+      }
+    },
     "正在启动 DeepSeek SuperAgent…": {
       "extractionState": "manual",
       "generatesSymbol": false,
@@ -46820,6 +47000,35 @@
           "stringUnit": {
             "state": "translated",
             "value": "登录 ChatGPT 账号，让 MoMo 使用你的 Codex 订阅。"
+          }
+        }
+      }
+    },
+    "登录 Codex 或 Antigravity 订阅后可用。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign in with a Codex or Antigravity subscription to use this feature."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Codex または Antigravity サブスクリプションでログインすると利用できます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Codex 또는 Antigravity 구독으로 로그인하면 사용할 수 있습니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "登录 Codex 或 Antigravity 订阅后可用。"
           }
         }
       }
@@ -60151,6 +60360,22 @@
         }
       }
     },
+    "通过 Antigravity CLI 登录 Google 账号，使用 Gemini 订阅运行 MoMo。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign in with Google via Antigravity CLI to run MoMo with your Gemini subscription."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通过 Antigravity CLI 登录 Google 账号，使用 Gemini 订阅运行 MoMo。"
+          }
+        }
+      }
+    },
     "通过 Claude Code 登录，让 MoMo 使用你的 Claude 订阅。": {
       "localizations": {
         "en": {
@@ -63199,6 +63424,35 @@
         }
       }
     },
+    "需要 Codex 或 Antigravity 订阅": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Codex or Antigravity subscription required"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Codex または Antigravity サブスクリプションが必要"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Codex 또는 Antigravity 구독 필요"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "需要 Codex 或 Antigravity 订阅"
+          }
+        }
+      }
+    },
     "需要 Codex 订阅": {
       "extractionState": "manual",
       "localizations": {
@@ -63999,6 +64253,51 @@
           "stringUnit": {
             "state": "translated",
             "value": "预览{0}"
+          }
+        }
+      }
+    },
+    "额度": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quota"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "额度"
+          }
+        }
+      }
+    },
+    "额度已用完": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quota reached"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "利用上限に達しました"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "할당량 소진"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "额度已用完"
           }
         }
       }

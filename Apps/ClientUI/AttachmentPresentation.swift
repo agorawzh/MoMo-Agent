@@ -40,25 +40,16 @@ extension AgentAttachment {
     }
 
     func writeTemporaryExportFile() -> URL? {
+        guard let payload = data ?? text.map({ Data($0.utf8) }) ?? preview else { return nil }
         let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("momo-attachment-preview-\(id.uuidString.lowercased())", isDirectory: true)
+            .appendingPathComponent("momo-attachment-preview-\(UUID().uuidString.lowercased())", isDirectory: true)
+        guard (try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)) != nil else { return nil }
         do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let fileURL = directory.appendingPathComponent(safeExportFilename, isDirectory: false)
-            if let data {
-                try data.write(to: fileURL, options: .atomic)
-                return fileURL
-            }
-            if let text {
-                try Data(text.utf8).write(to: fileURL, options: .atomic)
-                return fileURL
-            }
-            if let preview {
-                try preview.write(to: fileURL, options: .atomic)
-                return fileURL
-            }
-            return nil
+            try payload.write(to: fileURL, options: .atomic)
+            return fileURL
         } catch {
+            try? FileManager.default.removeItem(at: directory)
             return nil
         }
     }
@@ -93,11 +84,11 @@ enum ClientAttachmentImporter {
         let properties = try url.resourceValues(forKeys: [.fileSizeKey, .contentTypeKey, .isRegularFileKey])
         guard properties.isRegularFile == true, let size = properties.fileSize, size > 0 else { throw ClientAttachmentImportError.unreadable }
         guard size <= 20 * 1_048_576 else { throw ClientAttachmentImportError.tooLarge }
-        let data = try Data(contentsOf: url, options: .mappedIfSafe)
-        guard data.count <= 20 * 1_048_576 else { throw ClientAttachmentImportError.tooLarge }
         let ext = url.pathExtension.lowercased()
         let type = properties.contentType ?? UTType(filenameExtension: ext)
-        if type?.conforms(to: .image) == true { return try image(data, name: url.lastPathComponent) }
+        if type?.conforms(to: .image) == true { return try image(at: url, name: url.lastPathComponent) }
+        let data = try Data(contentsOf: url, options: .mappedIfSafe)
+        guard data.count <= 20 * 1_048_576 else { throw ClientAttachmentImportError.tooLarge }
         let text: String
         if type?.conforms(to: .pdf) == true {
             guard let document = PDFDocument(data: data), !document.isLocked else { throw ClientAttachmentImportError.unreadable }
@@ -132,17 +123,37 @@ enum ClientAttachmentImporter {
         return AgentAttachment(name: url.lastPathComponent, kind: .document, mediaType: mediaType, byteCount: data.count, text: text)
     }
 
+    nonisolated static func image(at url: URL, name: String = String(localized: "照片.jpg")) throws -> AgentAttachment {
+        let properties = try? url.resourceValues(forKeys: [.fileSizeKey])
+        if let size = properties?.fileSize, size > 20 * 1_048_576 {
+            throw ClientAttachmentImportError.tooLarge
+        }
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+            throw ClientAttachmentImportError.unreadable
+        }
+        let encoded = try jpeg(source, maximumPixels: 1_536, quality: 0.72)
+        return try attachment(encoded, name: name)
+    }
+
     nonisolated static func image(_ data: Data, name: String = String(localized: "照片.jpg")) throws -> AgentAttachment {
         guard data.count <= 20 * 1_048_576 else { throw ClientAttachmentImportError.tooLarge }
         guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else { throw ClientAttachmentImportError.unreadable }
         let encoded = try jpeg(source, maximumPixels: 1_536, quality: 0.72)
-        return try attachment(encoded, previewSource: source, name: name)
+        return try attachment(encoded, name: name)
     }
 
-    nonisolated private static func attachment(_ encoded: Data, previewSource: CGImageSource, name: String) throws -> AgentAttachment {
+    nonisolated private static func attachment(_ encoded: Data, name: String) throws -> AgentAttachment {
         guard encoded.count <= 1_048_576 else { throw ClientAttachmentImportError.imageTooLarge }
+        // Derive the 160px preview from the already-downscaled 1536px JPEG instead of decoding
+        // a 48MP HEIC/ProRAW source a second time.
+        let preview: Data
+        if let encodedSource = CGImageSourceCreateWithData(encoded as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) {
+            preview = try jpeg(encodedSource, maximumPixels: 160, quality: 0.6)
+        } else {
+            preview = encoded
+        }
         return AgentAttachment(name: name, kind: .image, mediaType: "image/jpeg", byteCount: encoded.count,
-            data: encoded, preview: try jpeg(previewSource, maximumPixels: 160, quality: 0.6))
+            data: encoded, preview: preview)
     }
 
     nonisolated private static func jpeg(_ source: CGImageSource, maximumPixels: Int, quality: Double) throws -> Data {
@@ -260,6 +271,7 @@ struct ClientAttachmentPreview: View {
     @Environment(\.openURL) private var openURL
     @State private var displayMode: DocumentDisplayMode = .preview
     @State private var exportURL: URL?
+    @State private var exportFailed = false
     #if os(iOS)
     @State private var storyShareItem: StoryShareSheetItem?
     #endif
@@ -391,6 +403,8 @@ struct ClientAttachmentPreview: View {
                         Label("分享", systemImage: "square.and.arrow.up")
                     }
                     .accessibilityIdentifier("attachmentPreview.share")
+                } else {
+                    exportStatus
                 }
                 Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
             }
@@ -406,7 +420,7 @@ struct ClientAttachmentPreview: View {
                 )
         }
         .background(MoMoPalette.canvas)
-        .onAppear { ensureExportFile() }
+        .task(id: attachment.id) { await prepareExportFile() }
         .onDisappear { cleanupExportFile() }
         #else
         NavigationStack {
@@ -440,21 +454,43 @@ struct ClientAttachmentPreview: View {
                         .accessibilityLabel("分享或导出文件")
                         .accessibilityIdentifier("attachmentPreview.share")
                     }
+                } else {
+                    ToolbarItem(placement: .topBarLeading) { exportStatus }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }
                 }
             }
         }
-        .onAppear { ensureExportFile() }
+        .task(id: attachment.id) { await prepareExportFile() }
         .onDisappear { cleanupExportFile() }
         #endif
     }
 
-    private func ensureExportFile() {
-        if exportURL == nil {
-            exportURL = attachment.writeTemporaryExportFile()
+    @ViewBuilder private var exportStatus: some View {
+        if exportFailed {
+            Text("无法导出").phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
+        } else {
+            ProgressView().controlSize(.small).accessibilityLabel("正在准备导出")
         }
+    }
+
+    private func prepareExportFile() async {
+        guard !Task.isCancelled else { return }
+        cleanupExportFile()
+        exportFailed = false
+        let item = attachment
+        guard let url = await Task.detached(priority: .utility, operation: {
+            item.writeTemporaryExportFile()
+        }).value else {
+            if !Task.isCancelled { exportFailed = true }
+            return
+        }
+        guard !Task.isCancelled else {
+            try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+            return
+        }
+        exportURL = url
     }
 
     private func cleanupExportFile() {
@@ -465,7 +501,7 @@ struct ClientAttachmentPreview: View {
     }
 
     @ViewBuilder private var content: some View {
-        if let data = attachment.data ?? attachment.preview, let image = platformImage(from: data) {
+        if attachment.kind == .image, let data = attachment.data ?? attachment.preview, let image = platformImage(from: data) {
             GeometryReader { geometry in
                 image.resizable().scaledToFit()
                     .frame(width: geometry.size.width, height: geometry.size.height)
@@ -496,6 +532,9 @@ struct ClientAttachmentPreview: View {
             VStack(spacing: 8) {
                 Text(attachment.name).phoneText(.heading)
                 Text(attachment.displaySize).phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
+                if attachment.data != nil && exportURL != nil {
+                    Text("可分享或导出原文件").phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
+                }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
@@ -595,18 +634,18 @@ struct SandboxedDocumentWebView: SandboxedWebRepresentable {
     var onStoryShareImage: ((String, Data) -> Void)? = nil
 
     static func normalizedHTML(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let lower = trimmed.lowercased()
+        let header = raw.prefix(4_096)
+        let lower = header.lowercased()
         let hasViewport = lower.contains("name=\"viewport\"") || lower.contains("name='viewport'") || lower.contains("name=viewport")
         if hasViewport { return raw }
         let injectedMeta = "<meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
-        if let headRange = raw.range(of: "<head[^>]*>", options: [.regularExpression, .caseInsensitive]) {
+        if let headRange = header.range(of: "<head\\b[^>]*>", options: [.regularExpression, .caseInsensitive]) {
             var copy = raw
             copy.insert(contentsOf: injectedMeta, at: headRange.upperBound)
             return copy
         }
         if lower.contains("<html"),
-           let htmlRange = raw.range(of: "<html[^>]*>", options: [.regularExpression, .caseInsensitive]) {
+           let htmlRange = header.range(of: "<html\\b[^>]*>", options: [.regularExpression, .caseInsensitive]) {
             var copy = raw
             copy.insert(contentsOf: "<head>\(injectedMeta)</head>", at: htmlRange.upperBound)
             return copy

@@ -85,8 +85,12 @@ class InteractionTests(unittest.IsolatedAsyncioTestCase):
         supplement=self.store.accept(operation,'FAILED_SECRET_SUPPLEMENT','scope',first['run_id'],1,first['work_id'])
         before=self.store.page()['data'];cursor=before[-1]['seq']
         self.assertEqual('pending',self.store.message_states()['user-'+operation])
+        self.assertEqual('pending',before[-1]['delivery_state'])
         self.store.db.execute("UPDATE inputs SET delivery_state='not_applied' WHERE operation_id=?",(operation,));self.store.db.commit()
-        self.assertEqual(before,self.store.page()['data'])
+        after=self.store.page()['data']
+        self.assertEqual('not_applied',after[-1]['delivery_state'])
+        before[-1]['delivery_state']='not_applied'
+        self.assertEqual(before,after)
         self.assertEqual([],self.store.page(after=cursor)['data'])
         self.assertEqual('not_applied',self.store.message_states()['user-'+operation])
         later=self.store.accept(str(uuid.uuid4()),'next question','scope')

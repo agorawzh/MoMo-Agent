@@ -529,10 +529,10 @@ input[type=checkbox] { accent-color: var(--ink); }
 #response-slot[data-reserved=true] { min-height:64px; }
 #working { max-width: 700px; margin: 0 auto 20px; min-height: 36px; font: .84375rem/1.5 var(--ui); color: var(--muted); align-items: center; gap: 8px; }
 #working:not([hidden]) { display: flex; }
-#bottom { height: 20px; }
+#bottom { height: calc(20px + var(--bottom-inset, 0px)); }
 #jump {
   position: fixed;
-  bottom: 14px;
+  bottom: calc(14px + var(--bottom-inset, 0px));
   left: calc(50% - 17px);
   width: 34px;
   height: 34px;

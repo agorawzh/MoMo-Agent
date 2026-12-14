@@ -232,11 +232,14 @@ final class PhoneRecordingSummaries {
     func summaries(for windows: [TimelineWindow]) async throws -> [String: String] {
         try await ensureHydrated()
         let eligible = windows.filter(\.canSummarize)
+        guard !eligible.isEmpty else { return [:] }
         let valid = try await archive.validTimelineSummaryRevisions(eligible)
+        let revisionsByWindow: [(window: TimelineWindow, revision: String)] = await Task.detached(priority: .utility) {
+            eligible.map { ($0, $0.summaryRevision) }
+        }.value
         var updated = saved
         var changed = false
-        for window in eligible where valid.contains(window.summaryRevision) {
-            let revision = window.summaryRevision
+        for (window, revision) in revisionsByWindow where valid.contains(revision) {
             if updated.items[revision] == nil {
                 // Coalesce superseded windows before admission; already accepted jobs stay on Mac.
                 updated.items = updated.items.filter { $0.value.windowID != window.id }

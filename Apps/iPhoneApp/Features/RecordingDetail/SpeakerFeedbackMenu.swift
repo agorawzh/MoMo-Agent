@@ -374,9 +374,17 @@ private struct SpeakerPicker: View {
         let previousSpeaker = rawSpeaker
         remoteAgent?.applyOptimisticVoiceprintProfile(name: targetName, isOwner: isOwner)
 
+        let archive = self.archive
+        let firstSessionID = sources.first?.sessionID
         let runMutation: @MainActor () async throws -> Void = {
+            let resolvedSourceID: String
+            if let firstSessionID, let remoteID = try? await archive.remoteSourceID(forSession: firstSessionID) {
+                resolvedSourceID = remoteID
+            } else {
+                resolvedSourceID = sourceID
+            }
             let bindRes = try await client.bindTranscriptSpeaker(
-                sourceID: sourceID,
+                sourceID: resolvedSourceID,
                 spanIDs: spanIDs,
                 clusterKey: nil,
                 profileID: profileID,
@@ -391,7 +399,7 @@ private struct SpeakerPicker: View {
             // Pull ONLY this single modified recording incrementally (never wipe all historical revisions).
             await uploader?.syncRemoteTranscriptsFromMac(
                 force: false,
-                prioritySourceID: sourceID,
+                prioritySourceID: resolvedSourceID,
                 maxWait: .seconds(15)
             )
             // Refresh roster cache and any additional rematched recordings silently in the background.
@@ -431,9 +439,17 @@ private struct SpeakerPicker: View {
             SpeakerAttribution(clusterID: $0.clusterID, personID: nil, isUser: false, confirmed: false, canLearn: $0.canLearn)
         }
 
+        let archive = self.archive
+        let firstSessionID = sources.first?.sessionID
         let runMutation: @MainActor () async throws -> Void = {
+            let resolvedSourceID: String
+            if let firstSessionID, let remoteID = try? await archive.remoteSourceID(forSession: firstSessionID) {
+                resolvedSourceID = remoteID
+            } else {
+                resolvedSourceID = sourceID
+            }
             _ = try await client.rejectSpeakerMatch(
-                sourceID: sourceID,
+                sourceID: resolvedSourceID,
                 profileID: profileID,
                 speakerName: speaker,
                 spanIDs: spanIDs,
@@ -441,7 +457,7 @@ private struct SpeakerPicker: View {
             )
             await uploader?.syncRemoteTranscriptsFromMac(
                 force: false,
-                prioritySourceID: sourceID,
+                prioritySourceID: resolvedSourceID,
                 maxWait: .seconds(15)
             )
         }

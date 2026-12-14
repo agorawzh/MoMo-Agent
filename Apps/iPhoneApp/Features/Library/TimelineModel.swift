@@ -97,7 +97,9 @@ final class TimelineModel {
 
     private func summaryRevision(for window: TimelineWindow) -> String {
         if let cached = summaryFingerprints[window.id], cached.revision == window.revision { return cached.summary }
-        return window.summaryRevision
+        let computed = window.summaryRevision
+        summaryFingerprints[window.id] = (window.revision, computed)
+        return computed
     }
 
     private struct ReadingLayout {
@@ -620,9 +622,10 @@ final class TimelineModel {
 
     private func queueSummaries(_ windows: [TimelineWindow]) {
         guard let summarize else { return }
+        var queuedRevisions = Set(summaryQueue.map { summaryRevision(for: $0) })
         for window in windows where window.canSummarize && summary(for: window) == nil {
             let revision = summaryRevision(for: window)
-            if !summaryQueue.contains(where: { summaryRevision(for: $0) == revision }) { summaryQueue.append(window) }
+            if queuedRevisions.insert(revision).inserted { summaryQueue.append(window) }
         }
         guard summaryTask == nil, !summaryQueue.isEmpty else { return }
         summaryTask = Task { [weak self] in

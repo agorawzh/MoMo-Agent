@@ -60,6 +60,7 @@ struct AccessStatus: Decodable, Equatable, Sendable {
 }
 
 struct DesktopProactiveSnapshot: Sendable, Equatable {
+    let engine: String?
     let dshReady: Bool
     let activeTickets: Int
     let totalDecisions: Int
@@ -76,6 +77,12 @@ final class DesktopModel {
     var isPairingDevice = false
     var isPrepared: Bool { connection != nil }
     var hasBundledRuntime: Bool { FileManager.default.fileExists(atPath: repository.appendingPathComponent("runtime-manifest.json").path) }
+    var hasBundledSuperAgent: Bool {
+        let fm = FileManager.default
+        return fm.isExecutableFile(atPath: repository.appendingPathComponent("node/bin/node").path)
+            && fm.isExecutableFile(atPath: repository.appendingPathComponent("superagent/node_modules/.bin/dsh").path)
+            && fm.fileExists(atPath: repository.appendingPathComponent("superagent/prepared.json").path)
+    }
     var runtimePython: URL {
         hasBundledRuntime ? repository.appendingPathComponent("python/bin/python3.14")
             : dataDirectory.appendingPathComponent("runtime/venv/bin/python")
@@ -255,6 +262,9 @@ final class DesktopModel {
     }
 
     private func isSuperAgentPreparedAndCurrent() -> Bool {
+        if hasBundledRuntime && hasBundledSuperAgent {
+            return true
+        }
         let fm = FileManager.default
         let runner = dataDirectory.appendingPathComponent("runtime/superagent")
         let marker = runner.appendingPathComponent("prepared.json")
@@ -311,7 +321,7 @@ final class DesktopModel {
                 try loadConnection()
                 let pythonPath = runtimePython.path
                 let needsPythonPrep = !FileManager.default.isExecutableFile(atPath: pythonPath)
-                let needsSuperAgentPrep = !isSuperAgentPreparedAndCurrent()
+                let needsSuperAgentPrep = modelProvider != .agy && !isSuperAgentPreparedAndCurrent()
                 if needsPythonPrep || needsSuperAgentPrep {
                     try await prepareRuntime()
                 }
@@ -554,6 +564,7 @@ final class DesktopModel {
             modelProvider = switch model["provider"] {
             case "openai-codex", "codex": .codex
             case "anthropic", "claude": .claude
+            case "agy": .agy
             default: .api
             }
             providerURL = model["base_url"] ?? ""; modelName = name
@@ -669,6 +680,9 @@ final class DesktopModel {
                     try? await Task.sleep(for: .milliseconds(200))
                     await refresh()
                 }
+            }
+            if modelProvider != .agy && !isSuperAgentPreparedAndCurrent() {
+                try await prepareRuntime()
             }
             try startAccess()
             try launchAgent()
@@ -856,7 +870,16 @@ final class DesktopModel {
                 for event in events.append(chunk) { await update(event) }
             }
             p.waitUntilExit()
-            guard p.terminationStatus == 0 else { throw DesktopError.message(String(localized: "运行环境准备失败，请重试。详情见 momo-prepare.log。")) }
+            guard p.terminationStatus == 0 else {
+                let detail = (try? String(contentsOf: log, encoding: .utf8))?
+                    .components(separatedBy: .newlines)
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .last(where: { !$0.isEmpty && !$0.hasPrefix("MOMO_PREPARE ") })
+                if let detail, !detail.isEmpty {
+                    throw DesktopError.message(String(localized: "运行环境准备失败：\(detail)"))
+                }
+                throw DesktopError.message(String(localized: "运行环境准备失败，请重试。详情见 momo-prepare.log。"))
+            }
         }.value
     }
 
@@ -1512,6 +1535,19 @@ final class DesktopModel {
     }
     func continueWelcome() {
         if !isPrepared {
+            if hasBundledRuntime {
+                Task {
+                    await prepare()
+                    if isPrepared && failure == nil {
+                        advanceSetup(.model)
+                    } else {
+                        let error = failure
+                        advanceSetup(.prepare)
+                        failure = error
+                    }
+                }
+                return
+            }
             advanceSetup(.prepare)
         } else if status?.agentOnline != true {
             advanceSetup(.model)
@@ -1716,7 +1752,9 @@ final class DesktopModel {
 
     nonisolated private static func parseProactiveSnapshot(_ data: Data) -> DesktopProactiveSnapshot? {
         guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
-        let ready = (json["dsh_ready"] as? Bool) ?? false
+        let rawEngine = (json["engine"] as? String) ?? (json["backend"] as? String)
+        let engine = rawEngine?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ready = (json["backend_ready"] as? Bool) ?? (json["dsh_ready"] as? Bool) ?? false
         let tickets = (json["tickets"] as? [[String: Any]]) ?? []
         let decisions = (json["decisions"] as? [[String: Any]]) ?? []
         let activeCount = tickets.filter { item in
@@ -1736,6 +1774,7 @@ final class DesktopModel {
             return kind
         }
         return DesktopProactiveSnapshot(
+            engine: (engine?.isEmpty == false) ? engine : nil,
             dshReady: ready,
             activeTickets: activeCount,
             totalDecisions: decisions.count,

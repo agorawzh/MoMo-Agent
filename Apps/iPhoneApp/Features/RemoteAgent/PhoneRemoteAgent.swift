@@ -91,6 +91,9 @@ final class PhoneRemoteAgent {
     @ObservationIgnored private var contentRefresh: Task<Void, Never>?
     @ObservationIgnored private var requiresForceStreamResync = false
     @ObservationIgnored private var lastComposePrewarmAt: ContinuousClock.Instant?
+    @ObservationIgnored private var lastKeyboardDiagUploadAt: ContinuousClock.Instant?
+    @ObservationIgnored private var lastKeyboardDiagSignature: String?
+    @ObservationIgnored private var keyboardDiagUploadTask: Task<Void, Never>?
     @ObservationIgnored private(set) lazy var connectionManager: PhoneMacConnectionManager = PhoneMacConnectionManager(
         canProbe: { [weak self] manual in
             guard let self, let store = self.store, self.desktopClient != nil, !self.pairingInProgress else { return false }
@@ -1000,6 +1003,7 @@ final class PhoneRemoteAgent {
             contextDelivery.request()
         }
         refreshAncillaryConnectedContent()
+        uploadKeyboardDiagnosticsIfNeeded()
         // Pre-warm the compact voiceprint roster silently in the background so opening the
         // speaker picker renders immediately with zero blank loading spinner.
         Task { [weak self] in
@@ -1092,6 +1096,7 @@ final class PhoneRemoteAgent {
     private func refreshConnectedContent() {
         refreshChatContent()
         refreshAncillaryConnectedContent()
+        uploadKeyboardDiagnosticsIfNeeded()
     }
 
     private func hasBackgroundBudget(minimumSeconds: TimeInterval) -> Bool {
@@ -1110,7 +1115,7 @@ final class PhoneRemoteAgent {
         if hasBackgroundBudget(minimumSeconds: 8),
            let health,
            health.shouldRefreshOpportunistically(minimumInterval: 15 * 60) {
-            await health.refresh()
+            await health.refresh(skipIfUnchanged: true)
         }
         guard !Task.isCancelled, store?.canContactServer != false else { return }
         if hasBackgroundBudget(minimumSeconds: 8), let sources {
@@ -1163,6 +1168,57 @@ final class PhoneRemoteAgent {
         connectionManager.wakeIfBackedOff()
     }
 
+    /// Opportunistically ships the privacy-safe rolling `keyboard-diag.log` tail to the paired Mac
+    /// off MainActor (debounced to 30s, never during active typing) so TestFlight IME issues can be
+    /// diagnosed remotely without requiring a USB cable or user-facing debug switches.
+    func uploadKeyboardDiagnosticsIfNeeded() {
+        guard active,
+              connectionManager.state == .ready,
+              let client = backendDataClient,
+              keyboardDiagUploadTask == nil else { return }
+        let now = ContinuousClock.now
+        if let last = lastKeyboardDiagUploadAt, last.duration(to: now) < .seconds(30) { return }
+        let previousSignature = lastKeyboardDiagSignature
+        let info = Bundle.main.infoDictionary
+        let appVersion = (info?["CFBundleShortVersionString"] as? String) ?? ""
+        let build = (info?["CFBundleVersion"] as? String) ?? ""
+        let osVersion = UIDevice.current.systemVersion
+        let deviceModel = Self.hardwareModelIdentifier()
+        keyboardDiagUploadTask = Task.detached(priority: .utility) { [weak self] in
+            defer {
+                Task { @MainActor [weak self] in
+                    self?.keyboardDiagUploadTask = nil
+                }
+            }
+            guard let tail = await KeyboardDiagnosticsLog.readTailOffMain() else { return }
+            let signature = "\(tail.byteCount):\(tail.text.suffix(120))"
+            guard signature != previousSignature else { return }
+            do {
+                try await client.uploadKeyboardDiagnostics(
+                    log: tail.text,
+                    appVersion: appVersion,
+                    build: build,
+                    osVersion: osVersion,
+                    deviceModel: deviceModel
+                )
+                await MainActor.run { [weak self] in
+                    self?.lastKeyboardDiagUploadAt = .now
+                    self?.lastKeyboardDiagSignature = signature
+                }
+            } catch {
+                // Best-effort diagnostics upload; never surface errors in chat UI.
+            }
+        }
+    }
+
+    private nonisolated static func hardwareModelIdentifier() -> String {
+        var systemInfo = utsname()
+        uname(&systemInfo)
+        return withUnsafePointer(to: &systemInfo.machine) {
+            $0.withMemoryRebound(to: CChar.self, capacity: 1) { String(cString: $0) }
+        }
+    }
+
     func foreground() {
         guard !active else { return }
         active = true
@@ -1176,6 +1232,13 @@ final class PhoneRemoteAgent {
             // Start SSE and outbox delivery in parallel with probeMac() instead of waiting
             // sequentially behind ensureForegroundReady() + GET /v1/capabilities.
             store.foreground()
+            if store.eventCursor != nil {
+                // Cold observation already starts with a snapshot; a warm resume otherwise relies on SSE replay.
+                Task { [weak self] in
+                    guard let self, active, self.store === store else { return }
+                    await store.catchUpInbox()
+                }
+            }
         }
         onSummariesChanged?()
     }
@@ -1255,7 +1318,7 @@ final class PhoneRemoteAgent {
 
     private(set) var recordingReferenceFailure: String?
 
-    func selectSources(_ sources: [SourceReference], title: String) {
+    func selectSources(_ sources: [SourceReference], title: String, libraryID: UUID? = nil) {
         guard let store, !sources.isEmpty else { return }
         let grouped = Dictionary(grouping: sources, by: \.sessionID)
         var sessions: [AgentAttachment.RecordingReference.Session] = []
@@ -1268,7 +1331,7 @@ final class PhoneRemoteAgent {
             sessions.append(.init(sessionID: id, version: first.transcriptVersion, generation: first.generation,
                                   spanIDs: Set(references.map(\.spanID)).sorted { $0.uuidString < $1.uuidString }))
         }
-        let reference = AgentAttachment.RecordingReference(libraryID: archive.libraryInstanceID, sessions: sessions)
+        let reference = AgentAttachment.RecordingReference(libraryID: libraryID ?? archive.libraryInstanceID, sessions: sessions)
         let attachment = AgentAttachment(name: title, kind: .document, mediaType: "application/vnd.momo.recording-reference",
                                          byteCount: 0, recording: reference)
         let oldHeader = String(localized: "请根据这些录音稿帮我梳理要做的事：\n")

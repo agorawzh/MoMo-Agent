@@ -190,7 +190,8 @@ struct PhoneRootView: View {
             } else {
                 title = String(localized: "录音引用")
             }
-            runtime.remoteAgent.selectSources(resolved, title: title)
+            let libraryID = await runtime.discussionLibraryID(for: resolved)
+            runtime.remoteAgent.selectSources(resolved, title: title, libraryID: libraryID)
         }
     }
 }
@@ -288,20 +289,13 @@ private struct PhoneMemoryTabHost: View {
             }
             .recordingSourceLinks(archive: runtime.archive, playback: runtime.playback)
         } else {
-            ContentUnavailableView {
-                Label("尚未连接 Mac", systemImage: "book.closed")
-            } description: {
-                Text("配对并连接 Mac 后，即可在这里查看和管理长期记忆。")
-            } actions: {
-                Button("连接 Mac") {
-                    runtime.remoteAgent.advanceSetup(.connect)
-                }
-                .buttonStyle(ClientPrimaryButton())
+            PhoneUnconnectedMacPlaceholder(
+                navigationTitle: "记忆",
+                systemImage: "book.closed",
+                description: "配对并连接 Mac 后，即可在这里查看和管理长期记忆。"
+            ) {
+                runtime.remoteAgent.advanceSetup(.connect)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .phonePageSurface()
-            .navigationTitle("记忆")
-            .navigationBarTitleDisplayMode(.inline)
         }
     }
 }
@@ -355,21 +349,37 @@ private struct PhoneTodayTabHost: View {
                 }
             )
         } else {
-            ContentUnavailableView {
-                Label("尚未连接 Mac", systemImage: "sun.horizon")
-            } description: {
-                Text("配对并连接 Mac 后，即可在这里阅读每日简报与延伸发现。")
-            } actions: {
-                Button("连接 Mac") {
-                    agent.advanceSetup(.connect)
-                }
-                .buttonStyle(ClientPrimaryButton())
+            PhoneUnconnectedMacPlaceholder(
+                navigationTitle: "今日",
+                systemImage: "sun.horizon",
+                description: "配对并连接 Mac 后，即可在这里阅读每日简报与延伸发现。"
+            ) {
+                agent.advanceSetup(.connect)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .phonePageSurface()
-            .navigationTitle("今日")
-            .navigationBarTitleDisplayMode(.inline)
         }
+    }
+}
+
+private struct PhoneUnconnectedMacPlaceholder: View {
+    let navigationTitle: LocalizedStringKey
+    let systemImage: String
+    let description: LocalizedStringKey
+    let onConnect: () -> Void
+
+    var body: some View {
+        ContentUnavailableView {
+            Label("尚未连接 Mac", systemImage: systemImage)
+        } description: {
+            Text(description)
+        } actions: {
+            Button("连接 Mac", action: onConnect)
+                .buttonStyle(ClientPrimaryButton(fillsWidth: false))
+                .padding(.top, 6)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .phonePageSurface()
+        .navigationTitle(navigationTitle)
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 

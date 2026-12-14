@@ -131,4 +131,29 @@ extension AgentClient {
             throw AgentClientError.invalidResponse
         }
     }
+
+    public func uploadKeyboardDiagnostics(
+        log: String,
+        appVersion: String,
+        build: String,
+        osVersion: String,
+        deviceModel: String
+    ) async throws {
+        struct Payload: Encodable {
+            let log: String
+            let appVersion: String
+            let build: String
+            let osVersion: String
+            let deviceModel: String
+        }
+        let encoder = JSONEncoder(); encoder.keyEncodingStrategy = .convertToSnakeCase
+        let body = try encoder.encode(Payload(
+            log: log,
+            appVersion: appVersion,
+            build: build,
+            osVersion: osVersion,
+            deviceModel: deviceModel
+        ))
+        _ = try await request(path: ["v1", "keyboard-diag"], method: "POST", body: body, timeout: 15)
+    }
 }

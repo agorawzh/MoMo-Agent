@@ -25,13 +25,30 @@ final class PhoneAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificatio
         }
         return true
     }
-    func application(_ application: UIApplication, didReceiveRemoteNotification userInfo: [AnyHashable: Any]) async -> UIBackgroundFetchResult {
-        guard let payload = userInfo["momo"] as? [AnyHashable: Any],
-              let target = AgentNotificationTarget.parse(payload) else { return .noData }
-        bootstrap.initialize()
-        guard let agent = bootstrap.runtime?.remoteAgent, let connection = agent.connection,
-              target.matches(connection) else { return .noData }
-        return await PhoneInboxRefresh.fetch(agent)
+    // Use explicit completion-handler delegate signatures instead of Swift 6 `nonisolated async`
+    // Objective-C bridging thunks so UIKit's completion callbacks always execute on the main actor
+    // (avoiding `_dispatch_assert_queue_fail` / `EXC_BREAKPOINT` crashes when tapping notifications).
+    nonisolated func application(
+        _ application: UIApplication,
+        didReceiveRemoteNotification userInfo: [AnyHashable: Any],
+        fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
+    ) {
+        let target = (userInfo["momo"] as? [AnyHashable: Any]).flatMap(AgentNotificationTarget.parse)
+        nonisolated(unsafe) let finish = completionHandler
+        Task { @MainActor in
+            guard let target else {
+                finish(.noData)
+                return
+            }
+            bootstrap.initialize()
+            guard let agent = bootstrap.runtime?.remoteAgent, let connection = agent.connection,
+                  target.matches(connection) else {
+                finish(.noData)
+                return
+            }
+            let result = await PhoneInboxRefresh.fetch(agent)
+            finish(result)
+        }
     }
 
     func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
@@ -40,20 +57,43 @@ final class PhoneAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificatio
     func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
         bootstrap.runtime?.remoteAgent.notifications.registrationFailed()
     }
-    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
-        guard let value = notification.request.content.userInfo["momo"] as? [AnyHashable:Any],
-              let target = AgentNotificationTarget.parse(value) else { return [] }
-        return await MainActor.run {
-            guard let connection = bootstrap.runtime?.remoteAgent.connection, target.matches(connection) else { return [] }
-            return bootstrap.runtime?.remoteAgent.notifications.shouldSuppress(target) == true ? [] : [.banner, .sound, .list]
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        let target = (notification.request.content.userInfo["momo"] as? [AnyHashable: Any])
+            .flatMap(AgentNotificationTarget.parse)
+        nonisolated(unsafe) let finish = completionHandler
+        Task { @MainActor in
+            guard let target,
+                  let connection = bootstrap.runtime?.remoteAgent.connection,
+                  target.matches(connection) else {
+                finish([])
+                return
+            }
+            let options: UNNotificationPresentationOptions =
+                bootstrap.runtime?.remoteAgent.notifications.shouldSuppress(target) == true
+                ? [] : [.banner, .sound, .list]
+            finish(options)
         }
     }
-    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
-        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier,
-              let value = response.notification.request.content.userInfo["momo"] as? [AnyHashable:Any],
-              let target = AgentNotificationTarget.parse(value) else { return }
-        await MainActor.run {
-            bootstrap.initialize(); bootstrap.runtime?.remoteAgent.notifications.open(target)
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        let target: AgentNotificationTarget? = response.actionIdentifier == UNNotificationDefaultActionIdentifier
+            ? (response.notification.request.content.userInfo["momo"] as? [AnyHashable: Any])
+                .flatMap(AgentNotificationTarget.parse)
+            : nil
+        nonisolated(unsafe) let finish = completionHandler
+        Task { @MainActor in
+            if let target {
+                bootstrap.initialize()
+                bootstrap.runtime?.remoteAgent.notifications.open(target)
+            }
+            finish()
         }
     }
 }

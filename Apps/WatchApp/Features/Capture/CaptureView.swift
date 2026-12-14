@@ -74,6 +74,7 @@ struct CaptureView: View {
     }
 
     private var isRecording: Bool { runtime.captureActivity == .recording }
+    private var canStopRecording: Bool { runtime.sessionID != nil && runtime.captureIntent != .stopped }
     private var hasActiveSession: Bool {
         (runtime.sessionID != nil && runtime.captureIntent != .stopped) ||
         showsCapacityStop || isRecording || runtime.captureActivity == .starting || runtime.isFinalizingCapture
@@ -186,23 +187,33 @@ struct CaptureView: View {
     private var more: some View {
         NavigationStack {
             List {
-                if runtime.failure != nil || runtime.syncFailure != nil || runtime.archiveFailure != nil {
-                    Button("查看提示") { presentedSheet = .details }
-                        .foregroundStyle(.orange)
-                        .accessibilityIdentifier("capture.showFailure")
+                Section {
+                    if runtime.failure != nil || runtime.syncFailure != nil || runtime.archiveFailure != nil {
+                        Button("查看提示") { presentedSheet = .details }
+                            .foregroundStyle(.orange)
+                            .accessibilityIdentifier("capture.showFailure")
+                    }
+                    Button("录音信息") { presentedSheet = .details }
+                        .accessibilityIdentifier("capture.info")
+                    Button("采集诊断") {
+                        guard let session = runtime.sessionID ?? runtime.diagnostic?.sessionID else { return }
+                        diagnosticSessionID = session
+                        presentedSheet = .diagnostics
+                    }
+                    .disabled(runtime.sessionID == nil && runtime.diagnostic == nil)
+                    .accessibilityIdentifier("capture.diagnostics")
                 }
-                Button("录音信息") { presentedSheet = .details }
-                    .accessibilityIdentifier("capture.info")
-                Button("采集诊断") {
-                    guard let session = runtime.sessionID ?? runtime.diagnostic?.sessionID else { return }
-                    diagnosticSessionID = session
-                    presentedSheet = .diagnostics
+                if canStopRecording {
+                    Section {
+                        stopRecordingButton(identifier: "capture.more.stop")
+                    }
                 }
-                .disabled(runtime.sessionID == nil && runtime.diagnostic == nil)
-                .accessibilityIdentifier("capture.diagnostics")
-                Text("版本 \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—")")
-                    .font(.footnote).foregroundStyle(.secondary)
-                    .accessibilityIdentifier("capture.build")
+                Section {
+                    Text("版本 \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—")")
+                        .font(.footnote).foregroundStyle(.secondary)
+                        .accessibilityIdentifier("capture.build")
+                        .listRowBackground(Color.clear)
+                }
             }
             .navigationTitle("更多")
             .toolbar {
@@ -215,6 +226,18 @@ struct CaptureView: View {
         }
         .tint(MoMoPalette.surface)
         .foregroundStyle(MoMoPalette.ink)
+    }
+
+    private func stopRecordingButton(identifier: String) -> some View {
+        Button("结束录音", role: .destructive) {
+            perform {
+                try await runtime.stop()
+                presentedSheet = nil
+            }
+        }
+        .foregroundStyle(.red)
+        .accessibilityIdentifier(identifier)
+        .disabled(busy || runtime.isFinalizingCapture)
     }
 
     private var details: some View {
@@ -248,15 +271,8 @@ struct CaptureView: View {
                             .foregroundStyle(runtime.continuityActive ? Color.secondary : Color.orange)
                             .accessibilityIdentifier("capture.continuity")
                     }
-                    if runtime.sessionID != nil && runtime.captureIntent != .stopped {
-                        Button("结束录音", role: .destructive) {
-                            perform {
-                                try await runtime.stop()
-                                presentedSheet = nil
-                            }
-                        }
-                        .accessibilityIdentifier("capture.stop")
-                        .disabled(busy || runtime.isFinalizingCapture)
+                    if canStopRecording {
+                        stopRecordingButton(identifier: "capture.stop")
                     }
                     Text("自动同步到 iPhone").font(.headline)
                     Text(runtime.synchronizationState.description)
@@ -292,10 +308,16 @@ struct CaptureView: View {
                         Text("手机资料库发生变化。确认后，仍在手表上的片段会传到这个资料库。")
                         Text("已经从手表清理的原音不会自动恢复。").font(.footnote).foregroundStyle(.secondary)
                         Button("使用新的手机资料库") { perform { try await runtime.confirmReceiverChange() } }
+                    } else if runtime.hasActionableAudio {
+                        Button("立即同步") { perform { await runtime.retryRecordingBacklog() } }
+                            .disabled(busy)
+                            .accessibilityIdentifier("capture.retrySync")
                     }
-                    Text("录音会自动同步，连接恢复后继续。")
-                        .font(.footnote).foregroundStyle(.secondary)
-                        .accessibilityIdentifier("capture.automaticSync")
+                    if runtime.pendingReceiver == nil, runtime.pendingChunkCount == 0 || runtime.hasActionableAudio {
+                        Text("录音会自动同步，连接恢复后继续。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                            .accessibilityIdentifier("capture.automaticSync")
+                    }
                 }.padding()
             }
             .navigationTitle("录音信息")

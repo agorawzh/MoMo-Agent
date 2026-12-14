@@ -93,3 +93,19 @@ private struct TimestampProbe: Codable, Sendable { let date: Date }
         try ManifestEnvelope(manifestData: spaced, manifestSHA256: ContentHash.sha256(spaced), protocolVersion: 2)
     }
 }
+
+@Test func contentHashSHA256MatchesStandardTestVectors() throws {
+    #expect(ContentHash.sha256(Data()) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    #expect(ContentHash.sha256(Data("abc".utf8)) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    let allBytes = Data(0...255)
+    #expect(ContentHash.sha256(allBytes) == "40aff2e9d2d8922e47afd4648e6967497158785fbd1da870e7110266bf944880")
+    #expect(ContentHash.isValid(ContentHash.sha256(allBytes)))
+
+    // Verify chunked file streaming path (> 64 KiB read buffer) matches in-memory hash.
+    let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("content-hash-\(UUID().uuidString).bin")
+    defer { try? FileManager.default.removeItem(at: tempURL) }
+    var large = Data(capacity: 200_000)
+    for _ in 0..<800 { large.append(allBytes) }
+    try large.write(to: tempURL)
+    #expect(try ContentHash.sha256(fileAt: tempURL) == ContentHash.sha256(large))
+}

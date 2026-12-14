@@ -38,7 +38,7 @@ final class WatchCaptureJourneyTests: XCTestCase {
         attach(app, name: "watch-full-width-native-screen")
     }
 
-    func testRecordingInfoExplainsAutomaticSyncWithoutManualControl() throws {
+    func testEmptyRecordingQueueExplainsAutomaticSyncWithoutShowingRetry() throws {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchEnvironment["MOMO_WATCH_TEST_RUN_ID"] = UUID().uuidString
@@ -76,6 +76,12 @@ final class WatchCaptureJourneyTests: XCTestCase {
         XCTAssertFalse(primary.exists)
         XCTAssertFalse(app.buttons["capture.mark"].exists)
         XCTAssertFalse(app.buttons["capture.transfer"].exists)
+        toolbarButton("capture.more", in: app).tap()
+        XCTAssertTrue(app.buttons["capture.info"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["capture.more.stop"].exists)
+        XCTAssertFalse(app.buttons["结束录音"].exists)
+        XCTAssertTrue(app.staticTexts["capture.build"].exists)
+        toolbarButton("capture.more.close", in: app).tap()
         let emptyDuration = try XCTUnwrap(openDetails(in: app).value as? String)
         closeDetails(in: app)
         attach(app, name: "watch-tap-to-start")
@@ -113,14 +119,30 @@ final class WatchCaptureJourneyTests: XCTestCase {
         closeDetails(in: app)
         toolbarButton("capture.more", in: app).tap()
         XCTAssertTrue(app.buttons["capture.info"].waitForExistence(timeout: 5))
-        XCTAssertFalse(app.buttons["capture.stop"].exists)
-        XCTAssertFalse(app.buttons["结束录音"].exists)
+        let moreStop = app.buttons["capture.more.stop"]
+        XCTAssertTrue(moreStop.waitForExistence(timeout: 5))
+        XCTAssertEqual(moreStop.label, "结束录音")
+        wait(moreStop, matches: "enabled == true AND hittable == true")
         attach(app, name: "watch-more-native-capture")
-        toolbarButton("capture.more.close", in: app).tap()
-        _ = openDetails(in: app)
-        XCTAssertTrue(app.buttons["capture.stop"].exists)
-        app.buttons["capture.stop"].tap()
+        let build = app.staticTexts["capture.build"]
+        for _ in 0..<3 {
+            if build.exists { break }
+            app.swipeUp()
+        }
+        XCTAssertTrue(build.exists)
+        XCTAssertGreaterThan(build.frame.minY, moreStop.frame.minY)
+        for _ in 0..<3 {
+            if moreStop.isHittable { break }
+            app.swipeDown()
+        }
+        wait(moreStop, matches: "enabled == true AND hittable == true")
+        moreStop.tap()
         wait(start, matches: "hittable == true AND enabled == true")
+        toolbarButton("capture.more", in: app).tap()
+        XCTAssertTrue(app.buttons["capture.info"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["capture.more.stop"].exists)
+        XCTAssertFalse(app.buttons["结束录音"].exists)
+        toolbarButton("capture.more.close", in: app).tap()
         _ = openDetails(in: app)
         let pending = app.staticTexts["capture.pendingChunks"]
         wait(pending, matches: "label == %@", "2 个片段等待接收确认")

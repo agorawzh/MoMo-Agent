@@ -4,13 +4,13 @@ import MoMoMacSpeech
 
 /// Hosts the native Apple Silicon CoreML speech engine (`SileroVAD`, `MOSS-Transcribe-Diarize 0.9B`,
 /// `ReDimNet2+ LMFT B6`, `AudioSetAST`) in-process inside `MoMoAgentMac` on `127.0.0.1:<port + 4>`,
-/// and automatically downloads and SHA-256 verifies missing models from the app-pinned catalog.
+/// and automatically downloads and SHA-256 verifies missing models from the app-pinned multi-mirror catalog.
 @MainActor @Observable
 final class MacSpeechHost {
     enum ModelDownloadState: Equatable {
         case idle
-        case downloading(receivedBytes: Int64, totalBytes: Int64, currentFile: String)
-        case verifying(receivedBytes: Int64, totalBytes: Int64, currentFile: String)
+        case downloading(receivedBytes: Int64, totalBytes: Int64, currentFile: String, sourceHost: String)
+        case verifying(receivedBytes: Int64, totalBytes: Int64, currentFile: String, sourceHost: String)
         case failed(String)
 
         var isActive: Bool {
@@ -21,11 +21,21 @@ final class MacSpeechHost {
         }
     }
 
+    private static let downloadSourceDefaultsKey = "speech.modelDownloadSource"
+
     private(set) var isRunning = false
     private(set) var port: UInt16 = 0
     private(set) var status: SpeechBundleStatus?
     private(set) var lastError: String?
     private(set) var downloadState: ModelDownloadState = .idle
+    private(set) var lastActiveSourceHost: String = ""
+    var downloadSource: MacSpeechModelDownloadSource {
+        didSet {
+            UserDefaults.standard.set(downloadSource.rawValue, forKey: Self.downloadSourceDefaultsKey)
+        }
+    }
+
+    let catalogTotalBytes: Int64
 
     var hasMissingModels: Bool {
         guard let status else { return false }
@@ -42,9 +52,33 @@ final class MacSpeechHost {
         return names
     }
 
+    var alternateDownloadSource: MacSpeechModelDownloadSource {
+        if downloadSource == .chinaMirror
+            || lastActiveSourceHost.contains("modelscope")
+            || lastActiveSourceHost.contains("hf-mirror") {
+            return .official
+        }
+        return .chinaMirror
+    }
+
+    var alternateSourceActionTitle: String {
+        switch alternateDownloadSource {
+        case .chinaMirror: return "切换国内镜像重试"
+        case .official: return "切换官方源重试"
+        case .automatic: return "自动选源重试"
+        }
+    }
+
     @ObservationIgnored private var server: MacSpeechHTTPServer?
     @ObservationIgnored private var bundleManager: CoreMLBundleManager?
     @ObservationIgnored private var downloadTask: Task<Void, Never>?
+
+    init() {
+        let saved = UserDefaults.standard.string(forKey: Self.downloadSourceDefaultsKey)
+            .flatMap(MacSpeechModelDownloadSource.init(rawValue:))
+        self.downloadSource = saved ?? .automatic
+        self.catalogTotalBytes = (try? MacSpeechModelCatalog.bundled().totalBytes) ?? 1_515_000_000
+    }
 
     func start(port: UInt16, apiKey: String, dataDirectory: URL) {
         if isRunning && self.port == port {
@@ -98,6 +132,20 @@ final class MacSpeechHost {
         refreshStatus()
     }
 
+    func selectDownloadSource(_ source: MacSpeechModelDownloadSource, restartDownload: Bool = true) {
+        let changed = downloadSource != source
+        downloadSource = source
+        guard restartDownload, hasMissingModels || downloadState != .idle else { return }
+        if changed || !downloadState.isActive {
+            cancelModelDownload()
+            ensureModelsDownloaded()
+        }
+    }
+
+    func retryWithAlternateSource() {
+        selectDownloadSource(alternateDownloadSource, restartDownload: true)
+    }
+
     func ensureModelsDownloaded() {
         guard let manager = bundleManager else { return }
         refreshStatus()
@@ -108,6 +156,7 @@ final class MacSpeechHost {
         guard downloadTask == nil else { return }
 
         let modelsRoot = manager.modelsRoot
+        let selectedSource = downloadSource
         let catalog: MacSpeechModelCatalog
         do {
             catalog = try MacSpeechModelCatalog.bundled()
@@ -116,33 +165,50 @@ final class MacSpeechHost {
             return
         }
 
-        downloadState = .downloading(receivedBytes: 0, totalBytes: catalog.totalBytes, currentFile: "")
+        let initialHost = catalog.orderedBaseURLs(for: selectedSource).first?.host ?? ""
+        lastActiveSourceHost = initialHost
+        downloadState = .downloading(
+            receivedBytes: 0,
+            totalBytes: catalog.totalBytes,
+            currentFile: "",
+            sourceHost: initialHost
+        )
         let hostBox = WeakSpeechHostBox(self)
         downloadTask = Task(priority: .utility) {
             let throttle = DownloadProgressThrottle()
             do {
-                let installer = try MacSpeechModelInstaller(catalog: catalog, modelsRoot: modelsRoot)
+                let installer = try MacSpeechModelInstaller(
+                    catalog: catalog,
+                    modelsRoot: modelsRoot,
+                    source: selectedSource
+                )
                 try await installer.install(
                     onProgress: { progress in
                         guard throttle.shouldEmit(
                             validating: progress.validating,
+                            sourceHost: progress.sourceHost,
                             completed: progress.receivedBytes >= progress.totalBytes
                         ) else {
                             return
                         }
                         Task { @MainActor in
                             guard let host = hostBox.host else { return }
+                            if !progress.sourceHost.isEmpty {
+                                host.lastActiveSourceHost = progress.sourceHost
+                            }
                             if progress.validating {
                                 host.downloadState = .verifying(
                                     receivedBytes: progress.receivedBytes,
                                     totalBytes: progress.totalBytes,
-                                    currentFile: progress.currentFile
+                                    currentFile: progress.currentFile,
+                                    sourceHost: progress.sourceHost
                                 )
                             } else {
                                 host.downloadState = .downloading(
                                     receivedBytes: progress.receivedBytes,
                                     totalBytes: progress.totalBytes,
-                                    currentFile: progress.currentFile
+                                    currentFile: progress.currentFile,
+                                    sourceHost: progress.sourceHost
                                 )
                             }
                         }
@@ -210,14 +276,16 @@ private final class DownloadProgressThrottle: @unchecked Sendable {
     private let lock = NSLock()
     private var lastEmit: Date = .distantPast
     private var lastValidating = false
+    private var lastSourceHost = ""
 
-    func shouldEmit(validating: Bool, completed: Bool) -> Bool {
+    func shouldEmit(validating: Bool, sourceHost: String, completed: Bool) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         let now = Date()
-        if completed || validating != lastValidating || now.timeIntervalSince(lastEmit) >= 0.25 {
+        if completed || validating != lastValidating || sourceHost != lastSourceHost || now.timeIntervalSince(lastEmit) >= 0.25 {
             lastEmit = now
             lastValidating = validating
+            lastSourceHost = sourceHost
             return true
         }
         return false

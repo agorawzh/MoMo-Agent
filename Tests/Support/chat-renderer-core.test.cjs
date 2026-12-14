@@ -291,4 +291,30 @@ test('momo-choices parser and reply formatter support single and multi select', 
   assert.equal(core.formatChoiceReply(spec, [1, 0]), '1. 把「发杭州客户复盘 PPT（周五 11:00 前）」记进提醒事项\n2. 定团队聚餐包间');
   assert.equal(core.parseChoiceSpec('{broken json'), null);
 });
+test('chat.js escapes raw HTML momo-choices blocks while CommonMark fences and JSON escapes still parse', () => {
+  const chatJS = fs.readFileSync(path.join(web, 'chat.js'), 'utf8');
+  assert.ok(chatJS.includes('html(token) { return escape(token.text); }'),
+    'chat.js must keep marked raw-HTML escaping enabled');
+  const iso = vm.createContext({ Intl, console });
+  vm.runInContext(fs.readFileSync(path.join(web, 'vendor/marked.js'), 'utf8'), iso, { filename: 'vendor/marked.js' });
+  const escape = text => text.replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
+  iso.marked.use({ renderer: { html(token) { return escape(token.text); } } });
+
+  const rawHTML = '<pre><code class="language-momo-choices">{"options":[{"label":"OK","reply":"x"}]}</code></pre>';
+  const escaped = iso.marked.parse(rawHTML);
+  assert.ok(escaped.includes('&lt;pre&gt;&lt;code'), 'Raw HTML choice block must stay escaped text');
+  assert.ok(!escaped.includes('<pre><code'), 'Raw HTML choice block must not render as live <pre><code>');
+
+  const escapedInfo = '```momo\\-choices\n{"options":[{"label":"OK","reply":"x"}]}\n```';
+  assert.ok(iso.marked.parse(escapedInfo).includes('<code class="language-momo-choices">'),
+    'CommonMark backslash-escaped info string decodes to language-momo-choices');
+  const entityInfo = '```momo&#45;choices\n{"options":[{"label":"OK","reply":"x"}]}\n```';
+  assert.ok(iso.marked.parse(entityInfo).includes('<code class="language-momo&#45;choices">'),
+    'CommonMark HTML entity in info string reaches the code class attribute');
+  const blockquoteUnicode = '> ```momo-choices\n> {"options":[{"label":"OK","reply":"\\u6211\\u786e\\u8ba4"}]}\n> ```';
+  const bqHTML = iso.marked.parse(blockquoteUnicode);
+  assert.ok(bqHTML.includes('<code class="language-momo-choices">'));
+  const unicodeSpec = core.parseChoiceSpec('{"options":[{"label":"OK","reply":"\\u6211\\u786e\\u8ba4"}]}');
+  assert.equal(core.formatChoiceReply(unicodeSpec, [0]), '我确认');
+});
 console.log(`${passed} renderer core tests passed`);

@@ -48,6 +48,9 @@ struct ModelConnectionFields: View {
                 if model.modelProvider == .claude, model.modelAccount?.loginAvailable == false {
                     Link("安装 Claude Code", destination: URL(string: "https://code.claude.com/docs/en/setup")!)
                         .font(.callout)
+                } else if model.modelProvider == .agy, model.modelAccount?.loginAvailable == false {
+                    Text("未检测到本地 agy CLI，请先安装 Antigravity CLI 后再试。")
+                        .font(.callout).foregroundStyle(.secondary)
                 }
             case .api:
                 if continueSetup {
@@ -172,7 +175,7 @@ struct ModelConnectionFields: View {
                 choosingModel = false
                 let origin = currentPage
                 if origin == .login { model.cancelModelConnection() }
-                if origin == .choices { model.advanceSetup(.prepare) }
+                if origin == .choices { model.advanceSetup(model.hasBundledRuntime ? .welcome : .prepare) }
                 else { page = .choices; model.failure = nil }
             }
             .buttonStyle(.plain).foregroundStyle(.secondary).padding(.vertical, 6)
@@ -218,6 +221,12 @@ struct ModelConnectionFields: View {
             VStack(spacing: 16) {
                 subscriptionIdentity
                 modelSelection
+                if model.modelProvider == .agy, let quota = model.modelAccount?.quota, !quota.summary.isEmpty {
+                    Text(quota.summary)
+                        .font(.system(size: 12))
+                        .foregroundStyle(quota.exhausted ? MoMoPalette.failure : .secondary)
+                        .accessibilityIdentifier("model.agy.quota")
+                }
             }
             .padding(20)
             .momoElevatedCard(cornerRadius: 18)
@@ -229,6 +238,18 @@ struct ModelConnectionFields: View {
                     Spacer(minLength: 0)
                     modelSelection.frame(maxWidth: 264)
                 }.desktopSettingsRow()
+                if model.modelProvider == .agy, let quota = model.modelAccount?.quota, !quota.summary.isEmpty {
+                    HStack(spacing: 24) {
+                        Text("额度").font(.system(size: 14, weight: .medium))
+                        Spacer(minLength: 0)
+                        Text(quota.summary)
+                            .font(.system(size: 13))
+                            .foregroundStyle(quota.exhausted ? MoMoPalette.failure : .secondary)
+                            .multilineTextAlignment(.trailing)
+                    }
+                    .desktopSettingsRow()
+                    .accessibilityIdentifier("model.agy.quota")
+                }
             }
         }
     }
@@ -305,7 +326,8 @@ struct ModelConnectionFields: View {
     private func providerLabel(_ provider: DesktopModelProvider) -> some View {
         HStack(spacing: 12) {
             providerIcon(provider).frame(width: continueSetup ? 28 : 20, height: continueSetup ? 28 : 20).accessibilityHidden(true)
-            Text(provider == .api ? "使用 API" : "使用 \(provider.name) 订阅").font(.system(size: continueSetup ? 15 : 14))
+            Text(provider == .api ? "使用 API" : (provider == .agy ? provider.label : "使用 \(provider.name) 订阅"))
+                .font(.system(size: continueSetup ? 15 : 14))
         }
     }
 
@@ -313,6 +335,7 @@ struct ModelConnectionFields: View {
         switch provider {
         case .codex: Image("OpenAIMark").renderingMode(.template).resizable().scaledToFit()
         case .claude: Image("AnthropicMark").renderingMode(.template).resizable().scaledToFit()
+        case .agy: Image(systemName: "sparkles").font(.system(size: continueSetup ? 22 : 17, weight: .regular))
         case .api: Image(systemName: "key.horizontal").font(.system(size: 24, weight: .regular))
         }
     }
@@ -468,7 +491,7 @@ struct DesktopOnboarding: View {
     private var stepLabel: String {
         switch model.setupStep {
         case .prepare: "1 / 2"
-        case .model: "2 / 2"
+        case .model: model.hasBundledRuntime ? String(localized: "连接模型") : "2 / 2"
         case .permissions: String(localized: "电脑权限")
         case .connectors: String(localized: "连接器")
         case .pair: String(localized: "配对手机")
@@ -509,7 +532,7 @@ struct DesktopOnboarding: View {
                 Text("连接你的模型").font(.title.weight(.semibold)).accessibilityAddTraits(.isHeader)
                 Label("MoMo 已在运行", systemImage: "checkmark.circle")
                 Button("继续") { model.advanceSetup(.ready) }.buttonStyle(DesktopSetupButton())
-                Button("返回") { model.advanceSetup(.prepare) }.buttonStyle(.plain).foregroundStyle(.secondary)
+                Button("返回") { model.advanceSetup(model.hasBundledRuntime ? .welcome : .prepare) }.buttonStyle(.plain).foregroundStyle(.secondary)
             } else {
                 ModelConnectionFields(model: model, continueSetup: true)
             }

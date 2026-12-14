@@ -8,7 +8,7 @@
 
 *Local-First · Mac-as-Backend Architecture · Free Local CoreML Speech & Acoustic Context · Self-Organizing Living Memory*
 
-[![Version](https://img.shields.io/badge/version-v0.8.33-1A1A19?style=flat-square)](https://github.com/Miri-Labs/MoMo-Agent/releases)
+[![Version](https://img.shields.io/badge/version-v0.8.35-1A1A19?style=flat-square)](https://github.com/Miri-Labs/MoMo-Agent/releases)
 [![License](https://img.shields.io/badge/license-AGPL--3.0--only-3B82F6?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-watchOS%2010%2B%20%7C%20iOS%2018%2B%20%7C%20macOS%2015%2B-4A4A46?style=flat-square)](https://github.com/Miri-Labs/MoMo-Agent)
 [![Models](https://img.shields.io/badge/Hugging%20Face-CoreML%20Models-FFD21E?style=flat-square)](https://huggingface.co/xilanhua12138/MoMo-Agent-Mac-Speech-CoreML)
@@ -94,7 +94,7 @@ Optional Gmail and Outlook sync uses your own Composio project. Composio holds t
 
 For step-by-step signing, on-device speech model setup, and troubleshooting, see [**`install.md`**](./install.md).
 
-**Already running MoMo on your Mac?** The project publishes the Mac app on GitHub Releases. This repository lists no public TestFlight invite. To install the iPhone and Watch apps, follow steps 1 and 3 below.
+**Already running MoMo on your Mac?** Download the self-contained Apple Silicon macOS `.dmg` installer from the [Download Page](https://momoagent.im/en/download/) or [GitHub Releases](https://github.com/Miri-Labs/MoMo-Agent/releases), and join the iPhone & Apple Watch beta on [TestFlight](https://testflight.apple.com/join/CyXeY2MP) (or follow steps 1 and 3 below to build from source).
 
 #### Prerequisites
 1. **Devices**: A Mac (`macOS 15.0+`, Apple Silicon recommended), an iPhone (`iOS 18.0+`), and an Apple Watch (`watchOS 10.0+`, or compatible Bluetooth earphones).
@@ -127,7 +127,7 @@ bash Scripts/build-tailscale-kit.sh
 
 #### 2. Start MoMo on your Mac
 
-If you already have MoMo Agent running, open its pairing QR code. For a new installation on Apple Silicon, download the Mac app from [Releases](https://github.com/Miri-Labs/MoMo-Agent/releases).
+If you already have MoMo Agent running, open its pairing QR code. For a new installation on Apple Silicon, download the `.dmg` installer from [momoagent.im/en/download](https://momoagent.im/en/download/) or [GitHub Releases](https://github.com/Miri-Labs/MoMo-Agent/releases) and drag **MoMo Agent** into **Applications**.
 
 To build the Mac app from source after step 1, run:
 
@@ -217,3 +217,11 @@ MoMo Agent's original application source is licensed under **[AGPL-3.0-only](LIC
 ### Developer WeChat Group
 
 For an invitation to the MoMo Agent developer group, add `18780170056` on WeChat. Include `MoMo` in your friend request.
+
+### MoMo Agent Beta WeChat Group
+
+Scan the QR code in WeChat to join (valid until December 19, 2026).
+
+<p align="center">
+  <img src="docs/assets/wechat-beta-group-qr.jpg" width="420" alt="WeChat QR code for the MoMo Agent beta group (MoMo Agent 内测群)." />
+</p>

@@ -30,6 +30,29 @@ final class AgentClientTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    func testSourceAudioChunksBypassesNonExclusiveDataChannelAndAppliesTimeout() async throws {
+        struct ForbiddenDataChannel: AgentTransport {
+            func open(_ request: URLRequest) async throws -> AgentByteStream? {
+                XCTFail("Large audio chunk list must bypass non-exclusive 32 KB DataChannel")
+                return nil
+            }
+        }
+
+        let cid = UUID().uuidString.lowercased()
+        APIStub.state.reset(status: 200, body: """
+            {"source_id":"lib/sess","chunks":[{"chunk_id":"\(cid)","chunk_seq":0,"recorded_at":1796860800,"duration_sec":60,"end_at":1796860860,"codec":"aac","byte_size":180000,"exists":true,"vad_status":"speech","transcription_status":"done"}]}
+            """)
+        let client = try client(transport: ForbiddenDataChannel())
+        let response = try await client.sourceAudioChunks(sourceID: "lib/sess", timeout: 17)
+        XCTAssertEqual(response.sourceId, "lib/sess")
+        XCTAssertEqual(response.chunks.count, 1)
+        XCTAssertEqual(response.chunks[0].chunkId, cid)
+        let requests = APIStub.state.requests()
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertEqual(requests[0].httpMethod, "GET")
+        XCTAssertEqual(requests[0].timeoutInterval, 17, accuracy: 0.01)
+    }
+
     func testNotebookChangesApplyOnlyToThePairedWorkspace() async throws {
         let workspace = UUID()
         let cache = ["a", "b", "c"].map {

@@ -851,6 +851,21 @@
     });
   }
   function headerInset() { return latest?.appearance?.headerInset || 0; }
+  let bottomInsetPx = 0;
+  function visibleViewportBottom() { return Math.max(headerInset(), window.innerHeight - bottomInsetPx); }
+  function setBottomInset(px) {
+    const next = Number.isFinite(px) ? Math.max(0, Math.round(px)) : 0;
+    if (next === bottomInsetPx) return;
+    bottomInsetPx = next;
+    document.documentElement.style.setProperty('--bottom-inset', `${next}px`);
+    cachedScrollHeight = 0;
+    if (pin.pinned && !userScrolling && !restoring && !entryGuard) {
+      cachedScrollHeight = document.documentElement.scrollHeight;
+      internalScrollTo(maximumScrollTop());
+      pin.top = window.scrollY;
+    }
+    updateJump();
+  }
   function currentScrollHeight() {
     if (cachedScrollHeight <= 0) cachedScrollHeight = document.documentElement.scrollHeight;
     return cachedScrollHeight;
@@ -930,7 +945,8 @@
       jump.hidden = nextHidden;
       lastJumpHidden = nextHidden;
     }
-    if (nextHidden || (newMessageBelow && messageAnchor(newMessageBelow)?.getBoundingClientRect().bottom <= innerHeight)) newMessageBelow = null;
+    const visibleBottom = visibleViewportBottom();
+    if (nextHidden || (newMessageBelow && messageAnchor(newMessageBelow)?.getBoundingClientRect().bottom <= visibleBottom)) newMessageBelow = null;
     const hasNew = Boolean(newMessageBelow);
     const label = hasNew ? t('新消息') : '';
     const nextText = label ? label + ' ↓' : '↓';
@@ -966,13 +982,14 @@
     if (top < 0 || top > maximumScrollTop()) { scheduleReadingPosition(); return; }
     const children = root.children;
     const minBottom = headerInset();
+    const visibleBottom = visibleViewportBottom();
     const startIdx = firstVisibleTurnIndex(children, minBottom);
     const anchor = startIdx < children.length ? children[startIdx] : null;
     const visibleMessageIDs = [];
     for (let i = startIdx; i < children.length; i++) {
       const row = children[i];
       const rect = row.getBoundingClientRect();
-      if (rect.top >= innerHeight) break;
+      if (rect.top >= visibleBottom) break;
       if (rect.bottom <= minBottom) continue;
       const ends = new Map();
       for (const part of row.querySelectorAll('[data-source-message]')) {
@@ -980,7 +997,7 @@
       }
       for (const id of JSON.parse(row.dataset.sourceIds || '[]')) {
         const bottom = ends.get(id)?.getBoundingClientRect().bottom ?? rect.bottom;
-        if (bottom > minBottom && bottom <= innerHeight) visibleMessageIDs.push(id);
+        if (bottom > minBottom && bottom <= visibleBottom) visibleMessageIDs.push(id);
       }
     }
     const value = { sessionID:session, following:pin.pinned, top, visibleMessageIDs:visibleMessageIDs.slice(-500),
@@ -1455,6 +1472,6 @@
     pageSuspended = false; brandMotion.resume();
     if (latest) renderTurns(false); else syncActivityMotion();
   });
-  window.MoMoChat = { render, patchTailMessage, openChat, scrollToBottom, saveReadingPosition, suspend, setSuspended, setBubbleHidden, extractBubbleSelectionLayout };
+  window.MoMoChat = { render, patchTailMessage, openChat, scrollToBottom, setBottomInset, saveReadingPosition, suspend, setSuspended, setBubbleHidden, extractBubbleSelectionLayout };
   post('ready',true);
 })();

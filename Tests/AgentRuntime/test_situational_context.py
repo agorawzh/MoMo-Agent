@@ -1107,5 +1107,44 @@ class SituationalMCPTests(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(body["devices"]["watch"]["activity"], "recording")
 
 
+class KeyboardDiagnosticsRouteTests(unittest.TestCase):
+    def test_keyboard_diag_endpoint_persists_capped_log_and_rejects_oversized(self) -> None:
+        self.assertEqual(
+            permitted_route("POST", "/context/v1/keyboard-diag"),
+            ("/v1/keyboard-diag", True, False),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            data = Path(directory)
+            (data / "api-key").write_text("fixture-secret\n", encoding="utf-8")
+            service = ContextService(data, {"data_url": "http://127.0.0.1:0", "workspace_id": str(uuid.uuid4())})
+            service.start()
+            self.addCleanup(service.close)
+            base = f"http://127.0.0.1:{service.server.server_port}"
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            headers = {"Authorization": "Bearer fixture-secret", "Content-Type": "application/json"}
+            payload = json.dumps({
+                "log": "2026-12-11T01:00:00.000+08:00 beginEditing lang=zh-Hans\n2026-12-11T01:00:00.300+08:00 deleteBackward first=true gapMs=300\n",
+                "app_version": "0.8.38",
+                "build": "162",
+                "os_version": "27.3",
+                "device_model": "iPhone18,1",
+            }).encode("utf-8")
+            req = urllib.request.Request(f"{base}/v1/keyboard-diag", data=payload, method="POST", headers=headers)
+            with opener.open(req, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                body = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(body["ok"])
+            saved = (data / "access/phone-keyboard-diag.log").read_text(encoding="utf-8")
+            self.assertIn('"build": "162"', saved)
+            self.assertIn("deleteBackward first=true", saved)
+
+            huge = json.dumps({"log": "x" * 100_000}).encode("utf-8")
+            bad_req = urllib.request.Request(f"{base}/v1/keyboard-diag", data=huge, method="POST", headers=headers)
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                opener.open(bad_req, timeout=5)
+            self.assertEqual(ctx.exception.code, 400)
+            ctx.exception.close()
+
+
 if __name__ == "__main__":
     unittest.main()

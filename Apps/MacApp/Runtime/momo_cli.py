@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from collections.abc import Sequence
 import contextlib
 from html import unescape
 from html.parser import HTMLParser
@@ -18,6 +19,7 @@ import re
 import socket
 import sqlite3
 import sys
+import threading
 import time
 from urllib.parse import parse_qs, quote_plus, unquote, urlparse
 import urllib.request
@@ -30,6 +32,18 @@ sys.path.insert(0, str(REPOSITORY / "Apps/MacApp/Context"))
 sys.path.insert(0, str(REPOSITORY / "Vendor/HermesAgent"))
 
 from superagent_runtime import classify_transcript_span
+
+_HOST_GRANT_TOKEN_RE = re.compile(r"\[#[0-9a-f]{12}\]")
+
+
+def _redact_host_grant_tokens(value):
+    if isinstance(value, str):
+        return _HOST_GRANT_TOKEN_RE.sub("[#redacted]", value) if "[#" in value else value
+    if isinstance(value, list):
+        return [_redact_host_grant_tokens(item) for item in value]
+    if isinstance(value, dict):
+        return {k: _redact_host_grant_tokens(v) for k, v in value.items()}
+    return value
 
 
 def _speaker_role(is_owner: bool | None) -> str:
@@ -94,10 +108,10 @@ def _cmd_life_illustrations(data: Path, args: argparse.Namespace) -> dict:
         with opener.open(req, timeout=20) as resp:
             return json.loads(resp.read().decode("utf-8"))
     from life_illustrations import LifeIllustrations
-    from life_illustration_generator import CodexIllustrationGenerator
+    from life_illustration_generator import create_illustration_generator
     queue = LifeIllustrations(data)
     try:
-        return dict(settings=queue.settings(CodexIllustrationGenerator(data).availability()),
+        return dict(settings=queue.settings(create_illustration_generator(data).availability()),
                     **queue.status(args.after, args.limit))
     finally:
         queue.close()
@@ -371,12 +385,12 @@ def _cmd_memories(data: Path, args: argparse.Namespace) -> dict:
 
 def _cmd_search_memory(data: Path, args: argparse.Namespace) -> dict:
     from memory_search import MemorySearch
-    return MemorySearch(data).search(args.query, args.alternative_query, args.kind, args.limit)
+    return _redact_host_grant_tokens(MemorySearch(data).search(args.query, args.alternative_query, args.kind, args.limit))
 
 
 def _cmd_read_memory_evidence(data: Path, args: argparse.Namespace) -> dict:
     from memory_search import MemorySearch
-    return MemorySearch(data).read(args.id, args.revision, args.offset, args.limit)
+    return _redact_host_grant_tokens(MemorySearch(data).read(args.id, args.revision, args.offset, args.limit))
 
 
 def _cmd_remember(data: Path, args: argparse.Namespace) -> dict:
@@ -567,6 +581,8 @@ def _cmd_conversation(data: Path, args: argparse.Namespace) -> dict:
         messages = []
         for row in reversed(rows):
             item = dict(row)
+            if isinstance(item.get("content"), str):
+                item["content"] = _redact_host_grant_tokens(item["content"])
             item["created_at_local"] = _local_dt(item.get("created_at"))
             messages.append(item)
         return {"current_local_time": _local_dt(time.time()), "messages": messages}
@@ -726,71 +742,130 @@ def _stdlib_fetch_extract(urls: list[str], char_limit: int) -> dict:
     return {"results": results}
 
 
+_WEB_PLUGINS_INIT_LOCK = threading.Lock()
+
+
 def _configure_provider_env(data: Path) -> None:
     from momo_agent import credentials_directory
     os.environ.setdefault("HERMES_HOME", str(credentials_directory(data)))
 
 
-def _cmd_web_search(data: Path, args: argparse.Namespace) -> dict:
-    limit = max(1, min(int(args.limit), 20))
-    _configure_provider_env(data)
+def run_host_web_search(data_dir: Path, query: str, limit: int = 6) -> dict:
+    """Thread-safe host web search without mutating sys.stdout, os.environ, or web_tools globals."""
+    _ = data_dir
+    clean_limit = max(1, min(int(limit), 20))
+    clean_query = str(query or "").strip()
+    if not clean_query:
+        return {"success": False, "error": "Query is required"}
+    parsed: dict | None = None
     try:
-        with contextlib.redirect_stdout(sys.stderr):
-            from tools import web_tools
+        from agent.web_search_registry import get_active_search_provider, get_provider as _wsp_get_provider
+        from tools import web_tools
 
+        with _WEB_PLUGINS_INIT_LOCK:
             web_tools._ensure_web_plugins_loaded()
-            orig_get = web_tools._get_search_backend
-            backend = orig_get()
-            # openai-native is a server-side Responses API tool and cannot execute standalone in CLI subprocesses.
-            if backend == "openai-native":
-                fallback_backend = (
-                    web_tools._keyless_backend()
-                    or ("ddgs" if web_tools._ddgs_package_importable() else None)
-                )
-                if fallback_backend:
-                    web_tools._get_search_backend = lambda: fallback_backend
-            try:
-                raw_json = web_tools.web_search_tool(args.query, limit=limit)
-            finally:
-                web_tools._get_search_backend = orig_get
-        parsed = json.loads(raw_json)
-        if isinstance(parsed, dict) and parsed.get("success") and parsed.get("data", {}).get("web"):
-            return parsed
+        backend = web_tools._get_search_backend()
+        # openai-native is a server-side Responses API tool and cannot execute standalone here.
+        if backend == "openai-native":
+            backend = (
+                web_tools._keyless_backend()
+                or ("ddgs" if web_tools._ddgs_package_importable() else "")
+            )
+        provider = _wsp_get_provider(backend) if backend else None
+        if provider is None or not provider.supports_search():
+            if provider is None and backend and web_tools.selection_exists("web"):
+                parsed = {"success": False, "error": web_tools._strict_selection_error("search", backend)}
+            else:
+                provider = get_active_search_provider()
+        if provider is not None and provider.supports_search():
+            response_data = web_tools._memoized_search(provider, clean_query, clean_limit)
+            if isinstance(response_data, dict):
+                parsed = response_data
+                if parsed.get("success") and (parsed.get("data") or {}).get("web"):
+                    return parsed
     except Exception:
         parsed = None
 
     with contextlib.suppress(Exception):
-        fallback = _stdlib_duckduckgo_search(args.query, limit)
+        fallback = _stdlib_duckduckgo_search(clean_query, clean_limit)
         if fallback.get("success"):
             return fallback
     return parsed if isinstance(parsed, dict) else {"success": False, "error": "Web search unavailable"}
 
 
-def _cmd_web_extract(data: Path, args: argparse.Namespace) -> dict:
-    urls = [str(u).strip() for u in (args.urls or ()) if str(u).strip()][:8]
-    char_limit = max(1000, min(int(args.char_limit), 60_000))
-    _configure_provider_env(data)
+def run_host_web_extract(data_dir: Path, urls: Sequence[str], char_limit: int = 6000) -> dict:
+    """Thread-safe host web extraction without mutating sys.stdout, os.environ, or web_tools globals."""
+    _ = data_dir
+    clean_urls = [str(u).strip() for u in (urls or ()) if str(u).strip()][:8]
+    clean_char_limit = max(500, min(int(char_limit), 60_000))
+    if not clean_urls:
+        return {"results": [], "error": "No URLs supplied"}
     parsed: dict | None = None
     try:
-        with contextlib.redirect_stdout(sys.stderr):
-            from agent.web_search_registry import get_provider as _wsp_get_provider
-            from tools import web_tools
+        from agent.web_search_registry import get_provider as _wsp_get_provider
+        from tools import web_tools
+        from tools.url_safety import async_is_safe_url
+        from tools.web_tools_extract import (
+            _extract_safe_urls,
+            _merge_in_order,
+            _resolve_extract_provider,
+            _result_entry,
+            _validate_extract_urls,
+        )
+        from tools.web_tools_truncate import (
+            _effective_char_limit,
+            _trim_results,
+            _truncate_results,
+            convert_base64_images_to_links,
+        )
 
+        with _WEB_PLUGINS_INIT_LOCK:
             web_tools._ensure_web_plugins_loaded()
-            orig_get = web_tools._get_extract_backend
-            pin = web_tools._configured_backend("extract_backend") or web_tools._configured_backend("backend")
-            if not pin:
-                cand = orig_get()
-                prov = _wsp_get_provider(cand) if cand else None
-                if prov is None or not prov.supports_extract():
-                    keyless = web_tools._keyless_backend()
-                    if keyless:
-                        web_tools._get_extract_backend = lambda: keyless
-            try:
-                raw_json = asyncio.run(web_tools.web_extract_tool(urls, char_limit=char_limit))
-            finally:
-                web_tools._get_extract_backend = orig_get
-        loaded = json.loads(raw_json)
+        pin = web_tools._configured_backend("extract_backend") or web_tools._configured_backend("backend")
+        backend = pin or web_tools._get_extract_backend()
+        if not pin:
+            prov = _wsp_get_provider(backend) if backend else None
+            if prov is None or not prov.supports_extract():
+                keyless = web_tools._keyless_backend()
+                if keyless:
+                    backend = keyless
+
+        async def _extract_with_backend() -> dict | None:
+            normalized_urls, normalized_indices, invalid_urls, blocked = _validate_extract_urls(clean_urls)
+            if blocked is not None:
+                return json.loads(blocked)
+            safe_urls: list[str] = []
+            safe_indices: list[int] = []
+            ssrf_blocked: dict[int, dict] = {}
+            for index, url in zip(normalized_indices, normalized_urls):
+                if await async_is_safe_url(url):
+                    safe_urls.append(url)
+                    safe_indices.append(index)
+                else:
+                    ssrf_blocked[index] = _result_entry(
+                        url, "Blocked: URL targets a private or internal network address"
+                    )
+            results: list[dict] = []
+            if safe_urls:
+                provider, error_json = _resolve_extract_provider(backend)
+                if error_json is not None:
+                    return json.loads(error_json)
+                results = await _extract_safe_urls(provider, safe_urls, None)
+            if invalid_urls or ssrf_blocked:
+                fixed = {**ssrf_blocked, **invalid_urls}
+                results = _merge_in_order(len(clean_urls), fixed, safe_indices, safe_urls, results)
+            _truncate_results(
+                results,
+                _effective_char_limit(clean_char_limit),
+                {"processing_applied": [], "truncation_metrics": []},
+            )
+            trimmed = _trim_results(results)
+            if not trimmed:
+                return {"success": False, "error": "Content was inaccessible or not found"}
+            cleaned = convert_base64_images_to_links(json.dumps({"results": trimmed}, ensure_ascii=False))
+            return json.loads(cleaned)
+
+        loaded = asyncio.run(_extract_with_backend())
         if isinstance(loaded, dict):
             parsed = loaded
             entries = loaded.get("results")
@@ -799,11 +874,22 @@ def _cmd_web_extract(data: Path, args: argparse.Namespace) -> dict:
     except Exception:
         parsed = None
 
+    if isinstance(parsed, dict) and parsed.get("success") is False and "Blocked:" in str(parsed.get("error") or ""):
+        return parsed
+
     with contextlib.suppress(Exception):
-        fallback = _stdlib_fetch_extract(urls, char_limit)
+        fallback = _stdlib_fetch_extract(clean_urls, clean_char_limit)
         if any(bool(e.get("content")) for e in fallback.get("results", ())):
             return fallback
     return parsed if isinstance(parsed, dict) else {"success": False, "error": "Web extract unavailable"}
+
+
+def _cmd_web_search(data: Path, args: argparse.Namespace) -> dict:
+    return run_host_web_search(data, args.query, limit=int(args.limit))
+
+
+def _cmd_web_extract(data: Path, args: argparse.Namespace) -> dict:
+    return run_host_web_extract(data, args.urls or (), char_limit=max(1000, int(args.char_limit)))
 
 
 def _cmd_dream(data: Path, args: argparse.Namespace) -> dict:
@@ -921,52 +1007,52 @@ def _cmd_weekly_wrapped(data: Path, args: argparse.Namespace) -> dict:
 
 def main() -> int:
     default_data = Path(os.environ["MOMO_DATA_DIR"]) if os.environ.get("MOMO_DATA_DIR") else None
-    parser = argparse.ArgumentParser(description="MoMo personal context & memory CLI")
+    parser = argparse.ArgumentParser(description="MoMo personal context & memory CLI", allow_abbrev=False)
     parser.add_argument("--data-dir", type=Path, default=default_data, required=default_data is None)
     sub = parser.add_subparsers(dest="command", required=True)
 
-    rec_list = sub.add_parser("recordings", help="List synchronized voice recordings")
-    illustrations = sub.add_parser('life-illustrations', help='Read actual background illustration states or queue single-slot regeneration')
+    rec_list = sub.add_parser("recordings", help="List synchronized voice recordings", allow_abbrev=False)
+    illustrations = sub.add_parser('life-illustrations', help='Read actual background illustration states or queue single-slot regeneration', allow_abbrev=False)
     illustrations.add_argument('--after', type=int, default=0)
     illustrations.add_argument('--limit', type=int, default=50)
     illustrations.add_argument('--regenerate', default=None, help='Queue regeneration of a specific illustration slot ID via ContextService')
     rec_list.add_argument("--after", default="")
     rec_list.add_argument("--limit", type=int, default=25)
 
-    rec_read = sub.add_parser("recording", help="Read full voice transcript with citations")
+    rec_read = sub.add_parser("recording", help="Read full voice transcript with citations", allow_abbrev=False)
     rec_read.add_argument("source_id")
     rec_read.add_argument("--revision", default="")
     rec_read.add_argument("--offset", type=int, default=0)
     rec_read.add_argument("--location-offset", type=int, default=0)
     rec_read.add_argument("--limit", type=int, default=12000)
 
-    rec_reference = sub.add_parser("recording-reference", help="Read selected recording spans for a chat operation")
+    rec_reference = sub.add_parser("recording-reference", help="Read selected recording spans for a chat operation", allow_abbrev=False)
     rec_reference.add_argument("operation_id")
     rec_reference.add_argument("--offset", type=int, default=0)
     rec_reference.add_argument("--limit", type=int, default=50)
 
-    rec_search = sub.add_parser("search", help="Search voice recording transcripts")
+    rec_search = sub.add_parser("search", help="Search voice recording transcripts", allow_abbrev=False)
     rec_search.add_argument("query")
     rec_search.add_argument("--limit", type=int, default=20)
     rec_search.add_argument("--alternative-query", action="append", default=[])
 
-    rec_save = sub.add_parser("save-result", help="Save a Markdown note attached to a recording")
+    rec_save = sub.add_parser("save-result", help="Save a Markdown note attached to a recording", allow_abbrev=False)
     rec_save.add_argument("source_id")
     rec_save.add_argument("--revision", required=True)
     rec_save.add_argument("--title", required=True)
     rec_save.add_argument("--text", required=True)
 
-    phone = sub.add_parser("phone-context", help="Read calendar, reminders, visits, or motion snapshots")
+    phone = sub.add_parser("phone-context", help="Read calendar, reminders, visits, or motion snapshots", allow_abbrev=False)
     phone.add_argument("--kind", choices=("calendar", "reminders", "visits", "motion", "all"), default="all")
     phone.add_argument("--after", default="")
     phone.add_argument("--limit", type=int, default=30)
 
-    health = sub.add_parser("health", help="Read HealthKit v2 snapshots across sleep, workouts, activity, vitals, and audio")
+    health = sub.add_parser("health", help="Read HealthKit v2 snapshots across sleep, workouts, activity, vitals, and audio", allow_abbrev=False)
     health.add_argument("--category", choices=("all", "overview", "sleep", "workouts", "activity", "vitals", "audio"), default="all")
     health.add_argument("--after", default="")
     health.add_argument("--limit", type=int, default=20)
 
-    conn_p = sub.add_parser("connectors", help="Read and configure read-only external connectors (Feishu personal OAuth & Composio mail)")
+    conn_p = sub.add_parser("connectors", help="Read and configure read-only external connectors (Feishu personal OAuth & Composio mail)", allow_abbrev=False)
     conn_p.add_argument(
         "--action",
         choices=(
@@ -1006,31 +1092,31 @@ def main() -> int:
     conn_p.add_argument("--rule-json", default="", help="JSON rule object for policy-upsert")
     conn_p.add_argument("--rule-id", default="", help="Rule ID for policy-delete")
 
-    sub.add_parser("situation", help="Read unified situational context across devices, mobility, sleep/vitals, and schedule")
+    sub.add_parser("situation", help="Read unified situational context across devices, mobility, sleep/vitals, and schedule", allow_abbrev=False)
 
-    mem_list = sub.add_parser("memories", help="List shared MoMo memories and user profile facts")
+    mem_list = sub.add_parser("memories", help="List shared MoMo memories and user profile facts", allow_abbrev=False)
     mem_list.add_argument("--after", default="")
     mem_list.add_argument("--limit", type=int, default=100)
 
-    recall = sub.add_parser("search-memory", help="Rank all Markdown, recordings and chat; add focused query variants for broader recall")
+    recall = sub.add_parser("search-memory", help="Rank all Markdown, recordings and chat; add focused query variants for broader recall", allow_abbrev=False)
     recall.add_argument("query")
     recall.add_argument("--alternative-query", action="append", default=[])
     recall.add_argument("--kind", choices=("all", "note", "recording", "chat"), default="all")
     recall.add_argument("--limit", type=int, default=10)
-    evidence = sub.add_parser("read-memory-evidence", help="Read a search result in full with revision validation and paging")
+    evidence = sub.add_parser("read-memory-evidence", help="Read a search result in full with revision validation and paging", allow_abbrev=False)
     evidence.add_argument("id")
     evidence.add_argument("--revision", required=True)
     evidence.add_argument("--offset", type=int, default=0)
     evidence.add_argument("--limit", type=int, default=12000)
 
-    mem_add = sub.add_parser("remember", help="Add an entry to shared MEMORY.md or USER.md")
+    mem_add = sub.add_parser("remember", help="Add an entry to shared MEMORY.md or USER.md", allow_abbrev=False)
     mem_add.add_argument("--target", choices=("memory", "user"), default="memory")
     mem_add.add_argument("text")
 
-    mem_del = sub.add_parser("forget", help="Delete a shared memory entry by id")
+    mem_del = sub.add_parser("forget", help="Delete a shared memory entry by id", allow_abbrev=False)
     mem_del.add_argument("memory_id")
 
-    nb = sub.add_parser("notebook", help="List, read, write, move, or remove pure Markdown (.md) living memory notes")
+    nb = sub.add_parser("notebook", help="List, read, write, move, or remove pure Markdown (.md) living memory notes", allow_abbrev=False)
     nb.add_argument("action", choices=("list", "read", "write", "remove", "move"))
     nb.add_argument("--path", default=None, help="Relative path inside memories/ (supports multi-level folders)")
     nb.add_argument("--to-path", default=None, help="Destination relative path for action=move")
@@ -1041,13 +1127,13 @@ def main() -> int:
     nb.add_argument("--mode", choices=("replace", "append"), default="replace")
     nb.add_argument("--overwrite", action="store_true")
 
-    exclude = sub.add_parser("exclude-speaker", help="Exclude a known speaker from selected spans or from a timezone-qualified date forward")
+    exclude = sub.add_parser("exclude-speaker", help="Exclude a known speaker from selected spans or from a timezone-qualified date forward", allow_abbrev=False)
     exclude.add_argument("speaker")
     exclude.add_argument("--source-id")
     exclude.add_argument("--span-ids")
     exclude.add_argument("--recorded-from")
 
-    relabel = sub.add_parser("relabel-speakers", help="Propose speaker labels for explicit user confirmation in chat")
+    relabel = sub.add_parser("relabel-speakers", help="Propose speaker labels for explicit user confirmation in chat", allow_abbrev=False)
     relabel.add_argument("source_id")
     relabel.add_argument("target_speaker")
     relabel.add_argument("--from-speaker", default="")
@@ -1059,22 +1145,22 @@ def main() -> int:
     relabel.add_argument("--benefit", default="")
     relabel.add_argument("--supporting-source", action="append", default=[])
 
-    conv = sub.add_parser("conversation", help="Read recent MoMo chat history")
+    conv = sub.add_parser("conversation", help="Read recent MoMo chat history", allow_abbrev=False)
     conv.add_argument("--limit", type=int, default=20)
 
-    wsearch = sub.add_parser("web-search", help="Search the public web via configured or keyless search providers")
+    wsearch = sub.add_parser("web-search", help="Search the public web via configured or keyless search providers", allow_abbrev=False)
     wsearch.add_argument("query")
     wsearch.add_argument("--limit", type=int, default=5)
 
-    wextract = sub.add_parser("web-extract", help="Extract clean readable text from public web URLs")
+    wextract = sub.add_parser("web-extract", help="Extract clean readable text from public web URLs", allow_abbrev=False)
     wextract.add_argument("urls", nargs="+")
     wextract.add_argument("--char-limit", type=int, default=15000)
 
-    pim_cmd = sub.add_parser("pim", help="Manage Apple Reminders, Calendar events, and Notes")
+    pim_cmd = sub.add_parser("pim", help="Manage Apple Reminders, Calendar events, and Notes", allow_abbrev=False)
     pim_cmd.add_argument("op")
     pim_cmd.add_argument("--args-json", default="{}")
 
-    todos_cmd = sub.add_parser("today-todos", help="List and maintain MoMo Today Todo List (Work & Life)")
+    todos_cmd = sub.add_parser("today-todos", help="List and maintain MoMo Today Todo List (Work & Life)", allow_abbrev=False)
     todos_cmd.add_argument("action", choices=("list", "add", "update", "complete", "dismiss", "renew", "refresh"))
     todos_cmd.add_argument("--day", default=None, help="Target YYYY-MM-DD day (defaults to logical today)")
     todos_cmd.add_argument("--todo-id", default=None, help="Todo ID for update/complete/dismiss/renew")
@@ -1091,19 +1177,19 @@ def main() -> int:
     todos_cmd.add_argument("--reopen", action="store_true", help="For action=complete: mark incomplete instead of completed")
     todos_cmd.add_argument("--wait", action="store_true", help="For action=refresh: wait for re-extraction")
 
-    brief_cmd = sub.add_parser("briefing", help="Inspect holistic morning briefing evidence or trigger live regeneration")
+    brief_cmd = sub.add_parser("briefing", help="Inspect holistic morning briefing evidence or trigger live regeneration", allow_abbrev=False)
     brief_cmd.add_argument("--regenerate", action="store_true", help="Regenerate today's holistic Morning Briefing via gateway")
 
-    dream_cmd = sub.add_parser("dream", help="Inspect Dream memory curation status or enqueue a manual Dream run")
+    dream_cmd = sub.add_parser("dream", help="Inspect Dream memory curation status or enqueue a manual Dream run", allow_abbrev=False)
     dream_cmd.add_argument("--run", action="store_true", help="Enqueue immediate manual Dream curation via ContextService")
 
-    pulse_cmd = sub.add_parser("pulse-config", help="Read or update Life Pulse trigger interval and quiet hours")
+    pulse_cmd = sub.add_parser("pulse-config", help="Read or update Life Pulse trigger interval and quiet hours", allow_abbrev=False)
     pulse_cmd.add_argument("--interval-minutes", type=int, default=None, help="Minutes between Life Pulse runs (15..360)")
     pulse_cmd.add_argument("--quiet-enabled", default=None, help="Enable or disable quiet hours (true|false)")
     pulse_cmd.add_argument("--quiet-start", default=None, help="Quiet hours start in HH:MM (e.g. 23:00 or 00:00)")
     pulse_cmd.add_argument("--quiet-end", default=None, help="Quiet hours end in HH:MM (e.g. 08:00 or 06:30)")
 
-    weekly_cmd = sub.add_parser("weekly-wrapped", help="Generate, list, or configure MoMo Weekly Wrapped interactive HTML stories")
+    weekly_cmd = sub.add_parser("weekly-wrapped", help="Generate, list, or configure MoMo Weekly Wrapped interactive HTML stories", allow_abbrev=False)
     weekly_cmd.add_argument("--generate", action="store_true", help="Fork a background weekly wrapped generation and push the HTML story to chat")
     weekly_cmd.add_argument("--wait", action="store_true", help="With --generate, wait for completion before returning")
     weekly_cmd.add_argument("--start", default=None, help="Optional YYYY-MM-DD start date")
@@ -1115,6 +1201,8 @@ def main() -> int:
 
     args = parser.parse_args()
     data = args.data_dir.expanduser().resolve()
+    if args.command in ("web-search", "web-extract"):
+        _configure_provider_env(data)
     handlers = {
         "recordings": _cmd_recordings,
         "life-illustrations": _cmd_life_illustrations,

@@ -102,6 +102,21 @@
       "file": "src/app/sessions.ts, tests/runtime.spec.ts, lib/",
       "reason": "Calibrate orchestrator compaction retention to live provider usage density (clamped [1.0, 4.0], with regex-free UTF-8 byte-density cold-start fallback), lower real-token retention target to min(16K, floor(cap * 0.15)) scaled into heuristic units (floor 2K) for CJK/non-ASCII parity across all tokenizers, and evaluate post-compaction convergence in consistent scaled real tokens for usage-anchored sessions (while keeping unanchored cold-start convergence/retryAtTokens in the same unit as currentTokens) so 128K CJK sessions neither falsely latch retryAtTokens on mixed-unit after.totalTokens nor overshoot cold-start retryAtTokens (#264).",
       "validation": "LC_ALL=C pnpm --dir Vendor/SuperAgent check (runtime.spec.ts covering CJK/English density calibration, UTF-8 cold start + cold-start retryAtTokens parity, 128K mixed-unit convergence, real non-convergence latch, full suite + typecheck + tsdown build)."
+    },
+    {
+      "file": "src/app/tools/executor.ts, src/app/views/records.ts, src/core/{assignments,engine,index,model,replies,tickets}.ts, src/executor/dsh.ts, tests/{tools,runtime-concurrency}.spec.ts, lib/",
+      "reason": "Persist explicit MoMo chat ready and final failure messages atomically with reports. Route by ticket and read chat turn, retain pending delivery across restarts, and end exhausted workers without replaying work or treating a confirmation as a result.",
+      "validation": "pnpm typecheck and pnpm build passed. Vitest passed 1207 tests, excluding service-script.spec.ts, environment.spec.ts, the loopback MoMo bridge test and opt-in desktop E2E. Python via Tests/Support/run-agent-runtime-tests.py with in-process aiohttp transport and a stubbed port allocator: test_confirmation_delivery.py (24), test_superagent_runtime.py (15, -k chat_failure_receipt -k success_waits -k attached_followup -k routed_followup -k blocker_question -k two_dispatched -k cancelled_run -k failed_initial -k turn_error -k result_delivery -k terminal_chat -k ActionDisclosure)."
+    },
+    {
+      "file": "src/core/{ports,replies}.ts, src/app/{store,views/records}.ts, src/sources/momo.ts, tests/{tools,momo-source}.spec.ts, lib/",
+      "reason": "Keep a ready chat result when deferred PR closure ends the ticket, expose authorized legacy failure answers until queued, and carry the reporting turn's outcome on its outbox receipt through MoMo delivery.",
+      "validation": "tsc --noEmit and tsdown passed. Vitest passed 370 tests across core-engine, tools, momo-source, outbox, runtime-concurrency, runtime, stage, store and views, excluding the loopback bridge test. All seven relative imports in six generated declarations resolved."
+    },
+    {
+      "file": "src/core/{assignments,model,replies}.ts, tests/tools.spec.ts, lib/",
+      "reason": "Record the failed answer trigger on the reporting assignment. Enqueue a delayed authorized answer with its original failure outcome without replacing a newer assignment's result receipt.",
+      "validation": "Offline tsc --noEmit and tsdown passed. Vitest passed 371 tests across core-engine, tools, momo-source, outbox, runtime-concurrency, runtime, stage, store and views, excluding the loopback bridge test."
     }
   ]
 }

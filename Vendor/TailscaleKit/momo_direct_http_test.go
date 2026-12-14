@@ -391,3 +391,87 @@ func TestMoMoDirectHTTPStreamSSEUploadTimeoutAndCancel(t *testing.T) {
 		t.Fatalf("expected momoDirectErrCanceled (-3) on concurrent gzip close, got %d", rc)
 	}
 }
+
+func TestMoMoDirectHTTPStreamAsyncNonBlockingConcurrency(t *testing.T) {
+	release := make(chan struct{})
+	var inflight atomic.Int32
+	srv := httptest.NewServer(h2c.NewHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/slow":
+			inflight.Add(1)
+			defer inflight.Add(-1)
+			select {
+			case <-release:
+				w.Header().Set("Content-Type", "text/plain")
+				_, _ = w.Write([]byte("async-ok"))
+			case <-r.Context().Done():
+			}
+		case "/sse":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: ping\n\n"))
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+		}
+	}), &http2.Server{}))
+	defer srv.Close()
+
+	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, addr)
+	}
+	bridge, err := newMoMoClientBridge(dial, func(s string) (string, error) { return s, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bridge.close()
+
+	const parallel = 16
+	done := make(chan error, parallel)
+	for i := 0; i < parallel; i++ {
+		go func(idx int) {
+			id, meta, code, err := openDirectHTTPStream(10, bridge, momoDirectReq{
+				Peer:      srv.Listener.Addr().String(),
+				Method:    "GET",
+				Path:      "/slow",
+				Lane:      "context",
+				TimeoutMs: 5000,
+			}, nil)
+			if err != nil || code != 0 || meta.Status != 200 {
+				done <- fmt.Errorf("stream %d open failed: code=%d status=%d err=%v", idx, code, meta.Status, err)
+				return
+			}
+			defer closeDirectHTTPStream(id)
+			pooled := momoAsyncReadBufPool.Get().(*[]byte)
+			defer momoAsyncReadBufPool.Put(pooled)
+			n, rc := readDirectHTTPStream(id, *pooled)
+			if rc != 0 || string((*pooled)[:n]) != "async-ok" {
+				done <- fmt.Errorf("stream %d read failed: n=%d rc=%d body=%q", idx, n, rc, string((*pooled)[:n]))
+				return
+			}
+			done <- nil
+		}(i)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for inflight.Load() < parallel && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := inflight.Load(); got != parallel {
+		t.Fatalf("expected %d concurrent streams in flight, got %d", parallel, got)
+	}
+	close(release)
+	for i := 0; i < parallel; i++ {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Invalid server handle returns momoDirectErrBadHandle synchronously via async runner and cleans up preallocID.
+	prealloc := allocDirectHTTPStream(999999)
+	gotCode := make(chan int, 1)
+	runAsyncDirectStreamOpen(999999, prealloc, `{"peer":"127.0.0.1:80","path":"/"}`, nil, func(result int, _ []byte) {
+		gotCode <- result
+	})
+	if code := <-gotCode; code != int(momoDirectErrBadHandle) {
+		t.Fatalf("expected bad handle (%d), got %d", momoDirectErrBadHandle, code)
+	}
+}

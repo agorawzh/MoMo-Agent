@@ -509,23 +509,36 @@ struct LifeIllustrationBareStickerImage: View {
 
 extension LifeIllustrationStore {
     var settingsRowStatus: String {
-        if settings.supported { return String(localized: "Codex 订阅可用") }
+        if settings.supported {
+            if settings.provider == "agy" { return String(localized: "Antigravity 订阅可用") }
+            return String(localized: "Codex 订阅可用")
+        }
         if settings.provider == "anthropic" { return String(localized: "Claude 订阅暂不支持") }
         if !isConfigured { return String(localized: "连接 Mac 后可用") }
         if !hasLoadedSettings { return isRefreshing ? String(localized: "正在同步…") : String(localized: "连接 Mac 后同步") }
+        if settings.serviceStatus == "quota_exhausted" { return String(localized: "额度已用完") }
         if settings.serviceStatus == "unavailable" { return String(localized: "暂不可用") }
-        return String(localized: "需要 Codex 订阅")
+        return String(localized: "需要 Codex 或 Antigravity 订阅")
     }
 
     var settingsDetailStatus: String {
-        if settings.supported { return String(localized: "Codex 订阅可用") }
+        if settings.supported {
+            if settings.provider == "agy" { return String(localized: "Antigravity 订阅可用") }
+            return String(localized: "Codex 订阅可用")
+        }
         if settings.provider == "anthropic" {
-            return String(localized: "Claude 订阅暂不支持，切换为 Codex 订阅后可用。")
+            return String(localized: "Claude 订阅暂不支持，切换为 Codex 或 Antigravity 订阅后可用。")
         }
         if !isConfigured { return String(localized: "连接 Mac 后可用") }
         if !hasLoadedSettings { return isRefreshing ? String(localized: "正在同步…") : String(localized: "连接 Mac 后同步") }
+        if settings.serviceStatus == "quota_exhausted" {
+            if settings.provider == "agy" {
+                return String(localized: "Antigravity 当前额度已用完，恢复后自动继续。")
+            }
+            return String(localized: "当前订阅额度已用完，恢复后自动继续。")
+        }
         if settings.serviceStatus == "unavailable" { return String(localized: "暂不可用") }
-        return String(localized: "登录 Codex 订阅后可用。")
+        return String(localized: "登录 Codex 或 Antigravity 订阅后可用。")
     }
 }
 

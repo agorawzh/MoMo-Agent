@@ -1,4 +1,5 @@
 import AVFAudio
+import CryptoKit
 import Foundation
 import Observation
 import UIKit
@@ -8,16 +9,23 @@ import MoMoContracts
 
 @MainActor protocol PhoneSourcesReading: AnyObject {
     var onChange: (() -> Void)? { get set }
+    var onKindsChanged: ((Set<PhoneSourceKind>) -> Void)? { get set }
     func canPromptAuthorization(_ kind: PhoneSourceKind) -> Bool
     func authorization(_ kind: PhoneSourceKind) -> String
     func authorize(_ kind: PhoneSourceKind) async throws
     func setVisitsEnabled(_ enabled: Bool) throws
+    func foregroundVisitsIfEnabled()
     func canPromptBackgroundVisits() -> Bool
     func requestBackgroundVisits()
     func read(_ kind: PhoneSourceKind, from: Date, to: Date) async throws -> [PhoneSourceSnapshot.Record]
 }
 
 extension PhoneSourcesReading {
+    var onKindsChanged: ((Set<PhoneSourceKind>) -> Void)? {
+        get { nil }
+        set { }
+    }
+    func foregroundVisitsIfEnabled() {}
     func canPromptAuthorization(_ kind: PhoneSourceKind) -> Bool { false }
     func canPromptBackgroundVisits() -> Bool { true }
 }
@@ -31,6 +39,7 @@ final class PhoneSourcesSync {
         var lastSynced: Date?
         var count = 0
         var availability = "disabled"
+        var lastSyncedDigest: String? = nil
     }
     private struct State: Codable, Sendable { let workspaceID: UUID; var sources: [String: Preference] = [:] }
     private actor SourcesDiskWriter {
@@ -41,6 +50,17 @@ final class PhoneSourcesSync {
             try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             latestGeneration = generation
         }
+
+        func contentDigest(state: String, records: [PhoneSourceSnapshot.Record]) -> String {
+            struct Payload: Encodable {
+                let state: String
+                let records: [PhoneSourceSnapshot.Record]
+            }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            let data = (try? encoder.encode(Payload(state: state, records: records))) ?? Data()
+            return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        }
     }
     @ObservationIgnored private let file: URL
     @ObservationIgnored private let deviceID: UUID
@@ -49,6 +69,8 @@ final class PhoneSourcesSync {
     @ObservationIgnored private let diskWriter = SourcesDiskWriter()
     @ObservationIgnored private var writeGeneration: UInt64 = 0
     @ObservationIgnored private var polling: Task<Void, Never>?
+    @ObservationIgnored private var coalescedChangeTask: Task<Void, Never>?
+    @ObservationIgnored private var dirtyKinds: Set<PhoneSourceKind> = []
     @ObservationIgnored private var active = false
     @ObservationIgnored var onAuthenticationRequired: ((Error) -> Void)?
     @ObservationIgnored var onLinkFailure: ((Error) -> Void)?
@@ -57,6 +79,7 @@ final class PhoneSourcesSync {
     private(set) var failures: [PhoneSourceKind: String] = [:]
     private(set) var authorizationRevision: Int = 0
     @ObservationIgnored private var pendingRefresh: Set<PhoneSourceKind> = []
+    @ObservationIgnored private var pendingRefreshForceUpload: Set<PhoneSourceKind> = []
 
     init(directory: URL, deviceID: UUID, connection: AgentConnection, key: String,
          transport: (any AgentTransport)?, reader: any PhoneSourcesReading, sharedClient: AgentClient? = nil) throws {
@@ -72,11 +95,33 @@ final class PhoneSourcesSync {
             guard state.workspaceID == connection.workspaceID else { throw AgentClientError.invalidInput }
         } else { state = State(workspaceID: connection.workspaceID) }
         try reader.setVisitsEnabled(preference(.visits).enabled)
+        reader.onKindsChanged = { [weak self] kinds in
+            self?.handleSourceChange(kinds)
+        }
         reader.onChange = { [weak self] in
-            guard let self else { return }
-            self.authorizationRevision &+= 1
-            guard active else { return }
-            Task { await self.refreshAll() }
+            self?.handleSourceChange(Set(PhoneSourceKind.allCases))
+        }
+    }
+
+    private func handleSourceChange(_ kinds: Set<PhoneSourceKind>) {
+        authorizationRevision &+= 1
+        guard active else { return }
+        let relevant = kinds.filter { preference($0).enabled || preference($0).pending != nil }
+        guard !relevant.isEmpty else { return }
+        dirtyKinds.formUnion(relevant)
+        coalescedChangeTask?.cancel()
+        coalescedChangeTask = Task(priority: .utility) { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(1500)) } catch { return }
+            guard let self, !Task.isCancelled, self.active else { return }
+            self.coalescedChangeTask = nil
+            while !self.dirtyKinds.isEmpty, !Task.isCancelled, self.active {
+                let batch = self.dirtyKinds
+                self.dirtyKinds.removeAll()
+                for kind in PhoneSourceKind.allCases where batch.contains(kind) {
+                    guard !Task.isCancelled, self.active else { return }
+                    await self.refresh(kind, skipIfUnchanged: true)
+                }
+            }
         }
     }
     func preference(_ kind: PhoneSourceKind) -> Preference { state.sources[kind.rawValue] ?? Preference() }
@@ -103,19 +148,34 @@ final class PhoneSourcesSync {
     func foreground() {
         active = true
         authorizationRevision &+= 1
+        reader.foregroundVisitsIfEnabled()
         guard polling == nil else { return }
-        polling = Task { [weak self] in
+        polling = Task(priority: .utility) { [weak self] in
             while !Task.isCancelled {
-                await self?.refreshAll()
+                guard let self else { return }
+                let now = Date()
+                for kind in PhoneSourceKind.allCases {
+                    guard !Task.isCancelled else { return }
+                    let saved = self.preference(kind)
+                    let recentlySynced = saved.pending == nil
+                        && saved.lastSynced.map { now.timeIntervalSince($0) < 60 } == true
+                    if recentlySynced { continue }
+                    await self.refresh(kind, skipIfUnchanged: true)
+                }
                 do { try await Task.sleep(for: .seconds(300)) } catch { return }
             }
         }
     }
-    func background() { active = false; polling?.cancel(); polling = nil }
-    func refreshAll() async {
+    func background() {
+        active = false
+        polling?.cancel(); polling = nil
+        coalescedChangeTask?.cancel(); coalescedChangeTask = nil
+        dirtyKinds.removeAll()
+    }
+    func refreshAll(skipIfUnchanged: Bool = false) async {
         for kind in PhoneSourceKind.allCases {
             guard !Task.isCancelled else { return }
-            await refresh(kind)
+            await refresh(kind, skipIfUnchanged: skipIfUnchanged)
         }
     }
     func refreshOpportunistically(minimumInterval: TimeInterval = 15 * 60) async {
@@ -126,7 +186,7 @@ final class PhoneSourcesSync {
             guard saved.pending != nil || (saved.enabled && (saved.lastSynced == nil || now.timeIntervalSince(saved.lastSynced!) >= minimumInterval)) else {
                 continue
             }
-            await refresh(kind)
+            await refresh(kind, skipIfUnchanged: true)
         }
     }
     func enable(_ kind: PhoneSourceKind) async {
@@ -147,24 +207,30 @@ final class PhoneSourcesSync {
         busy.insert(kind); defer { busy.remove(kind) }
         do {
             var next = preference(kind); next.enabled = false; next.revision += 1; next.count = 0
-            next.availability = "disabled"; next.pending = snapshot(kind, next.revision, "disabled")
+            next.availability = "disabled"; next.lastSyncedDigest = nil
+            next.pending = snapshot(kind, next.revision, "disabled")
             try await commit(next, kind) // Durable revocation replaces an unsent enabled snapshot.
             if kind == .visits { try reader.setVisitsEnabled(false) }
             try await deliver(kind)
             failures[kind] = nil
         } catch { failures[kind] = preference(kind).enabled ? String(localized: "设置未保存，请重试。") : String(localized: "已停止采集，连接 Mac 后移除副本。") }
     }
-    func refresh(_ kind: PhoneSourceKind) async {
+    func refresh(_ kind: PhoneSourceKind, skipIfUnchanged: Bool = false) async {
         let saved = preference(kind)
         guard saved.enabled || saved.pending != nil else { return }
         if busy.contains(kind) {
             pendingRefresh.insert(kind)
+            if !skipIfUnchanged { pendingRefreshForceUpload.insert(kind) }
             return
         }
         busy.insert(kind)
         defer { busy.remove(kind) }
+        var effectiveSkipIfUnchanged = skipIfUnchanged
         repeat {
             pendingRefresh.remove(kind)
+            if pendingRefreshForceUpload.remove(kind) != nil {
+                effectiveSkipIfUnchanged = false
+            }
             let currentSaved = preference(kind)
             guard currentSaved.enabled || currentSaved.pending != nil else { break }
             do {
@@ -172,7 +238,8 @@ final class PhoneSourcesSync {
                 let access = reader.authorization(kind)
                 // Never replay personal data after system permission has been withdrawn.
                 if currentSaved.enabled && !["enabled", "foreground_only"].contains(access) {
-                    var next = currentSaved; next.revision += 1; next.pending = snapshot(kind, next.revision, access)
+                    var next = currentSaved; next.revision += 1; next.lastSyncedDigest = nil
+                    next.pending = snapshot(kind, next.revision, access)
                     try await commit(next, kind)
                 }
                 if !currentSaved.enabled || !["enabled", "foreground_only"].contains(access) {
@@ -184,6 +251,7 @@ final class PhoneSourcesSync {
                         // Drop poisoned/superseded pending snapshot and advance revision so a fresh snapshot can succeed.
                         var recovered = preference(kind)
                         recovered.pending = nil
+                        recovered.lastSyncedDigest = nil
                         if code == 409 {
                             recovered.revision = max(recovered.revision + 1, Int64(Date().timeIntervalSince1970))
                         }
@@ -201,19 +269,38 @@ final class PhoneSourcesSync {
                     catch { status = "temporarily_unavailable" }
                 }
                 try Task.checkCancellation()
-                var next = preference(kind); next.revision += 1
+                let digest = await diskWriter.contentDigest(state: status, records: records)
+                try Task.checkCancellation()
+                let existing = preference(kind)
+                if effectiveSkipIfUnchanged,
+                   existing.pending == nil,
+                   existing.lastSynced != nil,
+                   existing.lastSyncedDigest == digest {
+                    if ["enabled", "foreground_only"].contains(status) {
+                        failures[kind] = nil
+                    } else if reader.canPromptAuthorization(kind) {
+                        failures[kind] = kind == .visits
+                            ? String(localized: "尚未完成系统定位授权（例如上次选了「允许一次」已过期），请点上方「请求定位权限」。")
+                            : String(localized: "尚未授予系统权限，请点上方「请求系统权限」。")
+                    } else {
+                        failures[kind] = String(localized: "暂时无法读取，请检查系统授权后重试。")
+                    }
+                    effectiveSkipIfUnchanged = true
+                    continue
+                }
+                var next = existing; next.revision += 1
                 next.pending = .init(device: deviceID, kind: kind, revision: next.revision, state: status,
                                      observedAt: now, windowStart: start, windowEnd: end, records: records)
                 try await commit(next, kind)
                 do {
-                    try await deliver(kind)
+                    try await deliver(kind, digest: digest)
                 } catch let AgentClientError.http(code, _, _, _) where code == 409 {
                     var bumped = preference(kind)
                     bumped.revision = max(bumped.revision + 1, Int64(Date().timeIntervalSince1970))
                     bumped.pending = .init(device: deviceID, kind: kind, revision: bumped.revision, state: status,
                                            observedAt: now, windowStart: start, windowEnd: end, records: records)
                     try await commit(bumped, kind)
-                    try await deliver(kind)
+                    try await deliver(kind, digest: digest)
                 }
                 if ["enabled", "foreground_only"].contains(status) {
                     failures[kind] = nil
@@ -224,8 +311,10 @@ final class PhoneSourcesSync {
                 } else {
                     failures[kind] = String(localized: "暂时无法读取，请检查系统授权后重试。")
                 }
+                effectiveSkipIfUnchanged = true
             } catch is CancellationError {
                 pendingRefresh.remove(kind)
+                pendingRefreshForceUpload.remove(kind)
                 return
             } catch {
                 if case AgentClientError.http(401, _, _, _) = error { background(); onAuthenticationRequired?(error); return }
@@ -244,11 +333,20 @@ final class PhoneSourcesSync {
         return .init(device: deviceID, kind: kind, revision: revision, state: state, observedAt: now,
                      windowStart: now, windowEnd: now, records: [])
     }
-    private func deliver(_ kind: PhoneSourceKind) async throws {
+    private func deliver(_ kind: PhoneSourceKind, digest: String? = nil) async throws {
         guard let pending = preference(kind).pending else { return }
         try await client.syncPhoneSource(pending)
+        let resolvedDigest: String?
+        if let digest {
+            resolvedDigest = digest
+        } else if pending.state == "disabled" {
+            resolvedDigest = nil
+        } else {
+            resolvedDigest = await diskWriter.contentDigest(state: pending.state, records: pending.records)
+        }
         var next = preference(kind); next.pending = nil; next.lastSynced = Date()
         next.count = pending.records.count; next.availability = pending.state
+        next.lastSyncedDigest = resolvedDigest
         try await commit(next, kind)
     }
     private func commit(_ value: Preference, _ kind: PhoneSourceKind) async throws {
@@ -347,7 +445,7 @@ final class PhoneDeviceTelemetrySync {
             AVAudioSession.routeChangeNotification
         ]
         notificationTasks = names.map { name in
-            Task { @MainActor [weak self] in
+            Task(priority: .utility) { @MainActor [weak self] in
                 for await _ in NotificationCenter.default.notifications(named: name) {
                     guard let self, self.active, self.state.enabled else { continue }
                     await self.refresh()
@@ -366,7 +464,7 @@ final class PhoneDeviceTelemetrySync {
         self.latestWatchStatus = observation
         let nextWatchBatteryState = Self.watchTelemetry(from: observation, expectedLibraryID: expectedLibraryID)?.batteryState
         if active, state.enabled, previousWatchBatteryState != nextWatchBatteryState {
-            Task { await refresh() }
+            Task(priority: .utility) { await refresh() }
         }
     }
 
@@ -385,7 +483,7 @@ final class PhoneDeviceTelemetrySync {
     func foreground() {
         active = true
         guard polling == nil else { return }
-        polling = Task { [weak self] in
+        polling = Task(priority: .utility) { [weak self] in
             while !Task.isCancelled {
                 await self?.refresh()
                 do { try await Task.sleep(for: .seconds(300)) } catch { return }

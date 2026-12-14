@@ -1806,6 +1806,144 @@ final class ChatRendererTests: XCTestCase {
         XCTAssertTrue(compacted.hasOlderMessages)
     }
 
+    func testFailedOutboxMessageStaysAtOriginalPositionInsteadOfBottomWhenNewerMessagesArrive() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("tasks.json")
+        let connection = AgentConnection(workspaceID: UUID(), assistantID: UUID(), instanceID: UUID(),
+                                         baseURL: URL(string: "https://unsent.invalid")!)
+        let client = try AgentClient(baseURL: connection.baseURL, credential: "fixture", assistantID: connection.assistantID)
+        let sessionID = "momo-main-" + connection.assistantID.uuidString.lowercased()
+        let t0 = Date(timeIntervalSince1970: 1_796_965_800) // 13:10:00
+        var clock = t0.addingTimeInterval(360) // 13:16:00
+
+        // Seed existing conversation history [seq 1, seq 2].
+        let seedStore = try RemoteTaskStore(file: file, connection: connection, client: client, now: { clock })
+        seedStore.background()
+        var doc = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        doc["conversation"] = [
+            "conversation_id": "conv-order",
+            "session_id": sessionID,
+            "assistant_id": connection.assistantID.uuidString,
+            "instance_id": connection.instanceID.uuidString,
+            "capabilities": [
+                "shared_conversation": true,
+                "server_owned_completion": true,
+                "durable_steering": true,
+                "independent_chat_while_waiting": true,
+                "system_push": false,
+                "conversation_events": true
+            ]
+        ]
+        let baseMessages: [[String: Any]] = [
+            ["id": "msg-1", "seq": 1, "role": "user", "content": "帮我加一条待办", "created_at": t0.timeIntervalSince1970, "run_id": "run-1"],
+            ["id": "msg-2", "seq": 2, "role": "assistant", "content": "已在今日工作待办新增事项", "created_at": t0.addingTimeInterval(5).timeIntervalSince1970, "run_id": "run-1"],
+        ]
+        doc["messages"] = baseMessages
+        doc["messageCursor"] = 2
+        try JSONSerialization.data(withJSONObject: doc).write(to: file)
+
+        // 1. User sends a message at 13:16:00 that fails delivery.
+        let store = try RemoteTaskStore(file: file, connection: connection, client: client, now: { clock })
+        store.setDraft("帮我推进这项待办：这个是问 qiangqi 你写错了")
+        let failedID = try store.enqueue()
+
+        // 2. User sends a follow-up message at 13:16:30 that succeeds and is confirmed at seq 3.
+        clock = t0.addingTimeInterval(390)
+        store.setDraft("这个是 qiangqi 不是晨熙")
+        let newerID = try store.enqueue()
+        store.background()
+
+        var journal = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        var tasks = try XCTUnwrap(journal["tasks"] as? [[String: Any]])
+        tasks[0]["lastError"] = "引用的录音稿已变化"
+        tasks[0]["retryableDeliveryError"] = false
+        tasks[0]["needsReview"] = true
+        tasks[1]["run"] = ["run_id": "run-newer", "session_id": sessionID, "status": "running", "execution_generation": 1]
+        journal["tasks"] = tasks
+        let msg3: [String: Any] = [
+            "id": "msg-3", "seq": 3, "role": "user", "content": "这个是 qiangqi 不是晨熙",
+            "created_at": t0.addingTimeInterval(390).timeIntervalSince1970,
+            "run_id": "run-newer", "operation_id": newerID.uuidString
+        ]
+        journal["messages"] = baseMessages + [msg3]
+        journal["messageCursor"] = 3
+        try JSONSerialization.data(withJSONObject: journal).write(to: file)
+
+        let waitingStore = try RemoteTaskStore(file: file, connection: connection, client: client, now: { clock })
+        let waitingSnapshot = ChatRenderSnapshot(store: waitingStore)
+        XCTAssertEqual(
+            waitingSnapshot.messages.map(\.id),
+            ["msg-1", "msg-2", failedID.uuidString + ":user", newerID.uuidString + ":user"],
+            "Failed message must stay at its original send position instead of moving below newer messages"
+        )
+        XCTAssertEqual(
+            waitingSnapshot.deliveryReceiptMessageID,
+            newerID.uuidString + ":user",
+            "An earlier failed message must not hide the delivery/read receipt of a newer confirmed message"
+        )
+        XCTAssertEqual(waitingSnapshot.waitingForReply, true, "An earlier failed message must not suppress typing dots for a newer message")
+
+        let renderer = try RendererHarness()
+        defer { renderer.close() }
+        try await renderer.ready()
+        renderer.coordinator.update(.init(snapshot: waitingSnapshot, appearance: .init(dark: false, reduceMotion: true, scale: 1)))
+        try await renderer.wait("document.querySelectorAll('.turn').length === 4")
+        try await renderer.check("""
+        (() => {
+          const turns = [...document.querySelectorAll('.turn')];
+          return turns[2].dataset.message === '\(failedID.uuidString):user' &&
+                 !!turns[2].querySelector('.delivery-failure') &&
+                 turns[2].querySelector('.read-receipt')?.getAttribute('aria-hidden') === 'true' &&
+                 turns[3].dataset.message === '\(newerID.uuidString):user' &&
+                 turns[3].querySelector('.read-receipt')?.getAttribute('aria-hidden') === 'false' &&
+                 turns[3].querySelector('.read-receipt')?.textContent === '已读' &&
+                 !document.querySelector('#working').hidden;
+        })()
+        """)
+
+        // 3. Assistant replies to the newer message at seq 4 — failed message must stay before seq 3 and seq 4.
+        let msg4: [String: Any] = [
+            "id": "msg-4", "seq": 4, "role": "assistant", "content": "已改成问强祺。",
+            "created_at": t0.addingTimeInterval(395).timeIntervalSince1970,
+            "run_id": "run-newer"
+        ]
+        tasks[1]["run"] = ["run_id": "run-newer", "session_id": sessionID, "status": "completed", "output": "已改成问强祺。"]
+        journal["tasks"] = tasks
+        journal["messages"] = baseMessages + [msg3, msg4]
+        journal["messageCursor"] = 4
+        try JSONSerialization.data(withJSONObject: journal).write(to: file)
+
+        let repliedStore = try RemoteTaskStore(file: file, connection: connection, client: client, now: { clock })
+        let repliedSnapshot = ChatRenderSnapshot(store: repliedStore)
+        XCTAssertEqual(
+            repliedSnapshot.messages.map(\.id),
+            ["msg-1", "msg-2", failedID.uuidString + ":user", newerID.uuidString + ":user", "msg-4"]
+        )
+        renderer.coordinator.update(.init(snapshot: repliedSnapshot, appearance: .init(dark: false, reduceMotion: true, scale: 1)))
+        try await renderer.wait("document.querySelectorAll('.turn').length === 5 && document.querySelector('#working').hidden")
+        try await renderer.check("""
+        (() => {
+          const turns = [...document.querySelectorAll('.turn')];
+          return turns[2].dataset.message === '\(failedID.uuidString):user' &&
+                 turns[3].dataset.message === '\(newerID.uuidString):user' &&
+                 turns[4].classList.contains('assistant');
+        })()
+        """)
+
+        // 4. Legacy pre-upgrade failed task without afterMessageSeq must still anchor chronologically before seq 3.
+        tasks[0].removeValue(forKey: "afterMessageSeq")
+        journal["tasks"] = tasks
+        try JSONSerialization.data(withJSONObject: journal).write(to: file)
+        let legacyStore = try RemoteTaskStore(file: file, connection: connection, client: client, now: { clock })
+        let legacySnapshot = ChatRenderSnapshot(store: legacyStore)
+        XCTAssertEqual(
+            legacySnapshot.messages.map(\.id),
+            ["msg-1", "msg-2", failedID.uuidString + ":user", newerID.uuidString + ":user", "msg-4"],
+            "Pre-upgrade persisted failed tasks without afterMessageSeq must also stay in chronological position"
+        )
+    }
+
     private func user(_ text: String) -> AgentChatMessage {
         .init(id:"user",turnID:"turn",role:"user",blocks:[.init(id:"user-text",content:.text(text))],state:.complete)
     }

@@ -303,7 +303,7 @@ final class EmbeddedTailnet {
                 }
                 let config = Configuration(hostName: name, path: directory.path, authKey: nil,
                     controlURL: controlURL, ephemeral: false)
-                return try TailscaleNode(config: config, logger: nil)
+                return try await TailscaleNode.create(config: config, logger: nil)
             }
             startup = task
         }
@@ -777,7 +777,34 @@ final class EmbeddedTailnet {
             diagnostics.recordAttempt(request, event: "response-headers", http: directStream.metadata.status)
         }
         let diag = diagnostics
-        let chunks = AsyncThrowingStream<Data, Error>(unfolding: { [weak self] in
+        let chunks = Self.makeDirectChunkStream(
+            directStream: directStream,
+            request: request,
+            freshProbe: freshProbe,
+            diagnostics: diag,
+            onFailure: { [weak self] mapped in
+                await self?.failedDirectRequest(mapped, lane: lane)
+            }
+        )
+        return AgentByteStream(
+            status: directStream.metadata.status,
+            contentType: directStream.metadata.contentType,
+            retryAfter: directStream.metadata.retryAfter,
+            chunks: chunks,
+            cancel: { directStream.close() }
+        )
+    }
+
+    /// Constructed strictly `nonisolated` so `AsyncThrowingStream`'s unfolding closure reads chunks
+    /// directly off `@MainActor` without bouncing to the Main Thread on every 64 KiB body/SSE frame.
+    private nonisolated static func makeDirectChunkStream(
+        directStream: TailscaleNode.DirectHTTPStream,
+        request: URLRequest,
+        freshProbe: Bool,
+        diagnostics: TailnetDiagnostics,
+        onFailure: @escaping @Sendable (Error) async -> Void
+    ) -> AsyncThrowingStream<Data, Error> {
+        AsyncThrowingStream<Data, Error>(unfolding: {
             do {
                 let chunk = try await directStream.readChunk(maxBytes: 65_536)
                 if chunk == nil {
@@ -788,21 +815,14 @@ final class EmbeddedTailnet {
                 directStream.close()
                 let mapped = Self.mapTailscaleError(error)
                 if !AgentTransportFailure.isCancelled(mapped) {
-                    diag.recordFailure(mapped, request: request, stage: "body-read")
+                    diagnostics.recordFailure(mapped, request: request, stage: "body-read")
                     if !freshProbe {
-                        await self?.failedDirectRequest(mapped, lane: lane)
+                        await onFailure(mapped)
                     }
                 }
                 throw mapped
             }
         })
-        return AgentByteStream(
-            status: directStream.metadata.status,
-            contentType: directStream.metadata.contentType,
-            retryAfter: directStream.metadata.retryAfter,
-            chunks: chunks,
-            cancel: { directStream.close() }
-        )
     }
 
     func recordDirectProbeSuccess() {

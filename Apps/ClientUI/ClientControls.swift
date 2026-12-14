@@ -12,6 +12,7 @@ import UIKit
 
 struct ClientPrimaryButton: ButtonStyle {
     var isLoading = false
+    var fillsWidth = true
     @Environment(\.isEnabled) private var enabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     #if os(macOS)
@@ -29,12 +30,16 @@ struct ClientPrimaryButton: ButtonStyle {
                     .accessibilityHidden(true)
             }
             configuration.label
-        }.phoneText(.body).frame(maxWidth: .infinity, minHeight: 52)
-            .foregroundStyle(MoMoPalette.canvas)
-            .background(MoMoPalette.ink.opacity(isLoading ? 1 : enabled ? (configuration.isPressed ? 0.86 : 1) : 0.3), in: Capsule())
-            .contentShape(Capsule())
-            .scaleEffect(configuration.isPressed && enabled && !reduceMotion ? 0.985 : 1.0)
-            .animation(reduceMotion ? nil : .spring(duration: 0.18, bounce: 0.0), value: configuration.isPressed)
+        }
+        .phoneText(.body)
+        .fontWeight(.medium)
+        .padding(.horizontal, fillsWidth ? 20 : 28)
+        .frame(maxWidth: fillsWidth ? .infinity : nil, minHeight: fillsWidth ? 52 : 46)
+        .foregroundStyle(MoMoPalette.canvas)
+        .background(MoMoPalette.ink.opacity(isLoading ? 1 : enabled ? (configuration.isPressed ? 0.86 : 1) : 0.3), in: Capsule())
+        .contentShape(Capsule())
+        .scaleEffect(configuration.isPressed && enabled && !reduceMotion ? 0.985 : 1.0)
+        .animation(reduceMotion ? nil : .spring(duration: 0.18, bounce: 0.0), value: configuration.isPressed)
     }
 }
 

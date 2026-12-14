@@ -663,7 +663,6 @@ export class DshExecutor implements Executor {
     finally { clearTimeout(timer); if (this.settling.get(ticket.id) === look) this.settling.delete(ticket.id) }
     const current = live()
     if (this.host.closing() || look.signal.aborted || (!quiet && !limit.signal.aborted) || !current || this.resuming.has(idle.id)) return
-    if (quiet) this.host.engine.turnEnded(ticket.id, idle.id)
     let stopped = ''
     if (!quiet) {
       // Its shell jobs that ran past the limit are killed, which it is told at its next turn; its subagents, whose stop would
@@ -679,11 +678,20 @@ export class DshExecutor implements Executor {
         : `Subagents still ran ${minutes} minutes after the worker's turn ended.`
     }
     // The worker may have reported while its turn ended; a blocked or failed report a person's message has lifted is stale.
-    if (handedOff(current)) return
+    if (handedOff(current)) {
+      if (quiet) this.host.engine.turnEnded(ticket.id, idle.id)
+      return
+    }
     const last = agent.session.snapshotEvents().filter(event => event.type === 'assistant/message').at(-1)
     const text = last?.type === 'assistant/message'
       ? last.data.message.content.filter(block => block.type === 'text').map(block => block.text).join('\n').trim() : ''
     const said = [text, stopped].filter(Boolean).join('\n\n')
+    if (quiet) {
+      // Keep the existing answer relay for a substantive follow-up. An empty turn has nothing to relay.
+      const followup = !!text && current.inputs.some(input => input.kind === 'trigger' && input.human
+        && !input.context && input.deliveredTo === idle.id)
+      if (this.host.engine.turnEnded(ticket.id, idle.id, !followup && !this.personal.has(ticket.id))) return
+    }
     this.host.store.atomic(() => {
       const before = latestReport(current)?.summary ?? ''
       const summary = said || before

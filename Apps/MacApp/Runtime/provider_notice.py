@@ -43,6 +43,37 @@ _PROVIDER_LABELS = {
     "custom": "自定义 API",
 }
 
+_PROVIDER_TEXT_HINTS: dict[str, tuple[str, ...]] = {
+    "anthropic": ("anthropic", "claude"),
+    "openai-codex": ("codex", "chatgpt"),
+}
+
+_SUBSCRIPTION_FAMILIES: set[str] = {"openai-codex", "anthropic"}
+
+
+def register_provider_label(
+    canonical: str,
+    label: str,
+    *,
+    aliases: tuple[str, ...] = (),
+    text_hints: tuple[str, ...] = (),
+) -> None:
+    """Register a pluggable backend's canonical provider id, display label, and error text hints."""
+    canon = str(canonical or "").strip().lower()
+    if not canon:
+        return
+    _PROVIDER_CANONICAL[canon] = canon
+    if canon != "custom":
+        _SUBSCRIPTION_FAMILIES.add(canon)
+    for alias in aliases:
+        akey = str(alias or "").strip().lower()
+        if akey:
+            _PROVIDER_CANONICAL[akey] = canon
+    if label:
+        _PROVIDER_LABELS[canon] = label
+    if text_hints:
+        _PROVIDER_TEXT_HINTS[canon] = tuple(str(h).lower() for h in text_hints if h)
+
 _NON_PROVIDER_NOISE = (
     "gateway_restarted",
     "dsh_startup_timeout",
@@ -88,8 +119,7 @@ _AUTH_PATTERNS = (
     r"\binvalid\s+x-api-key\b",
     r"\bauthentication[_\s-]*(?:error|failed)\b",
     r"\bunauthenticated\b",
-    r"\btoken[_\s-]*expired\b",
-    r"\boauth\s+token\s+has\s+expired\b",
+    r"\btoken(?:[_\s-]+(?:is|has))?[_\s-]*expired\b",
     r"\brefresh[_\s-]*token[_\s-]*(?:expired|invalid|revoked)\b",
     r"\binvalid[_\s-]*grant\b",
     r"\bnot\s+logged\s+in\b",
@@ -141,16 +171,27 @@ def provider_scope(data_dir, provider=None, *, base_url=None):
     if provider and re.fullmatch(r"custom:[0-9a-f]{64}", provider):
         return provider
     family = canonical_provider(provider)
-    if family in ("openai-codex", "anthropic"):
+    if family in _SUBSCRIPTION_FAMILIES:
         return family
+    if family not in _PROVIDER_CANONICAL and family != "unknown":
+        with contextlib.suppress(Exception):
+            import backends  # ensure pluggable subscription providers register themselves
+            _ = backends
+        family = canonical_provider(provider)
+        if family in _SUBSCRIPTION_FAMILIES:
+            return family
     if not base_url:
         from model_setup import load_config, profile_directory
         from superagent_runtime import _parse_dotenv
         model = load_config(Path(data_dir)).get("model") or {}
         configured = str(model.get("provider") or "").strip().lower()
         if not provider or family == "unknown":
+            if configured and configured not in _PROVIDER_CANONICAL:
+                with contextlib.suppress(Exception):
+                    import backends
+                    _ = backends
             family = canonical_provider(configured)
-        if family in ("openai-codex", "anthropic", "unknown"):
+        if family in _SUBSCRIPTION_FAMILIES or family == "unknown":
             return family
         # The runtime also accepts OPENAI_BASE_URL from the active profile.
         dotenv = {} if model.get("base_url") else _parse_dotenv(profile_directory(Path(data_dir)) / ".env")
@@ -281,10 +322,10 @@ def classify_provider_issue(
     # Infer provider from error text if caller didn't pass a specific one.
     canon = canonical_provider(provider)
     if canon == "unknown":
-        if "anthropic" in lowered or "claude" in lowered:
-            canon = "anthropic"
-        elif "codex" in lowered or "chatgpt" in lowered:
-            canon = "openai-codex"
+        for hint_canon, tokens in _PROVIDER_TEXT_HINTS.items():
+            if any(tok in lowered for tok in tokens):
+                canon = hint_canon
+                break
 
     # 1. Quota / billing / usage cap exhaustion (check before generic 429 rate-limit!)
     if status == 402 or any(re.search(pat, text, re.IGNORECASE) for pat in _QUOTA_PATTERNS):
@@ -419,8 +460,8 @@ def background_provider_hold(data_dir, provider, now=None):
     old = _current_notice(_read_state(notice_path))
     if old and (old.get("scope") or old["provider"]) == key:
         return _notice_hold(old, key, now)
-    legacy_keys = holds.keys() - {"openai-codex", "anthropic", "unknown"}
-    legacy_notice = old and not old.get("scope") and old["provider"] not in ("openai-codex", "anthropic")
+    legacy_keys = holds.keys() - (_SUBSCRIPTION_FAMILIES | {"unknown"})
+    legacy_notice = old and not old.get("scope") and old["provider"] not in _SUBSCRIPTION_FAMILIES
     if not key.startswith("custom:") or (not any(not k.startswith("custom:") for k in legacy_keys) and not legacy_notice):
         return None
     # Historical custom holds lacked an address. Bind one once to the configured endpoint.

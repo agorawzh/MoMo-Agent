@@ -563,6 +563,61 @@ final class RemoteTaskStoreTests: XCTestCase {
         XCTAssertEqual(reopenedAfterConsolidation.tasks.last?.run?.runID, "run-one")
         _ = store
     }
+
+    func testAddAttachmentsAsyncPersistsOffMainActorAndSurvivesReload() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("tasks.json")
+        let connection = AgentConnection(
+            workspaceID: UUID(), assistantID: UUID(), instanceID: UUID(),
+            baseURL: URL(string: "https://agent.test")!
+        )
+        let client = try AgentClient(baseURL: connection.baseURL, credential: "secret", assistantID: connection.assistantID)
+        let store = try RemoteTaskStore(file: file, connection: connection, client: client)
+
+        let payload = Data(repeating: 0xAB, count: 64 * 1024)
+        let preview = Data(repeating: 0xCD, count: 4 * 1024)
+        let photo1 = AgentAttachment(name: "photo1.jpg", kind: .image, mediaType: "image/jpeg", byteCount: payload.count, data: payload, preview: preview)
+        let photo2 = AgentAttachment(name: "photo2.jpg", kind: .image, mediaType: "image/jpeg", byteCount: payload.count, data: payload, preview: preview)
+
+        try await store.addAttachmentsAsync([photo1, photo2])
+        XCTAssertEqual(store.draftAttachments.map(\.id), [photo1.id, photo2.id])
+        XCTAssertEqual(store.outboxSidecarWriteCount, 1)
+
+        // Cold reopen before consolidation must recover both attachments from tasks.json.outbox.
+        let reopened = try RemoteTaskStore(file: file, connection: connection, client: client)
+        XCTAssertEqual(reopened.draftAttachments.map(\.id), [photo1.id, photo2.id])
+        XCTAssertEqual(reopened.draftAttachments.first?.data, payload)
+        XCTAssertEqual(reopened.draftAttachments.last?.preview, preview)
+    }
+
+    func testNonTransientPrepareSubmissionFailureStopsAutoRetryUntilExplicitCheckAgain() async throws {
+        let state = DeliveryScenario()
+        DeliveryProtocol.install(state)
+        let (file, connection, client, store) = try setup()
+        store.setDraft("帮我推进这项待办：[原音](momoagent://source/3833295f-368f-4ded-8da8-d2e6f65a04f2/e1dda964-7f96-4f1c-856b-cb97bc4b23c0)")
+        let id = try store.enqueue()
+        var preparations = 0
+        store.prepareSubmission = { _ in
+            preparations += 1
+            throw NSError(domain: "SyncError", code: 1, userInfo: [NSLocalizedDescriptionKey: "引用的录音稿已变化，请从转录页重新选择，任务尚未发送。"])
+        }
+        for _ in 0..<3 { await store.refresh() }
+        XCTAssertEqual(preparations, 1, "A non-transient delivery failure must not spin-retry on every foreground poll")
+        XCTAssertTrue(store.tasks.first?.deliveryFailed == true)
+        XCTAssertTrue(state.submissions.isEmpty)
+
+        // Reopening after a fix/restart must not silently auto-send an already failed task without user retry.
+        store.background()
+        let reopened = try RemoteTaskStore(file: file, connection: connection, client: client)
+        reopened.prepareSubmission = { _ in }
+        await reopened.refresh()
+        XCTAssertTrue(state.submissions.isEmpty, "Failed task must wait for explicit user retry rather than silently sending on refresh")
+
+        await reopened.checkAgain(id: id)
+        XCTAssertEqual(state.submissions.count, 1, "Explicit checkAgain must submit the previously failed task")
+    }
 }
 
 private final class DeliveryScenario: @unchecked Sendable {

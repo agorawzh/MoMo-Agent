@@ -29,14 +29,14 @@ final class PhoneHealthReader: PhoneHealthReading {
     private let store = HKHealthStore()
     var available: Bool { HKHealthStore.isHealthDataAvailable() }
 
-    private struct CumulativeSpec {
+    private struct CumulativeSpec: @unchecked Sendable {
         let metric: String
         let type: HKQuantityType
         let hkUnit: HKUnit
         let unitLabel: String
     }
 
-    private struct VitalSpec {
+    private struct VitalSpec: @unchecked Sendable {
         let metric: String
         let type: HKQuantityType
         let hkUnit: HKUnit
@@ -56,7 +56,7 @@ final class PhoneHealthReader: PhoneHealthReading {
         let sourceBundle: String
     }
 
-    private var cumulativeSpecs: [CumulativeSpec] {
+    private nonisolated static var cumulativeSpecs: [CumulativeSpec] {
         [
             .init(metric: "steps", type: HKQuantityType(.stepCount), hkUnit: .count(), unitLabel: "count"),
             .init(metric: "active_energy", type: HKQuantityType(.activeEnergyBurned), hkUnit: .kilocalorie(), unitLabel: "kcal"),
@@ -65,7 +65,7 @@ final class PhoneHealthReader: PhoneHealthReading {
         ]
     }
 
-    private var vitalSpecs: [VitalSpec] {
+    private nonisolated static var vitalSpecs: [VitalSpec] {
         var list: [VitalSpec] = [
             .init(metric: "heart_rate", type: HKQuantityType(.heartRate),
                   hkUnit: .count().unitDivided(by: .minute()), unitLabel: "count/min", scale: 1.0, includeDailyAverage: false),
@@ -100,8 +100,8 @@ final class PhoneHealthReader: PhoneHealthReading {
 
     private var allReadTypes: Set<HKObjectType> {
         var set = Set<HKObjectType>()
-        for spec in cumulativeSpecs { set.insert(spec.type) }
-        for spec in vitalSpecs { set.insert(spec.type) }
+        for spec in Self.cumulativeSpecs { set.insert(spec.type) }
+        for spec in Self.vitalSpecs { set.insert(spec.type) }
         set.insert(HKCategoryType(.sleepAnalysis))
         set.insert(HKObjectType.workoutType())
         set.insert(HKObjectType.activitySummaryType())
@@ -141,74 +141,143 @@ final class PhoneHealthReader: PhoneHealthReading {
         return value >= 0
     }
 
+    private struct DayWindow: Sendable {
+        let start: Date
+        let end: Date
+    }
+
+    private struct HealthStoreBox: @unchecked Sendable {
+        let store: HKHealthStore
+    }
+
     func readSnapshot(now: Date, start: Date, calendar: Calendar) async throws -> PhoneHealthReadResult {
-        var observations: [HealthSnapshot.Observation] = []
+        let box = HealthStoreBox(store: store)
+        return try await Self.readSnapshotOffMain(storeBox: box, now: now, start: start, calendar: calendar)
+    }
 
-        // 1. Daily cumulative metrics per local calendar day.
-        var day = start
-        var dayWindows: [(start: Date, end: Date)] = []
-        while day < now {
-            guard let next = calendar.date(byAdding: .day, value: 1, to: day) else { break }
-            dayWindows.append((day, min(next, now)))
-            day = next
-        }
-
-        for spec in cumulativeSpecs {
-            for window in dayWindows {
-                try Task.checkCancellation()
-                if let total = try await queryStatistic(
-                    type: spec.type,
-                    unit: spec.hkUnit,
-                    options: .cumulativeSum,
-                    from: window.start,
-                    to: window.end
-                ), Self.isValidObservationValue(total, for: spec.metric) {
-                    observations.append(.init(
-                        metric: spec.metric,
-                        unit: spec.unitLabel,
-                        value: total,
-                        start: window.start,
-                        end: window.end,
-                        sourceName: "Apple Health · 每日合计",
-                        sourceBundle: "com.apple.Health"
-                    ))
-                }
+    /// Executes all HealthKit queries, daily collection aggregation, sleep clustering, workout mapping,
+    /// and observation deduplication strictly off `@MainActor` using `HKStatisticsCollectionQuery`
+    /// (cutting 42 per-day XPC queries down to 6 collection queries) and bounded concurrency.
+    private nonisolated static func readSnapshotOffMain(
+        storeBox: HealthStoreBox,
+        now: Date,
+        start: Date,
+        calendar: Calendar
+    ) async throws -> PhoneHealthReadResult {
+        let dayWindows: [DayWindow] = {
+            var windows: [DayWindow] = []
+            var day = start
+            while day < now {
+                guard let next = calendar.date(byAdding: .day, value: 1, to: day) else { break }
+                windows.append(DayWindow(start: day, end: min(next, now)))
+                day = next
             }
-        }
+            return windows
+        }()
 
-        // 2. Latest sample + optional daily discrete averages for vitals & audio exposure.
-        for spec in vitalSpecs {
-            try Task.checkCancellation()
-            if let latest = try await queryLatestObservation(spec: spec, from: start, to: now) {
-                observations.append(latest)
-            }
-            if spec.includeDailyAverage {
-                for window in dayWindows {
+        let cumulative = cumulativeSpecs
+        let vitals = vitalSpecs
+
+        async let cumulativeObservations: [HealthSnapshot.Observation] = withThrowingTaskGroup(
+            of: (Int, [HealthSnapshot.Observation]).self
+        ) { group in
+            for (index, spec) in cumulative.enumerated() {
+                group.addTask(priority: .utility) {
                     try Task.checkCancellation()
-                    if let avg = try await queryStatistic(
+                    let values = try await queryDailyStatisticsCollection(
+                        storeBox: storeBox,
                         type: spec.type,
                         unit: spec.hkUnit,
-                        options: .discreteAverage,
-                        from: window.start,
-                        to: window.end,
-                        average: true
-                    ) {
-                        let scaled = avg * spec.scale
-                        if Self.isValidObservationValue(scaled, for: spec.metric) {
-                            observations.append(.init(
-                                metric: spec.metric,
-                                unit: spec.unitLabel,
-                                value: scaled,
-                                start: window.start,
-                                end: window.end,
-                                sourceName: "Apple Health · 每日均值",
-                                sourceBundle: "com.apple.Health.daily_avg"
-                            ))
-                        }
+                        options: .cumulativeSum,
+                        dayWindows: dayWindows,
+                        from: start,
+                        to: now,
+                        calendar: calendar,
+                        average: false
+                    )
+                    let obs: [HealthSnapshot.Observation] = values.compactMap { entry in
+                        guard isValidObservationValue(entry.value, for: spec.metric) else { return nil }
+                        return HealthSnapshot.Observation(
+                            metric: spec.metric,
+                            unit: spec.unitLabel,
+                            value: entry.value,
+                            start: entry.window.start,
+                            end: entry.window.end,
+                            sourceName: "Apple Health · 每日合计",
+                            sourceBundle: "com.apple.Health"
+                        )
                     }
+                    return (index, obs)
                 }
             }
+            var ordered = Array(repeating: [HealthSnapshot.Observation](), count: cumulative.count)
+            for try await (index, obs) in group {
+                ordered[index] = obs
+            }
+            return ordered.flatMap { $0 }
         }
+
+        async let vitalObservations: [HealthSnapshot.Observation] = withThrowingTaskGroup(
+            of: (Int, [HealthSnapshot.Observation]).self
+        ) { group in
+            let maxInFlight = 4
+            var nextIndex = 0
+            func enqueueNext() {
+                guard nextIndex < vitals.count else { return }
+                let index = nextIndex
+                let spec = vitals[index]
+                nextIndex += 1
+                group.addTask(priority: .utility) {
+                    try Task.checkCancellation()
+                    var items: [HealthSnapshot.Observation] = []
+                    if let latest = try await queryLatestObservation(storeBox: storeBox, spec: spec, from: start, to: now) {
+                        items.append(latest)
+                    }
+                    if spec.includeDailyAverage {
+                        let values = try await queryDailyStatisticsCollection(
+                            storeBox: storeBox,
+                            type: spec.type,
+                            unit: spec.hkUnit,
+                            options: .discreteAverage,
+                            dayWindows: dayWindows,
+                            from: start,
+                            to: now,
+                            calendar: calendar,
+                            average: true
+                        )
+                        for entry in values {
+                            let scaled = entry.value * spec.scale
+                            if isValidObservationValue(scaled, for: spec.metric) {
+                                items.append(.init(
+                                    metric: spec.metric,
+                                    unit: spec.unitLabel,
+                                    value: scaled,
+                                    start: entry.window.start,
+                                    end: entry.window.end,
+                                    sourceName: "Apple Health · 每日均值",
+                                    sourceBundle: "com.apple.Health.daily_avg"
+                                ))
+                            }
+                        }
+                    }
+                    return (index, items)
+                }
+            }
+            for _ in 0..<min(maxInFlight, vitals.count) { enqueueNext() }
+            var ordered = Array(repeating: [HealthSnapshot.Observation](), count: vitals.count)
+            for try await (index, obs) in group {
+                ordered[index] = obs
+                enqueueNext()
+            }
+            return ordered.flatMap { $0 }
+        }
+
+        async let sleepSessions = querySleepSessions(storeBox: storeBox, from: start, to: now)
+        async let workouts = queryWorkouts(storeBox: storeBox, from: start, to: now)
+        async let activitySummaries = queryActivitySummaries(storeBox: storeBox, from: start, to: now, calendar: calendar)
+
+        var observations = try await cumulativeObservations + vitalObservations
+        try Task.checkCancellation()
 
         // Deduplicate on the exact server key (metric, rounded start ms, sourceBundle) so HealthKit
         // overlaps or DST boundaries can never produce a 400 duplicate-observation rejection.
@@ -222,23 +291,11 @@ final class PhoneHealthReader: PhoneHealthReading {
             observations = Array(observations.suffix(150))
         }
 
-        // 3. Sleep sessions (<= 21).
-        try Task.checkCancellation()
-        let sleepSessions = try await querySleepSessions(from: start, to: now)
-
-        // 4. Workouts (<= 40).
-        try Task.checkCancellation()
-        let workouts = try await queryWorkouts(from: start, to: now)
-
-        // 5. Activity Ring Summaries (7 days).
-        try Task.checkCancellation()
-        let activitySummaries = try await queryActivitySummaries(from: start, to: now, calendar: calendar)
-
         return PhoneHealthReadResult(
             observations: observations,
-            sleepSessions: sleepSessions,
-            workouts: workouts,
-            activitySummaries: activitySummaries
+            sleepSessions: try await sleepSessions,
+            workouts: try await workouts,
+            activitySummaries: try await activitySummaries
         )
     }
 
@@ -254,35 +311,69 @@ final class PhoneHealthReader: PhoneHealthReading {
         return false
     }
 
-    private func queryStatistic(
+    private nonisolated static func queryDailyStatisticsCollection(
+        storeBox: HealthStoreBox,
         type: HKQuantityType,
         unit: HKUnit,
         options: HKStatisticsOptions,
+        dayWindows: [DayWindow],
         from start: Date,
         to end: Date,
+        calendar: Calendar,
         average: Bool = false
-    ) async throws -> Double? {
+    ) async throws -> [(window: DayWindow, value: Double)] {
+        guard !dayWindows.isEmpty else { return [] }
+        nonisolated(unsafe) let unsafeType = type
+        nonisolated(unsafe) let unsafeUnit = unit
+        let anchorDate = calendar.startOfDay(for: start)
+        let interval = DateComponents(day: 1)
         do {
             return try await withCheckedThrowingContinuation { continuation in
                 let predicate = HKQuery.predicateForSamples(withStart: start, end: end, options: .strictStartDate)
-                let query = HKStatisticsQuery(quantityType: type, quantitySamplePredicate: predicate, options: options) { _, statistics, error in
+                let query = HKStatisticsCollectionQuery(
+                    quantityType: unsafeType,
+                    quantitySamplePredicate: predicate,
+                    options: options,
+                    anchorDate: anchorDate,
+                    intervalComponents: interval
+                )
+                query.initialResultsHandler = { executedQuery, collection, error in
+                    storeBox.store.stop(executedQuery)
                     if let error {
                         continuation.resume(throwing: error)
-                    } else {
-                        let quantity = average ? statistics?.averageQuantity() : statistics?.sumQuantity()
-                        continuation.resume(returning: quantity?.doubleValue(for: unit))
+                        return
                     }
+                    guard let collection else {
+                        continuation.resume(returning: [])
+                        return
+                    }
+                    var results: [(window: DayWindow, value: Double)] = []
+                    results.reserveCapacity(dayWindows.count)
+                    for window in dayWindows {
+                        guard let statistics = collection.statistics(for: window.start) else { continue }
+                        let quantity = average ? statistics.averageQuantity() : statistics.sumQuantity()
+                        if let value = quantity?.doubleValue(for: unsafeUnit) {
+                            results.append((window: window, value: value))
+                        }
+                    }
+                    continuation.resume(returning: results)
                 }
-                store.execute(query)
+                storeBox.store.execute(query)
             }
         } catch {
             if Self.shouldRethrow(error) { throw error }
-            return nil
+            return []
         }
     }
 
-    private func queryLatestObservation(spec: VitalSpec, from start: Date, to end: Date) async throws -> HealthSnapshot.Observation? {
-        let hkUnit = spec.hkUnit
+    private nonisolated static func queryLatestObservation(
+        storeBox: HealthStoreBox,
+        spec: VitalSpec,
+        from start: Date,
+        to end: Date
+    ) async throws -> HealthSnapshot.Observation? {
+        nonisolated(unsafe) let hkUnit = spec.hkUnit
+        nonisolated(unsafe) let sampleType = spec.type
         let metric = spec.metric
         let unitLabel = spec.unitLabel
         let scale = spec.scale
@@ -290,7 +381,7 @@ final class PhoneHealthReader: PhoneHealthReading {
             return try await withCheckedThrowingContinuation { continuation in
                 let predicate = HKQuery.predicateForSamples(withStart: start, end: end, options: [.strictStartDate, .strictEndDate])
                 let sort = NSSortDescriptor(key: HKSampleSortIdentifierEndDate, ascending: false)
-                let query = HKSampleQuery(sampleType: spec.type, predicate: predicate, limit: 1, sortDescriptors: [sort]) { _, samples, error in
+                let query = HKSampleQuery(sampleType: sampleType, predicate: predicate, limit: 1, sortDescriptors: [sort]) { _, samples, error in
                     if let error {
                         continuation.resume(throwing: error)
                         return
@@ -321,7 +412,7 @@ final class PhoneHealthReader: PhoneHealthReading {
                     )
                     continuation.resume(returning: obs)
                 }
-                store.execute(query)
+                storeBox.store.execute(query)
             }
         } catch {
             if Self.shouldRethrow(error) { throw error }
@@ -329,7 +420,11 @@ final class PhoneHealthReader: PhoneHealthReading {
         }
     }
 
-    private func querySleepSessions(from start: Date, to end: Date) async throws -> [HealthSnapshot.SleepSession] {
+    private nonisolated static func querySleepSessions(
+        storeBox: HealthStoreBox,
+        from start: Date,
+        to end: Date
+    ) async throws -> [HealthSnapshot.SleepSession] {
         let sleepType = HKCategoryType(.sleepAnalysis)
         let rawSamples: [RawSleepSample]
         do {
@@ -364,7 +459,7 @@ final class PhoneHealthReader: PhoneHealthReading {
                     }
                     continuation.resume(returning: mapped)
                 }
-                store.execute(query)
+                storeBox.store.execute(query)
             }
         } catch {
             if Self.shouldRethrow(error) { throw error }
@@ -492,7 +587,11 @@ final class PhoneHealthReader: PhoneHealthReading {
         return total
     }
 
-    private func queryWorkouts(from start: Date, to end: Date) async throws -> [HealthSnapshot.WorkoutSummary] {
+    private nonisolated static func queryWorkouts(
+        storeBox: HealthStoreBox,
+        from start: Date,
+        to end: Date
+    ) async throws -> [HealthSnapshot.WorkoutSummary] {
         do {
             let fetched: [HealthSnapshot.WorkoutSummary] = try await withCheckedThrowingContinuation { continuation in
                 let predicate = HKQuery.predicateForSamples(withStart: start, end: end, options: .strictStartDate)
@@ -536,7 +635,7 @@ final class PhoneHealthReader: PhoneHealthReading {
                     }
                     continuation.resume(returning: summaries.sorted { $0.start < $1.start })
                 }
-                store.execute(query)
+                storeBox.store.execute(query)
             }
             return fetched
         } catch {
@@ -545,7 +644,8 @@ final class PhoneHealthReader: PhoneHealthReading {
         }
     }
 
-    private func queryActivitySummaries(
+    private nonisolated static func queryActivitySummaries(
+        storeBox: HealthStoreBox,
         from start: Date,
         to end: Date,
         calendar: Calendar
@@ -590,7 +690,7 @@ final class PhoneHealthReader: PhoneHealthReading {
                     let mapped = byDate.values.sorted { $0.date < $1.date }
                     continuation.resume(returning: Array(mapped.suffix(7)))
                 }
-                store.execute(query)
+                storeBox.store.execute(query)
             }
         } catch {
             if Self.shouldRethrow(error) { throw error }

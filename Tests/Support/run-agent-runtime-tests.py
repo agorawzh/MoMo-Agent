@@ -33,12 +33,20 @@ CORE_TEST_FILES: tuple[str, ...] = (
     "Tests/AgentRuntime/test_relay_access.py",
     "Tests/AgentRuntime/test_momo_memory.py",
     "Tests/AgentRuntime/test_morning_briefing.py",
+    "Tests/AgentRuntime/test_weekly_wrapped.py",
     "Tests/AgentRuntime/test_recording_summary.py",
     "Tests/AgentRuntime/test_background_quota.py",
     "Tests/AgentRuntime/test_proactive_feedback.py",
     "Tests/AgentRuntime/test_conversation_events.py",
+    "Tests/AgentRuntime/test_deliverable_attachments.py",
+    "Tests/AgentRuntime/test_push_notifications.py",
     "Tests/AgentRuntime/test_superagent_runtime.py",
+    "Tests/AgentRuntime/test_apple_pim_delivery.py",
     "Tests/AgentRuntime/test_model_setup.py",
+    "Tests/AgentRuntime/test_backends_registry.py",
+    "Tests/AgentRuntime/test_agy_acp_client.py",
+    "Tests/AgentRuntime/test_agy_backend.py",
+    "Tests/AgentRuntime/test_agy_illustrations.py",
 )
 
 

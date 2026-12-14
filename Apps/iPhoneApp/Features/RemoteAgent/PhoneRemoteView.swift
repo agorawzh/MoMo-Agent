@@ -48,6 +48,7 @@ struct PhoneRemoteView: View {
             }
         }
         .phonePageSurface()
+        .ignoresSafeArea(.keyboard, edges: .bottom)
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .navigationBar)
@@ -221,6 +222,12 @@ private struct RemoteConversationView: View {
         composerBridge.onCompose = { [composerScroll, agent] in
             composerScroll.requestLatest()
             agent.prewarmForCompose()
+        }
+        composerBridge.onEndEditing = { [agent] in
+            agent.uploadKeyboardDiagnosticsIfNeeded()
+        }
+        composerBridge.onBottomInsetChange = { [composerScroll] inset in
+            composerScroll.setBottomInset(inset)
         }
         composerBridge.onSent = { [composerScroll, agent] in
             sendFailure = nil

@@ -183,8 +183,8 @@ class ContextService:
                         illustrations.reconcile(store)
                         suffix = url.path.removeprefix('/v1/life-illustrations/')
                         if suffix in ('settings', 'retry', 'regenerate'):
-                            from life_illustration_generator import CodexIllustrationGenerator
-                            availability = CodexIllustrationGenerator(service.data).availability()
+                            from life_illustration_generator import create_illustration_generator
+                            availability = create_illustration_generator(service.data).availability()
                         if self.command == 'POST':
                             size = int(self.headers.get('Content-Length', '0'))
                             if size > 4096 or (suffix != 'retry' and size <= 0):
@@ -443,6 +443,28 @@ class ContextService:
                         elif url.path == "/v1/device-telemetry":
                             result = sync_device_telemetry(store, body)
                             service.maybe_emit_life_pulse(store)
+                        elif url.path == "/v1/keyboard-diag":
+                            raw_log = body.get("log") if isinstance(body, dict) else None
+                            if not isinstance(raw_log, str) or len(raw_log.encode("utf-8")) > 96_000:
+                                self.respond(400, {"error": {"code": "invalid_keyboard_diag", "message": "Invalid keyboard diagnostics payload"}})
+                                return
+                            meta = {
+                                "received_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                                "app_version": str(body.get("app_version") or "")[:32],
+                                "build": str(body.get("build") or "")[:32],
+                                "os_version": str(body.get("os_version") or "")[:32],
+                                "device_model": str(body.get("device_model") or "")[:64],
+                            }
+                            access_dir = service.data / "access"
+                            access_dir.mkdir(parents=True, exist_ok=True)
+                            diag_path = access_dir / "phone-keyboard-diag.log"
+                            tmp_path = access_dir / "phone-keyboard-diag.log.tmp"
+                            header = f"# meta {json.dumps(meta, ensure_ascii=False)}\n"
+                            payload = header + raw_log[-65536:]
+                            tmp_path.write_text(payload, encoding="utf-8")
+                            os.chmod(tmp_path, 0o600)
+                            os.replace(tmp_path, diag_path)
+                            result = {"ok": True, "bytes": len(payload.encode("utf-8"))}
                         elif url.path == "/v1/health":
                             result = sync_health(store, body)
                             service.maybe_emit_life_pulse(store)
@@ -894,8 +916,8 @@ class ContextService:
             store = ContextStore(self.directory)
             illustrations = LifeIllustrations(self.data)
             try:
-                from life_illustration_generator import CodexIllustrationGenerator
-                generator = CodexIllustrationGenerator(self.data)
+                from life_illustration_generator import create_illustration_generator
+                generator = create_illustration_generator(self.data)
                 if generator.availability()['supported']:
                     illustrations.scan(store)
                     manual = self.illustration_manual.is_set()

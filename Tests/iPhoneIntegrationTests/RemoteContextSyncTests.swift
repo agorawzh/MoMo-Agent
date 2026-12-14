@@ -586,6 +586,28 @@ final class RemoteContextSyncTests: XCTestCase {
         XCTAssertFalse(deferred.sources.isEmpty)
         XCTAssertFalse(deferred.needsDelivery)
     }
+
+    func testPrepareSubmissionAllowsInlineSourceLinksWithoutQueryParamsOrAfterTranscriptChange() async throws {
+        let (sync, root, archive, _) = try fixture()
+        let window = try await summaryWindow(archive: archive, root: root)
+        let localSource = try XCTUnwrap(window.paragraphs.first?.source)
+        let macOnlySession = UUID()
+        let missingSpan = UUID()
+
+        // 1. Exact Today Todo scenario: inline markdown citation without ?version=...&generation=...
+        let todoPrompt = "帮我推进这项待办：「向晨曦确认招募并发问题」（[原音](momoagent://source/\(macOnlySession.uuidString.lowercased())/\(missingSpan.uuidString.lowercased()))）这个是问 qiangqi 你写错了"
+        try await sync.prepareSubmission(input: todoPrompt, attachments: [])
+
+        // 2. Inline citation with stale generation / replaced span on a local unsynced recording:
+        //    must best-effort sync the latest local transcript and NEVER throw SyncError.sourceChanged.
+        let staleLocalCitation = "参考 [原音](momoagent://source/\(localSource.sessionID.uuidString.lowercased())/\(missingSpan.uuidString.lowercased())?version=1&generation=99)"
+        try await sync.prepareSubmission(input: staleLocalCitation, attachments: [])
+        XCTAssertEqual(MemoryResponse.state.sourceAttempts, 1, "Unsynced phone-owned session referenced inline should be synced best-effort")
+
+        // 3. Repeating submission with the same already-synced local session must not re-upload /v1/sources.
+        try await sync.prepareSubmission(input: staleLocalCitation, attachments: [])
+        XCTAssertEqual(MemoryResponse.state.sourceAttempts, 1, "Already-acknowledged session referenced inline must not redundantly re-POST")
+    }
     private func configuration() -> URLSessionConfiguration {
         let config = URLSessionConfiguration.ephemeral; config.protocolClasses = [MemoryResponse.self]; return config
     }

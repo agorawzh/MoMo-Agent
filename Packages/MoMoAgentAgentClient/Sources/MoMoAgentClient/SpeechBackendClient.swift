@@ -429,11 +429,13 @@ extension AgentClient {
         return AudioChunkBatchStatusResponse(statuses: decoded, filesVerified: root["files_verified"] as? Bool)
     }
 
-    public func sourceAudioChunks(sourceID: String) async throws -> SourceAudioChunksResponse {
+    public func sourceAudioChunks(sourceID: String, timeout: TimeInterval = 30) async throws -> SourceAudioChunksResponse {
         let data = try await rawRequest(
             path: ["v1", "audio", "chunks"],
             method: "GET",
-            query: [URLQueryItem(name: "source_id", value: sourceID)]
+            query: [URLQueryItem(name: "source_id", value: sourceID)],
+            timeout: timeout,
+            bypassDataChannel: true
         )
         return try Self.speechDecoder().decode(SourceAudioChunksResponse.self, from: data)
     }

@@ -503,3 +503,10 @@ class CodexIllustrationGenerator:
         if not result:
             raise RuntimeError('Reading cover image stream returned no image')
         return result
+
+
+def create_illustration_generator(data):
+    """Resolve the active backend's pluggable IllustrationGenerator (Codex, AGY, or fallback)."""
+    from backends.registry import AutoBackend
+
+    return AutoBackend.illustration_generator(Path(data))

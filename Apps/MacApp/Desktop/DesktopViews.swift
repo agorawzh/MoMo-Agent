@@ -19,6 +19,7 @@ struct DesktopRoot: View {
     @State private var chatNoteID: String?
     @State private var notebookTarget: String?
     @State private var previewingMemoryNote: ContextMemory?
+    @State private var speechBannerDismissed = false
     @Environment(\.openWindow) private var openWindow
 
     private func openNote(_ note: ContextMemory) {
@@ -98,6 +99,15 @@ struct DesktopRoot: View {
                             Rectangle().fill(MoMoPalette.borderSubtle).frame(height: 0.5)
                         }
                         .accessibilityIdentifier("desktop.failure")
+                    }
+
+                    if !speechBannerDismissed,
+                       model.speechHost.downloadState != .idle || model.speechHost.hasMissingModels {
+                        DesktopSpeechModelBanner(
+                            speechHost: model.speechHost,
+                            onOpenSettings: { openWindow(id: MoMoAgentMacApp.settingsID) },
+                            onDismiss: { speechBannerDismissed = true }
+                        )
                     }
 
                     // Lazily mount each workspace tab once and hide inactive tabs via AppKit `NSView.isHidden`
@@ -203,6 +213,13 @@ struct DesktopRoot: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .onChange(of: model.selection, initial: true) { _, next in
                         visitedTabs.insert(next)
+                    }
+                    .onChange(of: model.speechHost.downloadState) { _, next in
+                        if case .failed = next {
+                            speechBannerDismissed = false
+                        } else if next == .idle && !model.speechHost.hasMissingModels {
+                            speechBannerDismissed = false
+                        }
                     }
                     .task(id: model.selection == "today") {
                         guard model.selection == "today" else { return }
@@ -2125,8 +2142,8 @@ struct DesktopSettings: View {
             switch destination {
             case .general: terms = [String(localized: "通用"), String(localized: "主动守护"), String(localized: "巡检频率"), String(localized: "勿扰时段"), String(localized: "守护规则"), "Life Pulse", String(localized: "提示词"), String(localized: "时间线"), String(localized: "凌晨记录默认折叠至"), String(localized: "生活插画")]
             case .controls: terms = [String(localized: "电脑控制"), String(localized: "屏幕与控制权限"), String(localized: "连接与权限")]
-            case .runtime: terms = [String(localized: "运行环境"), String(localized: "智能体引擎"), String(localized: "应用更新"), String(localized: "结果文件夹"), "DeepSeek Harness", "SuperAgent", "Proactive"]
-            case .model: terms = [String(localized: "模型"), String(localized: "聊天模式"), String(localized: "创作"), "Creator", "API", "Codex", "Claude"]
+            case .runtime: terms = [String(localized: "运行环境"), String(localized: "智能体引擎"), String(localized: "应用更新"), String(localized: "结果文件夹"), "DeepSeek Harness", "SuperAgent", "Antigravity", "ACP", "Proactive"]
+            case .model: terms = [String(localized: "模型"), String(localized: "聊天模式"), String(localized: "创作"), "Creator", "API", "Codex", "Claude", "Antigravity", "Gemini", "agy"]
             case .speech: terms = [String(localized: "声纹与转录"), String(localized: "声纹"), String(localized: "转录"), String(localized: "说话人"), "MOSS", "ReDimNet2", "Core ML", String(localized: "热词")]
             case .pairing: terms = [String(localized: "设备"), String(localized: "配对手机"), String(localized: "网络代理"), "Tailscale", String(localized: "远程访问")]
             case .connectors: terms = [String(localized: "连接器"), String(localized: "飞书"), "Feishu", "Lark", String(localized: "邮件"), "Email", "Composio", "Outlook", "Gmail", "OAuth"]
@@ -2374,11 +2391,17 @@ struct DesktopSettings: View {
     }
 
     @ViewBuilder private var runtimePreferences: some View {
+        let activeEngineIsAgy: Bool = {
+            if let runningEngine = model.proactiveSnapshot?.engine?.lowercased(), !runningEngine.isEmpty {
+                return runningEngine == "agy"
+            }
+            return model.modelProvider == .agy
+        }()
         Section("智能体引擎") {
             HStack {
                 Text("Agent Runtime").font(.system(size: 14))
                 Spacer(minLength: 16)
-                Text("DeepSeek Harness").foregroundStyle(.secondary)
+                Text(activeEngineIsAgy ? "Antigravity ACP" : "DeepSeek Harness").foregroundStyle(.secondary)
             }
             if let snap = model.proactiveSnapshot {
                 HStack(spacing: 12) {
@@ -2386,7 +2409,9 @@ struct DesktopSettings: View {
                         Text("引擎状态").font(.system(size: 14))
                         Text(snap.dshReady
                              ? String(localized: "已就绪 · 进行中 \(snap.activeTickets) · 已分析 \(snap.totalDecisions)")
-                             : String(localized: "正在启动 DeepSeek SuperAgent…"))
+                             : (activeEngineIsAgy
+                                ? String(localized: "正在启动 Antigravity ACP…")
+                                : String(localized: "正在启动 DeepSeek SuperAgent…")))
                             .font(.system(size: 12)).foregroundStyle(.secondary)
                     }
                     Spacer()
@@ -2556,5 +2581,119 @@ private struct DesktopProactivePromptEditorSheet: View {
         .onAppear {
             draft = model.readProactivePreferencesMarkdown()
         }
+    }
+}
+
+private struct DesktopSpeechModelBanner: View {
+    @Bindable var speechHost: MacSpeechHost
+    let onOpenSettings: () -> Void
+    let onDismiss: () -> Void
+
+    private var isFailure: Bool {
+        if case .failed = speechHost.downloadState { return true }
+        return false
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            switch speechHost.downloadState {
+            case .downloading(let received, let total, _, let sourceHost):
+                let fraction = total > 0 ? min(1.0, max(0.0, Double(received) / Double(total))) : 0.0
+                Image(systemName: "arrow.down.circle")
+                    .font(.system(size: 13))
+                    .foregroundStyle(MoMoPalette.muted)
+                Text("正在下载本地语音模型")
+                    .font(.system(size: 12.5, weight: .medium))
+                ProgressView(value: fraction)
+                    .progressViewStyle(.linear)
+                    .frame(width: 110)
+                Text("\(Self.formatBytes(received)) / \(Self.formatBytes(total))")
+                    .font(.system(size: 12).monospacedDigit())
+                    .foregroundStyle(MoMoPalette.muted)
+                if !sourceHost.isEmpty {
+                    Text("· \(sourceHost)")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(MoMoPalette.muted)
+                }
+                Spacer()
+                Button("设置", action: onOpenSettings)
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(MoMoPalette.muted)
+                Button("隐藏", action: onDismiss)
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(MoMoPalette.muted)
+
+            case .verifying(let received, let total, _, _):
+                ProgressView()
+                    .controlSize(.mini)
+                Text("正在校验本地语音模型…")
+                    .font(.system(size: 12.5, weight: .medium))
+                Text("\(Self.formatBytes(received)) / \(Self.formatBytes(total))")
+                    .font(.system(size: 12).monospacedDigit())
+                    .foregroundStyle(MoMoPalette.muted)
+                Spacer()
+                Button("隐藏", action: onDismiss)
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(MoMoPalette.muted)
+
+            case .failed(let message):
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(MoMoPalette.failure)
+                Text("本地语音模型下载失败：\(message)")
+                    .font(.system(size: 12.5))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer()
+                Button(speechHost.alternateSourceActionTitle) {
+                    speechHost.retryWithAlternateSource()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                Button("重试") {
+                    speechHost.ensureModelsDownloaded()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(MoMoPalette.ink)
+                Button("关闭", action: onDismiss)
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(MoMoPalette.muted)
+
+            case .idle:
+                Image(systemName: "waveform.circle")
+                    .font(.system(size: 13))
+                    .foregroundStyle(MoMoPalette.muted)
+                Text("本地语音模型尚未下载（约 \(Self.formatBytes(speechHost.catalogTotalBytes))），下载后自动启用本地转录与声纹。")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(MoMoPalette.muted)
+                    .lineLimit(1)
+                Spacer()
+                Button("立即下载") {
+                    speechHost.ensureModelsDownloaded()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                Button("隐藏", action: onDismiss)
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(MoMoPalette.muted)
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 9)
+        .background(isFailure ? MoMoPalette.failureBackground : MoMoPalette.surface)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(MoMoPalette.borderSubtle).frame(height: 0.5)
+        }
+        .accessibilityIdentifier("desktop.speechModelBanner")
+    }
+
+    private static func formatBytes(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file)
     }
 }

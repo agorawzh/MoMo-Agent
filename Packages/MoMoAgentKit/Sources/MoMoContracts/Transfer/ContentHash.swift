@@ -3,8 +3,22 @@ import Darwin
 import Foundation
 
 public enum ContentHash {
+    private static let hexAlphabet: [UInt8] = Array("0123456789abcdef".utf8)
+
+    private static func hexString(from digest: SHA256.Digest) -> String {
+        String(unsafeUninitializedCapacity: 64) { buffer in
+            var offset = 0
+            for byte in digest {
+                buffer[offset] = hexAlphabet[Int(byte >> 4)]
+                buffer[offset + 1] = hexAlphabet[Int(byte & 0x0f)]
+                offset += 2
+            }
+            return 64
+        }
+    }
+
     public static func sha256(_ data: Data) -> String {
-        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        hexString(from: SHA256.hash(data: data))
     }
 
     public static func sha256(fileAt url: URL) throws -> String {
@@ -22,7 +36,7 @@ public enum ContentHash {
                 hash.update(bufferPointer: UnsafeRawBufferPointer(rebasing: rawBuffer[..<count]))
             }
         }
-        return hash.finalize().map { String(format: "%02x", $0) }.joined()
+        return hexString(from: hash.finalize())
     }
 
     public static func isValid(_ value: String) -> Bool {
