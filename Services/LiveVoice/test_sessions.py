@@ -8,8 +8,8 @@ import wave
 import time
 from unittest.mock import Mock, patch
 
-from callback import Handler, observe_if_requested
-from mac_bridge import observe_window
+from callback import Handler, navigate, navigation_command, observe_if_requested
+from mac_bridge import navigate_window, observe_window
 from sessions import Calls, CallError
 
 
@@ -50,6 +50,42 @@ class VoiceCallTests(unittest.TestCase):
         self.assertNotEqual(proof, self.calls.window_credentials(str(uuid.uuid4()))["windowProof"])
         self.calls.mac.side_effect = OSError("offline")
         self.assertEqual(self.calls.window_credentials(self.call), {})
+
+    def test_navigation_requires_a_direct_instruction_and_only_uses_the_last_turn(self):
+        for question, expected in [
+            ("MoMo，帮我往下翻一点。", ("down", "")), ("再往上滑一下", ("up", "")),
+            ("回到上一段", ("up", "")), ("等一下，停", ("pause", "")), ("先暂停操作", ("pause", "")),
+            ("找到「声网路线图」那一段", ("find", "声网路线图")), ("定位到 Roadmap", ("find", "Roadmap")),
+        ]:
+            self.assertEqual(navigation_command(question), expected)
+        for question in ["不要往下翻", "他说往下翻一点", "如果往下翻会怎样", "怎么往下翻？",
+                         "找到承诺后回电", "找到设置然后点击", "往下翻，发送", "你看到什么？"]:
+            messages = [{"role": "user", "content": "往下翻"}, {"role": "user", "content": question}]
+            self.assertIsNone(navigate(self.calls, self.call, messages, "turn"))
+        self.calls.mac.assert_not_called()
+
+    def test_navigation_receipt_and_replay_identity(self):
+        messages = [{"role": "user", "content": "再往下翻"}]
+        self.calls.mac.return_value = {"status": "unverified"}
+        self.assertIn("无法确认", navigate(self.calls, self.call, messages, 2))
+        first = self.calls.mac.call_args.args[1]["operation"]
+        self.calls.mac.return_value = {"status": "moved"}
+        self.assertIn("已往下", navigate(self.calls, self.call, messages, 2))
+        self.assertEqual(first, self.calls.mac.call_args.args[1]["operation"])
+        navigate(self.calls, self.call, messages, 3)
+        self.assertNotEqual(first, self.calls.mac.call_args.args[1]["operation"])
+
+    @patch("mac_bridge.window_request")
+    @patch("mac_bridge.window_status")
+    def test_window_navigation_rejects_unpaired_unsupported_and_routes_pause(self, status, request):
+        status.return_value = None
+        self.assertEqual(navigate_window(None, self.call, {"command": "up"}), {"status": "private"})
+        with self.assertRaises(ValueError):
+            navigate_window(None, self.call, {"command": "click"})
+        request.assert_not_called()
+        status.return_value = "scope"
+        navigate_window(None, self.call, {"command": "pause"})
+        request.assert_called_once_with(None, self.call, "pause", revision="scope")
 
     @patch("callback.review_tool.model")
     def test_only_explicit_read_decision_uses_current_window_revision(self, model):

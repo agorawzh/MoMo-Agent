@@ -11,6 +11,7 @@ final class VoiceWindowShare {
     private let proof: String
     private var revision = UUID()
     private(set) var sharedApp: String?
+    private(set) var navigationGranted = false
     private(set) var busy = false
     private(set) var notice: String?
     var preview: VoiceWindowReply?
@@ -35,16 +36,22 @@ final class VoiceWindowShare {
                 guard token == revision else { return }
                 switch reply.status {
                 case "preview": preview = reply
-                case "shared":
+                case "shared", "shared_navigation":
+                    navigationGranted = reply.status == "shared_navigation"
                     sharedApp = reply.app ?? "Mac"
                     expiry = Task { [weak self] in
                         do { try await Task.sleep(for: .seconds(120)) } catch { return }
                         self?.sharedApp = nil
+                        self?.navigationGranted = false
                         self?.notice = String(localized: "本次共享已到期")
                     }
+                case "paused":
+                    navigationGranted = false
+                    notice = String(localized: "已暂停操作。重新共享可再次授权。")
                 case "private":
                     expiry?.cancel()
                     sharedApp = nil
+                    navigationGranted = false
                 case "permission": notice = String(localized: "请在 Mac 上为 MoMo Agent 开启辅助功能权限")
                 case "busy": notice = String(localized: "电脑正在被操作，请稍后重试")
                 case "window_changed": notice = String(localized: "请在 Mac 上选中要共享的窗口后重试")
@@ -52,7 +59,7 @@ final class VoiceWindowShare {
                 }
             } catch {
                 guard token == revision else { return }
-                if action == "allow" {
+                if action == "allow" || action == "allow_navigation" {
                     sharedApp = "Mac"
                     busy = false
                     request("revoke")

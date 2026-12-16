@@ -234,7 +234,7 @@ final class DesktopControlHost {
         }
         reconcileInput()
         if op == "voice-window" || op == "voice-bridge" {
-            return try await voiceWindow.handle(request, lease: lease)
+            return try await voiceWindow.handle(request, directory: directory, lease: lease)
         }
         // Pairing is approved locally once. Remote polling never opens another host approval dialog.
         if op == "status" || op == "request" {
