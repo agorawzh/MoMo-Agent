@@ -39,10 +39,10 @@ struct ConversationEvent: Decodable, Sendable {
 }
 
 extension AgentClient {
-    func conversationSnapshot(runsBefore: Int? = nil) async throws -> ConversationSnapshot {
+    func conversationSnapshot(runsBefore: Int? = nil, timeout: TimeInterval? = nil) async throws -> ConversationSnapshot {
         let query = runsBefore.map { [URLQueryItem(name: "runs_before", value: String($0))] } ?? []
         let page = try JSONDecoder().decode(ConversationSnapshot.self, from: await request(
-            path: ["momo", "v1", "conversation", "snapshot"], query: query))
+            path: ["momo", "v1", "conversation", "snapshot"], query: query, timeout: timeout))
         if let next = page.runsBefore {
             guard next > 0, runsBefore.map({ next < $0 }) ?? true else { throw AgentClientError.invalidResponse }
         }

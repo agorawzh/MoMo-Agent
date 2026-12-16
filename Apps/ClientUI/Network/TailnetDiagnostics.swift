@@ -264,6 +264,142 @@ final class TailnetDiagnostics: @unchecked Sendable {
         }
     }
 
+    /// Extracts a strictly privacy-safe summary (sanitized headline + top Go symbol/file:line frames)
+    /// from a Go `runtime/debug.SetCrashOutput` dump. Never retains IPs, URLs, tokens, paths, or args.
+    static func summarizeGoCrashLog(_ raw: String, byteCount: Int? = nil) -> [String: String]? {
+        let lines = raw.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
+        guard let headlineIndex = lines.firstIndex(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) else {
+            return nil
+        }
+        let headline = sanitizeGoCrashHeadline(lines[headlineIndex])
+        guard !headline.isEmpty else { return nil }
+
+        var frames: [String] = []
+        var createdBy: String?
+        var inCrashingGoroutine = false
+        var idx = headlineIndex + 1
+        while idx < lines.count {
+            let line = lines[idx]
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if !inCrashingGoroutine {
+                if trimmed.hasPrefix("goroutine ") {
+                    inCrashingGoroutine = true
+                }
+                idx += 1
+                continue
+            }
+            if trimmed.isEmpty {
+                break
+            }
+            if trimmed.hasPrefix("created by ") {
+                let rawCreator = String(trimmed.dropFirst("created by ".count))
+                let creatorSymbol = sanitizeGoFrameSymbol(rawCreator.components(separatedBy: " in goroutine ").first ?? rawCreator)
+                var creatorLoc = ""
+                if idx + 1 < lines.count, lines[idx + 1].hasPrefix("\t") || lines[idx + 1].hasPrefix(" ") {
+                    creatorLoc = sanitizeGoFrameLocation(lines[idx + 1])
+                    idx += 1
+                }
+                if !creatorSymbol.isEmpty {
+                    createdBy = creatorLoc.isEmpty ? creatorSymbol : "\(creatorSymbol)@\(creatorLoc)"
+                }
+                break
+            }
+            if !line.hasPrefix("\t") && !line.hasPrefix(" ") && frames.count < 6 {
+                let symbol = sanitizeGoFrameSymbol(trimmed)
+                var loc = ""
+                if idx + 1 < lines.count, lines[idx + 1].hasPrefix("\t") || lines[idx + 1].hasPrefix(" ") {
+                    loc = sanitizeGoFrameLocation(lines[idx + 1])
+                    idx += 1
+                }
+                if !symbol.isEmpty {
+                    frames.append(loc.isEmpty ? symbol : "\(symbol)@\(loc)")
+                }
+            }
+            idx += 1
+        }
+
+        var summary: [String: String] = ["headline": headline]
+        if !frames.isEmpty {
+            summary["topFrames"] = String(frames.joined(separator: " <- ").prefix(512))
+        }
+        if let createdBy, !createdBy.isEmpty {
+            summary["createdBy"] = String(createdBy.prefix(160))
+        }
+        let totalBytes = byteCount ?? raw.utf8.count
+        if totalBytes > 0 {
+            summary["bytes"] = String(totalBytes)
+        }
+        return summary
+    }
+
+    private static func sanitizeGoCrashHeadline(_ raw: String) -> String {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return "" }
+        let patterns: [(String, String)] = [
+            (#"(?i)\b(?:https?|wss?)://\S+"#, "<url>"),
+            (#"(?i)\bbearer\s+\S+"#, "Bearer <redacted>"),
+            (#"\btskey-[A-Za-z0-9-]+"#, "<key>"),
+            (#"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"#, "<email>"),
+            (#"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b"#, "<ip>"),
+            (#"(?<![A-Za-z0-9_])\[?(?:(?:[0-9A-Fa-f]{1,4}:){2,7}[0-9A-Fa-f]{0,4}|::(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{1,4})\]?(?::\d+)?"#, "<ip>"),
+            (#"/(?:Users|home|private/var|var)/[^\s:]+"#, "<path>"),
+            (#"\b0x[0-9A-Fa-f]{4,}\b"#, "<hex>"),
+            (#"(?<![A-Za-z0-9_./])[A-Za-z0-9_-]{32,}(?![A-Za-z0-9_./])"#, "<token>")
+        ]
+        for (pattern, replacement) in patterns {
+            if let regex = try? NSRegularExpression(pattern: pattern) {
+                let range = NSRange(text.startIndex..., in: text)
+                text = regex.stringByReplacingMatches(in: text, range: range, withTemplate: replacement)
+            }
+        }
+        let asciiClean = String(text.unicodeScalars.filter { $0.value >= 0x20 && $0.value < 0x7F })
+        return String(asciiClean.prefix(140)).trimmingCharacters(in: .whitespaces)
+    }
+
+    private static func sanitizeGoFrameSymbol(_ raw: String) -> String {
+        var text = raw.trimmingCharacters(in: .whitespaces)
+        if text.hasSuffix(")") {
+            var depth = 0
+            var openIndex: String.Index?
+            for idx in text.indices.reversed() {
+                let ch = text[idx]
+                if ch == ")" {
+                    depth += 1
+                } else if ch == "(" {
+                    depth -= 1
+                    if depth == 0 {
+                        openIndex = idx
+                        break
+                    }
+                }
+            }
+            if let openIndex {
+                text = String(text[..<openIndex])
+            }
+        }
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./*()-[]")
+        let cleaned = String(text.unicodeScalars.filter { allowed.contains($0) })
+        return String(cleaned.prefix(120))
+    }
+
+    private static func sanitizeGoFrameLocation(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespaces)
+        guard let pathToken = trimmed.split(separator: " ", maxSplits: 1).first else { return "" }
+        var parts = pathToken.split(separator: "/").map(String.init)
+        if parts.count >= 2 && (parts[0] == "Users" || parts[0] == "home") {
+            parts.removeFirst(2)
+        }
+        let tail = parts.suffix(2).joined(separator: "/")
+        guard let colonIdx = tail.lastIndex(of: ":") else { return "" }
+        let filePart = String(tail[..<colonIdx])
+        let linePart = String(tail[tail.index(after: colonIdx)...])
+        guard !linePart.isEmpty, linePart.allSatisfy(\.isNumber) else { return "" }
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./-")
+        let cleanFile = String(filePart.unicodeScalars.filter { allowed.contains($0) })
+        guard cleanFile.hasSuffix(".go") || cleanFile.hasSuffix(".s") || cleanFile.hasSuffix(".c") else { return "" }
+        return "\(cleanFile):\(linePart)"
+    }
+
     func recordVideo(_ stage: String, statistics: [String: String] = [:]) {
         // Counters only: no pixels, SDP, network addresses or input contents.
         queue.async {

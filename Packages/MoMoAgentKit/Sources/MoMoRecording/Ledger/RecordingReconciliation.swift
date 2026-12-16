@@ -86,7 +86,11 @@ extension RecordingStore {
     }
 
     /// Each item is recoverable independently. The page advances only after all item effects are durable.
-    public func applyReconciliationResponse(_ response: ReconcileResponse, now: Date = Date()) throws -> RecordingReconciliationOutcome {
+    public func applyReconciliationResponse(
+        _ response: ReconcileResponse,
+        now: Date = Date(),
+        pruneHistory: Bool = true
+    ) throws -> RecordingReconciliationOutcome {
         guard now.timeIntervalSince1970.isFinite else { throw RecordingReconciliationError.invalidCursor }
         let saved: (request: ReconcileRequest, endSequence: Int64, processed: Bool)
         do {
@@ -169,7 +173,9 @@ extension RecordingStore {
             try database.execute("UPDATE reconciliation_requests SET processed=1 WHERE id=?", [.text(response.requestID.uuidString)])
             try database.execute("UPDATE reconciliation_round SET cursor=?,request_id=NULL WHERE id=1 AND request_id=?", [.integer(saved.endSequence), .text(response.requestID.uuidString)])
         }
-        try pruneHistoricalLedger(now: now)
+        if pruneHistory {
+            try pruneHistoricalLedger(now: now)
+        }
         return outcome
     }
 

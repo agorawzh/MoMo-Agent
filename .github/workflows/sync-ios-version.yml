@@ -1,0 +1,54 @@
+name: Sync Approved TestFlight Build to momoagent.im
+
+on:
+  schedule:
+    # Poll App Store Connect every 30 minutes and only publish to momoagent.im/versions.json
+    # once a public TestFlight build reaches BETA_APPROVED / IN_BETA_TESTING.
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Force dispatch even if momoagent.im/versions.json already matches"
+        type: boolean
+        default: false
+      dry_run:
+        description: "Query App Store Connect and log the decision without dispatching"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-ios-testflight-version
+  cancel-in-progress: false
+
+jobs:
+  sync-ios-version:
+    name: Poll TestFlight approval & sync versions.json
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Check approved TestFlight build & dispatch if newer
+        env:
+          ASC_API_KEY_P8_BASE64: ${{ secrets.ASC_API_KEY_P8_BASE64 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          WEB_SYNC_TOKEN: ${{ secrets.WEB_SYNC_TOKEN }}
+          FORCE_SYNC: ${{ inputs.force || 'false' }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+        run: |
+          ARGS=()
+          if [ "$FORCE_SYNC" = "true" ]; then
+            ARGS+=(--force)
+          fi
+          if [ "$DRY_RUN" = "true" ]; then
+            ARGS+=(--dry-run)
+          fi
+          uv run --no-project --with cryptography python3 Scripts/sync-ios-testflight-version.py "${ARGS[@]}"

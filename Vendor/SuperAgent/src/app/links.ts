@@ -68,8 +68,17 @@ export async function candidateCard(host: LinkHost, candidate: Candidate) {
   // Single-trigger MoMo transcript cards use a higher inline cap so coalesced ambient speech fits untruncated for single-step ignore.
   const others = candidate.triggers.filter(trigger => trigger.id !== primary.id)
   const isSingleMomoTranscript = others.length === 0 && primary.source === 'momo' && primary.meta.stream === 'transcripts'
+  // Keep every word, speaker and clock. Repeating the same date on every ASR line
+  // can alone force an extra assessment round. The stored trigger stays verbatim.
+  let previousDate = ''
+  const compact = isSingleMomoTranscript && primary.text.startsWith('[MoMo 同步录音转写 |')
+    ? primary.text.replace(/^\[(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d)\] /gm, (stamp, date, clock) => {
+      if (previousDate === date) return `[${clock}] `
+      previousDate = date
+      return stamp
+    }) : primary.text
   const message = triggerMessage(
-    primary,
+    compact.length <= MOMO_TRANSCRIPT_CARD_CHARS ? { ...primary, text: compact } : primary,
     await sourceLink(host, primary),
     undefined,
     repliedTo(host, primary),

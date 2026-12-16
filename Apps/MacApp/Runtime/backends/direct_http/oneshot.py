@@ -15,6 +15,19 @@ import urllib.parse
 from backends.protocols import OneshotRequest, OneshotResponse
 
 
+def _usage(response) -> dict[str, int] | None:
+    """Normalize optional provider usage. OpenAI total_tokens already includes cache hits."""
+    usage = getattr(response, "usage", None)
+    if usage is None:
+        return None
+    total = getattr(usage, "total_tokens", None)
+    if not isinstance(total, int):
+        total = sum(getattr(usage, name, 0) or 0 for name in (
+            "input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens",
+        ))
+    return {"total_tokens": total} if isinstance(total, int) and total > 0 else None
+
+
 def run_direct_http_oneshot(
     data_dir: Path,
     request: OneshotRequest,
@@ -60,13 +73,16 @@ def run_direct_http_oneshot(
         with background_provider_request(data, scope), OpenAI(**kwargs) as client:
             with client.responses.create(**create_kwargs) as stream:
                 chunks: list[str] = []
+                usage = None
                 for event in stream:
                     if request.stop is not None and request.stop.is_set():
                         raise InterruptedError("cancelled")
                     check_stream_failure(event)
+                    if event.type == "response.completed":
+                        usage = _usage(event.response)
                     if event.type == "response.output_text.delta":
                         chunks.append(event.delta)
-                return OneshotResponse(text="".join(chunks).strip(), model=model_id)
+                return OneshotResponse(text="".join(chunks).strip(), model=model_id, usage=usage)
 
     if provider == "anthropic":
         from agent.anthropic_adapter import build_anthropic_client, build_anthropic_kwargs
@@ -89,7 +105,7 @@ def run_direct_http_oneshot(
         with background_provider_request(data, scope), build_anthropic_client(token, llm["base_url"], timeout=timeout) as client:
             resp = client.messages.create(**kwargs)
         text = "".join(getattr(block, "text", "") for block in resp.content).strip()
-        return OneshotResponse(text=text, model=model_id)
+        return OneshotResponse(text=text, model=model_id, usage=_usage(resp))
 
     from openai import OpenAI
 
@@ -106,8 +122,9 @@ def run_direct_http_oneshot(
         resp = client.chat.completions.create(
             model=model_id,
             messages=messages,
+            **({"max_tokens": request.max_tokens} if request.max_tokens < 4096 else {}),
         )
-        return OneshotResponse(text=(resp.choices[0].message.content or "").strip(), model=model_id)
+        return OneshotResponse(text=(resp.choices[0].message.content or "").strip(), model=model_id, usage=_usage(resp))
 
 
 def run_direct_http_curator_loop(

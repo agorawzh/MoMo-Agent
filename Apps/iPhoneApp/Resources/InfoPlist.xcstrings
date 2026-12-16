@@ -128,25 +128,25 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "配合 Apple Watch 连续录音维护系统健康会话以防止通话等中断导致录音停止，结束时自动丢弃，不会向「健康」写入体能训练或健康记录。"
+            "value": "MoMo Agent 仅按你的选择只读同步「健康」数据以理解作息与身体状态，不会向「健康」写入或修改任何健康记录。"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Supports the paired Apple Watch background HealthKit session during recording so phone calls do not stop capture. Sessions are always discarded on stop and never saved to Health."
+            "value": "MoMo Agent only reads the Health data you choose to understand your sleep and activity patterns and never writes or modifies any Health records."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "ペアリングされた Apple Watch での録音中にバックグラウンドの HealthKit セッションを維持し、通話による録音停止を防ぎます。終了時に自動破棄され、ヘルスケアには保存されません。"
+            "value": "MoMo Agent は、選択したヘルスケアデータを読み取り専用で参照し、睡眠や活動パターンの理解にのみ利用します。ヘルスケア記録の書き込みや変更は行いません。"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "페어링된 Apple Watch 녹음 중 백그라운드 HealthKit 세션을 유지하여 통화로 인해 녹음이 중단되지 않도록 합니다. 종료 시 자동 폐기되며 건강 앱에 저장되지 않습니다."
+            "value": "MoMo Agent는 선택한 건강 데이터를 읽기 전용으로만 확인하여 수면 및 활동 패턴을 이해하며, 건강 기록을 쓰거나 수정하지 않습니다."
           }
         }
       }

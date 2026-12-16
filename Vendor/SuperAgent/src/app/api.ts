@@ -32,9 +32,13 @@ export interface Api {
   'POST decisions/:id/dismiss': { response: { dismissed: true } }
   'GET tickets': { query?: Paged & { state?: TicketFilter }; response: TicketListView }
   'GET tickets/:id': { response: TicketPageView }
-  'POST tickets/:id/settle-failure': { body: { updatedAt: string; assignments: number; recover: boolean }; response: { outcome: 'retried' | 'failed' | 'unchanged' } }
+  'POST tickets/:id/settle-failure': { body: { updatedAt: string; assignments: number; recover: boolean; graceMs?: number }; response: { outcome: 'retried' | 'failed' | 'unchanged' } }
   'POST tickets/:id/retry': { response: { retried: true } }
   'POST tickets/:id/stop': { response: { stopped: true } }
+  'POST tickets/:id/close': {
+    body: { outcome: 'completed' | 'stopped' | 'dropped'; reason: string; supersededBy?: string; expectedUpdatedAt?: string; notifyText?: string }
+    response: { closed: boolean; alreadyEnded?: true; unchanged?: true }
+  }
   'POST executor/pause': { body: { paused: boolean }; response: { paused: boolean } }
   'PUT settings/:block': { body: { value: unknown; revision: number }; response: { revision: number; restarting: boolean } }
   'GET policy/history': { response: HistoryView }

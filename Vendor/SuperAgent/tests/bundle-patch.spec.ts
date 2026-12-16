@@ -63,8 +63,12 @@ it('defines the router preset the main Session runs under: the worker\'s 5-secon
   // The tools its allow list keeps: skill, bash, read, read_image and the job tools; the file tools only read.
   for (const name of ['@deepseek-ai/dsh-tool-skill', '@deepseek-ai/dsh-skill-filesystem', '@deepseek-ai/dsh-tool-bash', '@deepseek-ai/dsh-tool-jobs',
     '@deepseek-ai/dsh-agent-instructions', '@deepseek-ai/dsh-time-context', '@deepseek-ai/dsh-compaction-basic']) expect(named(plugins, name).length, name).toBeGreaterThan(0)
-  // Keep DSH's proportional retainRatio default on compaction-basic (no hardcoded retainTokens that breaks medium-window models).
-  expect(named(plugins, '@deepseek-ai/dsh-compaction-basic')).toEqual([undefined])
+  // Avoid re-summarizing a checkpoint every step on 128K models.
+  for (const preset of [plugins, flat(worker.plugins)]) {
+    expect(named(preset, '@deepseek-ai/dsh-compaction-basic')).toEqual([
+      { headroomTokens: 8192, maxTokens: 4096, retainRatio: 0.06, compactionRetries: 0 },
+    ])
+  }
   expect(named(plugins, '@deepseek-ai/dsh-tool-fs')).toEqual([{ write: false, edit: false }])
   const compactionGroup = router.plugins.find(row => row.id === 'compaction')
   expect(compactionGroup?.isolate).toEqual({ compaction: true, toolResultPruner: true })

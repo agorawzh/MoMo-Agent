@@ -1,3 +1,4 @@
+import CSQLite
 import Foundation
 import Testing
 import MoMoArchive
@@ -221,6 +222,125 @@ struct InterruptedCaptureTests {
             sourceDeviceID: m.sourceDeviceID, lastObservedFrame: 480, reason: .failed)
         #expect(first == retry && first.sealedThroughFrame == 160 && first.lastObservedFrame == 480)
         #expect(try await reopened.recoverInterruptedEpochs().isEmpty)
+    }
+
+    @Test func recoverInterruptedEpochsUsesIndexedFrameEndWithoutDecodingSessionEnvelopes() async throws {
+        let fixture = try RecordingFixture()
+        defer { fixture.clean() }
+        let m = fixture.envelope.manifest
+        let watch = try fixture.store()
+        let otherEpoch = UUID()
+        try await watch.saveIntent(.recording, sessionID: m.sessionID)
+        try await watch.beginEpoch(sessionID: m.sessionID, epochID: m.epochID, sourceDeviceID: m.sourceDeviceID)
+        let chunksPerEpoch = 150
+        for sequence in 0..<chunksPerEpoch {
+            let firstEpochEnvelope = try ManifestEnvelope(manifest: ChunkManifest(
+                sessionID: m.sessionID, epochID: m.epochID, sourceDeviceID: m.sourceDeviceID,
+                sourceBuild: "watchdog-test", sequence: Int64(sequence),
+                frames: FrameRange(start: Int64(sequence) * 160, count: 160), timebaseHz: 16_000,
+                wallClockAnchor: m.wallClockAnchor, timezoneOffset: 0, codec: .pcmInt16,
+                sampleRate: 16_000, channels: 1, decodedFrameCount: 160, byteCount: m.byteCount,
+                audioSHA256: m.audioSHA256, sourceKind: .fixture))
+            _ = try await watch.sealChunk(audioAt: fixture.source, envelope: firstEpochEnvelope)
+            let otherEpochEnvelope = try ManifestEnvelope(manifest: ChunkManifest(
+                sessionID: m.sessionID, epochID: otherEpoch, sourceDeviceID: m.sourceDeviceID,
+                sourceBuild: "watchdog-test", sequence: Int64(chunksPerEpoch + sequence),
+                frames: FrameRange(start: Int64(sequence) * 320, count: 320), timebaseHz: 16_000,
+                wallClockAnchor: m.wallClockAnchor, timezoneOffset: 0, codec: .pcmInt16,
+                sampleRate: 16_000, channels: 1, decodedFrameCount: 320, byteCount: m.byteCount,
+                audioSHA256: m.audioSHA256, sourceKind: .fixture))
+            _ = try await watch.sealChunk(audioAt: fixture.source, envelope: otherEpochEnvelope)
+        }
+        let expectedEnd = Int64(chunksPerEpoch) * 160
+
+        let reopened = try fixture.store()
+        let recovered = try await reopened.recoverInterruptedEpochs()
+        let interruption = try #require(recovered.first)
+        #expect(recovered.count == 1)
+        #expect(interruption.epochID == m.epochID)
+        #expect(interruption.sealedThroughFrame == expectedEnd)
+        #expect(await reopened.sealedEndFrameDecodedRows == 0)
+        #expect(await reopened.queueDecodedRows == 0)
+
+        // Verify SQLite EXPLAIN QUERY PLAN uses covering idx_chunks_session_epoch_frame without main-table scan.
+        let rawDB = try RecordingDatabase(url: fixture.root.appendingPathComponent("watch/recording.sqlite"))
+        let maxPlan = try rawDB.rows(
+            "EXPLAIN QUERY PLAN SELECT COALESCE(MAX(frame_end), 0) FROM chunks WHERE session_id=? AND epoch_id=?",
+            [.text(m.sessionID.uuidString), .text(m.epochID.uuidString)]
+        ) { RecordingDatabase.text($0, 3) }
+        #expect(maxPlan.contains { $0.contains("COVERING INDEX idx_chunks_session_epoch_frame") })
+
+        let legacyPlan = try rawDB.rows("""
+            EXPLAIN QUERY PLAN
+            SELECT rowid, envelope FROM chunks WHERE session_id=? AND epoch_id IS NULL
+            UNION ALL
+            SELECT rowid, envelope FROM chunks WHERE session_id=? AND epoch_id=? AND frame_end IS NULL
+            """,
+            [.text(m.sessionID.uuidString), .text(m.sessionID.uuidString), .text(m.epochID.uuidString)]
+        ) { RecordingDatabase.text($0, 3) }
+        let indexHits = legacyPlan.filter { $0.contains("idx_chunks_session_epoch_frame") }
+        #expect(indexHits.count == 2)
+        #expect(!legacyPlan.contains { $0.contains("idx_chunks_session ") || $0.hasSuffix("idx_chunks_session") })
+
+        // Legacy rows with NULL metadata columns decode once, backfill, and hit the index on subsequent queries.
+        try rawDB.execute("UPDATE chunks SET epoch_id=NULL, frame_end=NULL, byte_count=NULL")
+        let legacyStore = try fixture.store()
+        #expect(try await legacyStore.sealedEndFrame(sessionID: m.sessionID, epochID: m.epochID) == expectedEnd)
+        #expect(await legacyStore.sealedEndFrameDecodedRows == chunksPerEpoch * 2)
+        let afterBackfill = try fixture.store()
+        #expect(try await afterBackfill.sealedEndFrame(sessionID: m.sessionID, epochID: otherEpoch) == Int64(chunksPerEpoch) * 320)
+        #expect(await afterBackfill.sealedEndFrameDecodedRows == 0)
+
+        // Second UNION ALL branch: non-null epoch_id with NULL frame_end only decodes the missing epoch rows.
+        try rawDB.execute("UPDATE chunks SET frame_end=NULL WHERE epoch_id=?", [.text(otherEpoch.uuidString)])
+        let partialLegacy = try fixture.store()
+        #expect(try await partialLegacy.sealedEndFrame(sessionID: m.sessionID, epochID: m.epochID) == expectedEnd)
+        #expect(await partialLegacy.sealedEndFrameDecodedRows == 0)
+        #expect(try await partialLegacy.sealedEndFrame(sessionID: m.sessionID, epochID: otherEpoch) == Int64(chunksPerEpoch) * 320)
+        #expect(await partialLegacy.sealedEndFrameDecodedRows == chunksPerEpoch)
+    }
+
+    @Test func cleanupAcknowledgedChunksCanSkipHistoricalPruningDuringBackgroundGrant() async throws {
+        let fixture = try RecordingFixture()
+        defer { fixture.clean() }
+        let m = fixture.envelope.manifest
+        let watch = try fixture.store()
+        try await watch.bindReceiver(deviceID: fixture.receiverID, libraryInstanceID: fixture.libraryID)
+        let aged = Date(timeIntervalSinceNow: -3 * 86_400)
+        var envelopes: [ManifestEnvelope] = []
+        for sequence in 0..<135 {
+            let envelope = try ManifestEnvelope(manifest: ChunkManifest(
+                sessionID: m.sessionID, epochID: m.epochID, sourceDeviceID: m.sourceDeviceID,
+                sourceBuild: "watchdog-test", sequence: Int64(sequence),
+                frames: FrameRange(start: Int64(sequence) * 160, count: 160), timebaseHz: 16_000,
+                wallClockAnchor: aged, timezoneOffset: 0, codec: .pcmInt16,
+                sampleRate: 16_000, channels: 1, decodedFrameCount: 160, byteCount: m.byteCount,
+                audioSHA256: m.audioSHA256, sealedAt: aged, sourceKind: .fixture))
+            _ = try await watch.sealChunk(audioAt: fixture.source, envelope: envelope)
+            let receipt = try Receipt(
+                receiverDeviceID: fixture.receiverID, libraryInstanceID: fixture.libraryID,
+                chunkID: envelope.manifest.chunkID, audioSHA256: m.audioSHA256,
+                manifestSHA256: envelope.manifestSHA256)
+            let applied = try await watch.applyReceipt(receipt)
+            try await watch.markControlPreserved(.receiptApplied(applied), receiverDeviceID: fixture.receiverID, libraryInstanceID: fixture.libraryID)
+            envelopes.append(envelope)
+        }
+        // Mark first 134 as removed without pruning, leaving the last one acknowledged.
+        let cleanedInitial = try await watch.cleanupAcknowledgedChunks(limit: 134, pruneHistory: false)
+        #expect(cleanedInitial.count == 134)
+        let rawDB = try RecordingDatabase(url: fixture.root.appendingPathComponent("watch/recording.sqlite"))
+        let countBefore = try rawDB.rows("SELECT COUNT(*) FROM chunks") { sqlite3_column_int64($0, 0) }.first ?? 0
+        #expect(countBefore == 135)
+
+        // Background grant cleanup (pruneHistory: false) removes the 1 acknowledged file without running pruneHistoricalLedger.
+        let cleanedBg = try await watch.cleanupAcknowledgedChunks(limit: 1, pruneHistory: false)
+        #expect(cleanedBg == [envelopes[134].manifest.chunkID])
+        let countAfterBg = try rawDB.rows("SELECT COUNT(*) FROM chunks") { sqlite3_column_int64($0, 0) }.first ?? 0
+        #expect(countAfterBg == 135)
+
+        // Explicit prune / foreground cleanup still reclaims aged rows down to the minimum retention floor (128).
+        let pruned = try await watch.pruneHistoricalLedger()
+        #expect(pruned == 7)
     }
 
     private func pcmChunks(fixture: RecordingFixture, epochID: UUID, frameCounts: Int, sampleRate: Int) throws -> [EncodedChunk] {

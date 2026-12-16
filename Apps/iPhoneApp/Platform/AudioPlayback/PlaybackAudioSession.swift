@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import MoMoArchive
+import MoMoAudioDSP
 
 /// The queue owns the player and session. The lock only publishes cancellation; it never covers native calls.
 final class PlaybackAudioSession: @unchecked Sendable {
@@ -11,6 +12,55 @@ final class PlaybackAudioSession: @unchecked Sendable {
         let awaitingCompletion: Bool
     }
 
+    private struct EnhancedWAVCacheKey: Hashable, Sendable {
+        let standardizedPath: String
+        let fileSize: Int64
+        let modifiedTimestamp: Double
+        let startFrame: AVAudioFramePosition
+        let endFrame: AVAudioFramePosition
+        let enhancementEnabled: Bool
+    }
+
+    private struct EnhancedWAVLRUCache {
+        let maxEntries: Int
+        let maxTotalBytes: Int
+        private var entries: [(key: EnhancedWAVCacheKey, data: Data)] = []
+        private var totalBytes: Int = 0
+
+        init(maxEntries: Int, maxTotalBytes: Int) {
+            self.maxEntries = maxEntries
+            self.maxTotalBytes = maxTotalBytes
+        }
+
+        var count: Int { entries.count }
+
+        mutating func value(for key: EnhancedWAVCacheKey) -> Data? {
+            guard let idx = entries.firstIndex(where: { $0.key == key }) else { return nil }
+            let hit = entries.remove(at: idx)
+            entries.append(hit)
+            return hit.data
+        }
+
+        mutating func insert(_ data: Data, for key: EnhancedWAVCacheKey) {
+            guard data.count <= maxTotalBytes else { return }
+            if let existing = entries.firstIndex(where: { $0.key == key }) {
+                totalBytes -= entries[existing].data.count
+                entries.remove(at: existing)
+            }
+            entries.append((key: key, data: data))
+            totalBytes += data.count
+            while entries.count > maxEntries || totalBytes > maxTotalBytes {
+                let evicted = entries.removeFirst()
+                totalBytes -= evicted.data.count
+            }
+        }
+
+        mutating func removeAll() {
+            entries.removeAll()
+            totalBytes = 0
+        }
+    }
+
     private let queue = DispatchQueue(label: "MoMoAgent.playback-session", qos: .userInitiated)
     private let requestLock = NSLock()
     private var requestedAttempt: UInt64?
@@ -19,17 +69,21 @@ final class PlaybackAudioSession: @unchecked Sendable {
     private var temporaryClip: URL?
     private var logicalDuration: Double = 0
     private var stoppedObservedAt: ContinuousClock.Instant?
+    private var enhancedWAVCache = EnhancedWAVLRUCache(maxEntries: 2, maxTotalBytes: 8 * 1024 * 1024)
+    private var enhancedRenderCountStorage: Int = 0
     private let completion = PlaybackCompletion()
     private let hardwareSession: PlaybackHardwareSessionCoordinator?
     private let activateSession: @Sendable () throws -> Void
     private let deactivateSession: @Sendable () throws -> Void
     private let preparePlayer: @Sendable (AVAudioPlayer) throws -> Bool
     private let startPlayer: @Sendable (AVAudioPlayer) -> Bool
+    private let enhancementEnabledProvider: @Sendable () -> Bool
 
     init(activate: (@Sendable () throws -> Void)? = nil,
          deactivate: (@Sendable () throws -> Void)? = nil,
          prepare: @escaping @Sendable (AVAudioPlayer) throws -> Bool = { $0.prepareToPlay() },
-         start: @escaping @Sendable (AVAudioPlayer) -> Bool = { $0.play() }) {
+         start: @escaping @Sendable (AVAudioPlayer) -> Bool = { $0.play() },
+         enhancementEnabled: @escaping @Sendable () -> Bool = { SpeechPlaybackPipeline.isEnhancementEnabled }) {
         if activate == nil && deactivate == nil {
             let coordinator = PlaybackHardwareSessionCoordinator()
             hardwareSession = coordinator
@@ -48,10 +102,32 @@ final class PlaybackAudioSession: @unchecked Sendable {
         }
         preparePlayer = prepare
         startPlayer = start
+        enhancementEnabledProvider = enhancementEnabled
+        hardwareSession?.setOnIdleDeactivated { [weak self] in
+            self?.clearEnhancedWAVCacheAsync()
+        }
     }
 
     func deactivateHardwareImmediately() {
         hardwareSession?.deactivateImmediately()
+    }
+
+    func clearEnhancedWAVCache() {
+        clearEnhancedWAVCacheAsync()
+    }
+
+    @MainActor func enhancedRenderCount() async -> Int {
+        (try? await perform { [self] in enhancedRenderCountStorage }) ?? 0
+    }
+
+    @MainActor func cachedEnhancedWAVCount() async -> Int {
+        (try? await perform { [self] in enhancedWAVCache.count }) ?? 0
+    }
+
+    private func clearEnhancedWAVCacheAsync() {
+        queue.async { [self] in
+            enhancedWAVCache.removeAll()
+        }
     }
 
     // MainActor entry keeps enqueue order equal to playback ownership changes, even before suspension.
@@ -133,17 +209,47 @@ final class PlaybackAudioSession: @unchecked Sendable {
             logicalDuration = source.duration
             guard offset.isFinite, offset >= 0, offset < logicalDuration else { throw PlaybackError.unavailable }
             let audio: AVAudioPlayer
-            if source.coversEntireFile {
-                audio = try AVAudioPlayer(contentsOf: part.lease.audioURL)
-            } else if source.canBuildInMemoryWAV {
-                let wav = try source.wavData { [self] in try requireRequested(attempt) }
-                audio = try AVAudioPlayer(data: wav, fileTypeHint: AVFileType.wav.rawValue)
+            if enhancementEnabledProvider() {
+                if source.canBuildInMemoryWAV {
+                    do {
+                        let cacheKey = Self.enhancedCacheKey(for: source, enhancementEnabled: true)
+                        let wav: Data
+                        if let cacheKey, let cached = enhancedWAVCache.value(for: cacheKey) {
+                            wav = cached
+                        } else {
+                            let rendered = try source.enhancedWAVData(pipeline: .speechClarity()) { [self] in try requireRequested(attempt) }
+                            enhancedRenderCountStorage += 1
+                            if let cacheKey {
+                                enhancedWAVCache.insert(rendered, for: cacheKey)
+                            }
+                            wav = rendered
+                        }
+                        audio = try AVAudioPlayer(data: wav, fileTypeHint: AVFileType.wav.rawValue)
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        try requireRequested(attempt)
+                        audio = try makeRawPlayer(for: source, part: part, attempt: attempt)
+                    }
+                } else {
+                    // Stream > 120s segments with O(1) memory while preserving exact frame boundaries.
+                    let clip = FileManager.default.temporaryDirectory.appendingPathComponent("MoMoPlayback-\(UUID()).caf")
+                    temporaryClip = clip
+                    do {
+                        try source.writeEnhancedClip(to: clip, pipeline: .speechClarity()) { [self] in try requireRequested(attempt) }
+                        enhancedRenderCountStorage += 1
+                        audio = try AVAudioPlayer(contentsOf: clip)
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        try? FileManager.default.removeItem(at: clip)
+                        temporaryClip = nil
+                        try requireRequested(attempt)
+                        audio = try makeRawPlayer(for: source, part: part, attempt: attempt)
+                    }
+                }
             } else {
-                // A citation must end at its frame boundary in the native player, not at the next UI poll.
-                let clip = FileManager.default.temporaryDirectory.appendingPathComponent("MoMoPlayback-\(UUID()).caf")
-                temporaryClip = clip
-                try source.writeClip(to: clip) { [self] in try requireRequested(attempt) }
-                audio = try AVAudioPlayer(contentsOf: clip)
+                audio = try makeRawPlayer(for: source, part: part, attempt: attempt)
             }
             player = audio
             completion.reset(for: audio)
@@ -154,6 +260,41 @@ final class PlaybackAudioSession: @unchecked Sendable {
         } catch {
             stopPlayer()
             throw error
+        }
+    }
+
+    private static func enhancedCacheKey(
+        for source: PlaybackPCMReader,
+        enhancementEnabled: Bool
+    ) -> EnhancedWAVCacheKey? {
+        let standardized = source.sourceURL.standardizedFileURL.path
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: standardized) else {
+            return nil
+        }
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        let modified = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        return EnhancedWAVCacheKey(
+            standardizedPath: standardized,
+            fileSize: size,
+            modifiedTimestamp: modified,
+            startFrame: source.startFrame,
+            endFrame: source.endFrame,
+            enhancementEnabled: enhancementEnabled
+        )
+    }
+
+    private func makeRawPlayer(for source: PlaybackPCMReader, part: AudioPlaybackPart, attempt: UInt64) throws -> AVAudioPlayer {
+        if source.coversEntireFile {
+            return try AVAudioPlayer(contentsOf: part.lease.audioURL)
+        } else if source.canBuildInMemoryWAV {
+            let wav = try source.wavData { [self] in try requireRequested(attempt) }
+            return try AVAudioPlayer(data: wav, fileTypeHint: AVFileType.wav.rawValue)
+        } else {
+            // A citation must end at its frame boundary in the native player, not at the next UI poll.
+            let clip = FileManager.default.temporaryDirectory.appendingPathComponent("MoMoPlayback-\(UUID()).caf")
+            temporaryClip = clip
+            try source.writeClip(to: clip) { [self] in try requireRequested(attempt) }
+            return try AVAudioPlayer(contentsOf: clip)
         }
     }
 
@@ -217,13 +358,22 @@ private nonisolated final class PlaybackCompletion: NSObject, AVAudioPlayerDeleg
 /// Keeps `AVAudioSession` warm across consecutive clip plays to avoid 500–2000 ms route churn,
 /// while releasing the session after an idle grace window or immediately upon background/capture handoff.
 private nonisolated final class PlaybackHardwareSessionCoordinator: @unchecked Sendable {
-    private static let idleGraceSeconds: TimeInterval = 15
+    private static let defaultIdleGraceSeconds: TimeInterval = 15
+    private let idleGraceSeconds: TimeInterval
     private let queue = DispatchQueue(label: "MoMoAgent.playback-hardware-session", qos: .userInitiated)
     private var isActive = false
     private var idleGeneration: UInt64 = 0
     private var observers: [NSObjectProtocol] = []
+    private var onIdleDeactivated: (@Sendable () -> Void)?
 
-    init() {
+    func setOnIdleDeactivated(_ handler: (@Sendable () -> Void)?) {
+        queue.async { [self] in
+            onIdleDeactivated = handler
+        }
+    }
+
+    init(idleGraceSeconds: TimeInterval = defaultIdleGraceSeconds) {
+        self.idleGraceSeconds = idleGraceSeconds
         let center = NotificationCenter.default
         observers.append(center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: nil) { [weak self] note in
             guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
@@ -263,12 +413,15 @@ private nonisolated final class PlaybackHardwareSessionCoordinator: @unchecked S
             idleGeneration &+= 1
             let expected = idleGeneration
             guard isActive else { return }
-            queue.asyncAfter(deadline: .now() + Self.idleGraceSeconds) { [weak self] in
+            queue.asyncAfter(deadline: .now() + idleGraceSeconds) { [weak self] in
                 guard let self, self.idleGeneration == expected, self.isActive else { return }
                 self.isActive = false
+                let callback = self.onIdleDeactivated
                 let session = AVAudioSession.sharedInstance()
-                guard session.category == .playback else { return }
-                try? session.setActive(false, options: .notifyOthersOnDeactivation)
+                if session.category == .playback {
+                    try? session.setActive(false, options: .notifyOthersOnDeactivation)
+                }
+                callback?()
             }
         }
     }

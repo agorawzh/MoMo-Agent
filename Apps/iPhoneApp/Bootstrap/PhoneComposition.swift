@@ -158,6 +158,12 @@ enum PhoneComposition {
             store: try RecordingStore(rootURL: earphoneDirectory.appendingPathComponent("Ledger", isDirectory: true)),
             archive: archive, deviceID: deviceID, sourceBuild: phoneBuild, directory: earphoneDirectory,
             settings: CaptureDeviceSettings())
+        let automaticUpdateChecksEnabled: Bool
+#if DEBUG
+        automaticUpdateChecksEnabled = (testConfiguration == nil)
+#else
+        automaticUpdateChecksEnabled = true
+#endif
         let runtime = try PhoneRuntime(
             archive: archive,
             remoteAgent: remoteAgent,
@@ -165,7 +171,8 @@ enum PhoneComposition {
             receiver: receiver,
             transport: transport,
             deviceID: deviceID,
-            earphone: earphone
+            earphone: earphone,
+            updater: PhoneUpdater(automaticChecksEnabled: automaticUpdateChecksEnabled)
         )
 #if DEBUG
         runtime.uiTestConfiguration = testConfiguration

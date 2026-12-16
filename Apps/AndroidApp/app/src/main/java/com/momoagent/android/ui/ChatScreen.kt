@@ -814,6 +814,7 @@ private fun taskHintLabel(hint: TaskHint): String = stringResource(
     when (hint) {
         TaskHint.WaitingForComputer -> R.string.task_hint_waiting_computer
         TaskHint.WaitingForConfirmation -> R.string.task_hint_waiting_confirm
+        TaskHint.WaitingExternal -> R.string.task_hint_waiting_external
         TaskHint.Queued -> R.string.task_hint_queued
         TaskHint.Finalizing -> R.string.task_hint_finalizing
         TaskHint.NeedsReview -> R.string.task_hint_needs_review

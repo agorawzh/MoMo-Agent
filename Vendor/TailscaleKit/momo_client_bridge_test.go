@@ -604,3 +604,70 @@ func TestMoMoClientBridgeProbeLaneBypassesBlackholedPoolAndResetEvictsZombieStre
 		t.Fatalf("expected 200 after resetUpstream(), got %d", afterWakeResp.StatusCode)
 	}
 }
+
+func TestMoMoClientBridgeAttachmentsLaneIsolationAndDERPHeadroom(t *testing.T) {
+	mux := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"remote":%q,"proto":%q}`, r.RemoteAddr, r.Proto)
+	})
+	backend := httptest.NewServer(h2c.NewHandler(mux, &http2.Server{}))
+	defer backend.Close()
+	peer := backend.Listener.Addr().String()
+
+	dialer := &net.Dialer{Timeout: 2 * time.Second}
+	bridge, err := newMoMoClientBridge(dialer.DialContext, func(raw string) (string, error) { return raw, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bridge.close()
+
+	attLane, ok := bridge.lanes["attachments"]
+	if !ok || attLane == nil {
+		t.Fatal("expected dedicated attachments lane in momoClientBridge")
+	}
+	for name, lane := range bridge.lanes {
+		st := lane.currentState()
+		if st.h2.ReadIdleTimeout < 25*time.Second || st.h2.PingTimeout < 15*time.Second {
+			t.Fatalf("lane %q h2c keepalive too aggressive for congested DERP uploads: ReadIdleTimeout=%v PingTimeout=%v",
+				name, st.h2.ReadIdleTimeout, st.h2.PingTimeout)
+		}
+	}
+
+	addr, token, err := bridge.ensureListener(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: nil}}
+	doLane := func(lane string, reset bool) string {
+		req, _ := http.NewRequest("GET", "http://"+addr+"/ping", nil)
+		req.Header.Set(momoLocalProxyAuthHeader, token)
+		req.Header.Set(momoTailnetPeerHeader, peer)
+		req.Header.Set(momoLaneHeader, lane)
+		if reset {
+			req.Header.Set(momoResetLaneHeader, "1")
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("lane %s failed: %v", lane, err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("lane %s status %d: %s", lane, resp.StatusCode, body)
+		}
+		return string(body)
+	}
+
+	inter1 := doLane("interactive", false)
+	att1 := doLane("attachments", false)
+	bulk1 := doLane("bulk", false)
+	if att1 == inter1 || att1 == bulk1 {
+		t.Fatalf("attachments lane must use an isolated TCP/h2c conn: interactive=%s attachments=%s bulk=%s", inter1, att1, bulk1)
+	}
+	// Resetting interactive must never disturb the active attachments connection.
+	_ = doLane("interactive", true)
+	att2 := doLane("attachments", false)
+	if att1 != att2 {
+		t.Fatalf("interactive reset disrupted attachments lane conn: %s vs %s", att1, att2)
+	}
+}

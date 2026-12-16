@@ -5,6 +5,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -12,6 +13,9 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"runtime/pprof"
+	"sync"
+	"sync/atomic"
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/netns"
 	"tailscale.com/util/eventbus"
@@ -292,5 +296,90 @@ func TestMoMoApplePACEvaluationAndCaching(t *testing.T) {
 	got, err = evalPACScript("// \xff\xfe gbk-comment\nconst FindProxyForURL = (url, host) => 'PROXY 127.0.0.1:7893';", target)
 	if err != nil || got == nil || got.String() != "http://127.0.0.1:7893" {
 		t.Fatalf("expected const/non-UTF8 PAC to resolve to http://127.0.0.1:7893, got proxy=%v err=%v", got, err)
+	}
+}
+
+func TestMoMoAppleProxyAndDNSProbeBoundOSThreadGrowth(t *testing.T) {
+	// 1. Burst of 32 concurrent systemProxy calls (simulating parallel DERP netcheck) must
+	//    stay bounded by appleCFProxySem (cap 2) instead of spawning dozens of permanent OS threads.
+	u, _ := url.Parse("https://derp20b.tailscale.com/derp")
+	// Warm up one call so baseline CFNetwork/runtime threads are established first.
+	_, _ = systemProxy(u)
+	beforeThreads := pprof.Lookup("threadcreate").Count()
+	var wg sync.WaitGroup
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = systemProxy(u)
+		}()
+	}
+	wg.Wait()
+	afterThreads := pprof.Lookup("threadcreate").Count()
+	if delta := afterThreads - beforeThreads; delta > 6 {
+		t.Fatalf("32 concurrent systemProxy calls spawned %d extra OS threads (before=%d after=%d); expected <= 6", delta, beforeThreads, afterThreads)
+	}
+
+	// 2. lookupDirectProbeIPs must cap concurrent DNS lookups at cap(directProbeDNSSem) == 4
+	//    and honor context cancellation while waiting for a slot.
+	var active atomic.Int32
+	var maxActive atomic.Int32
+	var dnsWG sync.WaitGroup
+	for i := 0; i < 24; i++ {
+		dnsWG.Add(1)
+		go func() {
+			defer dnsWG.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			ips, err := lookupDirectProbeIPs(ctx, "example.com", func(_ context.Context, _, _ string) ([]net.IP, error) {
+				cur := active.Add(1)
+				for {
+					prev := maxActive.Load()
+					if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				time.Sleep(5 * time.Millisecond)
+				active.Add(-1)
+				return []net.IP{net.ParseIP("1.1.1.1")}, nil
+			})
+			if err != nil || len(ips) != 1 {
+				t.Errorf("lookupDirectProbeIPs failed: ips=%v err=%v", ips, err)
+			}
+		}()
+	}
+	dnsWG.Wait()
+	if peak := maxActive.Load(); peak > 4 {
+		t.Fatalf("lookupDirectProbeIPs exceeded concurrency bound: peak=%d > 4", peak)
+	}
+
+	// Verify context cancellation immediately aborts waiting when all 4 slots are occupied.
+	blockCh := make(chan struct{})
+	started := make(chan struct{}, 4)
+	var holdWG sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		holdWG.Add(1)
+		go func() {
+			defer holdWG.Done()
+			_, _ = lookupDirectProbeIPs(context.Background(), "slow.invalid", func(_ context.Context, _, _ string) ([]net.IP, error) {
+				started <- struct{}{}
+				<-blockCh
+				return nil, errors.New("blocked")
+			})
+		}()
+	}
+	for i := 0; i < 4; i++ {
+		<-started
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	_, err := lookupDirectProbeIPs(ctx, "waiter.invalid", func(_ context.Context, _, _ string) ([]net.IP, error) {
+		t.Error("lookup callback should not have been invoked after context deadline")
+		return nil, nil
+	})
+	close(blockCh)
+	holdWG.Wait()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded when DNS slots saturated, got %v", err)
 	}
 }

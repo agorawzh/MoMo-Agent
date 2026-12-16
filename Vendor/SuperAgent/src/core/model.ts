@@ -22,6 +22,8 @@ export function isoTime(value: string): string {
 /** One immutable event produced by a source. `text` and `meta` are untrusted external data. */
 export interface Trigger {
   id: string
+  /** A host-linked turn on the same conversation. It grants no new mandate. */
+  parentTriggerId?: string
   source: string
   /** Every thread the trigger belongs to; the first (`threads[0]`) is the primary thread that hosts its evaluation. */
   threads: ThreadRef[]
@@ -235,6 +237,7 @@ export interface Assignment {
 export type TicketInput =
   /** A Trigger on one of its Threads, or attached to it; `human` when a person wrote it. */
   | { id: string; kind: 'trigger'; triggerId: string; at: string; note?: string; human?: true
+    parentTriggerId?: string
     /** It reached the ticket only on a Thread its Executor follows for context. */
     context?: true
     /**
@@ -242,6 +245,8 @@ export type TicketInput =
      * it waits in the Session. One delivered before reads were recorded has none, and counts as read from `deliveredAt`.
      */
     readAt?: string | null
+    /** The worker explicitly took this linked correction into the task. */
+    acceptedSteer?: true
     /** The Assignment it was last delivered to. */
     deliveredTo?: string
     /** When an earlier version handed it to the worker. */
@@ -252,7 +257,7 @@ export type TicketInput =
   | { id: string; kind: 'reopen'; decisionId: string; at: string }
   /** A human's message on one of its Threads resumed the ended ticket under its unchanged Mandate. */
   | { id: string; kind: 'resumed'; triggerId: string; at: string }
-  | { id: string; kind: 'text'; text: string; at: string }
+  | { id: string; kind: 'text'; text: string; at: string; wakes?: true }
   /** A fact the main Session gave the ticket from other work: context, which asks for nothing and grants nothing. */
   | { id: string; kind: 'note'; text: string; at: string }
 
@@ -299,6 +304,8 @@ export interface Ticket {
   follows?: Follow[]
   /** People's questions the worker answered, whose answers the main Session may send. */
   answers?: string[]
+  /** Subset of `answers` authorized specifically by a failed report (cleared on retry or non-failed re-authorization). */
+  failedAnswers?: string[]
   createdAt: string
   updatedAt: string
   /** The Triggers it was accepted from: the one that started it, and the batch its Eval held. */
@@ -327,6 +334,8 @@ export const runningAssignment = (ticket: Ticket): Assignment | undefined => tic
  */
 export function reached(ticket: Ticket, trigger: Trigger, thread: (key: string) => Thread | undefined, context = true): boolean {
   if (ticket.origin.triggerId === trigger.id) return true
+  if (trigger.parentTriggerId) return ticket.inputs.some(item => item.kind === 'trigger'
+    && item.triggerId === trigger.id && !item.context)
   const input = ticket.inputs.some(item => item.kind === 'trigger' && item.triggerId === trigger.id)
   return trigger.threads.some(ref => {
     const current = thread(threadKey(ref))
@@ -334,6 +343,9 @@ export function reached(ticket: Ticket, trigger: Trigger, thread: (key: string) 
   }) || (input && (context || !trigger.threads.every(ref => thread(threadKey(ref))?.context?.includes(ticket.id))))
 }
 export const latestAssignment = (ticket: Ticket): Assignment | undefined => ticket.assignments.at(-1)
+/** Only reopening a finished task changes the destination of its final result. */
+export const resultTriggerId = (ticket: Ticket): string =>
+  ticket.inputs.findLast(input => input.kind === 'resumed')?.triggerId ?? ticket.origin.triggerId
 /** The latest report any of a ticket's Assignments made, which is what the ticket last said. */
 export const latestReport = (ticket: Pick<Ticket, 'assignments'>): Assignment['report'] => ticket.assignments.findLast(assignment => assignment.report)?.report
 /**
@@ -351,5 +363,8 @@ export function readUntil(ticket: Pick<Ticket, 'assignments'>, progress = true):
 export function waitsForPerson(ticket: Ticket): boolean {
   const report = latestAssignment(ticket)?.report
   if (report?.state !== 'blocked' && report?.state !== 'failed') return false
-  return !ticket.inputs.some(input => input.kind === 'trigger' && input.human && !input.context && input.at > report.at)
+  return !ticket.inputs.some(input => (
+    (input.kind === 'trigger' && input.human && !input.context)
+    || (input.kind === 'text' && input.wakes)
+  ) && input.at > report.at)
 }

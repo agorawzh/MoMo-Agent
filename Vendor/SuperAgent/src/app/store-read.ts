@@ -1,6 +1,6 @@
 /** Read-only Store queries for views, tools, and Source polling. */
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
-import type { Decision, Thread, Trigger } from '../core/index.ts'
+import type { Decision, Thread, Ticket, Trigger } from '../core/index.ts'
 import type { Dropped, Receipt, TimelinePlace } from './store.ts'
 
 export function storeReads(db: DatabaseSync) {
@@ -77,5 +77,9 @@ export function storeReads(db: DatabaseSync) {
     ? values('SELECT value FROM thread WHERE subscribed = ? ORDER BY rowid', source)
     // Force the partial index so SQLite does not scan the entire table in rowid order.
     : values('SELECT value FROM thread INDEXED BY thread_subscribed WHERE subscribed IS NOT NULL ORDER BY rowid'),
+  /** Recently ended tickets ordered newest-first via the `ticket_ended_at` partial index without scanning full history. */
+  recentEndedTickets: (limit = 8, since?: string): Ticket[] => since
+    ? values('SELECT value FROM ticket WHERE ended_at IS NOT NULL AND ended_at >= ? ORDER BY ended_at DESC LIMIT ?', since, limit)
+    : values('SELECT value FROM ticket WHERE ended_at IS NOT NULL ORDER BY ended_at DESC LIMIT ?', limit),
   }
 }

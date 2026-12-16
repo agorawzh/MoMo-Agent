@@ -29,6 +29,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"strings"
@@ -527,8 +528,14 @@ func TsnetMoMoStreamOpenWithID(sd C.int, preallocID C.int, reqJSON *C.char, body
 		s.recErr(err)
 		return momoDirectErrGeneric
 	}
+	if !validDirectBodyLen(uint64(bodyLen), body != nil) {
+		if preallocID > 0 {
+			closeDirectHTTPStream(preallocID)
+		}
+		return momoDirectErrInvalid
+	}
 	var bodyBytes []byte
-	if bodyLen > 0 && body != nil {
+	if bodyLen > 0 {
 		bodyBytes = C.GoBytes(unsafe.Pointer(body), C.int(bodyLen))
 	}
 	id, meta, code, openErr := openDirectHTTPStreamWithID(sd, preallocID, bridge, spec, bodyBytes)
@@ -563,6 +570,9 @@ func TsnetMoMoStreamRead(streamID C.int, buf *C.uchar, bufLen C.size_t) C.int {
 	if buf == nil || bufLen == 0 {
 		return momoDirectErrInvalid
 	}
+	if bufLen > C.size_t(math.MaxInt32) {
+		bufLen = C.size_t(math.MaxInt32)
+	}
 	slice := unsafe.Slice((*byte)(unsafe.Pointer(buf)), bufLen)
 	n, code := readDirectHTTPStream(streamID, slice)
 	if code != 0 {
@@ -576,6 +586,95 @@ var momoAsyncReadBufPool = sync.Pool{
 		b := make([]byte, 64*1024)
 		return &b
 	},
+}
+
+const (
+	momoMaxAsyncReadBytes   = 256 * 1024
+	momoAsyncCallbackWorker = 2
+)
+
+// momoCallbackQueue runs async C FFI completion callbacks on a tiny fixed pool of goroutines
+// so bursts of concurrent stream opens/reads/cancels never trigger unbounded Go OS thread (M)
+// creation inside cgo transitions on iOS.
+type momoCallbackQueue struct {
+	workers int
+	once    sync.Once
+	mu      sync.Mutex
+	cond    *sync.Cond
+	pending []func()
+	head    int
+}
+
+func newMoMoCallbackQueue(workers int) *momoCallbackQueue {
+	if workers < 1 {
+		workers = 1
+	}
+	q := &momoCallbackQueue{workers: workers}
+	q.cond = sync.NewCond(&q.mu)
+	return q
+}
+
+func (q *momoCallbackQueue) start() {
+	for i := 0; i < q.workers; i++ {
+		go q.worker()
+	}
+}
+
+func (q *momoCallbackQueue) worker() {
+	for {
+		q.mu.Lock()
+		for q.head >= len(q.pending) {
+			q.cond.Wait()
+		}
+		fn := q.pending[q.head]
+		q.pending[q.head] = nil
+		q.head++
+		if q.head >= len(q.pending) {
+			q.pending = q.pending[:0]
+			q.head = 0
+		} else if q.head >= 64 && q.head*2 >= len(q.pending) {
+			n := copy(q.pending, q.pending[q.head:])
+			for i := n; i < len(q.pending); i++ {
+				q.pending[i] = nil
+			}
+			q.pending = q.pending[:n]
+			q.head = 0
+		}
+		q.mu.Unlock()
+		if fn != nil {
+			fn()
+		}
+	}
+}
+
+func (q *momoCallbackQueue) enqueue(fn func()) {
+	if fn == nil {
+		return
+	}
+	q.once.Do(q.start)
+	q.mu.Lock()
+	q.pending = append(q.pending, fn)
+	q.cond.Signal()
+	q.mu.Unlock()
+}
+
+var momoAsyncCallbacks = newMoMoCallbackQueue(momoAsyncCallbackWorker)
+
+func clampAsyncReadBytes(maxBytes uint64) int {
+	if maxBytes > momoMaxAsyncReadBytes {
+		return momoMaxAsyncReadBytes
+	}
+	return int(maxBytes)
+}
+
+func validDirectBodyLen(bodyLen uint64, hasPtr bool) bool {
+	if bodyLen > math.MaxInt32 {
+		return false
+	}
+	if bodyLen > 0 && !hasPtr {
+		return false
+	}
+	return true
 }
 
 func runAsyncDirectStreamOpen(sd C.int, preallocID C.int, reqStr string, bodyBytes []byte, cb func(result int, metaJSON []byte)) {
@@ -634,7 +733,7 @@ func TsnetMoMoStreamOpenAsync(sd C.int, preallocID C.int, reqJSON *C.char, body 
 		}
 		return
 	}
-	if reqJSON == nil {
+	if reqJSON == nil || !validDirectBodyLen(uint64(bodyLen), body != nil) {
 		if preallocID > 0 {
 			closeDirectHTTPStream(preallocID)
 		}
@@ -643,15 +742,17 @@ func TsnetMoMoStreamOpenAsync(sd C.int, preallocID C.int, reqJSON *C.char, body 
 	}
 	reqStr := C.GoString(reqJSON)
 	var bodyBytes []byte
-	if bodyLen > 0 && body != nil {
+	if bodyLen > 0 {
 		bodyBytes = C.GoBytes(unsafe.Pointer(body), C.int(bodyLen))
 	}
 	go runAsyncDirectStreamOpen(sd, preallocID, reqStr, bodyBytes, func(result int, metaJSON []byte) {
-		var metaPtr *C.char
-		if result > 0 && len(metaJSON) > 0 {
-			metaPtr = C.CString(string(metaJSON))
-		}
-		C.momo_invoke_stream_open_cb(cb, ctx, C.int(result), metaPtr)
+		momoAsyncCallbacks.enqueue(func() {
+			var metaPtr *C.char
+			if result > 0 && len(metaJSON) > 0 {
+				metaPtr = C.CString(string(metaJSON))
+			}
+			C.momo_invoke_stream_open_cb(cb, ctx, C.int(result), metaPtr)
+		})
 	})
 }
 
@@ -668,10 +769,7 @@ func TsnetMoMoStreamReadAsync(streamID C.int, maxBytes C.size_t, ctx unsafe.Poin
 		C.momo_invoke_stream_read_cb(cb, ctx, momoDirectErrInvalid, nil)
 		return
 	}
-	capLen := int(maxBytes)
-	if capLen > 256*1024 {
-		capLen = 256 * 1024
-	}
+	capLen := clampAsyncReadBytes(uint64(maxBytes))
 	go func() {
 		var pooled *[]byte
 		var buf []byte
@@ -682,24 +780,35 @@ func TsnetMoMoStreamReadAsync(streamID C.int, maxBytes C.size_t, ctx unsafe.Poin
 			buf = make([]byte, capLen)
 		}
 		n, code := readDirectHTTPStream(streamID, buf)
-		var outPtr *C.uchar
-		var result C.int
-		if code != 0 {
-			result = code
-		} else if n > 0 {
-			outPtr = (*C.uchar)(C.CBytes(buf[:n]))
-			if outPtr == nil {
-				result = momoDirectErrGeneric
+		var chunk []byte
+		if code == 0 && n > 0 {
+			if pooled != nil {
+				chunk = make([]byte, n)
+				copy(chunk, buf[:n])
 			} else {
-				result = C.int(n)
+				chunk = buf[:n]
 			}
-		} else {
-			result = 0
 		}
 		if pooled != nil {
 			momoAsyncReadBufPool.Put(pooled)
 		}
-		C.momo_invoke_stream_read_cb(cb, ctx, result, outPtr)
+		momoAsyncCallbacks.enqueue(func() {
+			var outPtr *C.uchar
+			var result C.int
+			if code != 0 {
+				result = code
+			} else if len(chunk) > 0 {
+				outPtr = (*C.uchar)(C.CBytes(chunk))
+				if outPtr == nil {
+					result = momoDirectErrGeneric
+				} else {
+					result = C.int(len(chunk))
+				}
+			} else {
+				result = 0
+			}
+			C.momo_invoke_stream_read_cb(cb, ctx, result, outPtr)
+		})
 	}()
 }
 

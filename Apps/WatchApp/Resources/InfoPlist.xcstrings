@@ -91,96 +91,6 @@
         }
       }
     },
-    "NSHealthShareUsageDescription": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "在手表连续录音期间同步读取实时心率，用于维持录音连续性并帮助 MoMo 理解你的状态。"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Reads live heart rate during continuous Apple Watch recording to keep recording uninterrupted across calls and help MoMo understand your state."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Apple Watch での連続録音中にリアルタイム心拍数を読み取り、通話などの中断後も録音を継続して MoMo が状態を把握できるようにします。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Apple Watch 연속 녹음 중 실시간 심박수를 읽어 통화 등 중단 이후에도 녹음을 유지하고 MoMo가 상태를 이해하도록 돕습니다."
-          }
-        }
-      }
-    },
-    "NSHealthUpdateUsageDescription": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "在手表连续录音期间维护系统健康会话以防止通话等中断导致录音停止，结束时自动丢弃，不会写入你的体能训练记录。"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Maintains a background HealthKit session during Apple Watch recording so phone calls do not stop capture. Sessions are always discarded on stop and never saved as workouts."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Apple Watch 録音中にバックグラウンドの HealthKit セッションを維持し、通話による録音停止を防ぎます。終了時に自動破棄され、ワークアウト記録には保存されません。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Apple Watch 녹음 중 백그라운드 HealthKit 세션을 유지하여 통화로 인해 녹음이 중단되지 않도록 합니다. 종료 시 자동 폐기되며 운동 기록에 저장되지 않습니다."
-          }
-        }
-      }
-    },
-    "NSLocationAlwaysAndWhenInUseUsageDescription": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "允许后台接收低功耗的到访报告，保留到达和离开的大致时间。你可以随时停用或清空地点记录。相关片段会发送到你选用的 AI 服务。"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "allows the background to receive low-power arrival reports, retaining approximate times of arrival and departure. You can disable or clear your location history at any time. Relevant snippets are sent to the AI ​​service of your choice."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "使用すると、バックグラウンドで低電力到着レポートを受信し、おおよその到着時刻と出発時刻を保持できます。ロケーション履歴はいつでも無効化または消去できます。関連するスニペットが、選択した AI サービスに送信されます。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "사용하면 배경에서 저전력 도착 보고서를 수신하여 대략적인 도착 및 출발 시간을 유지할 수 있습니다. 언제든지 위치 기록을 비활성화하거나 삭제할 수 있습니다. 선택한 AI 서비스로 관련 스니펫이 전송됩니다."
-          }
-        }
-      }
-    },
     "NSLocationWhenInUseUsageDescription": {
       "extractionState": "manual",
       "generatesSymbol": false,
@@ -188,25 +98,25 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "在你启用地点上下文后记录手机到访的位置、精度和时间。相关片段会发送到你选用的 AI 服务，与日历和录音一起帮助 MoMo 理解生活事件。"
+            "value": "在手表录音期间使用低功耗定位维持后台连续性，帮助通话等中断后自动续录，不写入体能训练或健身圆环。"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Records the location, accuracy, and time of phone visits when you enable location context. Relevant snippets are sent to the AI ​​service of your choice, where they work with calendars and recordings to help MoMo understand life events."
+            "value": "Uses low-power location during Apple Watch recording to keep recording alive across phone calls and interruptions without writing workouts or Activity ring data."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "ロケーション コンテキストを有効にすると、電話による訪問の場所、精度、時刻が記録されます。関連するスニペットは選択した AI サービスに送信され、カレンダーや記録と連携して MoMo がライフ イベントを理解できるようにします。"
+            "value": "Apple Watch の録音中に低電力の位置情報を使用して通話などの中断後も自動再開できるようにします。ワークアウトやアクティビティリングには一切記録されません。"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "위치 컨텍스트를 활성화하면 전화 방문의 위치, 정확성 및 시간을 기록합니다. 관련 조각은 귀하가 선택한 AI 서비스로 전송되며, 여기서 달력 및 녹음과 함께 작동하여 MoMo가 생활 사건을 이해하는 데 도움을 줍니다."
+            "value": "Apple Watch 녹음 중 저전력 위치를 사용해 통화 등 중단 이후에도 자동으로 녹음을 이어갑니다. 운동 기록이나 활동 링에는 저장되지 않습니다."
           }
         }
       }

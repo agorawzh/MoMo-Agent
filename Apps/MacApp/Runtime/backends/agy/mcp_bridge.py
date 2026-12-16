@@ -1,11 +1,8 @@
 """Host-side authenticated loopback HTTP MCP bridge for AGY ACP sessions.
 
-Empirically verified against `agy 1.5.27`: `session/new` supports `mcpServers` with
-`type: "http"` and custom auth headers (`X-MoMo-Bridge`), and MCP calls execute directly
-from the ACP server process against the MoMo host (immune to macOS Seatbelt shell restrictions
-under `~/Library/Application Support/MoMoAgent/Agent`), while STILL triggering client-side
-`session/request_permission` gates (`call_mcp_tool`) so ReadOnlyPolicy vs ScopedWorktreePolicy
-control read/write access deterministically.
+Exposes MoMo's personal context, memory, recording, PIM, Today todo, and web tools over
+official ACP HTTP MCP (`type: "http"`, `X-MoMo-Bridge` capability token) with server-side
+read-only vs read-write scoping.
 """
 from __future__ import annotations
 
@@ -23,19 +20,11 @@ from typing import Any
 from apple_pim import PIM_OPS, PIM_WRITE_OPS
 from .policies import (
     DREAM_MCP_READ_TOOLS,
+    MOMO_MCP_NETWORK_READ_TOOLS,
     MOMO_MCP_READONLY_TOOLS,
-    redact_host_grant_tokens,
-    redact_host_grant_tokens_in_payload,
 )
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
-
-_GRANT_REDACT_TOOLS: frozenset[str] = frozenset({
-    "momo_session_search",
-    "momo_search_memory",
-    "momo_read_memory_evidence",
-    "momo_read_daily_evidence",
-})
 
 _PIM_READ_OPS = sorted(PIM_OPS - set(PIM_WRITE_OPS))
 _PIM_WRITE_OPS = sorted(PIM_WRITE_OPS)
@@ -271,17 +260,38 @@ MOMO_MCP_TOOL_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "momo_update_core_memory",
-        "description": "Add, replace, or remove entries in USER.md or MEMORY.md via atomic host commit.",
+        "description": (
+            "Add, patch, or remove entries in USER.md or MEMORY.md via atomic host commit. "
+            "Use 'action' (add/patch/remove) for a single change or 'operations' for an atomic batch."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["add", "replace", "remove"]},
+                "action": {
+                    "type": "string",
+                    "enum": ["add", "patch", "remove"],
+                    "description": "Single-op action ('add', 'patch', or 'remove'). Omit when using 'operations'.",
+                },
                 "target": {"type": "string", "enum": ["memory", "user"]},
-                "content": {"type": "string"},
-                "old_text": {"type": "string"},
-                "new_text": {"type": "string"},
+                "content": {"type": "string", "description": "Required for 'add' and 'patch' (alias: 'new_text')."},
+                "old_text": {"type": "string", "description": "Required for 'patch' and 'remove': unique substring from the target entry."},
+                "new_text": {"type": "string", "description": "Alias for 'content'."},
+                "operations": {
+                    "type": "array",
+                    "description": "Atomic batch of {action, content?, new_text?, old_text?} items.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "action": {"type": "string", "enum": ["add", "patch", "remove"]},
+                            "content": {"type": "string"},
+                            "new_text": {"type": "string"},
+                            "old_text": {"type": "string"},
+                        },
+                        "required": ["action"],
+                    },
+                },
             },
-            "required": ["action", "target"],
+            "required": ["target"],
         },
     },
     {
@@ -437,10 +447,7 @@ def execute_memory_mcp_op(
                     if isinstance(sub, dict):
                         merged.update(sub)
                 return merged
-    result = op_runner(host_op, args)
-    if name in _GRANT_REDACT_TOOLS:
-        return redact_host_grant_tokens_in_payload(result)
-    return result
+    return op_runner(host_op, args)
 
 
 async def _execute_mcp_tool(
@@ -538,8 +545,6 @@ def _mcp_tool_result_reply(
     max_result_chars: int = 32000,
 ) -> dict[str, Any]:
     text = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
-    # Defense-in-depth: never expose host-only `[#<grant_id>]` confirmation tokens to ACP via any MCP response.
-    text = redact_host_grant_tokens(text)
     return {
         "jsonrpc": "2.0",
         "id": req_id,
@@ -608,7 +613,7 @@ async def handle_mcp_jsonrpc(
         elif is_transcript_session:
             allowed_tools = DREAM_MCP_READ_TOOLS - {"momo_read_daily_evidence"}
         else:
-            allowed_tools = MOMO_MCP_READONLY_TOOLS
+            allowed_tools = MOMO_MCP_READONLY_TOOLS | MOMO_MCP_NETWORK_READ_TOOLS
     else:
         allowed_tools = frozenset(
             s["name"]

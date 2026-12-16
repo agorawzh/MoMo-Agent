@@ -2,7 +2,7 @@
 import { z } from 'zod'
 import { momoComputerTools } from './momo-computer.ts'
 import { momoPimTools } from './momo-pim.ts'
-import { explicitMomoChat, liveTicket, type EngineForExecutor, type Ticket } from '../../core/index.ts'
+import { explicitMomoChat, liveTicket, resultTriggerId, type EngineForExecutor, type Ticket } from '../../core/index.ts'
 import { IM_WORDS } from '../../infra/text.ts'
 import { claimPull, readPull } from '../../sources/github-pull.ts'
 import type { SourceContext } from '../../sources/host.ts'
@@ -31,7 +31,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
       true, (resource, offset, limit, signal) => readResource(host.resources, resource, offset, limit, ticketId, signal)),
     tool({
       name: 'orchestrator_ack',
-      description: 'Acknowledge one original human request before substantial work, as the replies section says; it posts as a reply to that message.',
+      description: 'Acknowledge an original request or a linked owner correction you have read and accepted. For a question use reply_to_trigger_id in your report. This posts to the named message.',
       schema: z.object({
         trigger_id: z.string(),
         text: AcknowledgementSchema.describe(`At most ${IM_WORDS} words; Markdown is supported.`),
@@ -77,9 +77,10 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
     }),
     tool({
       name: 'orchestrator_report',
-      description: 'Report progress, ready, blocked, failed or dropped, as the work and handoff sections say.',
+      description: 'Report progress, waiting, ready, blocked, failed or dropped, as the work and handoff sections say.',
       schema: z.object({
-        state: z.enum(['progress', 'ready', 'blocked', 'failed', 'dropped']),
+        state: z.enum(['progress', 'waiting', 'ready', 'blocked', 'failed', 'dropped'])
+          .describe('Use waiting on explicit MoMo chat when the requested outcome depends on a pending external review.'),
         summary: z.string().min(1),
         result_text: z.string().trim().min(1).max(8000).optional().describe('For explicit MoMo chat: required for ready, optional for a final failed report without an open question. This is the final message the owner sees; include verified actions, limitations, and any choice card, but no internal paths, diagnostics, or secrets.'),
         human_action: z.string().trim().min(1).max(1000).nullish().describe('One concrete question for a person, also with state=progress; omit to keep the pending one, null to clear it.'),
@@ -92,6 +93,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         if (!current || !liveTicket(current)) throw new Error('Ticket ended (PR was closed or work finished); do not resume it')
         const origin = host.store.triggers.get(current.origin.triggerId)
         const explicitChat = explicitMomoChat(current, origin)
+        if (args.state === 'waiting' && !explicitChat) throw new Error('waiting requires an explicit MoMo chat ticket')
         const waiting = args.human_action || (current.attention && args.human_action === undefined)
         const chatResult = explicitChat && (args.state === 'ready' || (args.state === 'failed' && !waiting && !!args.result_text))
         if (chatResult && !args.result_text) {
@@ -107,15 +109,38 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         return host.store.atomic(() => {
           const refused = pull && claimPull(host.github, ticketId, pull)
           if (refused) throw new Error(refused)
+          const active = host.store.tickets.get(ticketId)!
+          const answer = args.reply_to_trigger_id
+          const followup = explicitChat && answer && answer !== resultTriggerId(active)
+          const separate = chatResult && followup
+          if (explicitChat && args.state === 'ready' && active.attention && args.human_action !== null) {
+            throw new Error('Approval is still pending. Resolve the question explicitly before reporting ready.')
+          }
+          if (explicitChat && args.state === 'failed' && !waiting && !chatResult && answer !== resultTriggerId(active)) {
+            throw new Error('Use result_text for the original task failure and reply_to_trigger_id for the follow-up.')
+          }
+          if (followup && (!active.inputs.some(input => input.kind === 'trigger' && input.triggerId === answer
+            && input.human && !input.context && input.readAt)
+            || host.store.triggers.disposition(answer)?.handbacks?.some(item => item.ticketId === ticketId))) {
+            throw new Error('reply_to_trigger_id must identify a follow-up read by this worker')
+          }
+          const autoWaitingAnswer = explicitChat && args.state === 'waiting' && !waiting && !answer
+            ? resultTriggerId(active) : undefined
+          const effectiveAnswer = answer ?? autoWaitingAnswer
           const report = { state: args.state, summary: args.summary, ...(args.human_action !== undefined ? { question: args.human_action } : {}),
             ...(chatResult && args.state === 'failed' ? { finalFailure: true } : {}),
             ...(args.question_for_trigger_id ? { askedBy: args.question_for_trigger_id } : {}),
-            ...(args.reply_to_trigger_id && !chatResult ? { answers: args.reply_to_trigger_id } : {}) }
+            ...(effectiveAnswer && (!chatResult || separate) ? { answers: effectiveAnswer } : {}) }
           const updated = host.engine.report(ticketId, report)
-          // Commit the final reply with the report. A model relay is not a delivery receipt.
+          // Commit the final reply with the report. Engine.reply() persists chatResultReplyId and updatedAt inside this transaction.
           if (args.result_text) {
+            if (!updated.ended) throw new Error('Review is still pending. Report progress until the task is finished.')
             const reply = host.engine.reply({ purpose: 'result', ticketId, text: args.result_text, durableChatResult: true })
-            host.store.tickets.save({ ...updated, chatResultReplyId: reply.id })
+            const saved = host.store.tickets.get(ticketId) ?? updated
+            if (separate) {
+              const relay = reportRelay(saved, { ...report, summary: args.result_text })
+              if (relay) host.sessions.relay(relay.id, relay.text)
+            }
             return { reported: true, notification: 'chat_outbox', delivery: reply.status }
           }
           const relay = reportRelay(updated, report)

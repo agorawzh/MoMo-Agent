@@ -16,8 +16,10 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import subprocess
 import sys
 import time
+from typing import Callable
 import urllib.error
 import urllib.request
 
@@ -217,22 +219,33 @@ def check_phone_link_log(data_dir: Path, window_minutes: int = 30) -> CheckResul
     span_minutes = span_seconds / 60.0
 
     started: dict[str, tuple[float, str]] = {}
+    receive_body_attempts: set[str] = set()
     route_counts: dict[str, int] = defaultdict(int)
     route_latencies_ms: dict[str, list[float]] = defaultdict(list)
     status_5xx: dict[str, int] = defaultdict(int)
+    client_body_drops: dict[str, int] = defaultdict(int)
 
     for ts, attempt, kind, val in recent:
         if kind == "received":
             started[attempt] = (ts, val)
             route_counts[val] += 1
+        elif kind == "upload-failure":
+            if val == "receive-body":
+                receive_body_attempts.add(attempt)
         elif kind == "response":
             info = started.pop(attempt, None)
+            dropped_body = attempt in receive_body_attempts
+            receive_body_attempts.discard(attempt)
             if info:
                 start_ts, route = info
                 if ts >= start_ts:
                     route_latencies_ms[route].append((ts - start_ts) * 1000.0)
-                if val.isdigit() and int(val) >= 500:
-                    status_5xx[route] += 1
+                if val.isdigit():
+                    code = int(val)
+                    if dropped_body or code == 408:
+                        client_body_drops[route] += 1
+                    elif code >= 500:
+                        status_5xx[route] += 1
 
     route_stats = {}
     storm_routes: list[str] = []
@@ -248,6 +261,7 @@ def check_phone_link_log(data_dir: Path, window_minutes: int = 30) -> CheckResul
             "p50_ms": p50,
             "p95_ms": p95,
             "errors_5xx": status_5xx.get(route, 0),
+            "client_body_drops": client_body_drops.get(route, 0),
         }
         # Flag sustained idle/foreground polling storms (>6 req/min over >=2m).
         if route in POLL_CHECK_ROUTES and span_minutes >= 2.0 and count >= 12 and rpm > 6.0:
@@ -256,10 +270,12 @@ def check_phone_link_log(data_dir: Path, window_minutes: int = 30) -> CheckResul
             slow_routes.append(f"{route} (p95={p95}ms)")
 
     total_5xx = sum(status_5xx.values())
+    total_body_drops = sum(client_body_drops.values())
     details = {
         "window_span_minutes": round(span_minutes, 1),
         "total_requests": sum(route_counts.values()),
         "total_5xx": total_5xx,
+        "total_client_body_drops": total_body_drops,
         "polling_storms": storm_routes,
         "slow_read_routes": slow_routes,
         "routes": route_stats,
@@ -271,7 +287,7 @@ def check_phone_link_log(data_dir: Path, window_minutes: int = 30) -> CheckResul
             f"{total_5xx} HTTP 5xx error(s) in recent {round(span_minutes, 1)}m window",
             details,
         )
-    if storm_routes or slow_routes or total_5xx > 0:
+    if storm_routes or slow_routes or total_5xx > 0 or total_body_drops >= 3:
         parts = []
         if storm_routes:
             parts.append("polling storm: " + ", ".join(storm_routes))
@@ -279,11 +295,14 @@ def check_phone_link_log(data_dir: Path, window_minutes: int = 30) -> CheckResul
             parts.append("slow Mac handler: " + ", ".join(slow_routes))
         if total_5xx:
             parts.append(f"5xx={total_5xx}")
+        if total_body_drops:
+            parts.append(f"client_body_drops={total_body_drops}")
         return CheckResult("phone_link_traffic", "WARN", "; ".join(parts), details)
     return CheckResult(
         "phone_link_traffic",
         "PASS",
-        f"{sum(route_counts.values())} reqs over {round(span_minutes, 1)}m; 0 polling storms, 0 5xx",
+        f"{sum(route_counts.values())} reqs over {round(span_minutes, 1)}m; 0 polling storms, 0 5xx"
+        + (f", {total_body_drops} client body drop(s)" if total_body_drops else ""),
         details,
     )
 
@@ -442,6 +461,122 @@ def check_live_today_probe(data_dir: Path, daemon_alive: bool) -> CheckResult:
     )
 
 
+MAC_APP_RSS_WARN_MIB = 1536.0
+MAC_APP_RSS_FAIL_MIB = 3072.0
+MAC_APP_CPU_WARN_PCT = 85.0
+MAC_APP_CPU_FAIL_PCT = 95.0
+
+
+def _sample_mac_app_processes() -> list[dict]:
+    """Return live MoMoAgentMac GUI processes via `ps` (privacy-safe: PID/CPU/RSS only)."""
+    proc = subprocess.run(
+        ["ps", "-axo", "pid=,pcpu=,rss=,comm="],
+        capture_output=True,
+        text=True,
+        timeout=5.0,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return []
+    matches: list[dict] = []
+    for raw_line in proc.stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 3)
+        if len(parts) < 4:
+            continue
+        pid_s, cpu_s, rss_s, comm = parts
+        if not (comm.endswith("/Contents/MacOS/MoMoAgentMac") or comm.endswith("/MoMoAgentMac")):
+            continue
+        try:
+            pid = int(pid_s)
+            cpu_pct = float(cpu_s)
+            rss_mib = round(int(rss_s) / 1024.0, 1)
+        except ValueError:
+            continue
+        matches.append({"pid": pid, "cpu_pct": cpu_pct, "rss_mib": rss_mib})
+    return matches
+
+
+def check_mac_app_process_health(
+    *,
+    sample_fn: Callable[[], list[dict]] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    sample_interval: float = 1.0,
+    platform_name: str | None = None,
+) -> CheckResult:
+    """Detect runaway macOS GUI memory leaks (e.g. SelectionOverlay @autoreleasepool leak)
+    and sustained main-thread CPU livelocks on the running `MoMoAgentMac` process.
+    """
+    plat = sys.platform if platform_name is None else platform_name
+    if plat != "darwin":
+        return CheckResult("mac_app_process", "SKIP", f"Not macOS ({plat})", {})
+
+    sampler = _sample_mac_app_processes if sample_fn is None else sample_fn
+    try:
+        first = sampler()
+    except Exception as exc:
+        return CheckResult(
+            "mac_app_process",
+            "WARN",
+            f"Unable to sample MoMoAgentMac process: {type(exc).__name__}",
+            {"error_type": type(exc).__name__},
+        )
+    if not first:
+        return CheckResult("mac_app_process", "SKIP", "MoMoAgentMac GUI app not running", {})
+
+    # Pick the highest-RSS GUI instance if multiple dev builds are open.
+    primary = max(first, key=lambda p: (p["rss_mib"], p["cpu_pct"]))
+    cpu_samples = [float(primary["cpu_pct"])]
+    rss_mib = float(primary["rss_mib"])
+    pid = int(primary["pid"])
+
+    # Only pay the confirmation sleep when sample 1 shows elevated CPU, keeping healthy runs <300ms.
+    if primary["cpu_pct"] >= MAC_APP_CPU_WARN_PCT:
+        if sample_interval > 0:
+            sleep_fn(sample_interval)
+        try:
+            second = sampler()
+        except Exception:
+            second = []
+        second_match = next((p for p in second if int(p["pid"]) == pid), None)
+        if second_match is not None:
+            cpu_samples.append(float(second_match["cpu_pct"]))
+            rss_mib = max(rss_mib, float(second_match["rss_mib"]))
+
+    sustained_cpu = min(cpu_samples) if len(cpu_samples) >= 2 else 0.0
+    peak_cpu = max(cpu_samples)
+    details = {
+        "pid": pid,
+        "rss_mib": round(rss_mib, 1),
+        "cpu_samples_pct": [round(c, 1) for c in cpu_samples],
+        "sustained_cpu_pct": round(sustained_cpu, 1),
+        "process_count": len(first),
+    }
+
+    if rss_mib >= MAC_APP_RSS_FAIL_MIB or sustained_cpu >= MAC_APP_CPU_FAIL_PCT:
+        return CheckResult(
+            "mac_app_process",
+            "FAIL",
+            f"MoMoAgentMac unhealthy (pid={pid}, rss={rss_mib:.1f} MiB, sustained_cpu={sustained_cpu:.1f}%)",
+            details,
+        )
+    if rss_mib >= MAC_APP_RSS_WARN_MIB or sustained_cpu >= MAC_APP_CPU_WARN_PCT:
+        return CheckResult(
+            "mac_app_process",
+            "WARN",
+            f"MoMoAgentMac elevated load (pid={pid}, rss={rss_mib:.1f} MiB, sustained_cpu={sustained_cpu:.1f}%)",
+            details,
+        )
+    return CheckResult(
+        "mac_app_process",
+        "PASS",
+        f"MoMoAgentMac healthy (pid={pid}, rss={rss_mib:.1f} MiB, cpu={peak_cpu:.1f}%)",
+        details,
+    )
+
+
 def run_doctor(data_dir: Path, window_minutes: int = 30, probe: bool = True) -> dict:
     pid, started_at, alive = _daemon_info(data_dir)
     results = [
@@ -451,6 +586,7 @@ def run_doctor(data_dir: Path, window_minutes: int = 30, probe: bool = True) -> 
         check_desktop_webrtc(data_dir, daemon_started_at=started_at if alive else None),
     ]
     if probe:
+        results.append(check_mac_app_process_health())
         results.append(check_live_today_probe(data_dir, daemon_alive=alive))
     return {
         "daemon_running": alive,

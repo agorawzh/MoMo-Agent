@@ -112,6 +112,7 @@
 
     <string name="task_hint_waiting_computer">Waiting for you to hand back the computer</string>
     <string name="task_hint_waiting_confirm">Waiting for confirmation</string>
+    <string name="task_hint_waiting_external">Waiting for external updates</string>
     <string name="task_hint_queued">Queued</string>
     <string name="task_hint_finalizing">Preparing results</string>
     <string name="task_hint_needs_review">Results need review</string>

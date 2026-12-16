@@ -1,13 +1,241 @@
 import AVFoundation
+import Observation
 import SwiftUI
 import UniformTypeIdentifiers
 import MoMoAgentClient
 import MoMoArchive
+import MoMoAudioDSP
 
 private final class SampleClipPlayerDelegate: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
     var onFinish: (@Sendable () -> Void)?
     func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
         onFinish?()
+    }
+}
+
+private final class NotificationTokenBag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var tokens: [NSObjectProtocol] = []
+
+    func add(_ token: NSObjectProtocol) {
+        lock.withLock { tokens.append(token) }
+    }
+
+    deinit {
+        let copy = lock.withLock {
+            let existing = tokens
+            tokens.removeAll()
+            return existing
+        }
+        for token in copy {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+}
+
+/// Manages single-slot voiceprint preview playback with monotonic request fencing,
+/// UUID-leased earphone capture coordination, and automatic cleanup on app backgrounding
+/// or iOS audio-session interruptions/route loss/media-service resets.
+@MainActor @Observable
+final class VoiceprintSamplePlaybackCoordinator {
+    private(set) var loadingID: String?
+    private(set) var playingID: String?
+
+    @ObservationIgnored private var playAttempt: UInt64 = 0
+    @ObservationIgnored private var activeTask: Task<Void, Never>?
+    @ObservationIgnored private var activeLeaseID: UUID?
+    @ObservationIgnored private var player: AVAudioPlayer?
+    @ObservationIgnored private let delegate = SampleClipPlayerDelegate()
+    @ObservationIgnored private let notificationTokens = NotificationTokenBag()
+
+    private nonisolated static let audioSessionQueue = DispatchQueue(
+        label: "MoMoAgent.voiceprint-preview-audio-session",
+        qos: .userInitiated
+    )
+
+    @ObservationIgnored var onBeforeActivate: (() async -> Void)?
+    @ObservationIgnored var acquireLease: (() async -> UUID?)?
+    @ObservationIgnored var releaseLease: ((UUID) -> Void)?
+    @ObservationIgnored private let activateSession: () async throws -> Void
+    @ObservationIgnored private let deactivateSession: () -> Void
+    @ObservationIgnored private let makePlayer: (Data) async throws -> AVAudioPlayer
+    @ObservationIgnored private let startPlayer: (AVAudioPlayer) -> Bool
+
+    init(
+        onBeforeActivate: (() async -> Void)? = nil,
+        acquireLease: (() async -> UUID?)? = nil,
+        releaseLease: ((UUID) -> Void)? = nil,
+        activateSession: @escaping () async throws -> Void = {
+            try await withCheckedThrowingContinuation { continuation in
+                VoiceprintSamplePlaybackCoordinator.audioSessionQueue.async {
+                    do {
+                        let session = AVAudioSession.sharedInstance()
+                        try session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
+                        try session.setActive(true)
+                        continuation.resume()
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+        },
+        deactivateSession: @escaping () -> Void = {
+            VoiceprintSamplePlaybackCoordinator.audioSessionQueue.async {
+                let session = AVAudioSession.sharedInstance()
+                guard session.category == .playback else { return }
+                try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            }
+        },
+        makePlayer: @escaping (Data) async throws -> AVAudioPlayer = {
+            try await EnhancedPlaybackAudioRenderer.makeEnhancedAudioPlayer(fromRawData: $0)
+        },
+        startPlayer: @escaping (AVAudioPlayer) -> Bool = { $0.play() }
+    ) {
+        self.onBeforeActivate = onBeforeActivate
+        self.acquireLease = acquireLease
+        self.releaseLease = releaseLease
+        self.activateSession = activateSession
+        self.deactivateSession = deactivateSession
+        self.makePlayer = makePlayer
+        self.startPlayer = startPlayer
+        installAudioSessionObservers()
+    }
+
+    func toggle(
+        id: String,
+        fetchAudio: @escaping () async throws -> Data,
+        onFailure: @escaping (String) -> Void
+    ) {
+        // Clicking the currently playing or currently loading item cancels and releases its lease immediately.
+        if playingID == id || loadingID == id {
+            stop()
+            return
+        }
+        stop()
+        playAttempt &+= 1
+        let attempt = playAttempt
+        loadingID = id
+        activeTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.playAttempt == attempt {
+                    self.loadingID = nil
+                    self.activeTask = nil
+                }
+            }
+            var acquiredLease: UUID?
+            var activatedAudioSession = false
+            do {
+                let data = try await fetchAudio()
+                guard self.playAttempt == attempt, !Task.isCancelled else { return }
+                let builtPlayer = try await self.makePlayer(data)
+                guard self.playAttempt == attempt, !Task.isCancelled else { return }
+
+                // Acquire the voiceprint lease BEFORE stopping main playback so earphone.audioSessionLeases
+                // transitions smoothly {playback} -> {playback, vp} -> {vp} without dropping to 0 and churning HFP.
+                let lease = await self.acquireLease?()
+                guard self.playAttempt == attempt, !Task.isCancelled else {
+                    if let lease { self.releaseLease?(lease) }
+                    return
+                }
+                acquiredLease = lease
+                self.activeLeaseID = lease
+
+                await self.onBeforeActivate?()
+                guard self.playAttempt == attempt, !Task.isCancelled else {
+                    self.releaseOwnedResources(lease: acquiredLease, deactivateAudio: false)
+                    return
+                }
+
+                try await self.activateSession()
+                activatedAudioSession = true
+                guard self.playAttempt == attempt, !Task.isCancelled else {
+                    self.releaseOwnedResources(lease: acquiredLease, deactivateAudio: true)
+                    return
+                }
+
+                self.delegate.onFinish = { [weak self] in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.playAttempt == attempt else { return }
+                        self.stop()
+                    }
+                }
+                builtPlayer.delegate = self.delegate
+                guard self.startPlayer(builtPlayer) else {
+                    self.releaseOwnedResources(lease: acquiredLease, deactivateAudio: true)
+                    onFailure("无法播放音频。")
+                    return
+                }
+                self.player = builtPlayer
+                self.playingID = id
+                self.loadingID = nil
+            } catch is CancellationError {
+                self.releaseOwnedResources(lease: acquiredLease, deactivateAudio: activatedAudioSession)
+            } catch {
+                self.releaseOwnedResources(lease: acquiredLease, deactivateAudio: activatedAudioSession)
+                if self.playAttempt == attempt {
+                    onFailure(error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    func handleScenePhaseChange(_ phase: ScenePhase) {
+        if phase != .active {
+            stop()
+        }
+    }
+
+    func stop() {
+        playAttempt &+= 1
+        activeTask?.cancel()
+        activeTask = nil
+        loadingID = nil
+        let hadPlayer = (playingID != nil || player != nil)
+        playingID = nil
+        player?.delegate = nil
+        player?.stop()
+        player = nil
+        if hadPlayer {
+            deactivateSession()
+        }
+        if let lease = activeLeaseID {
+            activeLeaseID = nil
+            releaseLease?(lease)
+        }
+    }
+
+    private func releaseOwnedResources(lease: UUID?, deactivateAudio: Bool) {
+        if deactivateAudio {
+            deactivateSession()
+        }
+        if let lease, activeLeaseID == lease {
+            activeLeaseID = nil
+            releaseLease?(lease)
+        }
+    }
+
+    private func installAudioSessionObservers() {
+        let center = NotificationCenter.default
+        notificationTokens.add(
+            center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: nil) { [weak self] note in
+                guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                      AVAudioSession.InterruptionType(rawValue: raw) == .began else { return }
+                Task { @MainActor [weak self] in self?.stop() }
+            }
+        )
+        notificationTokens.add(
+            center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: nil) { [weak self] note in
+                guard let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                      AVAudioSession.RouteChangeReason(rawValue: raw) == .oldDeviceUnavailable else { return }
+                Task { @MainActor [weak self] in self?.stop() }
+            }
+        )
+        notificationTokens.add(
+            center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: nil) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.stop() }
+            }
+        )
     }
 }
 
@@ -17,7 +245,11 @@ struct SpeakerProfilesView: View {
     var remoteAgent: PhoneRemoteAgent? = nil
     var uploader: AudioUploadCoordinator? = nil
     var onSpeakersChanged: (() async -> Void)? = nil
+    var onBeforePreviewPlayback: (() async -> Void)? = nil
+    var acquireAudioSessionLease: (() async -> UUID?)? = nil
+    var releaseAudioSessionLease: ((UUID) -> Void)? = nil
 
+    @Environment(\.scenePhase) private var scenePhase
     @State private var macProfiles: [VoiceprintProfile] = []
     @State private var localPeople: [SpeakerProfile] = []
     @State private var loaded = false
@@ -30,10 +262,7 @@ struct SpeakerProfilesView: View {
     @State private var selectedProfile: VoiceprintProfile?
     @State private var deletingMacProfile: VoiceprintProfile?
 
-    @State private var loadingPlayID: String?
-    @State private var playingProfileID: String?
-    @State private var listPlayer: AVAudioPlayer?
-    @State private var listPlayerDelegate = SampleClipPlayerDelegate()
+    @State private var listPreview = VoiceprintSamplePlaybackCoordinator()
 
     private var isConnectedToMac: Bool { remoteAgent?.backendDataClient != nil }
     private var ownerProfile: VoiceprintProfile? { macProfiles.first(where: \.isOwner) }
@@ -62,6 +291,7 @@ struct SpeakerProfilesView: View {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Menu {
                         Button {
+                            listPreview.stop()
                             showingOnboarding = true
                         } label: {
                             Label("录下我的声音", systemImage: "mic")
@@ -84,6 +314,7 @@ struct SpeakerProfilesView: View {
                     .accessibilityIdentifier("speaker.more.menu")
 
                     Button {
+                        listPreview.stop()
                         showingNewPerson = true
                     } label: {
                         Image(systemName: "plus")
@@ -93,9 +324,15 @@ struct SpeakerProfilesView: View {
                 }
             }
         }
-        .task { await reload() }
+        .task {
+            configurePreviewCoordinator()
+            await reload()
+        }
         .refreshable { await reload() }
-        .onDisappear { stopListPlayback() }
+        .onChange(of: scenePhase) { _, phase in
+            listPreview.handleScenePhaseChange(phase)
+        }
+        .onDisappear { listPreview.stop() }
         .sheet(isPresented: $showingOnboarding) {
             if let remoteAgent {
                 NavigationStack {
@@ -136,6 +373,9 @@ struct SpeakerProfilesView: View {
                     remoteAgent: remoteAgent,
                     client: client,
                     profile: profile,
+                    onBeforePreviewPlayback: onBeforePreviewPlayback,
+                    acquireAudioSessionLease: acquireAudioSessionLease,
+                    releaseAudioSessionLease: releaseAudioSessionLease,
                     onChanged: {
                         await reload()
                         await uploader?.syncRemoteTranscriptsFromMac(force: true)
@@ -166,6 +406,7 @@ struct SpeakerProfilesView: View {
         if ownerProfile == nil || (ownerProfile?.sampleCount ?? 0) == 0 {
             Section {
                 Button {
+                    listPreview.stop()
                     showingOnboarding = true
                 } label: {
                     HStack(spacing: 12) {
@@ -220,10 +461,10 @@ struct SpeakerProfilesView: View {
 
     private func rosterRow(_ person: VoiceprintProfile) -> some View {
         let firstClip = person.samples.first(where: \.hasClip)
-        let isPlaying = (playingProfileID == person.id)
+        let isPlaying = (listPreview.playingID == person.id)
         return HStack(spacing: 12) {
             Button {
-                stopListPlayback()
+                listPreview.stop()
                 selectedProfile = person
             } label: {
                 HStack(spacing: 12) {
@@ -264,10 +505,10 @@ struct SpeakerProfilesView: View {
 
             if let sample = firstClip {
                 Button {
-                    Task { await toggleListPlay(profile: person, sample: sample) }
+                    toggleListPlay(profile: person, sample: sample)
                 } label: {
                     Group {
-                        if loadingPlayID == person.id {
+                        if listPreview.loadingID == person.id {
                             ProgressView().controlSize(.small)
                         } else {
                             Image(systemName: isPlaying ? "stop.circle.fill" : "play.circle.fill")
@@ -279,7 +520,7 @@ struct SpeakerProfilesView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(isPlaying ? "停止试听" : "试听\(person.name)")
+                .accessibilityLabel(isPlaying || listPreview.loadingID == person.id ? "停止试听" : "试听\(person.name)")
                 .accessibilityIdentifier("speaker.row.play.\(person.id)")
             }
 
@@ -304,45 +545,24 @@ struct SpeakerProfilesView: View {
         }
     }
 
-    private func toggleListPlay(profile: VoiceprintProfile, sample: VoiceprintSample) async {
-        guard let client = remoteAgent?.backendDataClient else { return }
-        if playingProfileID == profile.id {
-            stopListPlayback()
-            return
-        }
-        stopListPlayback()
-        loadingPlayID = profile.id
-        defer { if loadingPlayID == profile.id { loadingPlayID = nil } }
-        do {
-            let data = try await client.fetchVoiceprintSampleAudio(profileID: profile.id, sampleID: sample.id)
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
-            try session.setActive(true)
-            let player = try AVAudioPlayer(data: data)
-            let pid = profile.id
-            listPlayerDelegate.onFinish = {
-                Task { @MainActor in
-                    if playingProfileID == pid {
-                        stopListPlayback()
-                    }
-                }
-            }
-            player.delegate = listPlayerDelegate
-            guard player.play() else { return }
-            listPlayer = player
-            playingProfileID = profile.id
-        } catch {
-            failure = error.localizedDescription
-        }
+    private func configurePreviewCoordinator() {
+        listPreview.onBeforeActivate = onBeforePreviewPlayback
+        listPreview.acquireLease = acquireAudioSessionLease
+        listPreview.releaseLease = releaseAudioSessionLease
     }
 
-    private func stopListPlayback() {
-        listPlayer?.stop()
-        listPlayer = nil
-        if playingProfileID != nil {
-            playingProfileID = nil
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        }
+    private func toggleListPlay(profile: VoiceprintProfile, sample: VoiceprintSample) {
+        guard let client = remoteAgent?.backendDataClient else { return }
+        configurePreviewCoordinator()
+        listPreview.toggle(
+            id: profile.id,
+            fetchAudio: {
+                try await client.fetchVoiceprintSampleAudio(profileID: profile.id, sampleID: sample.id)
+            },
+            onFailure: { message in
+                failure = message
+            }
+        )
     }
 
     private func reload() async {
@@ -366,7 +586,7 @@ struct SpeakerProfilesView: View {
 
     private func deleteMacProfile(_ profile: VoiceprintProfile) async {
         guard let client = remoteAgent?.backendDataClient else { return }
-        stopListPlayback()
+        listPreview.stop()
         do {
             try await client.deleteVoiceprintProfile(id: profile.id)
             await reload()
@@ -459,9 +679,13 @@ private struct MacVoiceprintPersonDetailSheet: View {
     let remoteAgent: PhoneRemoteAgent
     let client: AgentClient
     @State var profile: VoiceprintProfile
+    var onBeforePreviewPlayback: (() async -> Void)? = nil
+    var acquireAudioSessionLease: (() async -> UUID?)? = nil
+    var releaseAudioSessionLease: ((UUID) -> Void)? = nil
     let onChanged: () async -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @State private var name: String = ""
     @State private var aliasesText: String = ""
     @State private var notes: String = ""
@@ -470,10 +694,7 @@ private struct MacVoiceprintPersonDetailSheet: View {
     @State private var showingRecorder = false
     @State private var statusBanner: String?
     @State private var error: String?
-    @State private var loadingSampleID: String?
-    @State private var playingSampleID: String?
-    @State private var samplePlayer: AVAudioPlayer?
-    @State private var playerDelegate = SampleClipPlayerDelegate()
+    @State private var samplePreview = VoiceprintSamplePlaybackCoordinator()
 
     var body: some View {
         NavigationStack {
@@ -504,24 +725,23 @@ private struct MacVoiceprintPersonDetailSheet: View {
                         HStack(spacing: 12) {
                             if sample.hasClip {
                                 Button {
-                                    Task { await toggleSamplePlayback(sample) }
+                                    toggleSamplePlayback(sample)
                                 } label: {
                                     Group {
-                                        if loadingSampleID == sample.id {
+                                        if samplePreview.loadingID == sample.id {
                                             ProgressView().controlSize(.small)
                                         } else {
-                                            Image(systemName: playingSampleID == sample.id ? "stop.circle.fill" : "play.circle.fill")
+                                            Image(systemName: samplePreview.playingID == sample.id ? "stop.circle.fill" : "play.circle.fill")
                                                 .font(.title3)
-                                                .foregroundStyle(playingSampleID == sample.id ? MoMoPalette.success : MoMoPalette.ink)
+                                                .foregroundStyle(samplePreview.playingID == sample.id ? MoMoPalette.success : MoMoPalette.ink)
                                         }
                                     }
                                     .frame(width: 34, height: 34)
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
-                                .accessibilityLabel(playingSampleID == sample.id ? "停止试听" : "试听")
+                                .accessibilityLabel(samplePreview.playingID == sample.id || samplePreview.loadingID == sample.id ? "停止试听" : "试听")
                                 .accessibilityIdentifier("voiceprint.sample.play.\(sample.id)")
-                                .disabled(loadingSampleID != nil && loadingSampleID != sample.id)
                             }
                             Text(String(format: "%.1fs", sample.cleanSeconds))
                                 .monospacedDigit()
@@ -540,7 +760,7 @@ private struct MacVoiceprintPersonDetailSheet: View {
                     }
 
                     Button {
-                        stopSamplePlayback()
+                        samplePreview.stop()
                         showingRecorder = true
                     } label: {
                         Label("录制一段", systemImage: "mic")
@@ -582,8 +802,12 @@ private struct MacVoiceprintPersonDetailSheet: View {
                 name = profile.name
                 aliasesText = profile.aliases.joined(separator: ", ")
                 notes = profile.notes
+                configureSamplePreviewCoordinator()
             }
-            .onDisappear { stopSamplePlayback() }
+            .onChange(of: scenePhase) { _, phase in
+                samplePreview.handleScenePhaseChange(phase)
+            }
+            .onDisappear { samplePreview.stop() }
             .sheet(isPresented: $showingRecorder) {
                 NavigationStack {
                     VoiceprintOnboardingView(
@@ -696,6 +920,7 @@ private struct MacVoiceprintPersonDetailSheet: View {
     }
 
     private func deleteSample(_ sample: VoiceprintSample) async {
+        samplePreview.stop()
         saving = true; error = nil
         defer { saving = false }
         do {
@@ -710,49 +935,23 @@ private struct MacVoiceprintPersonDetailSheet: View {
         }
     }
 
-    private func toggleSamplePlayback(_ sample: VoiceprintSample) async {
-        if playingSampleID == sample.id {
-            stopSamplePlayback()
-            return
-        }
-        stopSamplePlayback()
-        loadingSampleID = sample.id
-        error = nil
-        defer { if loadingSampleID == sample.id { loadingSampleID = nil } }
-        do {
-            let data = try await client.fetchVoiceprintSampleAudio(profileID: profile.id, sampleID: sample.id)
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
-            try session.setActive(true)
-            let player = try AVAudioPlayer(data: data)
-            let sampleID = sample.id
-            playerDelegate.onFinish = {
-                Task { @MainActor in
-                    if playingSampleID == sampleID {
-                        playingSampleID = nil
-                        samplePlayer = nil
-                        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-                    }
-                }
-            }
-            player.delegate = playerDelegate
-            guard player.play() else {
-                error = "无法播放音频。"
-                return
-            }
-            samplePlayer = player
-            playingSampleID = sample.id
-        } catch {
-            self.error = error.localizedDescription
-        }
+    private func configureSamplePreviewCoordinator() {
+        samplePreview.onBeforeActivate = onBeforePreviewPlayback
+        samplePreview.acquireLease = acquireAudioSessionLease
+        samplePreview.releaseLease = releaseAudioSessionLease
     }
 
-    private func stopSamplePlayback() {
-        samplePlayer?.stop()
-        samplePlayer = nil
-        if playingSampleID != nil {
-            playingSampleID = nil
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        }
+    private func toggleSamplePlayback(_ sample: VoiceprintSample) {
+        configureSamplePreviewCoordinator()
+        error = nil
+        samplePreview.toggle(
+            id: sample.id,
+            fetchAudio: {
+                try await client.fetchVoiceprintSampleAudio(profileID: profile.id, sampleID: sample.id)
+            },
+            onFailure: { message in
+                self.error = message
+            }
+        )
     }
 }

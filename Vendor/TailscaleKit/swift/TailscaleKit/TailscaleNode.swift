@@ -93,6 +93,13 @@ public actor TailscaleNode {
         guard TsnetMoMoSetProxy(mode, address) == 0 else { throw TailscaleError.invalidProxyAddress }
     }
 
+    /// Redirects fatal Go runtime crashes/panics to a local file so post-mortem diagnostics
+    /// survive platforms where stderr is discarded (e.g. iOS TestFlight).
+    @discardableResult
+    public nonisolated static func configureCrashLog(path: String) -> Bool {
+        TsnetMoMoSetCrashLogPath(path) == 0
+    }
+
     /// Handle to the underlying Tailscale server.  Use this when instantiating
     /// new IncomingConnections or OutgoingConnections
     public private(set) var tailscale: TailscaleHandle?

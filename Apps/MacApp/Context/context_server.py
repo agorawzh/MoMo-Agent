@@ -29,10 +29,12 @@ from connectors import (
     ComposioKeyRejectedError,
     ConnectorError,
     _EMAIL_OAUTH,
+    _FEISHU_OAUTH,
     start_email_oauth,
     update_email_key,
     refresh_email_oauth,
     connectors_status,
+    has_connector_config,
     disconnect_connector,
     list_connector_items,
     read_connector_item,
@@ -51,6 +53,9 @@ class ContextService:
         self.key = (self.data / "api-key").read_text().strip()
         self.memory = MoMoMemory(self.data)
         self.stopped = threading.Event()
+        self._connector_sync_lock = threading.Lock()
+        self._pending_connectors: set[str] = set()
+        self._connector_wake = threading.Event()
         self.illustration_wake = threading.Event()
         self.illustration_manual = threading.Event()
         self.audio_wake = threading.Event()
@@ -642,9 +647,9 @@ class ContextService:
                         threading.Thread(target=self.dispatch_summaries, daemon=True, name="momo-summary-dispatch"),
                         threading.Thread(target=self.dispatch_audio_transcription, daemon=True, name="momo-audio-transcription")]
         self.threads.append(threading.Thread(target=self.dispatch_illustrations, daemon=True, name='momo-life-illustrations'))
+        self.threads.append(threading.Thread(target=self.dispatch_connectors, daemon=True, name="momo-connector-sync"))
 
     def start(self):
-        self._connector_sync_lock = threading.Lock()
         try:
             store = ContextStore(self.directory)
             try:
@@ -708,30 +713,35 @@ class ContextService:
         threading.Thread(target=_run, daemon=True, name="momo-voiceprint-rematch").start()
 
     def trigger_connector_sync(self, connector: str = "all") -> None:
-        lock = getattr(self, "_connector_sync_lock", None)
-        if lock is None:
-            self._connector_sync_lock = threading.Lock()
-            lock = self._connector_sync_lock
-        if not lock.acquire(blocking=False):
-            return
+        # An OAuth callback can arrive while periodic sync is reading the previous
+        # credentials. Preserve one follow-up per connector instead of dropping it.
+        with self._connector_sync_lock:
+            self._pending_connectors.add(connector)
+            self._connector_wake.set()
 
-        def _run():
+    def dispatch_connectors(self):
+        while True:
+            self._connector_wake.wait()
+            with self._connector_sync_lock:
+                if self.stopped.is_set():
+                    return
+                connector = self._pending_connectors.pop() if len(self._pending_connectors) == 1 else "all"
+                self._pending_connectors.clear()
+                self._connector_wake.clear()
             try:
                 store = ContextStore(self.directory)
                 try:
                     sync_connectors(self.data, store, connector)
                 finally:
                     store.close()
-            except Exception:
-                pass
-            finally:
-                lock.release()
-
-        threading.Thread(target=_run, daemon=True, name=f"momo-connector-sync-{connector}").start()
+            except Exception as exc:
+                logging.warning("MoMo connector sync failed: %s", type(exc).__name__)
 
     def close(self):
         _EMAIL_OAUTH.stop()
+        _FEISHU_OAUTH.stop()
         self.stopped.set()
+        self._connector_wake.set()
         self.illustration_wake.set()
         self.audio_wake.set()
         if self.threads[0].is_alive():
@@ -854,7 +864,8 @@ class ContextService:
                     self.maybe_emit_life_pulse(store, now=now)
                 if time.monotonic() >= getattr(self, "next_connector_sync", 0):
                     self.next_connector_sync = time.monotonic() + 900
-                    self.trigger_connector_sync("all")
+                    if has_connector_config(self.data):
+                        self.trigger_connector_sync("all")
                 blocked = self.background_provider_paused(now)
                 # Reconcile a known active run once even while the provider is unavailable.
                 # Parked or unadmitted work becomes eligible again only after recovery.

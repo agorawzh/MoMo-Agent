@@ -368,6 +368,7 @@ final class AudioPlaybackController {
         await clearNative()
         if deactivateImmediately {
             audioSession.deactivateHardwareImmediately()
+            audioSession.clearEnhancedWAVCache()
         }
         // A canceled envelope reader must finish releasing its own file lease before close returns.
         // Keep it discoverable for another concurrent stop; never clear a newer target's reader.

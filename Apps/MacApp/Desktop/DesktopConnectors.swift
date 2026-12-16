@@ -1,10 +1,31 @@
 import AppKit
 import SwiftUI
 
+private struct FeishuAuthorization: Decodable {
+    let authorize_url: URL
+    let redirect_uri: String
+    let expires_at: Double
+}
+
+private extension View {
+    func watchFeishuAuthorization(until deadline: Double?, refresh: @escaping @MainActor () async -> Void) -> some View {
+        task(id: deadline) {
+            guard let deadline else { return }
+            repeat {
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                await refresh()
+            } while !Task.isCancelled && Date.now.timeIntervalSince1970 < deadline
+        }
+    }
+}
+
 private struct ConnectorsStatusResponse: Decodable {
     struct FeishuStatus: Decodable {
         let enabled: Bool
         let connected: Bool
+        let pending: Bool?
+        let expires_at: Double?
+        let redirect_uri: String?
         let domain: String
         let app_id: String
         let has_secret: Bool
@@ -47,7 +68,7 @@ struct DesktopConnectorsView: View {
     @State private var feishuDomain = "feishu"
     @State private var feishuAppID = ""
     @State private var feishuAppSecret = ""
-    @State private var awaitingFeishuOAuth = false
+    @State private var feishuDeadline: Double?
     @State private var feishuRedirectURI = ""
 
     var body: some View {
@@ -57,7 +78,7 @@ struct DesktopConnectorsView: View {
                 if expandFeishuManual {
                     feishuManualFields
                 }
-                if awaitingFeishuOAuth, !feishuRedirectURI.isEmpty {
+                if feishuDeadline != nil, !feishuRedirectURI.isEmpty {
                     feishuCallbackRow
                 }
             } header: {
@@ -83,6 +104,7 @@ struct DesktopConnectorsView: View {
         }
         .formStyle(.grouped)
         .task { await refreshStatus(hydrateFields: true) }
+        .watchFeishuAuthorization(until: feishuDeadline) { await refreshStatus(hydrateFields: false) }
     }
 
     // MARK: - Feishu
@@ -100,6 +122,9 @@ struct DesktopConnectorsView: View {
                     Text(connectedMeta(label: fs.account_label.isEmpty ? fs.app_id : fs.account_label, count: fs.item_count, synced: fs.last_synced))
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
+                }
+                if fs?.pending == true {
+                    Text("等待飞书授权").font(.caption)
                 } else if let err = fs?.last_error, !err.isEmpty {
                     Text(err)
                         .font(.system(size: 11))
@@ -200,7 +225,7 @@ struct DesktopConnectorsView: View {
             return
         }
         let prompt = reconnect
-            ? "帮我检查一下飞书连接器的状态和同步情况，有问题的话按 connectors-setup skill 顺手帮我修好。"
+            ? "帮我检查一下飞书连接器的状态和同步情况，如有问题请帮我修好，需要我授权时告诉我。"
             : "帮我接入飞书连接器，只读同步我的飞书群聊消息和云文档。"
         do {
             try store.enqueueIndependentMessage(prompt)
@@ -228,9 +253,19 @@ struct DesktopConnectorsView: View {
                 if !fs.app_id.isEmpty { feishuAppID = fs.app_id }
 
             }
-            if decoded.connectors.feishu.connected {
-                awaitingFeishuOAuth = false
+            let fs = decoded.connectors.feishu
+            let wasWaiting = feishuDeadline != nil
+            feishuDeadline = fs.pending == true ? fs.expires_at : nil
+            feishuRedirectURI = fs.redirect_uri ?? ""
+            if fs.pending == true {
+                expandFeishuManual = true
+            } else if wasWaiting, let error = fs.last_error {
+                errorMessage = error
+            } else if fs.connected {
+                feishuAppSecret = ""
                 expandFeishuManual = false
+            } else if wasWaiting {
+                errorMessage = "飞书授权已中断，请重新授权。"
             }
         } catch {
             errorMessage = error.localizedDescription
@@ -245,19 +280,11 @@ struct DesktopConnectorsView: View {
             var payload: [String: Any] = ["domain": feishuDomain, "app_id": feishuAppID]
             if !feishuAppSecret.isEmpty { payload["app_secret"] = feishuAppSecret }
             let data = try await model.contextAPIRequest(path: "/v1/connectors/feishu/oauth/start", method: "POST", body: payload)
-            if let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let urlStr = obj["authorize_url"] as? String,
-               let url = URL(string: urlStr) {
-                feishuRedirectURI = (obj["redirect_uri"] as? String) ?? ""
-                awaitingFeishuOAuth = true
-                NSWorkspace.shared.open(url)
-                Task {
-                    for _ in 0..<60 {
-                        try? await Task.sleep(for: .seconds(2))
-                        if !awaitingFeishuOAuth { break }
-                        await refreshStatus(hydrateFields: false)
-                    }
-                }
+            let authorization = try JSONDecoder().decode(FeishuAuthorization.self, from: data)
+            feishuRedirectURI = authorization.redirect_uri
+            feishuDeadline = authorization.expires_at
+            if !NSWorkspace.shared.open(authorization.authorize_url) {
+                errorMessage = "无法打开浏览器，请设置默认浏览器后重新授权。"
             }
         } catch {
             errorMessage = error.localizedDescription
@@ -269,8 +296,13 @@ struct DesktopConnectorsView: View {
         errorMessage = nil
         defer { busyConnector = nil }
         do {
-            _ = try await model.contextAPIRequest(path: "/v1/connectors/sync", method: "POST", body: ["connector": connector])
+            let data = try await model.contextAPIRequest(path: "/v1/connectors/sync", method: "POST", body: ["connector": connector])
+            let result = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            let sync = (result?["results"] as? [String: [String: Any]])?[connector]
             await refreshStatus(hydrateFields: false)
+            if let message = (sync?["error"] ?? sync?["warning"]) as? String {
+                errorMessage = message
+            }
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -312,7 +344,7 @@ struct DesktopOnboardingConnectors: View {
     @State private var feishuDomain = "feishu"
     @State private var feishuAppID = ""
     @State private var feishuAppSecret = ""
-    @State private var awaitingFeishuOAuth = false
+    @State private var feishuDeadline: Double?
     @State private var feishuRedirectURI = ""
 
     private var anyConnected: Bool {
@@ -351,7 +383,7 @@ struct DesktopOnboardingConnectors: View {
                         SecureField("", text: $feishuAppSecret, prompt: Text("App Secret"))
                             .labelsHidden()
                             .textFieldStyle(.roundedBorder)
-                        if awaitingFeishuOAuth, !feishuRedirectURI.isEmpty {
+                        if feishuDeadline != nil, !feishuRedirectURI.isEmpty {
                             HStack(spacing: 6) {
                                 ProgressView().controlSize(.mini)
                                 Text(feishuRedirectURI)
@@ -412,6 +444,7 @@ struct DesktopOnboardingConnectors: View {
         }
         .multilineTextAlignment(.center)
         .task { await refreshStatus() }
+        .watchFeishuAuthorization(until: feishuDeadline) { await refreshStatus() }
     }
 
     @ViewBuilder
@@ -483,9 +516,19 @@ struct DesktopOnboardingConnectors: View {
             let data = try await model.contextAPIRequest(path: "/v1/connectors")
             let decoded = try JSONDecoder().decode(ConnectorsStatusResponse.self, from: data)
             status = decoded
-            if decoded.connectors.feishu.connected {
-                awaitingFeishuOAuth = false
+            let fs = decoded.connectors.feishu
+            let wasWaiting = feishuDeadline != nil
+            feishuDeadline = fs.pending == true ? fs.expires_at : nil
+            feishuRedirectURI = fs.redirect_uri ?? ""
+            if fs.pending == true {
+                expandFeishu = true
+            } else if wasWaiting, let error = fs.last_error {
+                errorMessage = error
+            } else if fs.connected {
+                feishuAppSecret = ""
                 expandFeishu = false
+            } else if wasWaiting {
+                errorMessage = "飞书授权已中断，请重新授权。"
             }
         } catch {
             errorMessage = error.localizedDescription
@@ -500,19 +543,11 @@ struct DesktopOnboardingConnectors: View {
             var payload: [String: Any] = ["domain": feishuDomain, "app_id": feishuAppID]
             if !feishuAppSecret.isEmpty { payload["app_secret"] = feishuAppSecret }
             let data = try await model.contextAPIRequest(path: "/v1/connectors/feishu/oauth/start", method: "POST", body: payload)
-            if let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let urlStr = obj["authorize_url"] as? String,
-               let url = URL(string: urlStr) {
-                feishuRedirectURI = (obj["redirect_uri"] as? String) ?? ""
-                awaitingFeishuOAuth = true
-                NSWorkspace.shared.open(url)
-                Task {
-                    for _ in 0..<60 {
-                        try? await Task.sleep(for: .seconds(2))
-                        if !awaitingFeishuOAuth { break }
-                        await refreshStatus()
-                    }
-                }
+            let authorization = try JSONDecoder().decode(FeishuAuthorization.self, from: data)
+            feishuRedirectURI = authorization.redirect_uri
+            feishuDeadline = authorization.expires_at
+            if !NSWorkspace.shared.open(authorization.authorize_url) {
+                errorMessage = "无法打开浏览器，请设置默认浏览器后重新授权。"
             }
         } catch {
             errorMessage = error.localizedDescription

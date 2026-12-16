@@ -1,4 +1,4 @@
-import { $ as settled, A as MandateBasis, B as TicketEndBy, C as Decision, D as Follow, E as Execution, F as Thread, G as followupOwners, H as TicketOutcome, I as ThreadFact, J as latestReport, K as isoTime, L as ThreadFacts, M as ReportState, N as Strength, O as FollowupRecords, P as Text, Q as runningAssignment, R as ThreadRef, S as ChannelRef, T as Evaluation, U as Trigger, V as TicketInput, W as TriggerDisposition, X as reached, Y as liveTicket, Z as readUntil, _ as ActorRef, a as DomainEvent, at as ReasonCode, b as AssignmentState, c as GateResult, ct as Config, d as Policy, et as threadKey, f as ReplyStatus, g as AcceptMode, h as SourceScope, i as Candidate, it as Reason, j as PolicyEffect, k as Mandate, l as OutboundMessage, lt as Deployment, m as ScopeResult, n as AssessmentOutcome, nt as waitsForPerson, o as DomainEvents, ot as reasonText, p as Repositories, q as latestAssignment, r as Assessor, rt as REASONS, s as Executor, st as said, t as ReceiveResult, tt as ticketOutcome, u as Outbox, ut as DeploymentConfig, v as AdmissionCell, w as DecisionKind, x as Attention, y as Assignment, z as Ticket } from "./intake-CmKFOCsP.js";
+import { $ as runningAssignment, A as MandateBasis, B as TicketEndBy, C as Decision, D as Follow, E as Execution, F as Thread, G as followupOwners, H as TicketOutcome, I as ThreadFact, J as latestReport, K as isoTime, L as ThreadFacts, M as ReportState, N as Strength, O as FollowupRecords, P as Text, Q as resultTriggerId, R as ThreadRef, S as ChannelRef, T as Evaluation, U as Trigger, V as TicketInput, W as TriggerDisposition, X as reached, Y as liveTicket, Z as readUntil, _ as ActorRef, a as DomainEvent, at as Reason, b as AssignmentState, c as GateResult, ct as said, d as Policy, dt as DeploymentConfig, et as settled, f as ReplyStatus, g as AcceptMode, h as SourceScope, i as Candidate, it as REASONS, j as PolicyEffect, k as Mandate, l as OutboundMessage, lt as Config, m as ScopeResult, n as AssessmentOutcome, nt as ticketOutcome, o as DomainEvents, ot as ReasonCode, p as Repositories, q as latestAssignment, r as Assessor, rt as waitsForPerson, s as Executor, st as reasonText, t as ReceiveResult, tt as threadKey, u as Outbox, ut as Deployment, v as AdmissionCell, w as DecisionKind, x as Attention, y as Assignment, z as Ticket } from "./intake-DAyYyWTD.js";
 import { Context } from "@deepseek-ai/cordis";
 //#region src/core/part.d.ts
 interface EngineOptions {
@@ -56,6 +56,8 @@ interface WorkerReport {
   answers?: string;
   /** The worker supplied a final failure message for the chat outbox. */
   finalFailure?: boolean;
+  /** Executor-originated failure: authorize an owner-facing answer while keeping the ticket open for recovery or grace settlement. */
+  executorFailure?: true;
 }
 //#endregion
 //#region src/core/evals.d.ts
@@ -140,6 +142,8 @@ declare class Engine {
    * is not ready, completed, merged, or dropped.
    */
   reply(request: ReplyRequest): Reply;
+  /** Re-enqueue active in-flight evaluations onto a newly rotated main Session. */
+  requeueInFlightEvals(): void;
   /** The assessor delivered an Eval's candidate to its Session: the Eval's deadline counts from now. */
   candidateDelivered(evalId: string): void;
   /**
@@ -158,6 +162,34 @@ declare class Engine {
    */
   unsubscribe(thread: string): boolean;
   /**
+   * Actively wake, steer, request status from, or resume an open ticket's worker session, optionally clearing stale attention.
+   * @throws UserError when the ticket is unknown or ended.
+   */
+  nudgeTicket(ticketId: string, options: {
+    mode: 'status' | 'resume' | 'steer';
+    instruction?: string;
+    clearAttention?: boolean;
+  }): {
+    action: "retried" | "delivered" | "observed";
+    clearedAttention: boolean;
+    ticket: Ticket;
+  };
+  /**
+   * Actively close an open ticket (e.g. superseded, obsolete, duplicate, or stale-attention session).
+   */
+  closeTicket(ticketId: string, options: {
+    outcome: 'completed' | 'stopped' | 'dropped';
+    reason: string;
+    supersededBy?: string;
+    expectedUpdatedAt?: string;
+    notifyText?: string;
+  }): {
+    closed: boolean;
+    alreadyEnded?: true;
+    unchanged?: true;
+    ticket: Ticket;
+  };
+  /**
    * A person stops a ticket, which withdraws its Mandate: it ends and receives nothing more.
    * @throws UserError when the ticket is unknown.
    */
@@ -168,7 +200,7 @@ declare class Engine {
    * @throws UserError when the ticket is unknown, has ended, or is not retryable.
    */
   retryTicket(ticketId: string): Ticket;
-  settleFailure(id: string, updatedAt: string, count: number, recover: boolean): "failed" | "retried" | "unchanged";
+  settleFailure(id: string, updatedAt: string, count: number, recover: boolean, graceMs?: number): "failed" | "retried" | "unchanged";
   /**
    * The Executor's fact that an Assignment runs; the Inputs that wait for it go out.
    * @throws UserError when the ticket is unknown.
@@ -238,9 +270,9 @@ declare class Engine {
 /** What Sources ask and tell the Engine. */
 type EngineForSources = Pick<Engine, 'receive' | 'bindThread' | 'threadClosed'>;
 /** What the main Session asks of the Engine. */
-type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'>;
+type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note' | 'nudgeTicket' | 'closeTicket'>;
 /** What people ask of the Engine, through the panel or the main Session. */
-type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'settleFailure' | 'reevaluate' | 'unsubscribe' | 'dismiss'>;
+type EngineForPeople = Pick<Engine, 'stopTicket' | 'closeTicket' | 'retryTicket' | 'settleFailure' | 'reevaluate' | 'unsubscribe' | 'dismiss'>;
 /** What Settings tells the Engine. */
 type EngineForSettings = Pick<Engine, 'policyChanged'>;
 /** What the Executor tells the Engine, and what its workers ask of it. */
@@ -257,6 +289,8 @@ declare const USER_ERRORS: {
   readonly unknownPromptRevision: readonly ["missing", "Unknown prompt revision {revision}"];
   readonly unknownPromptPart: readonly ["refused", "Unknown built-in prompt part {part}"];
   readonly ticketEnded: readonly ["refused", "Ticket has ended"];
+  readonly steerNeedsInstruction: readonly ["refused", "Steer requires a non-empty instruction"];
+  readonly unresolvedLinkedInput: readonly ["refused", "Read each linked owner message first. Accept corrections with orchestrator_ack or answer questions with reply_to_trigger_id."];
   readonly assignmentEnded: readonly ["refused", "Assignment has ended; a newer assignment owns this ticket"];
   readonly evalFinished: readonly ["refused", "Eval {eval} has finished or a later eval replaced it; decide the trigger's current eval"];
   readonly notAdmissible: readonly ["refused", "Trigger is not admissible: {reason}"];
@@ -371,4 +405,4 @@ declare const name = "dsh-superagent";
 declare const inject: string[];
 declare function apply(ctx: Context, config: DeploymentConfig): Promise<void>;
 //#endregion
-export { AcceptMode, ActorRef, AdmissionCell, AssessmentOutcome, Assessor, Assignment, AssignmentState, Attention, Candidate, ChannelRef, Config, Decision, DecisionKind, type Deployment, type DeploymentConfig, DomainEvent, DomainEvents, Engine, type EngineForExecutor, type EngineForMainSession, type EngineForPeople, type EngineForSettings, type EngineForSources, type EngineOptions, Evaluation, Execution, Executor, Follow, FollowupRecords, GateResult, Mandate, MandateBasis, MemoryRepositories, OutboundMessage, Outbox, type Outcome, Policy, PolicyEffect, REASONS, type Reason, type ReasonCode, type ReceiveResult, type Reply, type ReplyRequest, ReplyStatus, ReportState, Repositories, ScopeResult, SourceScope, Strength, Text, Thread, ThreadFact, ThreadFacts, ThreadRef, Ticket, TicketEndBy, TicketInput, TicketOutcome, type TicketStage, Trigger, TriggerDisposition, USER_ERRORS, UserError, type UserErrorCode, type WorkerReport, apply, canRetry, explicitMomoChat, followupOwners, inject, isoTime, key, latestAssignment, latestReport, liveTicket, name, reached, readUntil, reasonText, runningAssignment, said, settled, threadKey, ticketOutcome, ticketStage, waitsForPerson };
+export { AcceptMode, ActorRef, AdmissionCell, AssessmentOutcome, Assessor, Assignment, AssignmentState, Attention, Candidate, ChannelRef, Config, Decision, DecisionKind, type Deployment, type DeploymentConfig, DomainEvent, DomainEvents, Engine, type EngineForExecutor, type EngineForMainSession, type EngineForPeople, type EngineForSettings, type EngineForSources, type EngineOptions, Evaluation, Execution, Executor, Follow, FollowupRecords, GateResult, Mandate, MandateBasis, MemoryRepositories, OutboundMessage, Outbox, type Outcome, Policy, PolicyEffect, REASONS, type Reason, type ReasonCode, type ReceiveResult, type Reply, type ReplyRequest, ReplyStatus, ReportState, Repositories, ScopeResult, SourceScope, Strength, Text, Thread, ThreadFact, ThreadFacts, ThreadRef, Ticket, TicketEndBy, TicketInput, TicketOutcome, type TicketStage, Trigger, TriggerDisposition, USER_ERRORS, UserError, type UserErrorCode, type WorkerReport, apply, canRetry, explicitMomoChat, followupOwners, inject, isoTime, key, latestAssignment, latestReport, liveTicket, name, reached, readUntil, reasonText, resultTriggerId, runningAssignment, said, settled, threadKey, ticketOutcome, ticketStage, waitsForPerson };

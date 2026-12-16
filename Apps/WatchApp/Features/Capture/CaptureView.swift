@@ -266,9 +266,9 @@ struct CaptureView: View {
                         .accessibilityValue(Duration.seconds(runtime.elapsedSeconds).formatted(.units(allowed: [.hours, .minutes, .seconds])))
                         .accessibilityIdentifier("capture.elapsed")
                     if runtime.captureActivity == .recording || runtime.captureActivity == .interrupted {
-                        Text(runtime.continuityActive ? "通话防断保护：已开启" : "通话防断保护：未开启")
+                        Text(continuityStatusLabel)
                             .font(.footnote)
-                            .foregroundStyle(runtime.continuityActive ? Color.secondary : Color.orange)
+                            .foregroundStyle(continuityStatusColor)
                             .accessibilityIdentifier("capture.continuity")
                     }
                     if canStopRecording {
@@ -318,6 +318,16 @@ struct CaptureView: View {
                             .font(.footnote).foregroundStyle(.secondary)
                             .accessibilityIdentifier("capture.automaticSync")
                     }
+                    Divider()
+                    Toggle("通话防断保护", isOn: Binding(
+                        get: { runtime.continuityEnabled },
+                        set: { enabled in Task { await runtime.setContinuityEnabled(enabled) } }
+                    ))
+                    .tint(.green)
+                    .accessibilityIdentifier("capture.continuityToggle")
+                    Text("使用低功耗定位维持通话等中断后的自动续录，不写入体能训练或健身圆环。建议在手表设置中开启「返回表盘 → MoMo Agent → 返回 App」。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }.padding()
             }
             .navigationTitle("录音信息")
@@ -331,6 +341,29 @@ struct CaptureView: View {
         }
         .tint(MoMoPalette.surface)
         .foregroundStyle(MoMoPalette.ink)
+    }
+
+    private var continuityStatusLabel: String {
+        guard runtime.continuityEnabled else {
+            return String(localized: "通话防断保护：已关闭")
+        }
+        switch runtime.continuityStatus {
+        case .active:
+            return String(localized: "通话防断保护：已开启")
+        case .awaitingPermission:
+            return String(localized: "通话防断保护：等待定位授权")
+        case .unavailable:
+            return String(localized: "通话防断保护：未开启（需手表定位权限）")
+        case .inactive:
+            return String(localized: "通话防断保护：未开启")
+        }
+    }
+
+    private var continuityStatusColor: Color {
+        if !runtime.continuityEnabled || runtime.continuityStatus == .active {
+            return .secondary
+        }
+        return .orange
     }
 
     private func diagnosticLabel(_ code: CaptureDiagnosticCode) -> String {

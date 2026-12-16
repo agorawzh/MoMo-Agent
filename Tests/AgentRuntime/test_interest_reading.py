@@ -683,7 +683,7 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
         self.assertEqual(resp_delegate.status, 200)
         self.assertEqual((await resp_delegate.json())["item"]["status"], "confirmed")
 
-        # Dismiss third item -> negative learning signal
+        # Dismiss third item without rejecting its category.
         resp_dismiss = await self.client.post(
             "/momo/v1/briefing/todos/dismiss",
             headers=headers,
@@ -778,14 +778,14 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
         store.toggle_todo("2026-11-28", a_completed["id"], True, now=t0 + 4)
         store.dismiss_todo("2026-11-28", a_dismissed["id"], now=t0 + 5)
 
-        # Roll forward 5 days to 2026-12-03: only incomplete manual & confirmed move in-place
+        # Roll forward 5 days to 2026-12-03: ALL incomplete non-dismissed todos (manual, confirmed, AND auto/suggested) move in-place
         moved = store.rollover_pending_todos("2026-12-03")
-        self.assertEqual(moved, 3)
+        self.assertEqual(moved, 4)
         # Strictly idempotent
         self.assertEqual(store.rollover_pending_todos("2026-12-03"), 0)
 
         dec03 = {it["id"]: it for it in store.load_todos("2026-12-03")}
-        self.assertEqual(set(dec03.keys()), {m_ephemeral["id"], m_concrete["id"], a_confirmed["id"]})
+        self.assertEqual(set(dec03.keys()), {m_ephemeral["id"], m_concrete["id"], a_confirmed["id"], a_suggested["id"]})
         # Single-entity move: origin_day preserved, carried_days == 5, ephemeral "今天" cleared, concrete "本周五" kept
         self.assertEqual(dec03[m_ephemeral["id"]]["origin_day"], "2026-11-28")
         self.assertEqual(dec03[m_ephemeral["id"]]["carried_days"], 5)
@@ -793,10 +793,13 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
         self.assertEqual(dec03[m_concrete["id"]]["due"], "本周五")
         self.assertEqual(dec03[a_confirmed["id"]]["carried_days"], 5)
         self.assertEqual(dec03[a_confirmed["id"]]["due"], "")
+        self.assertEqual(dec03[a_suggested["id"]]["origin_day"], "2026-11-28")
+        self.assertEqual(dec03[a_suggested["id"]]["carried_days"], 5)
+        self.assertEqual(dec03[a_suggested["id"]]["due"], "")
 
-        # Original day retains only untouched auto+suggested and completed (no duplicate ghost rows!)
+        # Original day retains only completed (and dismissed hidden) — no duplicate ghost rows!
         nov28_visible = {it["id"]: it for it in store.load_todos("2026-11-28")}
-        self.assertEqual(set(nov28_visible.keys()), {a_suggested["id"], a_completed["id"]})
+        self.assertEqual(set(nov28_visible.keys()), {a_completed["id"]})
         self.assertTrue(nov28_visible[a_completed["id"]]["completed"])
 
         # Cross-day offline mutation resilience: stale day="2026-11-28" still toggles rolled-over item cleanly
@@ -937,7 +940,7 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
         self.assertTrue(comp_body["item"]["completed"])
         self.assertEqual(comp_body["item"]["completion_hint"], "")
 
-        # 6. Aging backlog item can be renewed via bridge & listed with is_aging_backlog flag
+        # 6. Multi-day carried item stays uncollapsed (is_aging_backlog=False) and can still be renewed via bridge
         old_item = store.add_manual_todo(aging_day, "life", "预约宠物年度体检", now=time.time() - 7 * 86_400.0)
         list_resp = await self.client.post(
             "/momo/internal/superagent/pim",
@@ -947,9 +950,9 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
         self.assertEqual(list_resp.status, 200)
         listed = await list_resp.json()
         self.assertTrue(listed["ok"])
-        self.assertEqual(listed["counts"]["aging_backlog"], 1)
+        self.assertEqual(listed["counts"]["aging_backlog"], 0)
         by_id = {it["id"]: it for it in listed["todos"]}
-        self.assertTrue(by_id[old_item["id"]]["is_aging_backlog"])
+        self.assertFalse(by_id[old_item["id"]]["is_aging_backlog"])
         self.assertEqual(by_id[old_item["id"]]["carried_days"], 7)
 
         renew_resp = await self.client.post(
@@ -1044,8 +1047,601 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
         after_auto = store.save_auto_todos(today, [], now=time.time())
         self.assertIn(auto_item["id"], [t["id"] for t in after_auto])
 
+    async def test_gateway_interest_reading_decouples_cover_backfill_sizes_timeouts_and_handles_cancel(self) -> None:
+        import asyncio
+        import threading
+        from unittest.mock import patch
+
+        from backends.agy.illustrations import DEFAULT_IMAGE_TIMEOUT
+        from backends.agy.oneshot import DEFAULT_CURATOR_TIMEOUT
+        import superagent_gateway
+
+        # 1. Outer gateway hang ceilings strictly exceed inner curator (+60s repair) and 4-cover (300s/cover) budgets.
+        self.assertGreater(superagent_gateway.INTEREST_READING_GENERATION_TIMEOUT, DEFAULT_CURATOR_TIMEOUT + 60.0)
+        self.assertGreaterEqual(superagent_gateway.READING_COVER_BACKFILL_TIMEOUT, 4 * (DEFAULT_IMAGE_TIMEOUT + 30.0))
+
+        # 2. generate_interest_reading(fill_covers=False) persists text cards without inline cover generation,
+        #    while default fill_covers=True preserves inline cover generation for direct callers.
+        mem_dir = self.data_dir / "memories"
+        mem_dir.mkdir(parents=True, exist_ok=True)
+        (mem_dir / "USER.md").write_text("Deeply interested in distributed systems and compiler internals.\n", encoding="utf-8")
+        cover_bytes = _make_jpeg_bytes(1536, 1024, color=(205, 190, 175))
+        sample_url_1 = "https://compilers.example.org/distributed-compilers"
+        sample_url_2 = "https://allocators.example.net/memory-allocators"
+
+        def _make_fake_llm(url: str, topic_slug: str):
+            def _fake_llm(_sys: str, _usr: str, discovered: set[str]) -> str:
+                discovered.add(url)
+                return json.dumps(
+                    {
+                        "related_reading": [
+                            {
+                                "title": f"Deep Dive on {topic_slug}",
+                                "source": "Example",
+                                "url": url,
+                                "hook": "为什么并行调度的尾延迟来自缓存争用",
+                                "reason": "你近期在关注系统吞吐和调度开销。",
+                                "minutes": 6,
+                                "topic_slug": topic_slug,
+                                "angle": "tail latency",
+                            }
+                        ],
+                        "notes": "ok",
+                    },
+                    ensure_ascii=False,
+                )
+
+            return _fake_llm
+
+        cover_calls: list[str] = []
+
+        def _fake_cover_gen(item: dict) -> bytes | None:
+            cover_calls.append(str(item.get("id") or ""))
+            return cover_bytes
+
+        ed_no_covers = ir.generate_interest_reading(
+            self.data_dir,
+            day="2026-12-10",
+            fill_covers=False,
+            llm_runner=_make_fake_llm(sample_url_1, "compiler-scheduling"),
+            page_fetcher=lambda u: (200, u, "<html></html>"),
+            image_downloader=lambda _u: None,
+            cover_generator=_fake_cover_gen,
+        )
+        self.assertEqual(ed_no_covers["status"], "ready")
+        self.assertEqual(len(ed_no_covers["items"]), 1)
+        self.assertIsNone(ed_no_covers["items"][0]["image_file"])
+        self.assertEqual(cover_calls, [])
+
+        ed_with_covers = ir.generate_interest_reading(
+            self.data_dir,
+            day="2026-12-11",
+            llm_runner=_make_fake_llm(sample_url_2, "memory-allocators"),
+            page_fetcher=lambda u: (200, u, "<html></html>"),
+            image_downloader=lambda _u: None,
+            cover_generator=_fake_cover_gen,
+        )
+        self.assertEqual(ed_with_covers["status"], "ready")
+        self.assertIsNotNone(ed_with_covers["items"][0]["image_file"])
+        self.assertEqual(len(cover_calls), 1)
+
+        # 3. _schedule_interest_reading calls generate_interest_reading(..., fill_covers=False),
+        #    notifies Today immediately BEFORE cover backfill completes, and spawns cover backfill asynchronously!
+        store = ir.InterestReadingStore(self.data_dir)
+        timeline: list[str] = []
+        seen_gen_kwargs: list[dict] = []
+        seen_wait_timeouts: list[float] = []
+        backfill_started = threading.Event()
+        release_backfill = threading.Event()
+        backfill_stop_refs: list[threading.Event] = []
+        orig_wait_for = asyncio.wait_for
+
+        async def _spying_wait_for(aw, timeout):
+            if timeout is not None:
+                seen_wait_timeouts.append(float(timeout))
+            return await orig_wait_for(aw, timeout=timeout)
+
+        def _fake_generate(data_dir, *, day=None, stop=None, fill_covers=True):
+            seen_gen_kwargs.append({"day": day, "stop": stop, "fill_covers": fill_covers})
+            return store.save_edition(
+                day,
+                [
+                    {
+                        "id": "ir_gw_1",
+                        "day": day,
+                        "title": "Coverless Card",
+                        "source": "Example",
+                        "url": "https://example.org/gw-1",
+                        "hook": "无封面卡片应先展示再异步补图",
+                        "reason": "验证生成与封面回填解耦。",
+                        "image_file": None,
+                        "image_is_title_card": False,
+                    }
+                ],
+                status="ready",
+            )
+
+        def _fake_backfill(data_dir, *, day=None, stop=None, on_cover_saved=None):
+            backfill_stop_refs.append(stop)
+            backfill_started.set()
+            release_backfill.wait(timeout=5.0)
+            if stop is not None and stop.is_set():
+                return 0
+            if on_cover_saved is not None:
+                on_cover_saved(1)
+            timeline.append("backfill_done")
+            return 1
+
+        orig_notify = self.gateway._notify_today_changed
+
+        def _spy_notify() -> None:
+            timeline.append("notify_today")
+            orig_notify()
+
+        self.gateway._notify_today_changed = _spy_notify
+        with patch.object(ir, "generate_interest_reading", side_effect=_fake_generate), patch.object(
+            ir, "backfill_missing_reading_covers", side_effect=_fake_backfill
+        ), patch.object(superagent_gateway.asyncio, "wait_for", side_effect=_spying_wait_for):
+            gen_task = self.gateway._schedule_interest_reading("2026-12-12", force=True)
+            assert gen_task is not None
+            await gen_task
+
+            # Edition notification MUST fire immediately before cover backfill finishes!
+            self.assertEqual(seen_gen_kwargs[-1]["fill_covers"], False)
+            self.assertIn("notify_today", timeline)
+            self.assertNotIn("backfill_done", timeline)
+            bf_task = self.gateway._reading_cover_backfill_task
+            self.assertIsNotNone(bf_task)
+            assert bf_task is not None
+            self.assertTrue(await asyncio.to_thread(backfill_started.wait, 5.0))
+            self.assertFalse(backfill_stop_refs[-1].is_set())
+            release_backfill.set()
+            filled = await bf_task
+            self.assertEqual(filled, 1)
+            self.assertIn("backfill_done", timeline)
+            self.assertEqual(timeline.count("notify_today"), 2)
+
+        self.assertIn(superagent_gateway.INTEREST_READING_GENERATION_TIMEOUT, seen_wait_timeouts)
+        self.assertIn(superagent_gateway.READING_COVER_BACKFILL_TIMEOUT, seen_wait_timeouts)
+
+        # 4. Outer generation timeout AFTER store.save_edition still notifies Today (never silently drops edition!).
+        timeline.clear()
+        post_save_release = threading.Event()
+        post_save_stop: list[threading.Event] = []
+
+        def _hang_after_save(data_dir, *, day=None, stop=None, fill_covers=True):
+            post_save_stop.append(stop)
+            store.save_edition(
+                day,
+                [
+                    {
+                        "id": "ir_gw_saved_before_to",
+                        "day": day,
+                        "title": "Already Persisted",
+                        "source": "Example",
+                        "url": "https://example.org/persisted",
+                        "hook": "落盘后超时也必须刷新 Today",
+                        "reason": "避免静默丢失通知。",
+                        "image_file": None,
+                        "image_is_title_card": False,
+                    }
+                ],
+                status="ready",
+            )
+            post_save_release.wait(timeout=5.0)
+            return None
+
+        with patch.object(superagent_gateway, "INTEREST_READING_GENERATION_TIMEOUT", 0.15), patch.object(
+            ir, "generate_interest_reading", side_effect=_hang_after_save
+        ), patch.object(self.gateway, "_schedule_reading_cover_backfill") as mock_sched_bf:
+            try:
+                t_to = self.gateway._schedule_interest_reading("2026-12-13", force=True)
+                assert t_to is not None
+                await t_to
+            finally:
+                post_save_release.set()
+            self.assertTrue(post_save_stop and post_save_stop[0].is_set())
+            self.assertIn("notify_today", timeline)
+            mock_sched_bf.assert_called_once_with("2026-12-13", replace=True)
+
+        # 5. Backfill partial save notifies Today incrementally even if a later cover hits outer timeout;
+        #    explicit task cancellation sets stop_evt immediately.
+        timeline.clear()
+        partial_release = threading.Event()
+        partial_stop: list[threading.Event] = []
+
+        def _partial_then_hang(data_dir, *, day=None, stop=None, on_cover_saved=None):
+            partial_stop.append(stop)
+            if on_cover_saved is not None:
+                on_cover_saved(1)
+            partial_release.wait(timeout=5.0)
+            return 1
+
+        with patch.object(superagent_gateway, "READING_COVER_BACKFILL_TIMEOUT", 0.15), patch.object(
+            ir, "backfill_missing_reading_covers", side_effect=_partial_then_hang
+        ):
+            try:
+                t_bf_to = self.gateway._schedule_reading_cover_backfill("2026-12-14")
+                assert t_bf_to is not None
+                await t_bf_to
+            finally:
+                partial_release.set()
+            self.assertTrue(partial_stop and partial_stop[0].is_set())
+            self.assertIn("notify_today", timeline)
+
+        cancel_started = threading.Event()
+        cancel_stop_refs: list[threading.Event] = []
+        cancel_release = threading.Event()
+
+        def _wait_for_cancel(data_dir, *, day=None, stop=None, on_cover_saved=None):
+            cancel_stop_refs.append(stop)
+            cancel_started.set()
+            cancel_release.wait(timeout=5.0)
+            return 0
+
+        with patch.object(ir, "backfill_missing_reading_covers", side_effect=_wait_for_cancel):
+            t_cancel = self.gateway._schedule_reading_cover_backfill("2026-12-15")
+            assert t_cancel is not None
+            self.assertTrue(await asyncio.to_thread(cancel_started.wait, 5.0))
+            self.assertFalse(cancel_stop_refs[-1].is_set())
+            t_cancel.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await t_cancel
+            self.assertTrue(cancel_stop_refs[-1].is_set())
+            cancel_release.set()
+
+        # 6. End-to-end real backfill_missing_reading_covers + AgyIllustrationGenerator:
+        #    inner per-cover AcpTimeoutError recovers valid cover because outer gateway timeout did NOT set stop_evt!
+        import io
+        import re
+        from PIL import Image, ImageDraw
+        from backends.agy.acp_client import AcpTimeoutError
+        from backends.agy.illustrations import AgyIllustrationGenerator
+
+        e2e_cover_img = Image.new("RGB", (1536, 1024), (242, 238, 230))
+        ImageDraw.Draw(e2e_cover_img).ellipse((460, 180, 1076, 800), fill=(195, 118, 92))
+        e2e_cover_buf = io.BytesIO()
+        e2e_cover_img.save(e2e_cover_buf, format="JPEG", quality=88)
+        e2e_cover_bytes = e2e_cover_buf.getvalue()
+
+        brain_dir = self.data_dir / "test_brain"
+        brain_dir.mkdir(parents=True, exist_ok=True)
+        (self.data_dir / "profile").mkdir(parents=True, exist_ok=True)
+        (self.data_dir / "profile/config.yaml").write_text(
+            json.dumps({"model": {"provider": "agy", "default": "gemini-4-hydrogen-medium"}}),
+            encoding="utf-8",
+        )
+        store.save_edition(
+            "2026-12-16",
+            [
+                {
+                    "id": "ir_e2e_recover",
+                    "day": "2026-12-16",
+                    "title": "Inner Timeout Recovery Cover",
+                    "source": "Example",
+                    "url": "https://example.org/e2e-recover",
+                    "hook": "内层单图超时恢复必须成功落盘",
+                    "reason": "验证网关外层超时不再提前抢占内层 300s 恢复。",
+                    "image_file": None,
+                    "image_is_title_card": False,
+                }
+            ],
+            status="ready",
+        )
+
+        class _RecoveringCoverClient:
+            def __init__(self, _cwd: Path) -> None:
+                self.alive = False
+
+            def start(self, *, init_timeout: float = 30.0) -> dict:
+                self.alive = True
+                return {}
+
+            def new_session(self, **_kwargs) -> str:
+                return "sess-e2e-cover"
+
+            def prompt(self, sid: str, blocks, *, policy=None, timeout=180.0, stop=None, on_update=None):
+                m = re.search(r"momo_cover_[0-9a-f]{12}", str(blocks))
+                assert m is not None
+                out = brain_dir / sid / f"{m.group(0)}_final.jpg"
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(e2e_cover_bytes)
+                raise AcpTimeoutError("inner 300s cover timeout after writing valid plate")
+
+            def close_session(self, sid: str, *, timeout: float = 5.0) -> None:
+                pass
+
+            def close(self) -> None:
+                self.alive = False
+
+        agy_gen = AgyIllustrationGenerator(
+            self.data_dir,
+            client_factory=lambda cwd: _RecoveringCoverClient(cwd),
+            brain_root=brain_dir,
+            image_timeout=0.5,
+            image_lock=threading.Lock(),
+        )
+        timeline.clear()
+        with patch("life_illustration_generator.create_illustration_generator", return_value=agy_gen), patch.object(
+            agy_gen, "availability", return_value={"provider": "agy", "supported": True, "service_status": "ready"}
+        ):
+            t_e2e = self.gateway._schedule_reading_cover_backfill("2026-12-16")
+            assert t_e2e is not None
+            filled_e2e = await t_e2e
+        self.assertEqual(filled_e2e, 1)
+        self.assertIn("notify_today", timeline)
+        loaded_e2e = store.load_edition(day="2026-12-16", fallback_recent_days=0)
+        self.assertIsNotNone(loaded_e2e["items"][0]["image_file"])
+        self.assertTrue((store.images_dir / loaded_e2e["items"][0]["image_file"]).is_file())
+
+    async def test_gateway_force_refresh_supersedes_backfill_and_replaces_other_days(self) -> None:
+        import asyncio
+        import threading
+        from unittest.mock import patch
+
+        store = ir.InterestReadingStore(self.data_dir)
+        day = "2026-12-18"
+        fixed_now = 1797241000.0
+        v1_jpg = _make_jpeg_bytes(1536, 1024, color=(180, 120, 100))
+        v2_jpg = _make_jpeg_bytes(1536, 1024, color=(110, 165, 190))
+
+        # 1. Gateway force=True refresh cancels V1 backfill immediately, schedules V2 backfill (not dropped),
+        #    and even an uncooperative V1 worker unblocking later cannot clobber V2 or wipe V2's handle.
+        store.save_edition(
+            day,
+            [
+                {
+                    "id": "id_v1",
+                    "day": day,
+                    "title": "Edition V1 Story",
+                    "source": "Example",
+                    "url": "https://example.org/v1",
+                    "hook": "V1 card",
+                    "reason": "Stale edition",
+                    "image_file": None,
+                    "image_is_title_card": False,
+                }
+            ],
+            status="ready",
+            now=fixed_now,
+        )
+
+        v1_started = threading.Event()
+        release_v1 = threading.Event()
+        v2_started = threading.Event()
+        release_v2 = threading.Event()
+        stops_by_item: dict[str, threading.Event] = {}
+
+        def _fake_make_cover_gen(_base, *, stop=None):
+            def _gen(item: dict) -> bytes | None:
+                item_id = str(item.get("id") or "")
+                stops_by_item[item_id] = stop
+                if item_id == "id_v1":
+                    v1_started.set()
+                    release_v1.wait(timeout=5.0)
+                    return v1_jpg
+                if item_id == "id_v2":
+                    v2_started.set()
+                    release_v2.wait(timeout=5.0)
+                    return v2_jpg
+                return None
+
+            return _gen
+
+        def _fake_generate_v2(_data_dir, *, day=None, stop=None, fill_covers=True):
+            return store.save_edition(
+                day,
+                [
+                    {
+                        "id": "id_v2",
+                        "day": day,
+                        "title": "Edition V2 Story",
+                        "source": "Example",
+                        "url": "https://example.org/v2",
+                        "hook": "V2 card",
+                        "reason": "Fresh replacement edition",
+                        "image_file": None,
+                        "image_is_title_card": False,
+                    }
+                ],
+                status="ready",
+                now=fixed_now,
+            )
+
+        with patch.object(ir, "_make_subscribed_cover_generator", side_effect=_fake_make_cover_gen), patch.object(
+            ir, "generate_interest_reading", side_effect=_fake_generate_v2
+        ):
+            try:
+                t_bf_v1 = self.gateway._schedule_reading_cover_backfill(day)
+                self.assertIsNotNone(t_bf_v1)
+                assert t_bf_v1 is not None
+                self.assertTrue(await asyncio.to_thread(v1_started.wait, 5.0))
+                self.assertFalse(stops_by_item["id_v1"].is_set())
+
+                t_gen_v2 = self.gateway._schedule_interest_reading(day, force=True)
+                self.assertIsNotNone(t_gen_v2)
+                assert t_gen_v2 is not None
+                # Cancelling V1 backfill must fire immediately on refresh admission.
+                self.assertTrue(stops_by_item["id_v1"].is_set())
+                self.assertTrue(t_bf_v1.cancelling() > 0 or t_bf_v1.cancelled())
+
+                await t_gen_v2
+                t_bf_v2 = self.gateway._reading_cover_backfill_task
+                self.assertIsNotNone(t_bf_v2)
+                assert t_bf_v2 is not None
+                self.assertIsNot(t_bf_v2, t_bf_v1)
+                self.assertEqual(self.gateway._reading_cover_backfill_day, day)
+                self.assertTrue(await asyncio.to_thread(v2_started.wait, 5.0))
+
+                # Let stale V1 unblock while V2 is still active; V1's finally must NOT clear V2's handle.
+                release_v1.set()
+                try:
+                    await t_bf_v1
+                except asyncio.CancelledError:
+                    pass
+                self.assertIs(self.gateway._reading_cover_backfill_task, t_bf_v2)
+                self.assertEqual(self.gateway._reading_cover_backfill_day, day)
+
+                release_v2.set()
+                filled_v2 = await t_bf_v2
+                self.assertEqual(filled_v2, 1)
+                self.assertIsNone(self.gateway._reading_cover_backfill_task)
+                self.assertIsNone(self.gateway._reading_cover_backfill_day)
+                self.assertEqual(len(self.gateway._reading_cover_backfill_draining), 0)
+            finally:
+                release_v1.set()
+                release_v2.set()
+
+        loaded = store.load_edition(day=day, fallback_recent_days=0)
+        self.assertEqual([it["id"] for it in loaded["items"]], ["id_v2"])
+        self.assertIsNotNone(loaded["items"][0]["image_file"])
+        self.assertTrue((store.images_dir / loaded["items"][0]["image_file"]).is_file())
+
+        # 2. Different-day backfill replacement cancels day_1 and runs day_2 instead of dropping day_2.
+        d1_started = threading.Event()
+        d1_release = threading.Event()
+        d2_ran = threading.Event()
+        seen_stops: dict[str, threading.Event] = {}
+
+        def _fake_bf_days(_data_dir, *, day=None, stop=None, on_cover_saved=None):
+            seen_stops[str(day)] = stop
+            if day == "2026-12-19":
+                d1_started.set()
+                d1_release.wait(timeout=5.0)
+                return 0
+            if day == "2026-12-20":
+                d2_ran.set()
+                return 1
+            return 0
+
+        with patch.object(ir, "backfill_missing_reading_covers", side_effect=_fake_bf_days):
+            try:
+                t_d1 = self.gateway._schedule_reading_cover_backfill("2026-12-19")
+                assert t_d1 is not None
+                self.assertTrue(await asyncio.to_thread(d1_started.wait, 5.0))
+                self.assertFalse(seen_stops["2026-12-19"].is_set())
+
+                t_d2 = self.gateway._schedule_reading_cover_backfill("2026-12-20")
+                assert t_d2 is not None
+                self.assertIsNot(t_d2, t_d1)
+                self.assertTrue(seen_stops["2026-12-19"].is_set())
+                self.assertEqual(self.gateway._reading_cover_backfill_day, "2026-12-20")
+
+                filled_d2 = await t_d2
+                self.assertEqual(filled_d2, 1)
+                self.assertTrue(d2_ran.is_set())
+                d1_release.set()
+                try:
+                    await t_d1
+                except asyncio.CancelledError:
+                    pass
+            finally:
+                d1_release.set()
+
+        # 3. Same-day passive dedup (replace=False) returns the same running task without cancelling it.
+        dedup_started = threading.Event()
+        dedup_release = threading.Event()
+        dedup_stops: list[threading.Event] = []
+
+        def _fake_bf_dedup(_data_dir, *, day=None, stop=None, on_cover_saved=None):
+            dedup_stops.append(stop)
+            dedup_started.set()
+            dedup_release.wait(timeout=5.0)
+            return 1
+
+        with patch.object(ir, "backfill_missing_reading_covers", side_effect=_fake_bf_dedup):
+            try:
+                t_first = self.gateway._schedule_reading_cover_backfill("2026-12-21")
+                assert t_first is not None
+                self.assertTrue(await asyncio.to_thread(dedup_started.wait, 5.0))
+                t_second = self.gateway._schedule_reading_cover_backfill("2026-12-21")
+                self.assertIs(t_second, t_first)
+                self.assertFalse(dedup_stops[0].is_set())
+                dedup_release.set()
+                self.assertEqual(await t_first, 1)
+            finally:
+                dedup_release.set()
+
 
 class TodayTodoRolloverAndDedupUnitTests(unittest.TestCase):
+    def test_feedback_uses_current_state_and_keeps_closed_items_for_dedup(self):
+        day = "2026-12-02"
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ir.InterestReadingStore(Path(tmp))
+            titles = ["重新打开", "恢复建议", "完成后清理", "删除通知", "提交报告", "未处理"]
+            items = store.save_auto_todos(day, [
+                {"category": "work", "source": "邮件", "title": title} for title in titles
+            ], now=100)
+            ids = {item["title"]: item["id"] for item in items}
+            for title in ("重新打开", "完成后清理", "提交报告"):
+                store.toggle_todo(day, ids[title], True, now=101)
+            store.toggle_todo(day, ids["重新打开"], False, now=102)
+            for title in ("恢复建议", "完成后清理", "删除通知"):
+                store.dismiss_todo(day, ids[title], now=103)
+            store.confirm_todo(day, ids["恢复建议"], now=104)
+
+            block = store.build_todo_feedback_prompt_block(now=105)
+            self.assertNotIn("重新打开", block)
+            self.assertNotIn("完成后清理", block)
+            self.assertNotIn("工作：未处理", block)
+            self.assertIn("确认收入 · 工作：恢复建议", block)
+            self.assertEqual(block.count("右滑删除 ·"), 1)
+            self.assertIn("右滑删除 · 工作：删除通知", block)
+            self.assertIn("已完成 · 工作：提交报告", block)
+            prompt = ir.build_today_todos_prompt(
+                day, {}, feedback_block=block, dismissed_or_done=store.load_recent_closed_titles(day),
+            )
+            self.assertIn("完成后清理", prompt)
+            self.assertIn("单次删除只针对该事项", prompt)
+            self.assertIn("同一来源中被接受或完成的反例", prompt)
+            self.assertIn("新证据优先", prompt)
+            self.assertEqual(store.build_todo_feedback_prompt_block(now=105 + 22 * 86400), "")
+
+    def test_feedback_samples_distinct_items_across_actions_and_categories(self):
+        day = "2026-12-02"
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ir.InterestReadingStore(Path(tmp))
+            items = store.save_auto_todos(day, [
+                {"category": "life" if i == 1 else "work", "title": f"事项{i:02}", "source": "邮件"}
+                for i in range(45)
+            ], now=100)
+            ids = {item["title"]: item["id"] for item in items}
+            store.confirm_todo(day, ids["事项00"], now=101)
+            for i in range(1, 44):
+                store.dismiss_todo(day, ids[f"事项{i:02}"], now=102)
+            for i in range(40):
+                store.delegate_todo(day, ids["事项44"], now=103 + i)
+            block = store.build_todo_feedback_prompt_block(now=150)
+            self.assertEqual(block.count("- [2026-12-02]"), 36)
+            self.assertEqual(block.count("事项44"), 1)
+            self.assertIn("确认收入 · 工作：事项00", block)
+            self.assertIn("右滑删除 · 生活：事项01", block)
+            self.assertIn("右滑删除 · 工作：事项43", block)
+
+    def test_generation_receives_feedback_and_allows_new_same_title_work(self) -> None:
+        from contextlib import closing
+        import sqlite3
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp, closing(sqlite3.connect(":memory:")) as db:
+            base = Path(tmp)
+            store = ir.InterestReadingStore(base)
+            item = {"category": "work", "source": "邮件", "title": "提交质检报告"}
+            prior = store.save_auto_todos("2026-12-02", [item], now=100)[0]
+            store.toggle_todo("2026-12-02", prior["id"], True, now=101)
+            bundle = {"pack": {"recent_connector_updates": [{"preview": "请提交新一期质检报告"}]}}
+
+            def fake_llm(prompt: str) -> str:
+                self.assertIn("已完成 · 工作：提交质检报告", prompt)
+                self.assertIn("同一事项不要重复再提", prompt)
+                self.assertIn("新一期交付", prompt)
+                self.assertIn("请提交新一期质检报告", prompt)
+                return json.dumps({"work": [{**item, "detail": "提交新一期报告"}]})
+
+            with patch("morning_briefing.build_holistic_briefing_pack", return_value=bundle):
+                saved = ir.generate_today_todos(base, day="2026-12-03", chat_db=db, now=86500, llm_fn=fake_llm)
+            self.assertEqual([(x["title"], x["detail"]) for x in saved], [(item["title"], "提交新一期报告")])
+
     def test_natural_day_boundary_prevents_premature_overnight_rollover(self) -> None:
         import datetime as _dt
 
@@ -1078,6 +1674,139 @@ class TodayTodoRolloverAndDedupUnitTests(unittest.TestCase):
             self.assertEqual(ed_morning["todos"][0]["origin_day"], "2026-12-02")
             self.assertEqual(ed_morning["todos"][0]["carried_days"], 1)
 
+    def test_morning_load_today_edition_without_day_rolls_over_before_listing_editions(self) -> None:
+        import datetime as _dt
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "runtime").mkdir(parents=True, exist_ok=True)
+            (base / "runtime/day-boundary.json").write_text('{"day_start_hour": 8}', encoding="utf-8")
+
+            store = ir.InterestReadingStore(base)
+            ts_dec02 = _dt.datetime(2026, 12, 2, 21, 0).timestamp()
+            store.save_briefing_edition("2026-12-02", "# 晨间简报 · 2026-12-02\n\n## 状态与节律\nOK", now=ts_dec02)
+            manual_todo = store.add_manual_todo("2026-12-02", "work", "凌晨前补完测试用例", now=ts_dec02)
+            auto_todos = store.save_auto_todos(
+                "2026-12-02",
+                [{"category": "work", "title": "核对 Estrella 账单地址并同步", "due": "今天", "source": "飞书"}],
+                now=ts_dec02 + 5,
+            )
+            auto_todo = next(x for x in auto_todos if x["title"] == "核对 Estrella 账单地址并同步")
+            # Simulate an empty morning reading edition already written at 08:00 before briefing/todos exist.
+            ts_0800 = _dt.datetime(2026, 12, 3, 8, 0, 8).timestamp()
+            store.save_edition("2026-12-03", [], status="empty", now=ts_0800)
+
+            ts_0830 = _dt.datetime(2026, 12, 3, 8, 30).timestamp()
+            ed_morning = store.load_today_edition(now=ts_0830)
+            self.assertEqual(ed_morning["day"], "2026-12-03")
+            self.assertEqual(ed_morning["available_days"][0], "2026-12-03")
+            self.assertEqual(ed_morning["edition_summaries"][0]["day"], "2026-12-03")
+            by_id = {it["id"]: it for it in ed_morning["todos"]}
+            self.assertEqual(set(by_id.keys()), {manual_todo["id"], auto_todo["id"]})
+            self.assertEqual(by_id[manual_todo["id"]]["carried_days"], 1)
+            self.assertEqual(by_id[auto_todo["id"]]["origin_day"], "2026-12-02")
+            self.assertEqual(by_id[auto_todo["id"]]["carried_days"], 1)
+            self.assertEqual(by_id[auto_todo["id"]]["due"], "")
+            # Rollover alone must NOT mark today's AI todo generation as done.
+            self.assertFalse(store.has_todos_for_day("2026-12-03"))
+
+    def test_auto_todo_unbounded_rollover_survives_refresh_dedups_closed_and_never_collapses(self) -> None:
+        import datetime as _dt
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            store = ir.InterestReadingStore(base)
+            t0 = _dt.datetime(2026, 12, 8, 10, 0).timestamp()
+
+            # Older untouched auto todo (4 days earlier) MUST also roll over without expiring,
+            # while an older duplicate of an item completed on Dec 9 must be retired rather than resurrected.
+            dec08_items = store.save_auto_todos(
+                "2026-12-08",
+                [
+                    {"category": "work", "title": "四天前的历史未完成待办", "source": "飞书"},
+                    {"category": "work", "title": "后来已完成的旧重复项", "source": "飞书"},
+                ],
+                now=t0,
+            )
+            older_auto = next(x for x in dec08_items if x["title"] == "四天前的历史未完成待办")
+            completed_later_dup = next(x for x in dec08_items if x["title"] == "后来已完成的旧重复项")
+
+            dec09_done = store.save_auto_todos(
+                "2026-12-09",
+                [{"category": "work", "title": "后来已完成的旧重复项", "source": "飞书"}],
+                now=t0 + 86400,
+            )[0]
+            store.toggle_todo("2026-12-09", dec09_done["id"], True, now=t0 + 86400 + 10)
+
+            # Day 0 (2026-12-11): open auto todo, dismissed auto todo, and an auto todo later dismissed on Dec 12.
+            dec11_items = store.save_auto_todos(
+                "2026-12-11",
+                [
+                    {"category": "work", "title": "核对 Estrella 账单地址", "due": "今天", "source": "飞书"},
+                    {"category": "work", "title": "帮郭明玥查剩余积分", "source": "飞书"},
+                    {"category": "life", "title": "已忽略的琐事", "source": "昨日录音"},
+                ],
+                now=t0 + 3 * 86400,
+            )
+            open_auto = next(x for x in dec11_items if x["title"] == "核对 Estrella 账单地址")
+            dup_auto = next(x for x in dec11_items if x["title"] == "帮郭明玥查剩余积分")
+            dismissed_auto = next(x for x in dec11_items if x["title"] == "已忽略的琐事")
+            store.dismiss_todo("2026-12-11", dismissed_auto["id"], now=t0 + 3 * 86400 + 10)
+
+            # Simulate Dec 12 already having a dismissed copy with the same title.
+            dec12_existing = store.save_auto_todos(
+                "2026-12-12",
+                [{"category": "work", "title": "帮郭明玥查剩余积分", "source": "飞书"}],
+                now=t0 + 4 * 86400,
+            )[0]
+            store.dismiss_todo("2026-12-12", dec12_existing["id"], now=t0 + 4 * 86400 + 10)
+
+            # Day 1 (2026-12-12): BOTH open_auto (1d) and older_auto (4d) roll over; dismissed/completed duplicates do not resurrect.
+            moved = store.rollover_pending_todos("2026-12-12")
+            self.assertEqual(moved, 2)
+            # Second call is a zero-row no-op (stale duplicates were retired on first pass).
+            self.assertEqual(store.rollover_pending_todos("2026-12-12"), 0)
+
+            dec12 = {it["id"]: it for it in store.load_todos("2026-12-12")}
+            self.assertEqual(set(dec12.keys()), {open_auto["id"], older_auto["id"]})
+            self.assertEqual(dec12[open_auto["id"]]["origin_day"], "2026-12-11")
+            self.assertEqual(dec12[open_auto["id"]]["carried_days"], 1)
+            self.assertEqual(dec12[open_auto["id"]]["due"], "")
+            self.assertEqual(dec12[older_auto["id"]]["origin_day"], "2026-12-08")
+            self.assertEqual(dec12[older_auto["id"]]["carried_days"], 4)
+            self.assertNotIn(dup_auto["id"], dec12)
+            self.assertNotIn(completed_later_dup["id"], dec12)
+
+            # Daytime save_auto_todos refresh must keep carried-over auto todos and dedup against same title.
+            after_refresh = store.save_auto_todos(
+                "2026-12-12",
+                [
+                    {"category": "work", "title": "核对 Estrella 账单地址", "source": "飞书"},
+                    {"category": "work", "title": "今天新抽取的工作项", "source": "飞书"},
+                ],
+                now=t0 + 4 * 86400 + 60,
+            )
+            by_id = {it["id"]: it for it in after_refresh}
+            self.assertIn(open_auto["id"], by_id)
+            self.assertIn(older_auto["id"], by_id)
+            self.assertEqual(by_id[open_auto["id"]]["carried_days"], 1)
+            self.assertEqual(sum(1 for it in after_refresh if it["title"] == "核对 Estrella 账单地址"), 1)
+            self.assertEqual(sum(1 for it in after_refresh if it["title"] == "今天新抽取的工作项"), 1)
+
+            # Subsequent empty refresh clears same-day suggestion but STILL preserves both carried-over auto todos.
+            after_empty = store.save_auto_todos("2026-12-12", [], now=t0 + 4 * 86400 + 120)
+            self.assertEqual({it["id"] for it in after_empty}, {open_auto["id"], older_auto["id"]})
+
+            # Day 7 (2026-12-18): continues rolling over indefinitely and never collapses (is_aging_backlog=False).
+            self.assertEqual(store.rollover_pending_todos("2026-12-18"), 2)
+            listed = store.list_today_todos(day="2026-12-18", now=_dt.datetime(2026, 12, 18, 10, 0).timestamp())
+            self.assertEqual(listed["counts"]["aging_backlog"], 0)
+            listed_by_id = {it["id"]: it for it in listed["todos"]}
+            self.assertEqual(listed_by_id[open_auto["id"]]["carried_days"], 7)
+            self.assertEqual(listed_by_id[older_auto["id"]]["carried_days"], 10)
+            self.assertFalse(listed_by_id[open_auto["id"]]["is_aging_backlog"])
+            self.assertFalse(listed_by_id[older_auto["id"]]["is_aging_backlog"])
+
     def test_generate_today_todos_dedup_prior_candidates_and_completion_hints(self) -> None:
         import datetime as _dt
         import sqlite3
@@ -1098,6 +1827,7 @@ class TodayTodoRolloverAndDedupUnitTests(unittest.TestCase):
                 ],
                 now=t_yest + 10,
             )
+            carried_auto = next(x for x in autos if x["title"] == "跟进设计师确认封面规范")
             done_auto = next(x for x in autos if x["title"] == "给屁屁补买猫粮")
             store.toggle_todo("2026-12-02", done_auto["id"], True, now=t_yest + 20)
 
@@ -1115,6 +1845,7 @@ class TodayTodoRolloverAndDedupUnitTests(unittest.TestCase):
                         "life": [],
                         "completion_hints": [
                             {"id": carried["id"], "hint": "录音中似已完成"},
+                            {"id": carried_auto["id"], "hint": "飞书似已对齐"},
                             {"id": "td_unknown_injected", "hint": "不应生效"},
                         ],
                     },
@@ -1132,12 +1863,12 @@ class TodayTodoRolloverAndDedupUnitTests(unittest.TestCase):
 
             self.assertEqual(len(captured_prompts), 1)
             prompt = captured_prompts[0]
-            # Prompt includes carried-over manual todo (for hard semantic dedup & soft completion hint),
-            # yesterday's unhandled auto suggestion (candidate pool), and yesterday's completed item (exclusion).
+            # Prompt includes both carried-over manual todo and carried-over auto todo in the active list
+            # (for hard semantic dedup & soft completion hints), plus yesterday's completed item in exclusions.
             self.assertIn(carried["id"], prompt)
+            self.assertIn(carried_auto["id"], prompt)
             self.assertIn("已顺延1天", prompt)
             self.assertIn("跟进设计师确认封面规范", prompt)
-            self.assertIn("近两日 AI 曾建议但用户未操作的候选池", prompt)
             self.assertIn("给屁屁补买猫粮", prompt)
 
             by_id = {it["id"]: it for it in todos}
@@ -1147,6 +1878,13 @@ class TodayTodoRolloverAndDedupUnitTests(unittest.TestCase):
             self.assertEqual(carried_now["carried_days"], 1)
             self.assertEqual(carried_now["origin_day"], "2026-12-02")
             self.assertEqual(carried_now["completion_hint"], "录音中似已完成")
+            self.assertIn(carried_auto["id"], by_id)
+            auto_now = by_id[carried_auto["id"]]
+            self.assertFalse(auto_now["completed"], "Completion hints must NEVER auto-complete carried auto todos")
+            self.assertEqual(auto_now["carried_days"], 1)
+            self.assertEqual(auto_now["origin_day"], "2026-12-02")
+            self.assertEqual(auto_now["completion_hint"], "飞书似已对齐")
+            self.assertEqual(sum(1 for it in todos if it["title"] == "跟进设计师确认封面规范"), 1)
             self.assertNotIn("td_unknown_injected", by_id)
 
             titles = {it["title"] for it in todos}
@@ -1626,6 +2364,116 @@ class InterestReadingSubscribedCoverFallbackTests(unittest.TestCase):
             self.assertEqual(by_id_after["ir_good_photo"]["image_file"], good_fn)
             self.assertFalse(ir.item_needs_cover_backfill(by_id_after["ir_bad_tc"], store.images_dir, allow_ocr=False))
             self.assertFalse(ir.item_needs_cover_backfill(by_id_after["ir_good_photo"], store.images_dir, allow_ocr=False))
+
+    def test_backfill_cas_prevents_stale_edition_clobber_and_aborts_remaining_items(self) -> None:
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            store = ir.InterestReadingStore(base)
+            day = "2026-12-17"
+            fixed_now = 1797240000.0
+            gen_bytes = _make_jpeg_bytes(1536, 1024, color=(205, 185, 165))
+
+            v1_items = [
+                {
+                    "id": f"id_v1_{suffix}",
+                    "day": day,
+                    "title": f"V1 Article {suffix}",
+                    "source": "Example",
+                    "url": f"https://example.org/v1-{suffix}",
+                    "hook": f"V1 hook {suffix}",
+                    "reason": "Stale V1 item",
+                    "image_file": None,
+                    "image_is_title_card": False,
+                }
+                for suffix in ("a", "b", "c")
+            ]
+            ed_v1 = store.save_edition(day, v1_items, status="ready", now=fixed_now)
+            self.assertEqual(ed_v1["generated_at"], fixed_now)
+
+            # Atomic loader returns status, raw_items, and exact persisted generated_at; legacy loader stays intact.
+            st_atom, raw_atom, gen_atom = store.load_raw_edition_items_with_generated_at(day)
+            self.assertEqual(st_atom, "ready")
+            self.assertEqual([it["id"] for it in raw_atom], ["id_v1_a", "id_v1_b", "id_v1_c"])
+            self.assertEqual(gen_atom, fixed_now)
+            st_legacy, raw_legacy = store.load_raw_edition_items(day)
+            self.assertEqual((st_legacy, [it["id"] for it in raw_legacy]), ("ready", ["id_v1_a", "id_v1_b", "id_v1_c"]))
+
+            v1_started = threading.Event()
+            release_v1 = threading.Event()
+            called_ids: list[str] = []
+            called_lock = threading.Lock()
+            on_saved_calls: list[int] = []
+            result_box: list[int] = []
+
+            def _blocking_v1_gen(item: dict) -> bytes | None:
+                item_id = str(item.get("id") or "")
+                with called_lock:
+                    called_ids.append(item_id)
+                v1_started.set()
+                release_v1.wait(timeout=5.0)
+                return gen_bytes
+
+            worker = threading.Thread(
+                target=lambda: result_box.append(
+                    ir.backfill_missing_reading_covers(
+                        base,
+                        day=day,
+                        cover_generator=_blocking_v1_gen,
+                        on_cover_saved=on_saved_calls.append,
+                    )
+                ),
+                daemon=True,
+            )
+            worker.start()
+            self.assertTrue(v1_started.wait(timeout=5.0))
+
+            # Replace V1 with V2 using the EXACT same timestamp: save_edition must strictly bump generated_at!
+            v2_items = [
+                {
+                    "id": "id_v2",
+                    "day": day,
+                    "title": "V2 Fresh Article",
+                    "source": "Example",
+                    "url": "https://example.org/v2",
+                    "hook": "Fresh replacement",
+                    "reason": "Must survive stale V1 backfill",
+                    "image_file": None,
+                    "image_is_title_card": False,
+                }
+            ]
+            ed_v2 = store.save_edition(day, v2_items, status="ready", now=fixed_now)
+            self.assertGreater(ed_v2["generated_at"], ed_v1["generated_at"])
+            # Direct CAS call with stale V1 timestamp modifies 0 rows and returns False.
+            self.assertFalse(
+                store.update_edition_items(day, v1_items, expected_generated_at=ed_v1["generated_at"])
+            )
+
+            release_v1.set()
+            worker.join(timeout=5.0)
+            self.assertFalse(worker.is_alive())
+
+            # Stale backfill must NOT overwrite V2, must NOT fire on_cover_saved, must report 0 filled,
+            # and must abort early without starting the queued 3rd item (id_v1_c).
+            self.assertEqual(result_box, [0])
+            self.assertEqual(on_saved_calls, [])
+            self.assertNotIn("id_v1_c", called_ids)
+            loaded = store.load_edition(day=day, fallback_recent_days=0)
+            self.assertEqual([it["id"] for it in loaded["items"]], ["id_v2"])
+            self.assertIsNone(loaded["items"][0]["image_file"])
+
+            # CAS with V2's current generated_at succeeds cleanly.
+            v2_cover_name = "cccccccccccccccccccccccc.jpg"
+            store.images_dir.mkdir(parents=True, exist_ok=True)
+            (store.images_dir / v2_cover_name).write_bytes(gen_bytes)
+            v2_with_cover = [dict(v2_items[0], image_file=v2_cover_name)]
+            self.assertTrue(
+                store.update_edition_items(day, v2_with_cover, expected_generated_at=ed_v2["generated_at"])
+            )
+            loaded_after_v2 = store.load_edition(day=day, fallback_recent_days=0)
+            self.assertEqual([it["id"] for it in loaded_after_v2["items"]], ["id_v2"])
+            self.assertEqual(loaded_after_v2["items"][0]["image_file"], v2_cover_name)
 
 
 if __name__ == "__main__":

@@ -155,16 +155,40 @@ final class PhoneNotifications {
         guard agent?.store?.canContactServer != false, route.open(target, connection: agent?.connection) else { return }
         focusedTarget = target
         navigationRevision += 1
-        Task {
-            guard let agent, let store = agent.store, target.matches(store.connection) else { return }
-            agent.connectionManager.wakeIfBackedOff()
-            if target.kind == "final" {
-                agent.prewarmForLaunch()
-                await store.catchUpInbox(throughMessageID: target.messageID)
-            } else {
-                await store.refresh(userInitiated: true)
+        guard let agent, let store = agent.store, target.matches(store.connection) else { return }
+        agent.connectionManager.wakeIfBackedOff()
+        agent.prepareForNotificationOpen()
+        if target.kind == "final", let messageID = target.messageID {
+            let startCatchUp: @MainActor () -> Void = { [weak self, weak agent, weak store] in
+                guard let self, let agent, let store, self.agent === agent, agent.store === store else { return }
+                store.requestNotificationCatchUp(throughMessageID: messageID) { [weak self] outcome in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        if outcome == .exhausted, self.route.pending?.messageID == messageID {
+                            self.route.clear()
+                        }
+                        await self.restoreTarget()
+                    }
+                }
+                if store.hasActiveNotificationCatchUp {
+                    agent.armNotificationSilentSocketWatchdog()
+                }
             }
-            await restoreTarget()
+            if agent.needsStaleRelayResetForNotificationOpen {
+                Task { @MainActor in
+                    await agent.resetStaleRelayForNotificationOpenIfNeeded()
+                    startCatchUp()
+                }
+            } else {
+                startCatchUp()
+            }
+        } else {
+            Task {
+                await agent.resetStaleRelayForNotificationOpenIfNeeded()
+                await store.catchUpInbox()
+                await store.refresh(userInitiated: true)
+                await restoreTarget()
+            }
         }
     }
     func shouldSuppress(_ target: AgentNotificationTarget) -> Bool {

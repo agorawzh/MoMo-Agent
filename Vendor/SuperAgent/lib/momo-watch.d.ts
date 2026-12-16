@@ -1,5 +1,5 @@
-import { U as Trigger, l as OutboundMessage } from "./intake-CmKFOCsP.js";
-import { _ as SourceRegistry, i as SourceContext, n as SourceKind, r as ThreadContext, t as ChannelLink } from "./kind-DfDl7xR9.js";
+import { U as Trigger, l as OutboundMessage } from "./intake-DAyYyWTD.js";
+import { _ as SourceRegistry, i as SourceContext, n as SourceKind, r as ThreadContext, t as ChannelLink } from "./kind-B6gY8s95.js";
 import { Context } from "@deepseek-ai/cordis";
 import { z } from "zod";
 //#region src/sources/momo.d.ts
@@ -18,12 +18,12 @@ declare const MomoConfigSchema: z.ZodObject<{
   readPageSize: z.ZodDefault<z.ZodNumber>;
   chat: z.ZodDefault<z.ZodBoolean>;
   transcripts: z.ZodDefault<z.ZodEnum<{
-    all: "all";
     none: "none";
+    all: "all";
   }>>;
   lifeSignals: z.ZodDefault<z.ZodEnum<{
-    all: "all";
     none: "none";
+    all: "all";
   }>>;
 }, z.core.$strict>;
 type MomoConfig = z.infer<typeof MomoConfigSchema>;

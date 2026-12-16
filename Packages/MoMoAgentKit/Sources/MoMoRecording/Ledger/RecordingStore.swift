@@ -49,8 +49,11 @@ public actor RecordingStore {
     var queueIndex: RecordingQueueIndex?
     var queueDataVersion: Int64?
     private(set) var queueDecodedRows = 0
+    private(set) var sealedEndFrameDecodedRows = 0
+    private(set) var coldStatusDecodedRows = 0
 
     func noteQueueDecodedRows(_ count: Int) { queueDecodedRows += count }
+    func noteColdStatusDecodedRows(_ count: Int) { coldStatusDecodedRows += count }
 
     public init(rootURL: URL) throws {
         self.rootURL = rootURL
@@ -135,6 +138,22 @@ public actor RecordingStore {
         try db.execute("CREATE INDEX IF NOT EXISTS idx_receipts_application_id ON receipts(application_id)")
         try db.execute("CREATE INDEX IF NOT EXISTS idx_chunks_state ON chunks(state)")
         try db.execute("CREATE INDEX IF NOT EXISTS idx_chunks_session ON chunks(session_id)")
+        let chunkColumns = Set(try db.rows("PRAGMA table_info(chunks)") { RecordingDatabase.text($0, 1) })
+        if !chunkColumns.contains("epoch_id") || !chunkColumns.contains("frame_end") || !chunkColumns.contains("byte_count") {
+            try db.transaction {
+                if !chunkColumns.contains("epoch_id") {
+                    try db.execute("ALTER TABLE chunks ADD COLUMN epoch_id TEXT")
+                }
+                if !chunkColumns.contains("frame_end") {
+                    try db.execute("ALTER TABLE chunks ADD COLUMN frame_end INTEGER")
+                }
+                if !chunkColumns.contains("byte_count") {
+                    try db.execute("ALTER TABLE chunks ADD COLUMN byte_count INTEGER")
+                }
+            }
+        }
+        try db.execute("CREATE INDEX IF NOT EXISTS idx_chunks_session_epoch_frame ON chunks(session_id, epoch_id, frame_end)")
+        try db.execute("CREATE INDEX IF NOT EXISTS idx_chunks_state_bytes ON chunks(state, byte_count)")
         let hasLegacyReconciliationState = (try db.rows("""
             SELECT EXISTS(SELECT 1 FROM reconciliation_receipt_holds)
                 OR EXISTS(SELECT 1 FROM reconciliation_file_actions WHERE action='retry')
@@ -181,8 +200,68 @@ public actor RecordingStore {
     }
 
     public func sealedEndFrame(sessionID: UUID, epochID: UUID) throws -> Int64 {
-        let manifests = try database.rows("SELECT envelope FROM chunks WHERE session_id=?", [.text(sessionID.uuidString)]) { try decode(ManifestEnvelope.self, RecordingDatabase.data($0, 0)).manifest }
-        return manifests.filter { $0.epochID == epochID }.map(\.frames.end).max() ?? 0
+        let indexedMax = try database.rows(
+            "SELECT COALESCE(MAX(frame_end), 0) FROM chunks WHERE session_id=? AND epoch_id=?",
+            [.text(sessionID.uuidString), .text(epochID.uuidString)]
+        ) { sqlite3_column_int64($0, 0) }.first ?? 0
+        let legacyRows = try database.rows("""
+            SELECT rowid, envelope FROM chunks WHERE session_id=? AND epoch_id IS NULL
+            UNION ALL
+            SELECT rowid, envelope FROM chunks WHERE session_id=? AND epoch_id=? AND frame_end IS NULL
+            """,
+            [.text(sessionID.uuidString), .text(sessionID.uuidString), .text(epochID.uuidString)]
+        ) { (sqlite3_column_int64($0, 0), RecordingDatabase.data($0, 1)) }
+        guard !legacyRows.isEmpty else { return indexedMax }
+        sealedEndFrameDecodedRows += legacyRows.count
+        var best = indexedMax
+        try backfillChunkMetadata(legacyRows) { metadata in
+            if metadata.epochID == epochID {
+                best = max(best, metadata.frames.end)
+            }
+        }
+        return best
+    }
+
+    struct ChunkIndexMetadata: Decodable {
+        let epochID: UUID
+        let frames: FrameRange
+        let byteCount: Int64
+    }
+
+    private struct ChunkMetadataEnvelope: Decodable {
+        let manifestData: Data
+    }
+
+    func backfillChunkMetadata(
+        _ rows: [(rowID: Int64, envelopeData: Data)],
+        onRow: (ChunkIndexMetadata) throws -> Void
+    ) throws {
+        guard !rows.isEmpty else { return }
+        let decoder = JSONDecoder()
+        func work() throws {
+            for (rowID, envelopeData) in rows {
+                let envelope = try decoder.decode(ChunkMetadataEnvelope.self, from: envelopeData)
+                let metadata = try decoder.decode(ChunkIndexMetadata.self, from: envelope.manifestData)
+                guard metadata.byteCount > 0 else {
+                    throw RecordingDatabaseError(code: SQLITE_CORRUPT, message: "Invalid chunk byteCount during metadata backfill")
+                }
+                try database.execute(
+                    "UPDATE chunks SET epoch_id=?, frame_end=?, byte_count=? WHERE rowid=?",
+                    [
+                        .text(metadata.epochID.uuidString),
+                        .integer(metadata.frames.end),
+                        .integer(metadata.byteCount),
+                        .integer(rowID)
+                    ]
+                )
+                try onRow(metadata)
+            }
+        }
+        if database.isInTransaction {
+            try work()
+        } else {
+            try database.transaction(work)
+        }
     }
 
     /// Historical sealed coverage includes originals removed after a receipt, but never an unsealed tail.
@@ -570,9 +649,9 @@ public actor RecordingStore {
             """, [.text(chunkID.uuidString)]) { try decode(Receipt.self, RecordingDatabase.data($0, 0)) }.first
     }
 
-    @discardableResult public func cleanupAcknowledgedChunks(limit: Int = .max) throws -> [UUID] {
+    @discardableResult public func cleanupAcknowledgedChunks(limit: Int = .max, pruneHistory: Bool = true) throws -> [UUID] {
         // Deletion cleanup requires the platform's explicit capture-stopped barrier.
-        try cleanup(states: ["acknowledged"], limit: max(0, limit))
+        try cleanup(states: ["acknowledged"], limit: max(0, limit), pruneHistory: pruneHistory)
     }
 
     public func prepareDeletion(_ deletion: DeleteSession, deviceID: UUID) throws {
@@ -767,10 +846,22 @@ public actor RecordingStore {
             return
         }
         guard try !isDeleted(envelope.manifest.sessionID) else { throw RecordingError.deletedSession(envelope.manifest.sessionID) }
-        try database.execute("INSERT INTO chunks(id,session_id,envelope,manifest_hash,state) VALUES(?,?,?,?,'ready')", [.text(envelope.manifest.chunkID.uuidString), .text(envelope.manifest.sessionID.uuidString), .blob(try encode(envelope)), .text(envelope.manifestSHA256)])
+        let manifest = envelope.manifest
+        try database.execute(
+            "INSERT INTO chunks(id,session_id,envelope,manifest_hash,state,epoch_id,frame_end,byte_count) VALUES(?,?,?,?,'ready',?,?,?)",
+            [
+                .text(manifest.chunkID.uuidString),
+                .text(manifest.sessionID.uuidString),
+                .blob(try encode(envelope)),
+                .text(envelope.manifestSHA256),
+                .text(manifest.epochID.uuidString),
+                .integer(manifest.frames.end),
+                .integer(manifest.byteCount)
+            ]
+        )
     }
 
-    private func cleanup(states: [String], sessionID: UUID? = nil, limit: Int = .max) throws -> [UUID] {
+    private func cleanup(states: [String], sessionID: UUID? = nil, limit: Int = .max, pruneHistory: Bool = true) throws -> [UUID] {
         var cleaned: [UUID] = []
         for state in states {
             let ids = try database.rows("SELECT id FROM chunks WHERE state=? AND (? IS NULL OR session_id=?) LIMIT ?", [.text(state), sessionID.map { .text($0.uuidString) } ?? .null, sessionID.map { .text($0.uuidString) } ?? .null, .integer(Int64(limit))]) { row in
@@ -785,7 +876,7 @@ public actor RecordingStore {
                 cleaned.append(id)
             }
         }
-        if !cleaned.isEmpty {
+        if pruneHistory, !cleaned.isEmpty {
             try pruneHistoricalLedger(batchLimit: max(1, min(limit, 64)))
         }
         return cleaned

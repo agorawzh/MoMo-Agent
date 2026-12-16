@@ -317,4 +317,75 @@ test('chat.js escapes raw HTML momo-choices blocks while CommonMark fences and J
   const unicodeSpec = core.parseChoiceSpec('{"options":[{"label":"OK","reply":"\\u6211\\u786e\\u8ba4"}]}');
   assert.equal(core.formatChoiceReply(unicodeSpec, [0]), '我确认');
 });
+test('marked.js + parseChoiceSpec ignore nested/indented example fences and non-card JSON when assigning card order', () => {
+  const iso = vm.createContext({ Intl, console });
+  vm.runInContext(fs.readFileSync(path.join(web, 'vendor/marked.js'), 'utf8'), iso, { filename: 'vendor/marked.js' });
+  const escape = text => text.replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
+  iso.marked.use({ renderer: { html(token) { return escape(token.text); } } });
+
+  function extractRenderedCards(markdown) {
+    const html = iso.marked.parse(markdown);
+    const re = /<pre><code class="language-momo-choices">([\s\S]*?)<\/code><\/pre>/g;
+    const decode = s => s
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&amp;/g, '&');
+    const cards = [];
+    let match;
+    while ((match = re.exec(html)) !== null) {
+      const spec = core.parseChoiceSpec(decode(match[1]));
+      if (spec) cards.push(spec);
+    }
+    return cards;
+  }
+
+  const realCard = '{"title":"Confirm","options":[{"label":"Allow","reply":"yes"}]}';
+  const outerFourTicks = [
+    '````markdown',
+    '```momo-choices',
+    '{"title":"Example","options":[{"label":"Demo","reply":"demo"}]}',
+    '```',
+    '````',
+    '',
+    '```momo-choices',
+    realCard,
+    '```',
+  ].join('\n');
+  const outerCards = extractRenderedCards(outerFourTicks);
+  assert.equal(outerCards.length, 1, 'Outer 4-backtick block must hide inner momo-choices example');
+  assert.equal(outerCards[0].title, 'Confirm');
+
+  const indentedCode = [
+    '    ```momo-choices',
+    '    {"title":"Indented","options":[{"label":"Demo","reply":"demo"}]}',
+    '    ```',
+    '',
+    '```momo-choices',
+    realCard,
+    '```',
+  ].join('\n');
+  const indentedCards = extractRenderedCards(indentedCode);
+  assert.equal(indentedCards.length, 1, '4-space indented code block must not count as a momo-choices card');
+  assert.equal(indentedCards[0].title, 'Confirm');
+
+  const tildeFence = '~~~momo-choices\n' + realCard + '\n~~~';
+  const tildeCards = extractRenderedCards(tildeFence);
+  assert.equal(tildeCards.length, 1, 'CommonMark tilde fence must render as momo-choices');
+  assert.equal(tildeCards[0].title, 'Confirm');
+
+  const nonCardBeforeReal = [
+    '```momo-choices',
+    '{"not_a_card": true}',
+    '```',
+    '',
+    '```momo-choices',
+    realCard,
+    '```',
+  ].join('\n');
+  const validCards = extractRenderedCards(nonCardBeforeReal);
+  assert.equal(validCards.length, 1, 'Invalid non-card JSON must not shift valid card index');
+  assert.equal(validCards[0].title, 'Confirm');
+});
 console.log(`${passed} renderer core tests passed`);

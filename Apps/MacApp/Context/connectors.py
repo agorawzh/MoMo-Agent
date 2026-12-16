@@ -152,6 +152,10 @@ def _config_path(data_dir: Path) -> Path:
     return Path(data_dir) / "connectors" / "config.json"
 
 
+def has_connector_config(data_dir: Path) -> bool:
+    return _config_path(data_dir).is_file()
+
+
 @contextmanager
 def _connector_lock(data_dir: Path, name: str):
     # The Mac service and the offline CLI both write this directory.
@@ -215,6 +219,11 @@ def _upsert_connector_item(
 ) -> bool:
     ensure_connector_tables(store.db)
     now = time.time()
+    # Compare the same bounded representation we persist, even for long documents.
+    title, sender, channel = title[:500], sender[:240], channel[:240]
+    if len(content) > MAX_ITEM_CONTENT_CHARS:
+        metadata = {**(metadata or {}), "content_sha256": hashlib.sha256(content.encode()).hexdigest()}
+        content = content[:MAX_ITEM_CONTENT_CHARS]
     meta_json = json.dumps(metadata or {}, ensure_ascii=False, sort_keys=True)
     existing = store.db.execute(
         "SELECT title, sender, channel, content, occurred_at, metadata FROM connector_items WHERE id=?",
@@ -251,10 +260,10 @@ def _upsert_connector_item(
                 connector,
                 item_type,
                 thread_id,
-                title[:500],
-                sender[:240],
-                channel[:240],
-                content[:MAX_ITEM_CONTENT_CHARS],
+                title,
+                sender,
+                channel,
+                content,
                 float(occurred_at),
                 now,
                 meta_json,
@@ -683,9 +692,32 @@ class _FeishuOAuthCoordinator:
         self._server: HTTPServer | None = None
         self._state: str = ""
         self._expires_at: float = 0.0
+        self._start_lock = threading.RLock()
+        self._identity = None
+        self._pending = {}
+        self._timer: threading.Timer | None = None
 
-    def stop(self) -> None:
+    def status(self, data_dir: Path) -> dict:
         with self._lock:
+            if self._identity and self._identity[0] == data_dir and self._expires_at > time.time():
+                return dict(pending=True, redirect_uri=self._pending["redirect_uri"], expires_at=self._expires_at)
+            return {"pending": False}
+
+    def stop(self, expected_state=None, *, expired=False) -> None:
+        with self._start_lock:
+            self._stop(expected_state, expired)
+
+    def _stop(self, expected_state, expired) -> None:
+        with self._lock:
+            if expected_state is not None and expected_state != self._state:
+                return
+            if self._timer:
+                self._timer.cancel()
+            if expired and self._identity:
+                _update_connector_section(self._identity[0], "feishu", {"last_error": "飞书授权已过期，请重新授权。"})
+            self._identity = None
+            self._pending = {}
+            self._timer = None
             srv = self._server
             self._server = None
             self._state = ""
@@ -696,7 +728,11 @@ class _FeishuOAuthCoordinator:
             except Exception:
                 pass
 
-    def start(
+    def start(self, data_dir: Path, **kwargs) -> dict[str, Any]:
+        with self._start_lock:
+            return self._start(data_dir, **kwargs)
+
+    def _start(
         self,
         data_dir: Path,
         *,
@@ -712,21 +748,27 @@ class _FeishuOAuthCoordinator:
         if not app_id or not app_secret:
             raise ConnectorError("请先填写飞书应用的 App ID 和 App Secret。")
 
+        identity = (data_dir, app_id, app_secret, domain)
+        with self._lock:
+            if (self._identity == identity and time.time() < self._expires_at
+                    and (not callback_port or callback_port == self._server.server_port)):
+                return dict(self._pending)
         self.stop()
         state = secrets.token_urlsafe(24)
         ep = _feishu_endpoints(domain)
+        existing = load_connectors_config(data_dir).get("feishu") or {}
+        credentials = dict(app_id=app_id, app_secret=app_secret, domain=domain)
 
-        # Save App credentials immediately so user doesn't have to re-enter them.
-        _update_connector_section(
-            data_dir,
-            "feishu",
-            {
-                "app_id": app_id,
-                "app_secret": app_secret,
-                "domain": domain,
-                "last_error": None,
-            },
-        )
+        def finish(updates):
+            # A delayed exchange must not mutate a disconnected or newer account.
+            with self._lock:
+                if self._state != state or not self._identity or time.time() >= self._expires_at:
+                    return False
+                _update_connector_section(data_dir, "feishu", updates)
+                self._identity = None
+                self._timer.cancel()
+            threading.Thread(target=self.stop, args=(state,), daemon=True).start()
+            return True
 
         coordinator = self
 
@@ -745,13 +787,14 @@ class _FeishuOAuthCoordinator:
                 code = (qs.get("code") or [""])[0]
                 err = (qs.get("error") or [""])[0]
 
-                if err:
-                    _update_connector_section(data_dir, "feishu", {"last_error": f"飞书授权已取消：{err}"})
-                    self._html(400, "飞书授权未完成，你可以关闭此页面并返回 MoMo Agent。")
-                    threading.Thread(target=coordinator.stop, daemon=True).start()
+                with coordinator._lock:
+                    active = coordinator._state == state and coordinator._identity and time.time() < coordinator._expires_at
+                if not active or got_state != state or not (code or err):
+                    self._html(400, "无效或过期的授权回调，请返回 MoMo Agent 重试。")
                     return
-                if not got_state or got_state != state or not code:
-                    self._html(400, "无效的授权回调参数，请返回 MoMo Agent 重试。")
+                if err:
+                    finish({"last_error": "飞书授权已取消，请重新授权。"})
+                    self._html(400, "飞书授权未完成，你可以关闭此页面并返回 MoMo Agent。")
                     return
 
                 redirect_uri = f"http://127.0.0.1:{self.server.server_port}/callback"
@@ -764,27 +807,23 @@ class _FeishuOAuthCoordinator:
                         redirect_uri=redirect_uri,
                     )
                     user = _fetch_feishu_user_info(domain, tok["access_token"])
-                    _update_connector_section(
-                        data_dir,
-                        "feishu",
-                        {
-                            **tok,
-                            "user_name": user.get("user_name") or app_id,
-                            "open_id": user.get("open_id") or "",
-                            "connected": True,
-                            "enabled": True,
-                            "last_error": None,
-                            "updated_at": time.time(),
-                        },
-                    )
-                    if on_connected is not None:
-                        threading.Thread(target=on_connected, daemon=True).start()
-                    self._html(200, "飞书个人账号已授权成功！请关闭此页面返回 MoMo Agent。")
-                except Exception as exc:
-                    _update_connector_section(data_dir, "feishu", {"last_error": str(exc)[:300]})
-                    self._html(500, f"授权完成失败：{str(exc)[:180]}")
-                finally:
-                    threading.Thread(target=coordinator.stop, daemon=True).start()
+                except Exception:
+                    message = "飞书授权失败，请检查应用凭证、回调地址和权限后重试。"
+                    finish({"last_error": message})
+                    self._html(500, message)
+                    return
+                if not finish({
+                    **credentials, **tok,
+                    "user_name": user.get("user_name") or app_id,
+                    "open_id": user.get("open_id") or "",
+                    "connected": True, "enabled": True, "last_error": None,
+                    "updated_at": time.time(), "last_synced": None,
+                }):
+                    self._html(400, "此授权已失效，请返回 MoMo Agent。")
+                    return
+                if on_connected is not None:
+                    threading.Thread(target=on_connected, daemon=True).start()
+                self._html(200, "飞书个人账号已授权成功！请关闭此页面返回 MoMo Agent。")
 
             def _html(self, status: int, message: str):
                 body = (
@@ -798,30 +837,23 @@ class _FeishuOAuthCoordinator:
                 self.end_headers()
                 self.wfile.write(body)
 
-        server = HTTPServer(("127.0.0.1", int(callback_port)), _CallbackHandler)
-        port = server.server_port
-        redirect_uri = f"http://127.0.0.1:{port}/callback"
-
-        with self._lock:
-            self._server = server
-            self._state = state
-            self._expires_at = time.time() + 300.0
-
-        def _serve():
-            try:
-                server.serve_forever(poll_interval=0.5)
-            except Exception:
-                pass
-
-        threading.Thread(target=_serve, daemon=True, name="momo-feishu-oauth").start()
-
-        def _auto_expire():
-            time.sleep(305.0)
-            with self._lock:
-                if self._state == state:
-                    threading.Thread(target=self.stop, daemon=True).start()
-
-        threading.Thread(target=_auto_expire, daemon=True).start()
+        port = int(callback_port or existing.get("callback_port") or 0)
+        try:
+            server = HTTPServer(("127.0.0.1", port), _CallbackHandler)
+        except OSError:
+            if callback_port or not port:
+                raise
+            server = HTTPServer(("127.0.0.1", 0), _CallbackHandler)
+        redirect_uri = f"http://127.0.0.1:{server.server_port}/callback"
+        try:
+            # Keep the working account intact until its replacement is authorized.
+            updates = {} if existing.get("connected") else credentials
+            _update_connector_section(data_dir, "feishu", {
+                **updates, "callback_port": server.server_port, "last_error": None,
+            })
+        except Exception:
+            server.server_close()
+            raise
 
         query = urlencode(
             {
@@ -833,12 +865,18 @@ class _FeishuOAuthCoordinator:
             }
         )
         authorize_url = f"{ep['auth_base']}/oauth/authorize?{query}"
-        return {
-            "connector": "feishu",
-            "authorize_url": authorize_url,
-            "redirect_uri": redirect_uri,
-            "expires_at": self._expires_at,
-        }
+        with self._lock:
+            self._server = server
+            self._state = state
+            self._identity = identity
+            self._expires_at = time.time() + 300
+            self._pending = dict(connector="feishu", authorize_url=authorize_url,
+                                 redirect_uri=redirect_uri, expires_at=self._expires_at)
+            self._timer = threading.Timer(300, self.stop, args=(state,), kwargs={"expired": True})
+            self._timer.daemon = True
+            threading.Thread(target=server.serve_forever, args=(0.1,), daemon=True, name="momo-feishu-oauth").start()
+            self._timer.start()
+            return dict(self._pending)
 
 
 _FEISHU_OAUTH = _FeishuOAuthCoordinator()
@@ -847,7 +885,8 @@ _FEISHU_OAUTH = _FeishuOAuthCoordinator()
 def start_feishu_oauth(data_dir: Path, payload: dict[str, Any], *, on_connected=None) -> dict[str, Any]:
     existing = load_connectors_config(data_dir).get("feishu") or {}
     app_id = str(payload.get("app_id") or existing.get("app_id") or "").strip()
-    app_secret = str(payload.get("app_secret") or existing.get("app_secret") or "").strip()
+    saved_secret = existing.get("app_secret") if app_id == existing.get("app_id") else None
+    app_secret = str(payload.get("app_secret") or saved_secret or "").strip()
     domain = str(payload.get("domain") or existing.get("domain") or "feishu").strip().lower()
     callback_port = int(payload.get("callback_port") or 0)
     return _FEISHU_OAUTH.start(
@@ -1029,6 +1068,18 @@ def sync_feishu_connector(data_dir: Path, store, *, http_fn=_http_json) -> dict[
     synced = 0
     changed = 0
     purged_bots = _purge_feishu_bot_items(store) if ignore_bots else 0
+    failures: set[str] = set()
+
+    def read(resource: str, url: str, **kwargs) -> dict:
+        try:
+            result = http_fn(url, **kwargs)
+            if result.get("code") not in (None, 0) or not isinstance(result.get("data"), dict):
+                raise ConnectorError(f"飞书{resource}读取失败")
+            return result
+        except ConnectorError:
+            failures.add(resource)
+            raise
+
     member_names: dict[str, str] = dict(cfg.get("member_names") or {})
     p2p_chat_names: dict[str, str] = {}
     try:
@@ -1049,7 +1100,7 @@ def sync_feishu_connector(data_dir: Path, store, *, http_fn=_http_json) -> dict[
             return any(m == c_low or m == n_low or (len(m) >= 2 and m in n_low) for m in muted_chats)
 
         try:
-            chats_res = http_fn(
+            chats_res = read("群聊列表",
                 f"{ep['api_base']}/open-apis/im/v1/chats?page_size={DEFAULT_MAX_FEISHU_CHATS}",
                 headers=headers,
             )
@@ -1143,7 +1194,7 @@ def sync_feishu_connector(data_dir: Path, store, *, http_fn=_http_json) -> dict[
                 if members:
                     member_names.update(members)
             try:
-                msg_res = http_fn(
+                msg_res = read("消息",
                     f"{ep['api_base']}/open-apis/im/v1/messages?"
                     + urlencode(
                         {
@@ -1230,6 +1281,7 @@ def sync_feishu_connector(data_dir: Path, store, *, http_fn=_http_json) -> dict[
                         "msg_type": mtype,
                         "sender_type": sender_type,
                         "sender_id": sender_id,
+                        **({"sender_name": peer_name} if peer_name else {}),
                         "is_self": is_self,
                         "policy_action": p_action,
                         "policy_rule": p_rule or "",
@@ -1249,7 +1301,7 @@ def sync_feishu_connector(data_dir: Path, store, *, http_fn=_http_json) -> dict[
                 if folder_token:
                     params["folder_token"] = folder_token
                 try:
-                    files_res = http_fn(
+                    files_res = read("云文档列表",
                         f"{ep['api_base']}/open-apis/drive/v1/files?{urlencode(params)}",
                         headers=headers,
                     )
@@ -1274,7 +1326,7 @@ def sync_feishu_connector(data_dir: Path, store, *, http_fn=_http_json) -> dict[
                     raw_text = ""
                     if ftype == "docx":
                         try:
-                            doc_res = http_fn(
+                            doc_res = read("文档正文",
                                 f"{ep['api_base']}/open-apis/docx/v1/documents/{ftoken}/raw_content",
                                 headers=headers,
                             )
@@ -1304,11 +1356,15 @@ def sync_feishu_connector(data_dir: Path, store, *, http_fn=_http_json) -> dict[
             pass
 
         _backfill_feishu_self_attribution(store, owner_open_id, owner_name, member_names=member_names, chat_names=p2p_chat_names)
-        updates: dict[str, Any] = {"last_synced": time.time(), "last_error": None}
+        if failures and not synced:
+            raise ConnectorError(f"飞书{'、'.join(sorted(failures))}读取失败，请检查网络和用户身份权限。")
+        warning = f"飞书仅部分同步，{'、'.join(sorted(failures))}读取失败。" if failures else None
+        updates: dict[str, Any] = {"last_synced": time.time(), "last_error": warning}
         if member_names != (cfg.get("member_names") or {}):
             updates["member_names"] = member_names
         _update_connector_section(data_dir, "feishu", updates)
-        return {"connector": "feishu", "synced": synced, "changed": changed, "purged_bots": purged_bots}
+        return {"connector": "feishu", "synced": synced, "changed": changed, "purged_bots": purged_bots,
+                **({"warning": warning} if warning else {})}
     except Exception as exc:
         err_msg = str(exc)[:300]
         _update_connector_section(data_dir, "feishu", {"last_error": err_msg})
@@ -1331,6 +1387,7 @@ def connectors_status(data_dir: Path, store) -> dict[str, Any]:
             "feishu": {
                 "kind": "feishu",
                 "mode": "readonly_oauth",
+                **_FEISHU_OAUTH.status(data_dir),
                 "enabled": bool(feishu_cfg.get("enabled")),
                 "connected": bool(feishu_cfg.get("connected")),
                 "domain": str(feishu_cfg.get("domain") or "feishu"),

@@ -8,6 +8,8 @@
     "Public logout and safe node close",
     "Runnable local control/DERP fixture for native integration testing",
     "Apple control/DERP requests follow live CFNetwork system settings or explicit app proxy settings; ignore inherited shell routes and prevent nested ALL_PROXY SOCKS wrapping; preserve loopback bypass",
-    "Session-scoped UDP bridge for native desktop WebRTC over embedded tailnet, with endpoint pinning, bounded sessions and node-close cleanup"
+    "Session-scoped UDP bridge for native desktop WebRTC over embedded tailnet, with endpoint pinning, bounded sessions and node-close cleanup",
+    "Upgraded tailscale.com to v1.106.6 (replacing iOS wireguard-go WaitPool(64) with non-blocking WithQueueStagedGlobalLimit(64) and independent tstun injection queue to eliminate ipnlocal watchdog timeout SIGABRT crashes)",
+    "Bounded cgo OS thread creation for async direct-HTTP FFI callbacks, Apple CFNetwork proxy/PAC queries, and direct-probe DNS lookups, plus runtime/debug.SetCrashOutput capture via TsnetMoMoSetCrashLogPath"
   ]
 }

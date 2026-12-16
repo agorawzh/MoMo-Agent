@@ -50,7 +50,7 @@ class EmbeddedTests(unittest.IsolatedAsyncioTestCase):
             async with TestClient(TestServer(public_application(service))) as client:
                 with patch.object(web.Request, 'read', side_effect=ConnectionResetError('private detail')):
                     response = await client.post(path, data=b'private audio', headers=headers)
-                    self.assertEqual(503, response.status)
+                    self.assertEqual(408, response.status)
                 response = await client.post(path, data=b'private audio', headers=headers)
                 self.assertEqual(503, response.status)
                 upstream = MagicMock()
@@ -63,10 +63,40 @@ class EmbeddedTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(503, response.status)
             lines = (root / 'access/phone-link.log').read_text().splitlines()
             self.assertEqual([line.split(' ', 2)[2] for line in lines], [
-                'received ' + path, 'upload-failure receive-body ConnectionResetError', 'response 503',
+                'received ' + path, 'upload-failure receive-body ConnectionResetError', 'response 408',
                 'received ' + path, 'upload-failure await-mac-headers TimeoutError', 'response 503',
                 'received ' + path, 'upload-failure read-mac-response ConnectionResetError', 'response 503',
                 'received ' + path, 'upload-failure mac-response HTTP503', 'response 503',
+            ])
+
+    async def test_chat_message_body_disconnect_logs_receive_body_stage_and_returns_408(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'access').mkdir()
+            service = object.__new__(AccessService)
+            service.data = root
+            service.tunnel = Mock(enabled=True)
+            service.store = Mock()
+            service.store.authorized.return_value = True
+            service.store.device_id.return_value = 'fixture-device'
+            service.upstream = AsyncMock(side_effect=AssertionError('upstream must not be called when receive-body fails'))
+            trace = '81173700-f778-4ab7-b309-05b42fe1417e'
+            base_headers = {'X-MoMo-Connection-Attempt': trace, 'Authorization': 'Bearer private-token'}
+            path = '/momo/v1/conversation/messages'
+            async with TestClient(TestServer(public_application(service))) as client:
+                with patch.object(web.Request, 'read', side_effect=ConnectionResetError('derp reset')):
+                    r_json = await client.post(path, data=b'{"content":"photo"}', headers=base_headers)
+                    self.assertEqual(408, r_json.status)
+                    r_sse = await client.post(
+                        path,
+                        data=b'{"content":"photo"}',
+                        headers={**base_headers, 'Accept': 'text/event-stream'},
+                    )
+                    self.assertEqual(408, r_sse.status)
+            lines = (root / 'access/phone-link.log').read_text().splitlines()
+            self.assertEqual([line.split(' ', 2)[2] for line in lines], [
+                'received ' + path, 'upload-failure receive-body ConnectionResetError', 'response 408',
+                'received ' + path, 'upload-failure receive-body ConnectionResetError', 'response 408',
             ])
 
     async def test_private_invitation_approval_and_receipt_keep_network_and_identity(self):

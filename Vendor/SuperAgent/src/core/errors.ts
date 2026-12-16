@@ -8,6 +8,8 @@ export const USER_ERRORS = {
   unknownPromptRevision: ['missing', 'Unknown prompt revision {revision}'],
   unknownPromptPart: ['refused', 'Unknown built-in prompt part {part}'],
   ticketEnded: ['refused', 'Ticket has ended'],
+  steerNeedsInstruction: ['refused', 'Steer requires a non-empty instruction'],
+  unresolvedLinkedInput: ['refused', 'Read each linked owner message first. Accept corrections with orchestrator_ack or answer questions with reply_to_trigger_id.'],
   assignmentEnded: ['refused', 'Assignment has ended; a newer assignment owns this ticket'],
   evalFinished: ['refused', 'Eval {eval} has finished or a later eval replaced it; decide the trigger\'s current eval'],
   notAdmissible: ['refused', 'Trigger is not admissible: {reason}'],

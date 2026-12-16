@@ -2,7 +2,7 @@
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
 import { isoTime, liveTicket } from './model.ts'
-import type { ChannelRef, Decision, PolicyEffect, ThreadRef, Ticket, Trigger } from './model.ts'
+import type { ChannelRef, Decision, PolicyEffect, Thread, ThreadRef, Ticket, Trigger } from './model.ts'
 import type { Candidate, Repositories } from './ports.ts'
 import type { EngineOptions } from './part.ts'
 import { Assignments, type WorkerReport } from './assignments.ts'
@@ -80,8 +80,16 @@ export class Engine {
     for (const ticket of this.repo.tickets.active()) {
       if (!liveTicket(ticket) && ticket.undelivered.length) this.repo.atomic(() => { this.tickets.wake(ticket.id) })
     }
-    for (const thread of this.repo.threads.active()) {
-      if (thread.pending.length && !thread.evaluating) this.repo.atomic(() => { this.evals.start(thread.key, policy) })
+    const hasDirectHuman = (thread: Thread): boolean =>
+      thread.pending.some(id => {
+        const trigger = this.repo.triggers.get(id)
+        return Boolean(trigger?.human && trigger.addressed === 'direct')
+      })
+    const pendingThreads = this.repo.threads.active()
+      .filter(thread => thread.pending.length && !thread.evaluating)
+      .sort((a, b) => Number(hasDirectHuman(b)) - Number(hasDirectHuman(a)))
+    for (const thread of pendingThreads) {
+      this.repo.atomic(() => { this.evals.start(thread.key, policy) })
     }
   }
 
@@ -141,6 +149,8 @@ export class Engine {
 
   // People, through the panel or the main Session
 
+  /** Re-enqueue active in-flight evaluations onto a newly rotated main Session. */
+  requeueInFlightEvals(): void { this.repo.atomic(() => { this.evals.requeueInFlight() }) }
   /** The assessor delivered an Eval's candidate to its Session: the Eval's deadline counts from now. */
   candidateDelivered(evalId: string): void { this.repo.atomic(() => { this.evals.delivered(evalId, this.options.policy()) }) }
   /**
@@ -159,6 +169,31 @@ export class Engine {
    */
   unsubscribe(thread: string): boolean { return this.repo.atomic(() => this.tickets.dropSubscriptions(thread, 'person')) }
   /**
+   * Actively wake, steer, request status from, or resume an open ticket's worker session, optionally clearing stale attention.
+   * @throws UserError when the ticket is unknown or ended.
+   */
+  nudgeTicket(
+    ticketId: string,
+    options: { mode: 'status' | 'resume' | 'steer'; instruction?: string; clearAttention?: boolean },
+  ) {
+    return this.repo.atomic(() => this.tickets.nudge(ticketId, options))
+  }
+  /**
+   * Actively close an open ticket (e.g. superseded, obsolete, duplicate, or stale-attention session).
+   */
+  closeTicket(
+    ticketId: string,
+    options: {
+      outcome: 'completed' | 'stopped' | 'dropped'
+      reason: string
+      supersededBy?: string
+      expectedUpdatedAt?: string
+      notifyText?: string
+    },
+  ) {
+    return this.repo.atomic(() => this.tickets.close(ticketId, options))
+  }
+  /**
    * A person stops a ticket, which withdraws its Mandate: it ends and receives nothing more.
    * @throws UserError when the ticket is unknown.
    */
@@ -170,8 +205,8 @@ export class Engine {
    */
   retryTicket(ticketId: string): Ticket { return this.repo.atomic(() => this.tickets.retry(ticketId)) }
 
-  settleFailure(id: string, updatedAt: string, count: number, recover: boolean) {
-    return this.repo.atomic(() => this.tickets.settleFailure(id, updatedAt, count, recover))
+  settleFailure(id: string, updatedAt: string, count: number, recover: boolean, graceMs = 0) {
+    return this.repo.atomic(() => this.tickets.settleFailure(id, updatedAt, count, recover, graceMs))
   }
 
   // The Executor
@@ -269,9 +304,9 @@ export class Engine {
 /** What Sources ask and tell the Engine. */
 export type EngineForSources = Pick<Engine, 'receive' | 'bindThread' | 'threadClosed'>
 /** What the main Session asks of the Engine. */
-export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'>
+export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note' | 'nudgeTicket' | 'closeTicket'>
 /** What people ask of the Engine, through the panel or the main Session. */
-export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'settleFailure' | 'reevaluate' | 'unsubscribe' | 'dismiss'>
+export type EngineForPeople = Pick<Engine, 'stopTicket' | 'closeTicket' | 'retryTicket' | 'settleFailure' | 'reevaluate' | 'unsubscribe' | 'dismiss'>
 /** What Settings tells the Engine. */
 export type EngineForSettings = Pick<Engine, 'policyChanged'>
 /** What the Executor tells the Engine, and what its workers ask of it. */

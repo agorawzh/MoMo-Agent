@@ -18,6 +18,10 @@ struct MoMoAgentMacApp: App {
                 .frame(minWidth: 820, minHeight: 620)
                 .background(DesktopCompanionAttachment(model: model, companion: companion))
                 .task {
+                    let companionController = companion
+                    model.onBeforeQuitForUpdate = { [weak companionController] in
+                        companionController?.remove()
+                    }
                     await model.load()
                     if launchSettings {
                         launchSettings = false
@@ -49,6 +53,9 @@ struct MoMoAgentMacApp: App {
             CommandGroup(replacing: .appSettings) {
                 Button("设置…") { openWindow(id: Self.settingsID) }
                     .keyboardShortcut(",", modifiers: .command)
+                Divider()
+                Button("检查更新…") { model.updater.checkForUpdates(userInitiated: true) }
+                    .disabled(model.isLivePreviewClient)
             }
             CommandGroup(after: .sidebar) {
                 Button("聊天") { model.selection = "chat" }

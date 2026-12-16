@@ -1318,8 +1318,6 @@ private struct TodayTodoBoardSection: View, Equatable {
     let canDispatch: Bool
     let onDispatch: (TodayTodoItem) -> Void
 
-    @State private var showAgingBacklog = false
-
     nonisolated static func == (lhs: TodayTodoBoardSection, rhs: TodayTodoBoardSection) -> Bool {
         lhs.todos == rhs.todos
             && lhs.isEditable == rhs.isEditable
@@ -1327,11 +1325,9 @@ private struct TodayTodoBoardSection: View, Equatable {
             && lhs.canDispatch == rhs.canDispatch
     }
 
-    private var activeTodos: [TodayTodoItem] { todos.filter { !$0.isAgingBacklog } }
-    private var workTodos: [TodayTodoItem] { activeTodos.filter { $0.category == .work } }
-    private var lifeTodos: [TodayTodoItem] { activeTodos.filter { $0.category == .life } }
-    private var agingTodos: [TodayTodoItem] { todos.filter(\.isAgingBacklog) }
-    private var completedCount: Int { activeTodos.filter(\.completed).count }
+    private var workTodos: [TodayTodoItem] { todos.filter { $0.category == .work } }
+    private var lifeTodos: [TodayTodoItem] { todos.filter { $0.category == .life } }
+    private var completedCount: Int { todos.filter(\.completed).count }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -1344,8 +1340,8 @@ private struct TodayTodoBoardSection: View, Equatable {
                     #endif
                     .foregroundStyle(MoMoPalette.muted)
 
-                if !activeTodos.isEmpty {
-                    Text("\(completedCount) / \(activeTodos.count)")
+                if !todos.isEmpty {
+                    Text("\(completedCount) / \(todos.count)")
                         .font(.system(size: 12, weight: .regular))
                         .monospacedDigit()
                         .foregroundStyle(MoMoPalette.muted.opacity(0.65))
@@ -1427,17 +1423,6 @@ private struct TodayTodoBoardSection: View, Equatable {
                         store: store,
                         onDispatch: onDispatch
                     )
-
-                    if !agingTodos.isEmpty {
-                        TodayMacAgingBacklogView(
-                            items: agingTodos,
-                            isExpanded: $showAgingBacklog,
-                            isEditable: isEditable,
-                            canDispatch: canDispatch,
-                            store: store,
-                            onDispatch: onDispatch
-                        )
-                    }
                 }
                 #else
                 VStack(alignment: .leading, spacing: 28) {
@@ -1460,17 +1445,6 @@ private struct TodayTodoBoardSection: View, Equatable {
                         store: store,
                         onDispatch: onDispatch
                     )
-
-                    if !agingTodos.isEmpty {
-                        TodayMobileAgingBacklogView(
-                            items: agingTodos,
-                            isExpanded: $showAgingBacklog,
-                            isEditable: isEditable,
-                            canDispatch: canDispatch,
-                            store: store,
-                            onDispatch: onDispatch
-                        )
-                    }
                 }
                 .padding(.top, 4)
                 #endif
@@ -1549,10 +1523,7 @@ private struct TodayMacTodoBandView: View {
                             item: item,
                             isEditable: isEditable,
                             canDispatch: canDispatch && !item.completed,
-                            canRenew: false,
-                            showsCategoryTag: false,
                             onToggle: { store.toggleTodo(item) },
-                            onRenew: nil,
                             onDispatch: { onDispatch(item) },
                             onDismiss: { store.dismissTodo(item) }
                         )
@@ -1572,104 +1543,16 @@ private struct TodayMacTodoBandView: View {
     }
 }
 
-private struct TodayMacAgingBacklogView: View {
-    let items: [TodayTodoItem]
-    @Binding var isExpanded: Bool
-    let isEditable: Bool
-    let canDispatch: Bool
-    let store: InterestReadingStore
-    let onDispatch: (TodayTodoItem) -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Rectangle()
-                .fill(MoMoPalette.borderSubtle)
-                .frame(height: 0.5)
-                .padding(.top, 20)
-                .padding(.bottom, 12)
-                .accessibilityHidden(true)
-
-            HStack(alignment: .top, spacing: 20) {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.16)) {
-                        isExpanded.toggle()
-                    }
-                } label: {
-                    HStack(alignment: .center, spacing: 5) {
-                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(MoMoPalette.muted.opacity(0.7))
-                            .frame(width: 12, alignment: .center)
-
-                        Text("之前未完成")
-                            .font(.system(size: 12.5, weight: .regular))
-                            .foregroundStyle(MoMoPalette.muted)
-
-                        Text("\(items.count)")
-                            .font(.system(size: 11.5, weight: .regular))
-                            .monospacedDigit()
-                            .foregroundStyle(MoMoPalette.muted.opacity(0.65))
-                    }
-                    .padding(.vertical, 4)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("today.todos.agingToggle")
-
-                Spacer(minLength: 8)
-            }
-
-            if isExpanded {
-                HStack(alignment: .top, spacing: 20) {
-                    Color.clear
-                        .frame(width: 96, height: 1)
-                        .accessibilityHidden(true)
-
-                    VStack(alignment: .leading, spacing: 0) {
-                        ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
-                            TodayMacTodoRowView(
-                                item: item,
-                                isEditable: isEditable,
-                                canDispatch: canDispatch && !item.completed,
-                                canRenew: isEditable && !item.completed,
-                                showsCategoryTag: true,
-                                onToggle: { store.toggleTodo(item) },
-                                onRenew: { store.renewTodo(item) },
-                                onDispatch: { onDispatch(item) },
-                                onDismiss: { store.dismissTodo(item) }
-                            )
-                            .equatable()
-
-                            if idx + 1 < items.count {
-                                Rectangle()
-                                    .fill(MoMoPalette.borderSubtle)
-                                    .frame(height: 0.5)
-                                    .accessibilityHidden(true)
-                            }
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .padding(.top, 6)
-            }
-        }
-    }
-}
-
 private struct TodayMacTodoRowView: View, Equatable {
     let item: TodayTodoItem
     let isEditable: Bool
     let canDispatch: Bool
-    let canRenew: Bool
-    let showsCategoryTag: Bool
     let onToggle: () -> Void
-    let onRenew: (() -> Void)?
     let onDispatch: () -> Void
     let onDismiss: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var isHovered = false
-    @State private var renewHovered = false
     @State private var delegateHovered = false
     @State private var dismissHovered = false
     @State private var hintHovered = false
@@ -1678,8 +1561,6 @@ private struct TodayMacTodoRowView: View, Equatable {
         lhs.item == rhs.item
             && lhs.isEditable == rhs.isEditable
             && lhs.canDispatch == rhs.canDispatch
-            && lhs.canRenew == rhs.canRenew
-            && lhs.showsCategoryTag == rhs.showsCategoryTag
     }
 
     private var opaqueHoverSurface: Color {
@@ -1689,7 +1570,7 @@ private struct TodayMacTodoRowView: View, Equatable {
     }
 
     private var hasHoverActions: Bool {
-        canRenew || canDispatch || isEditable
+        canDispatch || isEditable
     }
 
     var body: some View {
@@ -1726,20 +1607,13 @@ private struct TodayMacTodoRowView: View, Equatable {
                     Text(item.title)
                         .font(.system(size: 14, weight: item.completed ? .regular : .medium))
                         .lineSpacing(2.5)
-                        .foregroundStyle(showsCategoryTag ? MoMoPalette.ink.opacity(0.84) : MoMoPalette.ink)
+                        .foregroundStyle(MoMoPalette.ink)
                         .strikethrough(item.completed, color: MoMoPalette.muted)
                         .fixedSize(horizontal: false, vertical: true)
 
                     Spacer(minLength: 8)
 
                     HStack(alignment: .center, spacing: 6) {
-                        if showsCategoryTag {
-                            Text(item.category == .work ? String(localized: "工作") : String(localized: "生活"))
-                                .font(.system(size: 11, weight: .regular))
-                                .foregroundStyle(MoMoPalette.muted.opacity(0.65))
-                                .lineLimit(1)
-                        }
-
                         if !item.completed, let carried = item.carriedLabel {
                             Text(carried)
                                 .font(.system(size: 11, weight: .regular))
@@ -1812,20 +1686,6 @@ private struct TodayMacTodoRowView: View, Equatable {
             // Hover overlay sits on top without stealing a single point of layout width.
             if isHovered && hasHoverActions {
                 HStack(spacing: 14) {
-                    if canRenew, let onRenew {
-                        Button(action: onRenew) {
-                            Text("拉回今日")
-                                .font(.system(size: 12, weight: .medium))
-                                .underline(renewHovered)
-                                .foregroundStyle(MoMoPalette.ink)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .onHover { renewHovered = $0 }
-                        .help("重新放回今日待办焦点区")
-                        .accessibilityIdentifier("today.todos.renew.\(item.id)")
-                    }
-
                     if canDispatch {
                         Button(action: onDispatch) {
                             Text("交给 MoMo ↗")
@@ -1876,7 +1736,6 @@ private struct TodayMacTodoRowView: View, Equatable {
             guard hovering != isHovered else { return }
             isHovered = hovering
             if !hovering {
-                renewHovered = false
                 delegateHovered = false
                 dismissHovered = false
                 hintHovered = false
@@ -1945,10 +1804,7 @@ private struct TodayMobileTodoBandView: View {
                         item: item,
                         isEditable: isEditable,
                         canDispatch: canDispatch && !item.completed,
-                        canRenew: false,
-                        showsCategoryTag: false,
                         onToggle: { store.toggleTodo(item) },
-                        onRenew: nil,
                         onDispatch: { onDispatch(item) },
                         onDismiss: { store.dismissTodo(item) }
                     )
@@ -1966,89 +1822,11 @@ private struct TodayMobileTodoBandView: View {
     }
 }
 
-private struct TodayMobileAgingBacklogView: View {
-    let items: [TodayTodoItem]
-    @Binding var isExpanded: Bool
-    let isEditable: Bool
-    let canDispatch: Bool
-    let store: InterestReadingStore
-    let onDispatch: (TodayTodoItem) -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Rectangle()
-                .fill(MoMoPalette.borderSubtle)
-                .frame(height: 0.5)
-                .padding(.bottom, 12)
-                .accessibilityHidden(true)
-
-            Button {
-                TodayHaptics.tap()
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    isExpanded.toggle()
-                }
-            } label: {
-                HStack(alignment: .center, spacing: 6) {
-                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(MoMoPalette.muted.opacity(0.7))
-                        .frame(width: 14, alignment: .center)
-
-                    Text("之前未完成")
-                        .font(.system(size: 13, weight: .regular))
-                        .foregroundStyle(MoMoPalette.muted)
-
-                    Text("\(items.count)")
-                        .font(.system(size: 12, weight: .regular))
-                        .monospacedDigit()
-                        .foregroundStyle(MoMoPalette.muted.opacity(0.65))
-
-                    Spacer(minLength: 8)
-                }
-                .padding(.vertical, 6)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("today.todos.agingToggle")
-
-            if isExpanded {
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
-                        TodayMobileTodoRowView(
-                            item: item,
-                            isEditable: isEditable,
-                            canDispatch: canDispatch && !item.completed,
-                            canRenew: isEditable && !item.completed,
-                            showsCategoryTag: true,
-                            onToggle: { store.toggleTodo(item) },
-                            onRenew: { store.renewTodo(item) },
-                            onDispatch: { onDispatch(item) },
-                            onDismiss: { store.dismissTodo(item) }
-                        )
-                        .equatable()
-
-                        if idx + 1 < items.count {
-                            Rectangle()
-                                .fill(MoMoPalette.borderSubtle)
-                                .frame(height: 0.5)
-                                .accessibilityHidden(true)
-                        }
-                    }
-                }
-                .padding(.top, 4)
-            }
-        }
-    }
-}
-
 private struct TodayMobileTodoRowView: View, Equatable {
     let item: TodayTodoItem
     let isEditable: Bool
     let canDispatch: Bool
-    let canRenew: Bool
-    let showsCategoryTag: Bool
     let onToggle: () -> Void
-    let onRenew: (() -> Void)?
     let onDispatch: () -> Void
     let onDismiss: () -> Void
 
@@ -2056,15 +1834,11 @@ private struct TodayMobileTodoRowView: View, Equatable {
         lhs.item == rhs.item
             && lhs.isEditable == rhs.isEditable
             && lhs.canDispatch == rhs.canDispatch
-            && lhs.canRenew == rhs.canRenew
-            && lhs.showsCategoryTag == rhs.showsCategoryTag
     }
 
     private var hasMetadataRow: Bool {
-        showsCategoryTag
-            || (!item.completed && item.carriedLabel != nil)
+        (!item.completed && item.carriedLabel != nil)
             || !item.due.isEmpty
-            || (canRenew && onRenew != nil)
     }
 
     var body: some View {
@@ -2103,7 +1877,7 @@ private struct TodayMobileTodoRowView: View, Equatable {
                 Text(item.title)
                     .font(.system(size: 15.5, weight: item.completed ? .regular : .medium))
                     .lineSpacing(3.5)
-                    .foregroundStyle(showsCategoryTag ? MoMoPalette.ink.opacity(0.84) : MoMoPalette.ink)
+                    .foregroundStyle(MoMoPalette.ink)
                     .strikethrough(item.completed, color: MoMoPalette.muted)
                     .fixedSize(horizontal: false, vertical: true)
 
@@ -2147,12 +1921,6 @@ private struct TodayMobileTodoRowView: View, Equatable {
 
                 if hasMetadataRow {
                     HStack(alignment: .center, spacing: 8) {
-                        if showsCategoryTag {
-                            Text(item.category == .work ? String(localized: "工作") : String(localized: "生活"))
-                                .font(.system(size: 11.5, weight: .regular))
-                                .foregroundStyle(MoMoPalette.muted.opacity(0.7))
-                        }
-
                         if !item.completed, let carried = item.carriedLabel {
                             Text(carried)
                                 .font(.system(size: 11, weight: .regular))
@@ -2166,24 +1934,6 @@ private struct TodayMobileTodoRowView: View, Equatable {
                             Text(item.due)
                                 .font(.system(size: 11.5, weight: .regular))
                                 .foregroundStyle(MoMoPalette.muted.opacity(0.65))
-                        }
-
-                        if canRenew, let onRenew {
-                            Button {
-                                TodayHaptics.tap()
-                                onRenew()
-                            } label: {
-                                Text("拉回今日")
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundStyle(MoMoPalette.ink.opacity(0.78))
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 2)
-                                    .background(MoMoPalette.borderSubtle.opacity(0.7), in: Capsule())
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("拉回今日：\(item.title)")
-                            .accessibilityIdentifier("today.todos.renew.\(item.id)")
                         }
                     }
                     .padding(.top, 2)

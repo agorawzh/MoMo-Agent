@@ -3,6 +3,7 @@ import Foundation
 import Observation
 import SwiftUI
 import MoMoAgentClient
+import MoMoAudioDSP
 
 /// Span timestamp interval used for per-sentence playback and live highlight tracking.
 struct DesktopAudioSpanInterval: Equatable, Sendable {
@@ -152,6 +153,112 @@ final class DesktopRecordingAudioPlayer: NSObject, AVAudioPlayerDelegate {
     @ObservationIgnored private var spanIntervals: [DesktopAudioSpanInterval] = []
     @ObservationIgnored private var isSentencePlayback = false
     @ObservationIgnored private var stopAtOffsetSec: Double?
+    @ObservationIgnored private var loadGeneration: UInt64 = 0
+    @ObservationIgnored private(set) var isLoadingChunk = false
+    @ObservationIgnored private var pendingOffsetInChunk: Double = 0
+    @ObservationIgnored private var renderTask: Task<Void, Never>?
+    @ObservationIgnored private var prefetchTask: Task<Void, Never>?
+    @ObservationIgnored private var temporaryRenderedCAF: TemporaryCAFHandle?
+    @ObservationIgnored private var activeEnhancedCacheKey: EnhancedChunkCacheKey?
+    @ObservationIgnored private var enhancedCache = EnhancedChunkLRUCache(maxEntries: 2, maxTotalBytes: 32 * 1024 * 1024)
+    @ObservationIgnored var chunkRenderWork: ChunkRenderWork = { @Sendable url, enhancementEnabled, allowTempCAF in
+        try DesktopRecordingAudioPlayer.defaultRenderPreparedChunkSync(
+            url: url,
+            enhancementEnabled: enhancementEnabled,
+            allowTempCAF: allowTempCAF
+        )
+    }
+
+    private final class TemporaryCAFHandle: Sendable {
+        let url: URL
+        init(url: URL) { self.url = url }
+        deinit { try? FileManager.default.removeItem(at: url) }
+    }
+
+    struct EnhancedChunkCacheKey: Hashable, Sendable {
+        let standardizedPath: String
+        let fileSize: Int64
+        let modifiedTimestamp: Double
+        let enhancementEnabled: Bool
+    }
+
+    private struct EnhancedChunkLRUCache {
+        let maxEntries: Int
+        let maxTotalBytes: Int
+        private var entries: [(key: EnhancedChunkCacheKey, data: Data)] = []
+        private var totalBytes: Int = 0
+
+        init(maxEntries: Int, maxTotalBytes: Int) {
+            self.maxEntries = maxEntries
+            self.maxTotalBytes = maxTotalBytes
+        }
+
+        func contains(_ key: EnhancedChunkCacheKey) -> Bool {
+            entries.contains(where: { $0.key == key })
+        }
+
+        mutating func value(for key: EnhancedChunkCacheKey) -> Data? {
+            guard let idx = entries.firstIndex(where: { $0.key == key }) else { return nil }
+            let hit = entries.remove(at: idx)
+            entries.append(hit)
+            return hit.data
+        }
+
+        mutating func insert(_ data: Data, for key: EnhancedChunkCacheKey, protectedKey: EnhancedChunkCacheKey? = nil) {
+            guard data.count <= maxTotalBytes else { return }
+            let existingIdx = entries.firstIndex(where: { $0.key == key })
+            let existingBytes = existingIdx.map { entries[$0].data.count } ?? 0
+            var projectedCount = entries.count - (existingIdx != nil ? 1 : 0) + 1
+            var projectedBytes = totalBytes - existingBytes + data.count
+            var evictionIndices: [Int] = []
+            for idx in entries.indices where idx != existingIdx {
+                guard projectedCount > maxEntries || projectedBytes > maxTotalBytes else { break }
+                if let protectedKey, protectedKey != key, entries[idx].key == protectedKey {
+                    continue
+                }
+                evictionIndices.append(idx)
+                projectedCount -= 1
+                projectedBytes -= entries[idx].data.count
+            }
+            guard projectedCount <= maxEntries && projectedBytes <= maxTotalBytes else {
+                // Never evict the currently active chunk on behalf of a background prefetch.
+                return
+            }
+            if let existingIdx {
+                evictionIndices.append(existingIdx)
+            }
+            for idx in evictionIndices.sorted(by: >) {
+                totalBytes -= entries[idx].data.count
+                entries.remove(at: idx)
+            }
+            entries.append((key: key, data: data))
+            totalBytes += data.count
+        }
+
+        mutating func removeAll() {
+            entries.removeAll()
+            totalBytes = 0
+        }
+    }
+
+    enum PreparedChunkAudio: Sendable {
+        case enhancedWAV(Data, EnhancedChunkCacheKey)
+        case enhancedTempCAF(URL)
+        case rawFile(URL)
+    }
+
+    typealias ChunkRenderWork = @Sendable (_ url: URL, _ enhancementEnabled: Bool, _ allowTempCAF: Bool) throws -> PreparedChunkAudio
+
+    private nonisolated static let maxInMemoryEnhancedDurationSec: Double = 120.0
+
+    func isChunkCached(at index: Int) -> Bool {
+        guard timeline.segments.indices.contains(index),
+              let path = timeline.segments[index].chunk.path,
+              let key = Self.cacheKey(for: URL(fileURLWithPath: path), enhancementEnabled: true) else {
+            return false
+        }
+        return enhancedCache.contains(key)
+    }
 
     var chunks: [SourceAudioChunkItem] { timeline.segments.map(\.chunk) }
 
@@ -185,6 +292,7 @@ final class DesktopRecordingAudioPlayer: NSObject, AVAudioPlayerDelegate {
         self.stopAtOffsetSec = nil
         self.error = nil
         self.chunksRevision &+= 1
+        schedulePrefetch(forChunkIndex: 0)
     }
 
     func updateSpanIntervals(_ spans: [DesktopAudioSpanInterval]) {
@@ -197,7 +305,7 @@ final class DesktopRecordingAudioPlayer: NSObject, AVAudioPlayerDelegate {
     }
 
     func togglePlayPause() {
-        if isPlaying {
+        if isPlaying || isLoadingChunk {
             pause()
         } else {
             let resumeOffset = currentTimeSec >= max(0.0, totalDurationSec - 0.1) ? 0.0 : currentTimeSec
@@ -207,7 +315,7 @@ final class DesktopRecordingAudioPlayer: NSObject, AVAudioPlayerDelegate {
 
     func toggleSpan(id: String, startWallClock: Double, endWallClock: Double? = nil) {
         let isCurrentSentence = activeSpanID == id
-        if isCurrentSentence && isPlaying {
+        if isCurrentSentence && (isPlaying || isLoadingChunk) {
             updateCurrentTime()
             pause()
             return
@@ -242,9 +350,13 @@ final class DesktopRecordingAudioPlayer: NSObject, AVAudioPlayerDelegate {
         isSentencePlayback = false
         currentTimeSec = clamped
         syncActiveSpanForContinuousPlayback()
-        guard isPlaying else { return }
+        guard isPlaying || isLoadingChunk else { return }
         let (chosenIdx, withinChunk) = timeline.chunkPosition(forOffset: clamped)
-        if chosenIdx == activeChunkIndex, let p = player {
+        if isLoadingChunk, chosenIdx == activeChunkIndex {
+            pendingOffsetInChunk = withinChunk
+            return
+        }
+        if !isLoadingChunk, chosenIdx == activeChunkIndex, let p = player {
             p.currentTime = min(max(0, withinChunk), p.duration)
         } else {
             startChunk(index: chosenIdx, offsetInChunk: withinChunk)
@@ -259,7 +371,13 @@ final class DesktopRecordingAudioPlayer: NSObject, AVAudioPlayerDelegate {
         }
         let clamped = max(0.0, min(totalDurationSec, offsetSec))
         let (chosenIdx, withinChunk) = timeline.chunkPosition(forOffset: clamped)
-        if chosenIdx == activeChunkIndex, let p = player {
+        if isLoadingChunk, chosenIdx == activeChunkIndex {
+            pendingOffsetInChunk = withinChunk
+            currentTimeSec = clamped
+            syncActiveSpanForContinuousPlayback()
+            return
+        }
+        if !isLoadingChunk, chosenIdx == activeChunkIndex, let p = player {
             p.currentTime = min(max(0, withinChunk), p.duration)
             isPlaying = p.play()
             guard isPlaying else { return }
@@ -272,6 +390,10 @@ final class DesktopRecordingAudioPlayer: NSObject, AVAudioPlayerDelegate {
     }
 
     func pause() {
+        loadGeneration &+= 1
+        renderTask?.cancel()
+        renderTask = nil
+        isLoadingChunk = false
         player?.pause()
         isPlaying = false
         tickTimer?.cancel()
@@ -279,11 +401,21 @@ final class DesktopRecordingAudioPlayer: NSObject, AVAudioPlayerDelegate {
     }
 
     func stop() {
+        loadGeneration &+= 1
+        renderTask?.cancel()
+        renderTask = nil
+        prefetchTask?.cancel()
+        prefetchTask = nil
+        isLoadingChunk = false
+        pendingOffsetInChunk = 0
         tickTimer?.cancel()
         tickTimer = nil
         player?.delegate = nil
         player?.stop()
         player = nil
+        cleanupTemporaryCAF()
+        activeEnhancedCacheKey = nil
+        enhancedCache.removeAll()
         isPlaying = false
         activeSpanID = nil
         isSentencePlayback = false
@@ -297,10 +429,117 @@ final class DesktopRecordingAudioPlayer: NSObject, AVAudioPlayerDelegate {
             return
         }
         let url = URL(fileURLWithPath: path)
+        loadGeneration &+= 1
+        let generation = loadGeneration
+        renderTask?.cancel()
+        renderTask = nil
+        pendingOffsetInChunk = offsetInChunk
+
+        let enhancementEnabled = SpeechPlaybackPipeline.isEnhancementEnabled
+        if !enhancementEnabled {
+            isLoadingChunk = false
+            activeEnhancedCacheKey = nil
+            activatePreparedAudio(.rawFile(url), index: index, offsetInChunk: offsetInChunk)
+            return
+        }
+
+        if let cacheKey = Self.cacheKey(for: url, enhancementEnabled: true),
+           let cachedWAV = enhancedCache.value(for: cacheKey) {
+            isLoadingChunk = false
+            activeEnhancedCacheKey = cacheKey
+            activatePreparedAudio(.enhancedWAV(cachedWAV, cacheKey), index: index, offsetInChunk: offsetInChunk)
+            schedulePrefetch(forChunkIndex: index + 1)
+            return
+        }
+
+        // Cache miss: render off MainActor with generation fencing so rapid clicks/stops never race.
+        prefetchTask?.cancel()
+        prefetchTask = nil
+        tickTimer?.cancel()
+        tickTimer = nil
+        player?.delegate = nil
+        player?.stop()
+        player = nil
+        cleanupTemporaryCAF()
+        activeEnhancedCacheKey = nil
+        isPlaying = false
+        isLoadingChunk = true
+        activeChunkIndex = index
+        let segment = timeline.segments[index]
+        currentTimeSec = min(segment.playerEndOffset, max(segment.playerStartOffset, segment.playerStartOffset + offsetInChunk - segment.fileStart))
+        syncActiveSpanForContinuousPlayback()
+
+        let renderWork = chunkRenderWork
+        renderTask = Task { [weak self] in
+            guard let prepared = await Self.renderPreparedChunkOffMain(
+                url: url,
+                enhancementEnabled: enhancementEnabled,
+                allowTempCAF: true,
+                work: renderWork
+            ) else {
+                return
+            }
+            guard let self else {
+                if case .enhancedTempCAF(let tempURL) = prepared {
+                    try? FileManager.default.removeItem(at: tempURL)
+                }
+                return
+            }
+            guard !Task.isCancelled, self.loadGeneration == generation else {
+                if case .enhancedTempCAF(let tempURL) = prepared {
+                    try? FileManager.default.removeItem(at: tempURL)
+                }
+                return
+            }
+            let targetOffset = self.pendingOffsetInChunk
+            self.renderTask = nil
+            self.isLoadingChunk = false
+            if case .enhancedWAV(let wav, let key) = prepared {
+                self.activeEnhancedCacheKey = key
+                self.enhancedCache.insert(wav, for: key, protectedKey: key)
+            } else {
+                self.activeEnhancedCacheKey = nil
+            }
+            self.activatePreparedAudio(prepared, index: index, offsetInChunk: targetOffset)
+            self.schedulePrefetch(forChunkIndex: index + 1)
+        }
+    }
+
+    private func activatePreparedAudio(_ prepared: PreparedChunkAudio, index: Int, offsetInChunk: Double) {
+        guard timeline.segments.indices.contains(index),
+              let path = timeline.segments[index].chunk.path else {
+            if case .enhancedTempCAF(let tempURL) = prepared {
+                try? FileManager.default.removeItem(at: tempURL)
+            }
+            stop()
+            return
+        }
+        let fallbackURL = URL(fileURLWithPath: path)
         do {
             player?.delegate = nil
             player?.stop()
-            let p = try AVAudioPlayer(contentsOf: url)
+            cleanupTemporaryCAF()
+
+            let p: AVAudioPlayer
+            switch prepared {
+            case .enhancedWAV(let wav, _):
+                if let enhancedPlayer = try? AVAudioPlayer(data: wav, fileTypeHint: AVFileType.wav.rawValue) {
+                    p = enhancedPlayer
+                } else {
+                    p = try AVAudioPlayer(contentsOf: fallbackURL)
+                }
+            case .enhancedTempCAF(let cafURL):
+                if let enhancedPlayer = try? AVAudioPlayer(contentsOf: cafURL) {
+                    temporaryRenderedCAF = TemporaryCAFHandle(url: cafURL)
+                    p = enhancedPlayer
+                } else {
+                    try? FileManager.default.removeItem(at: cafURL)
+                    p = try AVAudioPlayer(contentsOf: fallbackURL)
+                }
+            case .rawFile(let url):
+                p = try AVAudioPlayer(contentsOf: url)
+            }
+
             p.delegate = self
             p.prepareToPlay()
             p.currentTime = min(max(0, offsetInChunk), p.duration)
@@ -314,6 +553,153 @@ final class DesktopRecordingAudioPlayer: NSObject, AVAudioPlayerDelegate {
         } catch {
             self.error = error.localizedDescription
             self.isPlaying = false
+        }
+    }
+
+    private func schedulePrefetch(forChunkIndex index: Int) {
+        guard SpeechPlaybackPipeline.isEnhancementEnabled,
+              timeline.segments.indices.contains(index),
+              let path = timeline.segments[index].chunk.path else { return }
+        let url = URL(fileURLWithPath: path)
+        guard let cacheKey = Self.cacheKey(for: url, enhancementEnabled: true),
+              !enhancedCache.contains(cacheKey) else { return }
+        let expectedRevision = chunksRevision
+        let renderWork = chunkRenderWork
+        prefetchTask?.cancel()
+        prefetchTask = Task(priority: .utility) { [weak self] in
+            guard let prepared = await Self.renderPreparedChunkOffMain(
+                url: url,
+                enhancementEnabled: true,
+                allowTempCAF: false,
+                work: renderWork
+            ) else {
+                return
+            }
+            guard let self, !Task.isCancelled, self.chunksRevision == expectedRevision else {
+                if case .enhancedTempCAF(let tempURL) = prepared {
+                    try? FileManager.default.removeItem(at: tempURL)
+                }
+                return
+            }
+            if case .enhancedWAV(let wav, let key) = prepared {
+                self.enhancedCache.insert(
+                    wav,
+                    for: key,
+                    protectedKey: self.activeEnhancedCacheKey ?? self.activeChunkCacheKey()
+                )
+            }
+        }
+    }
+
+    private func activeChunkCacheKey() -> EnhancedChunkCacheKey? {
+        guard timeline.segments.indices.contains(activeChunkIndex),
+              let path = timeline.segments[activeChunkIndex].chunk.path else { return nil }
+        return Self.cacheKey(for: URL(fileURLWithPath: path), enhancementEnabled: true)
+    }
+
+    private func cleanupTemporaryCAF() {
+        temporaryRenderedCAF = nil
+    }
+
+    nonisolated static func cacheKey(for url: URL, enhancementEnabled: Bool) -> EnhancedChunkCacheKey? {
+        let standardized = url.standardizedFileURL.path
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: standardized) else {
+            return nil
+        }
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        let modified = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        return EnhancedChunkCacheKey(
+            standardizedPath: standardized,
+            fileSize: size,
+            modifiedTimestamp: modified,
+            enhancementEnabled: enhancementEnabled
+        )
+    }
+
+    nonisolated static func defaultRenderPreparedChunkSync(
+        url: URL,
+        enhancementEnabled: Bool,
+        allowTempCAF: Bool
+    ) throws -> PreparedChunkAudio {
+        guard enhancementEnabled else { return .rawFile(url) }
+        try Task.checkCancellation()
+        let probe = try AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false)
+        let rate = probe.processingFormat.sampleRate
+        guard rate.isFinite, rate > 0, probe.length > 0 else { return .rawFile(url) }
+        let durationSec = Double(probe.length) / rate
+        if durationSec <= maxInMemoryEnhancedDurationSec {
+            let wav = try EnhancedPlaybackAudioRenderer.renderEnhancedWAV(
+                fromFile: url,
+                pipeline: .speechClarity(),
+                cancellationCheck: { try Task.checkCancellation() }
+            )
+            try Task.checkCancellation()
+            if let key = cacheKey(for: url, enhancementEnabled: true) {
+                return .enhancedWAV(wav, key)
+            }
+            let fallbackKey = EnhancedChunkCacheKey(
+                standardizedPath: url.standardizedFileURL.path,
+                fileSize: 0,
+                modifiedTimestamp: 0,
+                enhancementEnabled: true
+            )
+            return .enhancedWAV(wav, fallbackKey)
+        } else if allowTempCAF {
+            let cafURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("MoMoDesktopPlayback-\(UUID().uuidString).caf")
+            do {
+                try EnhancedPlaybackAudioRenderer.renderEnhancedCAF(
+                    fromFile: url,
+                    to: cafURL,
+                    pipeline: .speechClarity(),
+                    cancellationCheck: { try Task.checkCancellation() }
+                )
+                try Task.checkCancellation()
+                return .enhancedTempCAF(cafURL)
+            } catch {
+                try? FileManager.default.removeItem(at: cafURL)
+                throw error
+            }
+        }
+        return .rawFile(url)
+    }
+
+    private nonisolated static func renderPreparedChunkOffMain(
+        url: URL,
+        enhancementEnabled: Bool,
+        allowTempCAF: Bool = true,
+        work: @escaping ChunkRenderWork
+    ) async -> PreparedChunkAudio? {
+        guard enhancementEnabled else { return .rawFile(url) }
+        let job = Task.detached(priority: .userInitiated) { () -> PreparedChunkAudio? in
+            var prepared: PreparedChunkAudio?
+            do {
+                try Task.checkCancellation()
+                let result = try work(url, enhancementEnabled, allowTempCAF)
+                prepared = result
+                if Task.isCancelled {
+                    if case .enhancedTempCAF(let tempURL) = result {
+                        try? FileManager.default.removeItem(at: tempURL)
+                    }
+                    return nil
+                }
+                return result
+            } catch is CancellationError {
+                if case .enhancedTempCAF(let tempURL) = prepared {
+                    try? FileManager.default.removeItem(at: tempURL)
+                }
+                return nil
+            } catch {
+                if case .enhancedTempCAF(let tempURL) = prepared {
+                    try? FileManager.default.removeItem(at: tempURL)
+                }
+                return .rawFile(url)
+            }
+        }
+        return await withTaskCancellationHandler {
+            await job.value
+        } onCancel: {
+            job.cancel()
         }
     }
 
@@ -349,9 +735,9 @@ final class DesktopRecordingAudioPlayer: NSObject, AVAudioPlayerDelegate {
     }
 
     private func updateCurrentTime() {
-        guard timeline.segments.indices.contains(activeChunkIndex) else { return }
+        guard let player, timeline.segments.indices.contains(activeChunkIndex) else { return }
         let prefix = timeline.segments[activeChunkIndex].playerStartOffset
-        let local = player?.currentTime ?? 0
+        let local = player.currentTime
         let segment = timeline.segments[activeChunkIndex]
         let nextTime = max(prefix, prefix + local - segment.fileStart)
         if let stopAt = stopAtOffsetSec, nextTime >= stopAt {

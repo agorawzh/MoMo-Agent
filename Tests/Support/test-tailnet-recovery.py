@@ -49,6 +49,10 @@ public enum Probe {
     nonisolated(unsafe) private static var directFailNext = 0
     nonisolated(unsafe) private static var directFailError: Error = URLError(.timedOut)
     nonisolated(unsafe) private static var laneResets: [String] = []
+    nonisolated(unsafe) private static var configuredCrashLogPaths: [String] = []
+    public static var crashLogPaths: [String] { lock.withLock { configuredCrashLogPaths } }
+    public static func resetCrashLogPaths() { lock.withLock { configuredCrashLogPaths.removeAll() } }
+    static func recordCrashLogPath(_ path: String) { lock.withLock { configuredCrashLogPaths.append(path) } }
     public static func resetDirectStats(failNext: Int = 0, error: Error = URLError(.timedOut)) {
         lock.withLock {
             directStreamOpens.removeAll()
@@ -158,7 +162,15 @@ public actor TailscaleNode {
         }
     }
     public nonisolated static func configureProxy(mode: String, address: String = "") throws {}
+    @discardableResult
+    public nonisolated static func configureCrashLog(path: String) -> Bool {
+        Probe.recordCrashLogPath(path)
+        return true
+    }
     private var closed = false
+    public static func create(config: Configuration, logger: String?) async throws -> TailscaleNode {
+        try TailscaleNode(config: config, logger: logger)
+    }
     public init(config: Configuration, logger: String?) throws { Probe.opened() }
     public func up() async throws { Probe.recordUp() }
     public func close() async throws {
@@ -1225,6 +1237,117 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         await directNet.refreshStatus()
 
         print("PASS: Mac Home DERP silent brownout, VPN/TUN path-change detection, and NoState stall self-healing verified")
+
+        // 5. Verify large photo/file chat POSTs isolate onto `.attachments` while plain text stays `.interactive`.
+        let msgURL = URL(string: "http://100.118.16.18:8767/momo/v1/conversation/messages")!
+        var smallChat = URLRequest(url: msgURL)
+        smallChat.httpMethod = "POST"
+        smallChat.networkServiceType = .responsiveData
+        smallChat.httpBody = Data("{\"content\":\"hi\"}".utf8)
+        precondition(TailnetLane(request: smallChat, url: msgURL) == .interactive,
+                     "Small plain-text chat message must stay on .interactive lane")
+
+        var photoChat = URLRequest(url: msgURL)
+        photoChat.httpMethod = "POST"
+        photoChat.networkServiceType = .responsiveData
+        photoChat.httpBody = Data(repeating: 0x41, count: 40 * 1024)
+        precondition(TailnetLane(request: photoChat, url: msgURL) == .attachments,
+                     "Large >32 KB chat message attachment must route onto dedicated .attachments lane")
+
+        let audioURL = URL(string: "http://100.118.16.18:8767/context/v1/audio/chunks")!
+        var audioPost = URLRequest(url: audioURL)
+        audioPost.httpMethod = "POST"
+        audioPost.httpBody = Data(repeating: 0x42, count: 64 * 1024)
+        precondition(TailnetLane(request: audioPost, url: audioURL) == .bulk,
+                     "Audio chunk upload must stay on .bulk lane")
+        print("PASS: Large chat attachment lane isolation (.attachments vs .interactive vs .bulk) verified")
+
+        // 6. Verify Go crash log privacy sanitizer and EmbeddedTailnet startup harvest + configureCrashLog.
+        let watchdogCrash = """
+        panic: ipnlocal: watchdog timeout
+
+        goroutine 42 [running]:
+        tailscale.com/ipn/ipnlocal.(*LocalBackend).reportDeadlock(0x14000123400)
+        \t/Users/runner/go/pkg/mod/tailscale.com@v1.104.1/ipn/ipnlocal/watchdog.go:146 +0x124
+        created by time.goFunc in goroutine 17
+        \t/usr/local/go/src/time/sleep.go:215 +0x38
+        """
+        let summary = TailnetDiagnostics.summarizeGoCrashLog(watchdogCrash)
+        precondition(summary?["headline"] == "panic: ipnlocal: watchdog timeout", "Unexpected crash headline: \(String(describing: summary))")
+        precondition(summary?["topFrames"] == "tailscale.com/ipn/ipnlocal.(*LocalBackend).reportDeadlock@ipnlocal/watchdog.go:146",
+                     "Unexpected crash topFrames: \(String(describing: summary))")
+        precondition(summary?["createdBy"] == "time.goFunc@time/sleep.go:215",
+                     "Unexpected crash createdBy: \(String(describing: summary))")
+
+        let sensitiveCrash = """
+        panic: dial tcp 100.118.16.18:8767 [2001:db8::1]:443 https://secret.example/x?k=1 Bearer eyJhbGciOiJIUzI1NiJ9.secret tskey-auth-k123456-abcdef alice@example.com /Users/alice/private.txt 0x14000deadbeef
+
+        goroutine 9 [running]:
+        main.handleRequest(0x14000cafe, {0x14000beef, 0x20})
+        \t/Users/alice/secret_main.go:42 +0x10
+        """
+        let redacted = TailnetDiagnostics.summarizeGoCrashLog(sensitiveCrash)
+        let redactedAll = (redacted ?? [:]).values.joined(separator: " ")
+        for forbidden in ["100.118.16.18", "2001:db8::1", "secret.example", "eyJhbGciOiJIUzI1NiJ9", "tskey-auth", "alice@example.com", "alice", "0x14000deadbeef", "0x14000cafe"] {
+            precondition(!redactedAll.contains(forbidden), "Go crash summary leaked sensitive token \(forbidden): \(redactedAll)")
+        }
+        precondition(redacted?["topFrames"] == "main.handleRequest@secret_main.go:42",
+                     "Redacted frame should keep only symbol and file:line, got \(String(describing: redacted))")
+
+        let crashDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: crashDir) }
+        try FileManager.default.createDirectory(at: crashDir, withIntermediateDirectories: true)
+        let crashFile = crashDir.appendingPathComponent("tailscale-go-crash.log")
+        try Data(watchdogCrash.utf8).write(to: crashFile)
+        Probe.resetCrashLogPaths()
+        let crashNet = EmbeddedTailnet(directory: crashDir, device: "crash-fixture")
+        try await crashNet.start()
+        crashNet.diagnostics.flush()
+        precondition(Probe.crashLogPaths.contains(crashFile.path),
+                     "EmbeddedTailnet.start must configure Go crash output path before creating TailscaleNode")
+        precondition(!FileManager.default.fileExists(atPath: crashFile.path),
+                     "Harvested previous Go crash log must be removed to avoid duplicate reporting")
+        let crashDiagData = try Data(contentsOf: crashDir.appendingPathComponent("network-timing.json"))
+        let crashDiagJSON = try JSONSerialization.jsonObject(with: crashDiagData) as! [String: Any]
+        let crashLinks = crashDiagJSON["link"] as! [[String: Any]]
+        let goCrashEntry = crashLinks.first { ($0["stage"] as? String) == "goRuntime" && ($0["outcome"] as? String) == "previous-crash" }
+        precondition(goCrashEntry != nil, "Previous Go crash summary must be persisted to TailnetDiagnostics")
+        await crashNet.close()
+        print("PASS: Go crash log privacy sanitization and startup harvest verified")
+
+        // 7. Verify notification-tap wake breaks half-open DERP on Pass 1, resets lanes, and coalesces
+        //    with the immediately-following foreground ensureForegroundReady(breakDERP: true) without
+        //    running a second destructive break-derp-conns that would tear down the snapshot stream.
+        let notifDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: notifDir) }
+        try FileManager.default.createDirectory(at: notifDir, withIntermediateDirectories: true)
+        Probe.configureState("Running", peers: ["100.118.16.18"], health: [])
+        let notifNet = EmbeddedTailnet(directory: notifDir, device: "notif-wake")
+        try await notifNet.start()
+        notifNet.suspendSessions()
+        Probe.resetWakes()
+        Probe.resetDirectStats()
+        Probe.setWakeDelay(.milliseconds(120))
+        notifNet.prepareForNotificationWake(peer: "100.118.16.18")
+        let snapReq = URLRequest(url: URL(string: "http://100.118.16.18:8767/momo/v1/conversation/snapshot")!)
+        let snapTask = Task { try await notifNet.openDirectByteStream(snapReq, lane: .interactive) }
+        try await Task.sleep(for: .milliseconds(25))
+        // Simulate scenePhase == .active arriving while Pass 1 (breakDERP: true) is in flight.
+        await notifNet.ensureForegroundReady(peer: "100.118.16.18", breakDERP: true)
+        let snapStream = try await snapTask.value
+        snapStream.cancel()
+        precondition(Probe.wakes == [true], "Notification wake + concurrent foreground check must coalesce into a single breakDERP=true wake; got \(Probe.wakes)")
+        precondition(Probe.directOpens.count == 1 && Probe.directOpens[0].resetLane == true,
+                     "Notification snapshot must open with resetLane=true after notification wake; got \(Probe.directOpens)")
+        // Immediate follow-up ensureForegroundReady within the 1s coalescing window must also avoid a duplicate breakDERP.
+        await notifNet.ensureForegroundReady(peer: "100.118.16.18", breakDERP: true)
+        precondition(Probe.wakes == [true], "Immediate follow-up ensureForegroundReady must reuse the just-completed breakDERP wake; got \(Probe.wakes)")
+        // Explicit manual reconnect (`forceWake: true`) must still run a fresh breakDERP wake.
+        await notifNet.ensureForegroundReady(peer: "100.118.16.18", breakDERP: true, forceWake: true)
+        precondition(Probe.wakes == [true, true], "Manual forceWake must still execute a fresh breakDERP wake; got \(Probe.wakes)")
+        Probe.setWakeDelay(nil)
+        await notifNet.close()
+        print("PASS: Notification-tap Tailnet wake coalescing and Pass-1 breakDERP verified")
     }
 }
 

@@ -10,14 +10,50 @@ public struct RecordingQueueSummary: Sendable {
 }
 
 extension RecordingStore {
-    /// Cold launches have no live sampler. Read queue metadata without opening historical audio.
+    /// Cold launches have no live sampler. Read queue metadata without opening historical audio
+    /// or JSON-decoding ready chunk envelopes inside WatchConnectivity's 2-second CPU grant.
     public func coldStatus(sourceDeviceID: UUID, sourceBuild: String) throws -> StatusSnapshot {
-        let queue = try queueSummary(sessionID: nil)
+        let queue = try pendingByteSummary()
         let payload = try WatchCaptureStatus(receiverLibraryInstanceID: boundReceiver()?.libraryInstanceID,
             sessionID: nil, epochID: nil, activity: .idle, capturedDuration: 0, sealedDuration: 0,
             pendingChunkCount: queue.pendingChunkCount, pendingBytes: queue.pendingBytes, audioBatchVersion: 1)
         return try saveStatus(sourceDeviceID: sourceDeviceID, sourceBuild: sourceBuild, payload: payload,
             refreshObservation: true)
+    }
+
+    public func pendingByteSummary() throws -> (pendingChunkCount: Int, pendingBytes: Int64) {
+        func readAggregate() throws -> (count: Int, knownBytes: Int64, missingCount: Int64) {
+            try database.rows("""
+                SELECT COUNT(*), COALESCE(SUM(byte_count), 0), COALESCE(SUM(CASE WHEN byte_count IS NULL THEN 1 ELSE 0 END), 0)
+                FROM chunks WHERE state='ready'
+                """) { row in
+                (
+                    count: Int(sqlite3_column_int64(row, 0)),
+                    knownBytes: sqlite3_column_int64(row, 1),
+                    missingCount: sqlite3_column_int64(row, 2)
+                )
+            }.first ?? (count: 0, knownBytes: 0, missingCount: 0)
+        }
+        // Lock-free fast path in steady state when all ready rows already have indexed byte_count.
+        let fast = try readAggregate()
+        guard fast.missingCount > 0 else {
+            return (fast.count, fast.knownBytes)
+        }
+        // Read legacy rows, backfill validated metadata, and re-aggregate atomically.
+        return try database.transaction {
+            let legacyRows = try database.rows(
+                "SELECT rowid, envelope FROM chunks WHERE state='ready' AND byte_count IS NULL"
+            ) { (sqlite3_column_int64($0, 0), RecordingDatabase.data($0, 1)) }
+            noteColdStatusDecodedRows(legacyRows.count)
+            if !legacyRows.isEmpty {
+                try backfillChunkMetadata(legacyRows) { _ in }
+            }
+            let refreshed = try readAggregate()
+            guard refreshed.missingCount == 0, refreshed.knownBytes >= 0 else {
+                throw RecordingReconciliationError.responseMismatch
+            }
+            return (refreshed.count, refreshed.knownBytes)
+        }
     }
 
     public func queueSummary(sessionID: UUID?) throws -> RecordingQueueSummary {

@@ -109,8 +109,8 @@ func newMoMoLaneState(baseDial momoDialFunc, dialTimeout time.Duration, ephemera
 		DialTLSContext: func(ctx context.Context, _ string, addr string, _ *tls.Config) (net.Conn, error) {
 			return trackedDial(ctx, "tcp", addr)
 		},
-		ReadIdleTimeout:            12 * time.Second,
-		PingTimeout:                5 * time.Second,
+		ReadIdleTimeout:            30 * time.Second,
+		PingTimeout:                15 * time.Second,
 		MaxReadFrameSize:           16 << 10, // Keep 16 KiB frames so large responses never block PING/interactive streams over slow DERP
 		DisableCompression:         true,
 		StrictMaxConcurrentStreams: false,
@@ -298,7 +298,7 @@ func newMoMoClientBridge(dial momoDialFunc, validatePeer func(string) (string, e
 	ctx, cancel := context.WithCancel(context.Background())
 	legacyPeers := new(sync.Map)
 	lanes := make(map[string]*momoLaneTransport)
-	for _, name := range []string{"interactive", "events", "playback", "stickers", "bulk", "context", "desktop-control", "desktop-media"} {
+	for _, name := range []string{"interactive", "attachments", "events", "playback", "stickers", "bulk", "context", "desktop-control", "desktop-media"} {
 		lanes[name] = newMoMoLaneTransport(dial, legacyPeers, momoDefaultDialTimeout, false)
 	}
 	return &momoClientBridge{

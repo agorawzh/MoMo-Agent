@@ -52,6 +52,7 @@ declare const REASONS: {
   readonly startedTicket: "Already started ticket {ticket}";
   readonly acceptedBefore: "Trigger {trigger} was accepted before";
   readonly routed: "Routed to ticket {ticket}";
+  readonly coveredBy: "Covered by {trigger}";
   readonly explicitRouted: "Explicit request from an allowed sender routed by the orchestrator";
   readonly humanStop: "Human asked to stop";
   readonly legacyImport: "Imported from the pre-domain-model task record";
@@ -104,6 +105,8 @@ declare function isoTime(value: string): string;
 /** One immutable event produced by a source. `text` and `meta` are untrusted external data. */
 interface Trigger {
   id: string;
+  /** A host-linked turn on the same conversation. It grants no new mandate. */
+  parentTriggerId?: string;
   source: string;
   /** Every thread the trigger belongs to; the first (`threads[0]`) is the primary thread that hosts its evaluation. */
   threads: ThreadRef[];
@@ -351,6 +354,7 @@ type TicketInput =
   at: string;
   note?: string;
   human?: true;
+  parentTriggerId?: string;
   /** It reached the ticket only on a Thread its Executor follows for context. */
   context?: true;
   /**
@@ -358,6 +362,8 @@ type TicketInput =
    * it waits in the Session. One delivered before reads were recorded has none, and counts as read from `deliveredAt`.
    */
   readAt?: string | null;
+  /** The worker explicitly took this linked correction into the task. */
+  acceptedSteer?: true;
   /** The Assignment it was last delivered to. */
   deliveredTo?: string;
   /** When an earlier version handed it to the worker. */
@@ -390,6 +396,7 @@ type TicketInput =
   kind: 'text';
   text: string;
   at: string;
+  wakes?: true;
 } |
 /** A fact the main Session gave the ticket from other work: context, which asks for nothing and grants nothing. */
 {
@@ -454,6 +461,8 @@ interface Ticket {
   follows?: Follow[];
   /** People's questions the worker answered, whose answers the main Session may send. */
   answers?: string[];
+  /** Subset of `answers` authorized specifically by a failed report (cleared on retry or non-failed re-authorization). */
+  failedAnswers?: string[];
   createdAt: string;
   updatedAt: string;
   /** The Triggers it was accepted from: the one that started it, and the batch its Eval held. */
@@ -498,6 +507,8 @@ declare const runningAssignment: (ticket: Ticket) => Assignment | undefined;
  */
 declare function reached(ticket: Ticket, trigger: Trigger, thread: (key: string) => Thread | undefined, context?: boolean): boolean;
 declare const latestAssignment: (ticket: Ticket) => Assignment | undefined;
+/** Only reopening a finished task changes the destination of its final result. */
+declare const resultTriggerId: (ticket: Ticket) => string;
 /** The latest report any of a ticket's Assignments made, which is what the ticket last said. */
 declare const latestReport: (ticket: Pick<Ticket, "assignments">) => Assignment["report"];
 /**
@@ -615,7 +626,9 @@ interface OutboundMessage {
   ticketId?: string;
   attentionId?: string;
   /** The chat turn's outcome at enqueue time, retained when a later turn resumes the ticket. */
-  resultOutcome?: 'completed' | 'failed';
+  resultOutcome?: 'completed' | 'failed' | 'cancelled';
+  /** A verified answer on the original request while its task is still open. */
+  intermediate?: true;
 }
 /** A queued message waits (`pending`), went out (`sent`), or was dropped because its conversation can never receive it (`dropped`). */
 type ReplyStatus = 'pending' | 'sent' | 'dropped';
@@ -731,4 +744,4 @@ interface Repositories {
 //#region src/core/intake.d.ts
 type ReceiveResult = 'stored' | 'duplicate' | 'filtered';
 //#endregion
-export { settled as $, MandateBasis as A, TicketEndBy as B, Decision as C, Follow as D, Execution as E, Thread as F, followupOwners as G, TicketOutcome as H, ThreadFact as I, latestReport as J, isoTime as K, ThreadFacts as L, ReportState as M, Strength as N, FollowupRecords as O, Text as P, runningAssignment as Q, ThreadRef as R, ChannelRef as S, Evaluation as T, Trigger as U, TicketInput as V, TriggerDisposition as W, reached as X, liveTicket as Y, readUntil as Z, ActorRef as _, DomainEvent as a, ReasonCode as at, AssignmentState as b, GateResult as c, Config as ct, Policy as d, threadKey as et, ReplyStatus as f, AcceptMode as g, SourceScope as h, Candidate as i, Reason as it, PolicyEffect as j, Mandate as k, OutboundMessage as l, Deployment as lt, ScopeResult as m, AssessmentOutcome as n, waitsForPerson as nt, DomainEvents as o, reasonText as ot, Repositories as p, latestAssignment as q, Assessor as r, REASONS as rt, Executor as s, said as st, ReceiveResult as t, ticketOutcome as tt, Outbox as u, DeploymentConfig as ut, AdmissionCell as v, DecisionKind as w, Attention as x, Assignment as y, Ticket as z };
+export { runningAssignment as $, MandateBasis as A, TicketEndBy as B, Decision as C, Follow as D, Execution as E, Thread as F, followupOwners as G, TicketOutcome as H, ThreadFact as I, latestReport as J, isoTime as K, ThreadFacts as L, ReportState as M, Strength as N, FollowupRecords as O, Text as P, resultTriggerId as Q, ThreadRef as R, ChannelRef as S, Evaluation as T, Trigger as U, TicketInput as V, TriggerDisposition as W, reached as X, liveTicket as Y, readUntil as Z, ActorRef as _, DomainEvent as a, Reason as at, AssignmentState as b, GateResult as c, said as ct, Policy as d, DeploymentConfig as dt, settled as et, ReplyStatus as f, AcceptMode as g, SourceScope as h, Candidate as i, REASONS as it, PolicyEffect as j, Mandate as k, OutboundMessage as l, Config as lt, ScopeResult as m, AssessmentOutcome as n, ticketOutcome as nt, DomainEvents as o, ReasonCode as ot, Repositories as p, latestAssignment as q, Assessor as r, waitsForPerson as rt, Executor as s, reasonText as st, ReceiveResult as t, threadKey as tt, Outbox as u, Deployment as ut, AdmissionCell as v, DecisionKind as w, Attention as x, Assignment as y, Ticket as z };

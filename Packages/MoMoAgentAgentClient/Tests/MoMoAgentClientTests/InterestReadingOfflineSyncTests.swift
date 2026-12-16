@@ -272,7 +272,7 @@ final class InterestReadingOfflineSyncTests: XCTestCase, @unchecked Sendable {
 
         let day4 = TodayTodoItem(id: "d4", day: "2026-12-03", category: .work, title: "四天前待办", origin: "manual", originDay: "2026-11-29", carriedDays: 4, completionHint: "录音中似已完成")
         XCTAssertEqual(day4.carriedLabel, "4天前")
-        XCTAssertTrue(day4.isAgingBacklog)
+        XCTAssertFalse(day4.isAgingBacklog)
         XCTAssertEqual(day4.completionHint, "录音中似已完成")
 
         let completedOld = TodayTodoItem(id: "d5", day: "2026-12-03", category: .work, title: "已完成的旧项", completed: true, origin: "manual", originDay: "2026-11-28", carriedDays: 5, completionHint: "录音中似已完成")
@@ -294,12 +294,13 @@ final class InterestReadingOfflineSyncTests: XCTestCase, @unchecked Sendable {
         store.configure(client: client, scope: "workspace-rollover-test")
         await store.refresh(minimumInterval: 0)
 
-        XCTAssertEqual(store.agingBacklogTodos.map(\.id), ["t_aging"])
-        XCTAssertTrue(store.activeWorkTodos.isEmpty)
+        // Multi-day carried todos stay directly in active Work/Life sections without collapsing.
+        XCTAssertTrue(store.agingBacklogTodos.isEmpty)
+        XCTAssertEqual(store.activeWorkTodos.map(\.id), ["t_aging"])
 
-        // Go offline: renew aging todo ("拉回今日") and toggle t_roll while cached under day=2026-12-02.
+        // Go offline: renew carried todo and toggle t_roll while cached under day=2026-12-02.
         await transport.setMutationsOffline(true)
-        let aging = try XCTUnwrap(store.agingBacklogTodos.first { $0.id == "t_aging" })
+        let aging = try XCTUnwrap(store.activeWorkTodos.first { $0.id == "t_aging" })
         let roll = try XCTUnwrap(store.todos.first { $0.id == "t_roll" })
         store.renewTodo(aging)
         store.toggleTodo(roll)

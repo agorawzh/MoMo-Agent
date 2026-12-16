@@ -293,8 +293,8 @@ public struct LegacyConsumption: Codable, Sendable {
 }
 
 extension AgentClient {
-    public func conversation() async throws -> SharedConversation {
-        try JSONDecoder().decode(SharedConversation.self, from: await request(path: ["momo", "v1", "conversation"]))
+    public func conversation(timeout: TimeInterval? = nil) async throws -> SharedConversation {
+        try JSONDecoder().decode(SharedConversation.self, from: await request(path: ["momo", "v1", "conversation"], timeout: timeout))
     }
     public func conversationMessages(after cursor: Int) async throws -> ConversationPage {
         try JSONDecoder().decode(ConversationPage.self, from: await request(path: ["momo", "v1", "conversation", "messages"],

@@ -33,6 +33,7 @@ const SETS: Record<string, Record<string, string>> = {
     // Only the latest assignment can be pending or running because the Engine closes one before adding the next.
     active: `INTEGER AS (CASE WHEN json_array_length(value, '$.undelivered') > 0
       OR value ->> '$.assignments[#-1].state' IN ('pending', 'running') THEN 1 END)`,
+    ended_at: "TEXT AS (value ->> '$.ended.at')",
   },
   thread: {
     active: "INTEGER AS (CASE WHEN json_array_length(value, '$.pending') > 0 OR value -> '$.evaluating' IS NOT NULL THEN 1 END)",
@@ -78,12 +79,11 @@ export class Store implements Repositories {
             CREATE TABLE IF NOT EXISTS trigger_thread (thread TEXT NOT NULL, id TEXT NOT NULL, at TEXT NOT NULL, human INTEGER NOT NULL,
               PRIMARY KEY (thread, id));
             CREATE TABLE IF NOT EXISTS effect (kind TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, seq INTEGER NOT NULL,
-              generation INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '', due INTEGER NOT NULL,
+              generation INTEGER NOT NULL DEFAULT 0, priority INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '', due INTEGER NOT NULL,
               since TEXT NOT NULL, PRIMARY KEY (kind, key));
             CREATE INDEX IF NOT EXISTS trigger_at ON trigger(at);
             CREATE INDEX IF NOT EXISTS trigger_thread_at ON trigger_thread(thread, at);
             CREATE INDEX IF NOT EXISTS decision_thread ON decision(thread);
-            CREATE INDEX IF NOT EXISTS effect_due ON effect(kind, due, seq);
           `)
           this.addColumns()
           if (migrating) migrateTo11(this)
@@ -117,6 +117,10 @@ export class Store implements Repositories {
       }
     }
     if (!columns('effect').has('generation')) this.db.exec('ALTER TABLE effect ADD COLUMN generation INTEGER NOT NULL DEFAULT 0')
+    if (!columns('effect').has('priority')) this.db.exec('ALTER TABLE effect ADD COLUMN priority INTEGER NOT NULL DEFAULT 0')
+    this.db.exec('DROP INDEX IF EXISTS effect_due')
+    this.db.exec('DROP INDEX IF EXISTS effect_due_priority')
+    this.db.exec('CREATE INDEX IF NOT EXISTS effect_kind_priority_seq ON effect(kind, priority DESC, seq, due)')
   }
   /** Closes the underlying SQLite database connection. */
   close(): void { this.db.close() }

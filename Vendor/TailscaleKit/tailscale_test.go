@@ -1,13 +1,18 @@
 package main
 
 import (
+	"runtime"
 	"testing"
 	"time"
 
 	"github.com/tailscale/libtailscale/tsnetctest"
+	"tailscale.com/net/netns"
 )
 
 func TestConn(t *testing.T) {
+	if runtime.GOOS == "darwin" || runtime.GOOS == "ios" {
+		t.Cleanup(func() { netns.SetEnabled(false) })
+	}
 	tsnetctest.RunTestConn(t)
 
 	// RunTestConn cleans up after itself, so there shouldn't be
@@ -63,6 +68,9 @@ func TestConn(t *testing.T) {
 // right peer address for every accepted connection while fd numbers
 // are being reused across connections (tailscale/tailscale#18310).
 func TestGetRemoteAddr(t *testing.T) {
+	if runtime.GOOS == "darwin" || runtime.GOOS == "ios" {
+		t.Cleanup(func() { netns.SetEnabled(false) })
+	}
 	tsnetctest.RunTestGetRemoteAddr(t)
 }
 

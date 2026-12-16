@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -473,5 +474,56 @@ func TestMoMoDirectHTTPStreamAsyncNonBlockingConcurrency(t *testing.T) {
 	})
 	if code := <-gotCode; code != int(momoDirectErrBadHandle) {
 		t.Fatalf("expected bad handle (%d), got %d", momoDirectErrBadHandle, code)
+	}
+}
+
+func TestMoMoCallbackQueueBoundsConcurrencyAndValidatesFFILengths(t *testing.T) {
+	q := newMoMoCallbackQueue(2)
+	const total = 64
+	var active atomic.Int32
+	var maxActive atomic.Int32
+	var completed atomic.Int32
+	var wg sync.WaitGroup
+	wg.Add(total)
+	for i := 0; i < total; i++ {
+		go func() {
+			q.enqueue(func() {
+				defer wg.Done()
+				cur := active.Add(1)
+				for {
+					prev := maxActive.Load()
+					if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				time.Sleep(2 * time.Millisecond)
+				active.Add(-1)
+				completed.Add(1)
+			})
+		}()
+	}
+	wg.Wait()
+	if completed.Load() != total {
+		t.Fatalf("expected %d callbacks executed, got %d", total, completed.Load())
+	}
+	if peak := maxActive.Load(); peak > 2 {
+		t.Fatalf("momoCallbackQueue exceeded worker bound: peak concurrency=%d > 2", peak)
+	}
+
+	// Unsigned size_t clamping must never turn large unsigned values into negative slice bounds.
+	if got := clampAsyncReadBytes(^uint64(0)); got != momoMaxAsyncReadBytes {
+		t.Fatalf("clampAsyncReadBytes(max uint64) = %d, want %d", got, momoMaxAsyncReadBytes)
+	}
+	if got := clampAsyncReadBytes(4096); got != 4096 {
+		t.Fatalf("clampAsyncReadBytes(4096) = %d, want 4096", got)
+	}
+	if validDirectBodyLen(uint64(math.MaxInt32)+1, true) {
+		t.Fatal("expected bodyLen > MaxInt32 to be rejected")
+	}
+	if validDirectBodyLen(16, false) {
+		t.Fatal("expected non-zero bodyLen with nil pointer to be rejected")
+	}
+	if !validDirectBodyLen(0, false) || !validDirectBodyLen(1024, true) {
+		t.Fatal("expected valid bodyLen combinations to be accepted")
 	}
 }

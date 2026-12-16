@@ -3,6 +3,7 @@ import AVFoundation
 import SwiftUI
 import UniformTypeIdentifiers
 import MoMoAgentClient
+import MoMoAudioDSP
 import MoMoMacSpeech
 
 private final class MacSampleClipDelegate: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
@@ -30,6 +31,9 @@ struct DesktopVoiceprintsAndSpeechView: View {
     @State private var showingNewProfileSheet = false
     @State private var editingProfile: VoiceprintProfile?
     @State private var playingProfileID: String?
+    @State private var loadingProfileID: String?
+    @State private var playGeneration: UInt64 = 0
+    @State private var playTask: Task<Void, Never>?
     @State private var clipPlayer: AVAudioPlayer?
     @State private var clipDelegate = MacSampleClipDelegate()
 
@@ -73,6 +77,7 @@ struct DesktopVoiceprintsAndSpeechView: View {
 
             HStack {
                 Button {
+                    stopPlayback()
                     showingNewProfileSheet = true
                 } label: {
                     Label("添加人物", systemImage: "plus")
@@ -98,6 +103,7 @@ struct DesktopVoiceprintsAndSpeechView: View {
 
     private func personRow(_ profile: VoiceprintProfile) -> some View {
         let isPlaying = (playingProfileID == profile.id)
+        let isActive = isPlaying || (loadingProfileID == profile.id)
         let firstPlayable = profile.samples.first(where: \.hasClip)
         return HStack(spacing: 10) {
             Circle()
@@ -132,18 +138,21 @@ struct DesktopVoiceprintsAndSpeechView: View {
 
             if let sample = firstPlayable {
                 Button {
-                    Task { await togglePlay(profileID: profile.id, sampleID: sample.id) }
+                    togglePlay(profileID: profile.id, sampleID: sample.id)
                 } label: {
-                    Image(systemName: isPlaying ? "stop.circle.fill" : "play.circle.fill")
+                    Image(systemName: isActive ? "stop.circle.fill" : "play.circle.fill")
                         .font(.system(size: 16))
-                        .foregroundStyle(isPlaying ? MoMoPalette.success : .secondary)
+                        .foregroundStyle(isActive ? MoMoPalette.success : .secondary)
                 }
                 .buttonStyle(.plain)
-                .help(isPlaying ? "停止试听" : "试听声纹")
+                .help(isActive ? "停止试听" : "试听声纹")
             }
 
             Menu {
-                Button("编辑…") { editingProfile = profile }
+                Button("编辑…") {
+                    stopPlayback()
+                    editingProfile = profile
+                }
                 Button("导入音频…") { importAudioSample(for: profile) }
                 Divider()
                 Button("删除", role: .destructive) {
@@ -442,37 +451,54 @@ struct DesktopVoiceprintsAndSpeechView: View {
         }
     }
 
-    private func togglePlay(profileID: String, sampleID: String) async {
-        if playingProfileID == profileID {
+    private func togglePlay(profileID: String, sampleID: String) {
+        if playingProfileID == profileID || loadingProfileID == profileID {
             stopPlayback()
             return
         }
         stopPlayback()
-        do {
-            let data = try await model.fetchVoiceprintSampleAudio(profileID: profileID, sampleID: sampleID)
-            let p = try AVAudioPlayer(data: data)
-            let pid = profileID
-            clipDelegate.onFinish = {
-                Task { @MainActor in
-                    if playingProfileID == pid {
-                        playingProfileID = nil
-                        clipPlayer = nil
+        playGeneration &+= 1
+        let generation = playGeneration
+        loadingProfileID = profileID
+        playTask = Task {
+            do {
+                let data = try await model.fetchVoiceprintSampleAudio(profileID: profileID, sampleID: sampleID)
+                guard !Task.isCancelled, generation == playGeneration else { return }
+                let p = try await EnhancedPlaybackAudioRenderer.makeEnhancedAudioPlayer(fromRawData: data)
+                guard !Task.isCancelled, generation == playGeneration else { return }
+                let pid = profileID
+                clipDelegate.onFinish = {
+                    Task { @MainActor in
+                        if generation == playGeneration && playingProfileID == pid {
+                            playingProfileID = nil
+                            clipPlayer = nil
+                        }
                     }
                 }
+                p.delegate = clipDelegate
+                p.play()
+                clipPlayer = p
+                loadingProfileID = nil
+                playingProfileID = profileID
+            } catch is CancellationError {
+                return
+            } catch {
+                guard generation == playGeneration else { return }
+                loadingProfileID = nil
+                self.error = error.localizedDescription
             }
-            p.delegate = clipDelegate
-            p.play()
-            clipPlayer = p
-            playingProfileID = profileID
-        } catch {
-            self.error = error.localizedDescription
         }
     }
 
     private func stopPlayback() {
+        playGeneration &+= 1
+        playTask?.cancel()
+        playTask = nil
+        clipPlayer?.delegate = nil
         clipPlayer?.stop()
         clipPlayer = nil
         playingProfileID = nil
+        loadingProfileID = nil
     }
 
     private func triggerRematch() async {
@@ -563,6 +589,11 @@ private struct EditVoiceprintProfileSheet: View {
     @State private var error: String?
     @State private var busy = false
     @State private var clipPlayer: AVAudioPlayer?
+    @State private var playingSampleID: String?
+    @State private var loadingSampleID: String?
+    @State private var playGeneration: UInt64 = 0
+    @State private var playTask: Task<Void, Never>?
+    @State private var clipDelegate = MacSampleClipDelegate()
 
     init(model: DesktopModel, profile: VoiceprintProfile, onSaved: @escaping () -> Void) {
         self.model = model
@@ -589,11 +620,12 @@ private struct EditVoiceprintProfileSheet: View {
                         ForEach(profile.samples) { sample in
                             HStack(spacing: 10) {
                                 if sample.hasClip {
+                                    let isSampleActive = (playingSampleID == sample.id || loadingSampleID == sample.id)
                                     Button {
-                                        Task { await playSample(sample) }
+                                        togglePlaySample(sample)
                                     } label: {
-                                        Image(systemName: "play.circle.fill")
-                                            .foregroundStyle(.secondary)
+                                        Image(systemName: isSampleActive ? "stop.circle.fill" : "play.circle.fill")
+                                            .foregroundStyle(isSampleActive ? MoMoPalette.success : .secondary)
                                     }
                                     .buttonStyle(.plain)
                                 }
@@ -640,7 +672,7 @@ private struct EditVoiceprintProfileSheet: View {
         }
         .padding(18)
         .frame(width: 390, height: 380)
-        .onDisappear { clipPlayer?.stop() }
+        .onDisappear { stopPlayback() }
     }
 
     private func friendlySource(_ s: VoiceprintSample) -> String {
@@ -650,16 +682,58 @@ private struct EditVoiceprintProfileSheet: View {
         return "导入"
     }
 
-    private func playSample(_ sample: VoiceprintSample) async {
-        do {
-            let data = try await model.fetchVoiceprintSampleAudio(profileID: profile.id, sampleID: sample.id)
-            let p = try AVAudioPlayer(data: data)
-            p.play()
-            clipPlayer = p
-        } catch { self.error = error.localizedDescription }
+    private func togglePlaySample(_ sample: VoiceprintSample) {
+        if playingSampleID == sample.id || loadingSampleID == sample.id {
+            stopPlayback()
+            return
+        }
+        stopPlayback()
+        playGeneration &+= 1
+        let generation = playGeneration
+        let sid = sample.id
+        loadingSampleID = sid
+        playTask = Task {
+            do {
+                let data = try await model.fetchVoiceprintSampleAudio(profileID: profile.id, sampleID: sid)
+                guard !Task.isCancelled, generation == playGeneration else { return }
+                let p = try await EnhancedPlaybackAudioRenderer.makeEnhancedAudioPlayer(fromRawData: data)
+                guard !Task.isCancelled, generation == playGeneration else { return }
+                clipDelegate.onFinish = {
+                    Task { @MainActor in
+                        if generation == playGeneration && playingSampleID == sid {
+                            playingSampleID = nil
+                            clipPlayer = nil
+                        }
+                    }
+                }
+                p.delegate = clipDelegate
+                p.play()
+                clipPlayer = p
+                loadingSampleID = nil
+                playingSampleID = sid
+            } catch is CancellationError {
+                return
+            } catch {
+                guard generation == playGeneration else { return }
+                loadingSampleID = nil
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    private func stopPlayback() {
+        playGeneration &+= 1
+        playTask?.cancel()
+        playTask = nil
+        clipPlayer?.delegate = nil
+        clipPlayer?.stop()
+        clipPlayer = nil
+        playingSampleID = nil
+        loadingSampleID = nil
     }
 
     private func deleteSample(_ sample: VoiceprintSample) async {
+        stopPlayback()
         do {
             try await model.deleteVoiceprintSample(profileID: profile.id, sampleID: sample.id)
             if let fresh = try await model.voiceprintProfiles().first(where: { $0.id == profile.id }) {

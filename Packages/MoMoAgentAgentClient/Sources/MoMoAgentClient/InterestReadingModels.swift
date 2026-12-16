@@ -188,9 +188,9 @@ public struct TodayTodoItem: Codable, Identifiable, Equatable, Sendable {
         carriedDays > 0
     }
 
-    /// Incomplete items untouched for more than 3 days automatically collapse into the quiet bottom backlog.
+    /// Carried-over todos always stay directly in the active Work / Life sections without collapsing.
     public var isAgingBacklog: Bool {
-        !completed && carriedDays > Self.agingCollapseThresholdDays
+        false
     }
 
     /// Whisper-quiet rollover age tag ("昨日" / "N天前"), nil for same-day or renewed items.

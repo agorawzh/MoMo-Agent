@@ -108,10 +108,32 @@ export class Tickets extends EnginePart {
     if (!trigger) throw new UserError('unknownTrigger')
     // A follow-up that reached a ticket goes elsewhere only once the workers that decide it hand it back.
     this.leftToWorkers(trigger)
+    if (trigger.parentTriggerId) throw new UserError('notReached')
     const current = this.require(ticketId)
     if (current.ended?.by === 'human') throw new UserError('ticketStopped')
     if (!liveTicket(current) && !this.policy().revalidate(current.mandate)) throw new UserError('mandateRevoked')
     return trigger
+  }
+  /** A targeted turn belongs only to the worker holding its parent, even on a shared thread. */
+  routeLinked(trigger: Trigger): boolean {
+    const parent = trigger.parentTriggerId && this.repo.triggers.get(trigger.parentTriggerId)
+    if (!parent || !parent.human || !trigger.human || trigger.addressed !== 'direct' || parent.addressed !== 'direct'
+      || trigger.actor.id !== 'owner' || parent.actor.source !== trigger.actor.source || parent.actor.id !== trigger.actor.id
+      || parent.channel?.address.stream !== 'chat' || trigger.channel?.address.stream !== 'chat'
+      || (parent.meta.chatMode ?? 'standard') !== (trigger.meta.chatMode ?? 'standard')
+      || trigger.threads.length !== 1 || threadKey(parent.threads[0]!) !== threadKey(trigger.threads[0]!)) return false
+    const thread = this.thread(trigger.threads[0]!)
+    const tickets = this.ticketsOnThread(thread)
+    const gate = this.policy().gate(trigger, thread, tickets)
+    if (!gate.admissible || gate.strength !== 'explicit') return false
+    const owners = this.owners(parent)
+    const matches = tickets.filter(ticket => liveTicket(ticket) && !thread.context?.includes(ticket.id)
+      && ticket.mandate.strength === 'explicit' && ticket.mandate.actor.id === trigger.actor.id
+      && ticket.mandate.actor.source === trigger.actor.source
+      && (ticket.origin.triggerIds.includes(parent.id) || owners.includes(ticket.id)))
+    if (matches.length !== 1) return false
+    this.attach(matches[0]!.id, trigger)
+    return true
   }
   /**
    * Subscribe a ticket to an attached Trigger's Threads and add the Trigger as an Input, with its note. The ticket's worker
@@ -131,6 +153,7 @@ export class Tickets extends EnginePart {
     const existing = ticket.inputs.find(input => input.id === id)
     const at = this.now()
     const input = (inputId: string): TicketInput => ({ id: inputId, kind: 'trigger', triggerId: trigger.id, at, ...(note ? { note } : {}),
+      ...trigger.parentTriggerId ? { parentTriggerId: trigger.parentTriggerId } : {},
       ...trigger.human ? { human: true } : {} })
     if (existing?.kind !== 'trigger') this.addInput(ticket, input(id))
     else if (note && ticket.undelivered.includes(id)) { existing.note = note; ticket.updatedAt = at; this.repo.tickets.save(ticket) }
@@ -154,6 +177,83 @@ export class Tickets extends EnginePart {
     return true
   }
   /**
+   * Actively wake, steer, request status from, or resume any open ticket's worker session, optionally clearing stale attention.
+   * @throws UserError when the ticket is unknown, ended, or `steer` lacks an instruction.
+   */
+  nudge(
+    ticketId: string,
+    options: { mode: 'status' | 'resume' | 'steer'; instruction?: string; clearAttention?: boolean },
+  ): { action: 'retried' | 'delivered' | 'observed'; clearedAttention: boolean; ticket: Ticket } {
+    const ticket = this.require(ticketId)
+    if (!liveTicket(ticket)) throw new UserError('ticketEnded')
+    const instruction = options.instruction?.trim()
+    if (options.mode === 'steer' && !instruction) throw new UserError('steerNeedsInstruction')
+    let clearedAttention = false
+    if (options.clearAttention && ticket.attention) {
+      this.replies.withdrawAttention(ticket.attention.id)
+      delete ticket.attention
+      ticket.updatedAt = this.now()
+      this.repo.tickets.save(ticket)
+      clearedAttention = true
+    }
+    const at = this.now()
+    const current = this.require(ticketId)
+    // Status is strictly observational on pending/failed launches: never relaunch work on a status check.
+    if (options.mode === 'status' && !runningAssignment(current)) {
+      return { action: 'observed', clearedAttention, ticket: current }
+    }
+    const shouldRetry = (options.mode === 'resume'
+      || (options.mode === 'steer' && latestAssignment(current)?.report?.state === 'failed')) && canRetry(current)
+    if (shouldRetry) {
+      this.retry(ticketId, 'retried')
+      if (instruction) {
+        const refreshed = this.require(ticketId)
+        this.addInput(refreshed, { id: key('input', ticketId, 'nudge', options.mode, at, instruction), kind: 'text',
+          text: `[Orchestrator ${options.mode}] ${instruction}`, at, wakes: true })
+      }
+      return { action: 'retried', clearedAttention, ticket: this.require(ticketId) }
+    }
+    const text = options.mode === 'status'
+      ? (instruction ? `${STATUS_REQUEST}\nAdditional context: ${instruction}` : STATUS_REQUEST)
+      : options.mode === 'resume'
+        ? (instruction
+          ? `[Orchestrator resume] ${instruction}\nContinue the assignment and report verified status with orchestrator_report.`
+          : 'Continue the unfinished assignment and report its verified status with orchestrator_report.')
+        : `[Orchestrator steer] ${instruction}`
+    const refreshed = this.require(ticketId)
+    this.addInput(refreshed, { id: key('input', ticketId, 'nudge', options.mode, at, text), kind: 'text', text, at, wakes: true })
+    return { action: 'delivered', clearedAttention, ticket: this.require(ticketId) }
+  }
+  /**
+   * Actively close an open ticket (such as a superseded, obsolete, duplicate, or stale-attention session).
+   * Idempotent when already ended; respects `expectedUpdatedAt` when supplied for race-free background expiry.
+   */
+  close(
+    ticketId: string,
+    options: {
+      outcome: 'completed' | 'stopped' | 'dropped'
+      reason: string
+      supersededBy?: string
+      expectedUpdatedAt?: string
+      notifyText?: string
+    },
+  ): { closed: boolean; alreadyEnded?: true; unchanged?: true; ticket: Ticket } {
+    const ticket = this.require(ticketId)
+    if (!liveTicket(ticket)) return { closed: false, alreadyEnded: true, ticket }
+    if (options.expectedUpdatedAt && ticket.updatedAt !== options.expectedUpdatedAt) {
+      return { closed: false, unchanged: true, ticket }
+    }
+    const at = this.now()
+    if (ticket.attention) this.replies.withdrawAttention(ticket.attention.id)
+    const by: TicketEndBy = options.outcome === 'stopped' ? 'human' : 'executor'
+    const fullReason = options.supersededBy ? `${options.reason} (superseded by ${options.supersededBy})` : options.reason
+    this.end(ticketId, by, options.outcome, at, fullReason)
+    const ended = this.require(ticketId)
+    const notify = options.notifyText?.trim()
+    if (notify) this.replies.deliverClosingNote(ended, notify, options.outcome)
+    return { closed: true, ticket: this.require(ticketId) }
+  }
+  /**
    * Stops a ticket on behalf of a human, ending any active assignments.
    * @throws UserError when the ticket is unknown.
    */
@@ -162,16 +262,30 @@ export class Tickets extends EnginePart {
     return this.require(ticketId)
   }
   /** Reconcile only the failure the caller observed. A new assignment, follow-up or question takes precedence. */
-  settleFailure(id: string, updatedAt: string, count: number, recover: boolean): 'retried' | 'failed' | 'unchanged' {
+  settleFailure(id: string, updatedAt: string, count: number, recover: boolean, graceMs = 0): 'retried' | 'failed' | 'unchanged' {
     const ticket = this.require(id)
     const report = latestAssignment(ticket)?.report
     if (this.policy().paused || !liveTicket(ticket) || ticket.attention || ticket.delivery || !report
       || !waitsForPerson(ticket) || ticket.updatedAt !== updatedAt || ticket.assignments.length !== count) return 'unchanged'
     // The preceding assignment records the retry across restarts, including tickets from older builds.
+    // Never auto-retry if a terminal chat result was already queued for this failure (avoids receipt key collision).
     const previous = ticket.assignments.at(-2)?.endedReason
-    if (recover && previous !== 'retried' && previous !== 'autoRetried') {
+    if (recover && !ticket.chatResultReplyId && previous !== 'retried' && previous !== 'autoRetried') {
       this.retry(id, 'autoRetried')
       return 'retried'
+    }
+    // Give the main Session a bounded grace window anchored to the immutable failure timestamp `report.at`.
+    if (graceMs > 0 && ticket.answers?.length) {
+      const failedMs = Date.parse(report.at || ticket.updatedAt)
+      const nowMs = Date.parse(this.now())
+      if (Number.isFinite(failedMs) && Number.isFinite(nowMs) && (nowMs - failedMs) < graceMs) return 'unchanged'
+      if (report.failedAnswerTriggerId) {
+        ticket.answers = ticket.answers.filter(item => item !== report.failedAnswerTriggerId)
+        if (ticket.failedAnswers?.length) {
+          ticket.failedAnswers = ticket.failedAnswers.filter(item => item !== report.failedAnswerTriggerId)
+        }
+        this.repo.tickets.save(ticket)
+      }
     }
     this.end(id, 'executor', 'failed', this.now(), report.summary)
     return 'failed'
@@ -184,6 +298,14 @@ export class Tickets extends EnginePart {
     const ticket = this.require(ticketId)
     const latest = latestAssignment(ticket)
     if (!canRetry(ticket) || !latest) throw new UserError('notRetryable')
+    if (latest.report?.failedAnswerTriggerId) {
+      if (ticket.answers?.length) {
+        ticket.answers = ticket.answers.filter(item => item !== latest.report!.failedAnswerTriggerId)
+      }
+      if (ticket.failedAnswers?.length) {
+        ticket.failedAnswers = ticket.failedAnswers.filter(item => item !== latest.report!.failedAnswerTriggerId)
+      }
+    }
     this.endAssignment(ticket, latest, reason)
     this.requeueUntaken(ticket, latest)
     const assignment = this.newAssignment(ticket)
@@ -383,6 +505,7 @@ export class Tickets extends EnginePart {
    * change asks for no work.
    */
   private unfinished(ticket: Ticket, at: string): boolean {
+    if (this.hasUnresolvedLinkedInput(ticket)) return true
     const until = readUntil(ticket, false)
     const taken = this.triggersOf(ticket, ticket.inputs.flatMap(input => input.kind === 'trigger' && !readBefore(input, until) ? [input.id] : []))
       .some(trigger => this.owners(trigger).includes(ticket.id) && this.takenUp(ticket, trigger))
