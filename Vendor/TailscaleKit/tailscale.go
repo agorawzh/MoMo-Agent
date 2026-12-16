@@ -183,7 +183,9 @@ func TsnetClose(sd C.int) C.int {
 		return 0
 	}
 	if err := s.s.Close(); err != nil {
-		s.s.Logf("tailscale_close: failed with %v", err)
+		if s.s.Logf != nil {
+			s.s.Logf("tailscale_close: failed with %v", err)
+		}
 		return -1
 	}
 
@@ -719,6 +721,9 @@ func TsnetEnableFunnelToLocalhostPlaintextHttp1(sd C.int, localhostPort C.int) C
 	st, err := lc.StatusWithoutPeers(ctx)
 	if err != nil {
 		return s.recErr(err)
+	}
+	if len(st.CertDomains) == 0 {
+		return s.recErr(fmt.Errorf("libtailscale: no cert domains available"))
 	}
 	domain := st.CertDomains[0]
 

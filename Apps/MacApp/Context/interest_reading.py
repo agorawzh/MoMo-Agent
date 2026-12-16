@@ -127,7 +127,6 @@ VALID_TODO_CATEGORIES: frozenset[str] = frozenset({"work", "life"})
 VALID_TODO_STATUSES: frozenset[str] = frozenset({"confirmed", "suggested"})
 VALID_TODO_FEEDBACK_ACTIONS: frozenset[str] = frozenset({"confirmed", "completed", "dismissed", "manual_added", "delegated", "renewed"})
 TODO_FEEDBACK_DAYS = 21
-TODO_ROLLOVER_AGING_DAYS = 3
 TODO_PRIOR_AUTO_CANDIDATE_DAYS = 2
 _EPHEMERAL_DUE_RE = re.compile(r"^(?:今天|今日|今晚)(?:[\s·,，:：\-]*.*)?$")
 
@@ -793,6 +792,9 @@ class InterestReadingStore:
         active_today = logical_today_day(self.data_dir, now=ts)
         calendar_today = _dt.datetime.fromtimestamp(ts).date().isoformat()
         with closing(self._connect()) as conn:
+            if day is None or day >= active_today:
+                rollover_day = day if (day and day > active_today) else active_today
+                self.rollover_pending_todos(rollover_day, conn=conn)
             briefings = self._collect_briefing_archive(conn=conn)
             feedback_sets = self._load_feedback_sets_conn(conn, ts)
             editions = self.list_today_editions(
@@ -813,8 +815,6 @@ class InterestReadingStore:
                 conn=conn,
                 feedback_sets=feedback_sets,
             )
-            if target_day >= active_today:
-                self.rollover_pending_todos(target_day, conn=conn)
             todos = self.load_todos(target_day, conn=conn)
             todos_updated_at = self.get_todos_generated_at(target_day, conn=conn)
 
@@ -915,34 +915,80 @@ class InterestReadingStore:
         return item
 
     def rollover_pending_todos(self, target_day: str, *, conn: sqlite3.Connection | None = None) -> int:
-        """Idempotently move prior incomplete manual/confirmed todos in-place to target_day.
+        """Idempotently move all prior incomplete todos in-place to target_day.
 
         - Single-entity movement: preserves `id` and `origin_day`, advances `day = target_day`,
           never duplicates rows across days, and stays compatible with offline mutation outboxes.
-        - `auto + suggested` todos are NEVER mechanically rolled over here; they stay on their
-          original day and are fed into `generate_today_todos` for AI re-evaluation.
+        - Every incomplete, non-dismissed todo (manual, MoMo-created, confirmed, or auto-extracted)
+          continues rolling over indefinitely until completed or dismissed.
+        - Older `auto + suggested` duplicates whose normalized title already exists on `target_day`
+          or was completed/dismissed on or after their day are softly retired (without recording
+          negative feedback) so they never resurrect closed items or rescan on future loads.
         - Completed & dismissed todos stay archived on their original day forever.
         """
         clean_day = str(target_day or "").strip()
         if self._parse_iso_day(clean_day) is None:
             return 0
         moved = 0
+        retired = 0
         cm = contextlib.nullcontext(conn) if conn is not None else closing(self._connect())
         with cm as active_conn:
             rows = active_conn.execute(
-                """SELECT id, day, due, origin_day
+                """SELECT id, day, title, due, origin, status, origin_day, carried_reset_day
                    FROM today_todos
-                   WHERE day < ?
-                     AND completed = 0
+                   WHERE completed = 0
                      AND dismissed = 0
-                     AND (origin = 'manual' OR status = 'confirmed')""",
+                     AND day < ?
+                   ORDER BY CASE WHEN origin = 'manual' OR status = 'confirmed' THEN 0 ELSE 1 END ASC,
+                            day DESC,
+                            sort_order ASC,
+                            created_at ASC""",
                 (clean_day,),
             ).fetchall()
             if not rows:
                 return 0
+
+            has_auto_candidate = any(
+                str(r["origin"] or "auto") != "manual" and str(r["status"] or "suggested") != "confirmed"
+                for r in rows
+            )
+            seen_target_keys: set[str] = set()
+            latest_closed_day: dict[str, str] = {}
+            if has_auto_candidate:
+                for existing in active_conn.execute(
+                    "SELECT title FROM today_todos WHERE day = ?",
+                    (clean_day,),
+                ).fetchall():
+                    k = self._normalize_todo_key(str(existing["title"] or ""))
+                    if k:
+                        seen_target_keys.add(k)
+                for closed in active_conn.execute(
+                    """SELECT day, title
+                       FROM today_todos
+                       WHERE day <= ?
+                         AND (completed = 1 OR dismissed = 1)""",
+                    (clean_day,),
+                ).fetchall():
+                    k = self._normalize_todo_key(str(closed["title"] or ""))
+                    cday = str(closed["day"] or "")
+                    if k and cday > latest_closed_day.get(k, ""):
+                        latest_closed_day[k] = cday
+
             for r in rows:
                 old_day = str(r["day"])
                 origin_day = str(r["origin_day"] or "").strip() or old_day
+                is_committed = str(r["origin"] or "auto") == "manual" or str(r["status"] or "suggested") == "confirmed"
+                key = self._normalize_todo_key(str(r["title"] or ""))
+                if not is_committed:
+                    if key and (key in seen_target_keys or latest_closed_day.get(key, "") >= old_day):
+                        active_conn.execute(
+                            "UPDATE today_todos SET dismissed = 1, completion_hint = '' WHERE id = ?",
+                            (str(r["id"]),),
+                        )
+                        retired += 1
+                        continue
+                if key:
+                    seen_target_keys.add(key)
                 raw_due = str(r["due"] or "").strip()
                 next_due = "" if (raw_due and _EPHEMERAL_DUE_RE.match(raw_due)) else raw_due
                 active_conn.execute(
@@ -956,7 +1002,8 @@ class InterestReadingStore:
                     (clean_day, origin_day, old_day, next_due, str(r["id"])),
                 )
                 moved += 1
-            active_conn.commit()
+            if moved > 0 or retired > 0:
+                active_conn.commit()
         return moved
 
     def load_prior_auto_candidates(
@@ -972,10 +1019,16 @@ class InterestReadingStore:
             return []
         cutoff = (parsed - _dt.timedelta(days=int(lookback_days))).isoformat()
         with closing(self._connect()) as conn:
+            target_keys = {
+                self._normalize_todo_key(str(r["title"] or ""))
+                for r in conn.execute("SELECT title FROM today_todos WHERE day = ?", (target_day,)).fetchall()
+            }
+            target_keys.discard("")
             rows = conn.execute(
                 """SELECT id, day, category, title, detail, due, source
                    FROM today_todos
-                   WHERE day >= ? AND day < ?
+                   WHERE COALESCE(NULLIF(origin_day, ''), day) >= ?
+                     AND day < ?
                      AND origin = 'auto'
                      AND status = 'suggested'
                      AND completed = 0
@@ -985,7 +1038,7 @@ class InterestReadingStore:
                 (cutoff, target_day, max(1, int(limit) * 2)),
             ).fetchall()
         out: list[dict[str, Any]] = []
-        seen: set[str] = set()
+        seen: set[str] = set(target_keys)
         for r in rows:
             title = str(r["title"] or "").strip()
             key = self._normalize_todo_key(title)
@@ -1018,6 +1071,14 @@ class InterestReadingStore:
             return []
         cutoff = (parsed - _dt.timedelta(days=max(0, int(lookback_days)))).isoformat()
         with closing(self._connect()) as conn:
+            open_target_keys = {
+                self._normalize_todo_key(str(r["title"] or ""))
+                for r in conn.execute(
+                    "SELECT title FROM today_todos WHERE day = ? AND completed = 0 AND dismissed = 0",
+                    (target_day,),
+                ).fetchall()
+            }
+            open_target_keys.discard("")
             rows = conn.execute(
                 """SELECT title
                    FROM today_todos
@@ -1028,7 +1089,7 @@ class InterestReadingStore:
                 (cutoff, target_day, max(1, int(limit) * 2)),
             ).fetchall()
         out: list[str] = []
-        seen: set[str] = set()
+        seen: set[str] = set(open_target_keys)
         for r in rows:
             title = str(r["title"] or "").strip()
             key = self._normalize_todo_key(title)
@@ -1041,7 +1102,7 @@ class InterestReadingStore:
         return out
 
     def apply_completion_hints(self, day: str, hints: dict[str, str]) -> int:
-        """Attach gentle AI possible-completion hints onto open manual/confirmed todos without mutating completion."""
+        """Attach gentle AI possible-completion hints onto open confirmed or carried-over todos without mutating completion."""
         clean_day = str(day or "").strip()
         if not clean_day:
             return 0
@@ -1059,8 +1120,13 @@ class InterestReadingStore:
                    WHERE day = ?
                      AND completed = 0
                      AND dismissed = 0
-                     AND (origin = 'manual' OR status = 'confirmed')""",
-                (clean_day,),
+                     AND (
+                         origin = 'manual'
+                         OR status = 'confirmed'
+                         OR carried_from_day != ''
+                         OR (origin_day != '' AND origin_day < ?)
+                     )""",
+                (clean_day, clean_day),
             ).fetchall()
             for r in rows:
                 tid = str(r["id"])
@@ -1128,28 +1194,34 @@ class InterestReadingStore:
         cutoff = ts - days * 86400
         with closing(self._connect()) as conn:
             rows = conn.execute(
-                """SELECT day, category, title, source, action
-                   FROM todo_feedback
-                   WHERE created_at >= ?
-                   ORDER BY created_at DESC LIMIT 36""",
+                """WITH effective AS (
+                       SELECT f.*, ROW_NUMBER() OVER (
+                           PARTITION BY f.item_id ORDER BY f.created_at DESC, f.id DESC
+                       ) AS item_rank
+                       FROM todo_feedback f JOIN today_todos t ON t.id = f.item_id
+                       WHERE f.created_at >= ?
+                         AND ((t.completed=1 AND t.dismissed=0 AND f.action='completed')
+                           OR (t.dismissed=1 AND t.completed=0 AND f.action='dismissed')
+                           OR (t.completed=0 AND t.dismissed=0
+                               AND f.action IN ('confirmed','delegated','manual_added','renewed')))
+                   )
+                   SELECT day, category, title, source, action
+                   FROM effective WHERE item_rank=1
+                   ORDER BY ROW_NUMBER() OVER (
+                       PARTITION BY action, category ORDER BY created_at DESC, id DESC
+                   ), created_at DESC, id DESC LIMIT 36""",
                 (cutoff,),
             ).fetchall()
         if not rows:
             return ""
 
-        counts = {"confirmed": 0, "delegated": 0, "completed": 0, "dismissed": 0, "manual_added": 0, "renewed": 0}
-        for r in rows:
-            act = r["action"]
-            if act in counts:
-                counts[act] += 1
-
         lines = [
-            f"=== 过去 {days} 天用户对待办清单的真实偏好反馈（必须学习并调整！） ===",
-            f"交互统计：确认收入 {counts['confirmed']} 条，交给 MoMo 做 {counts['delegated']} 条，手动补录 {counts['manual_added']} 条，拉回今日 {counts['renewed']} 条，已完成 {counts['completed']} 条，右滑删除忽略 {counts['dismissed']} 条。",
-            "学习规则：",
-            "- 用户「确认收入」「交给 MoMo 做」「手动补录」「拉回今日」「已完成」的事项代表用户真正认可的待办类型、颗粒度与分类方式；",
-            "- 用户「右滑删除」是强烈负反馈：说明这类事项太琐碎、不归类在这里、或用户不想被提醒，以后务必避开同类事项与相似粒度！",
-            "近期明细（新→旧）：",
+            f"=== 过去 {days} 天待办反馈样本（每项一次，按动作和类别均衡抽样，数量不代表偏好）===",
+            "- 先按语义去重：已完成或删除的同一事项不要换个说法再提。完成主要用于去重，不代表认可整类事项。",
+            "- 未处理、过期、系统替换、完成后又删除都不能用于推断偏好。单次删除只针对该事项，不推断类别偏好。",
+            "- 仅当多个不同事项反复被删除，才对相似且依据薄弱的候选轻微降权。确认、委派、手动补录和拉回仅供参考。",
+            "- 检查同一来源中被接受或完成的反例，不得整体屏蔽某个来源、人物或类别。",
+            "- 新证据优先：明确由用户负责、有具体交付物、截止时间或阻塞点时，优先考虑，历史偏好不能覆盖这些证据。",
         ]
         labels = {
             "confirmed": "确认收入",
@@ -1176,21 +1248,40 @@ class InterestReadingStore:
         clean_day = str(day or _dt.datetime.fromtimestamp(ts).date().isoformat()).strip()
         with closing(self._connect()) as conn:
             existing_rows = conn.execute(
-                "SELECT id, category, title, status, completed, dismissed, origin FROM today_todos WHERE day=?",
+                """SELECT id, category, title, status, completed, dismissed, origin, origin_day, carried_from_day
+                   FROM today_todos
+                   WHERE day=?""",
                 (clean_day,),
             ).fetchall()
 
             preserved_keys: set[str] = set()
             for r in existing_rows:
-                if r["origin"] == "manual" or r["status"] == "confirmed" or r["completed"] or r["dismissed"]:
+                origin_day = str(r["origin_day"] or "").strip()
+                carried_from = str(r["carried_from_day"] or "").strip()
+                is_carried_over = bool(carried_from) or (bool(origin_day) and origin_day < clean_day)
+                if (
+                    r["origin"] == "manual"
+                    or r["status"] == "confirmed"
+                    or r["completed"]
+                    or r["dismissed"]
+                    or is_carried_over
+                ):
                     k = self._normalize_todo_key(r["title"])
                     if k:
                         preserved_keys.add(k)
 
-            # Replace only unconfirmed, uncompleted, non-dismissed auto suggestions
+            # Replace only same-day unconfirmed, uncompleted, non-dismissed auto suggestions.
+            # Carried-over auto todos from prior days stay intact across daytime refreshes.
             conn.execute(
-                "DELETE FROM today_todos WHERE day=? AND origin='auto' AND status='suggested' AND completed=0 AND dismissed=0",
-                (clean_day,),
+                """DELETE FROM today_todos
+                   WHERE day=?
+                     AND origin='auto'
+                     AND status='suggested'
+                     AND completed=0
+                     AND dismissed=0
+                     AND carried_from_day=''
+                     AND (origin_day='' OR origin_day>=?)""",
+                (clean_day, clean_day),
             )
 
             seen_new: set[str] = set()
@@ -1327,7 +1418,7 @@ class InterestReadingStore:
         return self._serialize_todo_row(updated) if updated is not None else None
 
     def delegate_todo(self, day: str, item_id: str, *, now: float | None = None) -> dict[str, Any] | None:
-        """Confirm a todo and record a strong positive 'delegated' learning signal when handed to MoMo."""
+        """Confirm a todo and record its delegation to MoMo."""
         ts = time.time() if now is None else float(now)
         with closing(self._connect()) as conn:
             row = conn.execute(
@@ -1474,10 +1565,7 @@ class InterestReadingStore:
     @staticmethod
     def _annotate_todo_for_agent(item: dict[str, Any]) -> dict[str, Any]:
         annotated = dict(item)
-        annotated["is_aging_backlog"] = bool(
-            not annotated.get("completed")
-            and int(annotated.get("carried_days") or 0) > TODO_ROLLOVER_AGING_DAYS
-        )
+        annotated["is_aging_backlog"] = False
         return annotated
 
     def list_today_todos(
@@ -1793,7 +1881,10 @@ class InterestReadingStore:
                    VALUES (?, ?, ?, ?, ?, ?)
                    ON CONFLICT(day) DO UPDATE SET
                      status=excluded.status,
-                     generated_at=excluded.generated_at,
+                     generated_at=CASE
+                       WHEN excluded.generated_at > reading_editions.generated_at THEN excluded.generated_at
+                       ELSE reading_editions.generated_at + 1e-6
+                     END,
                      items_json=excluded.items_json,
                      notes=excluded.notes,
                      error=excluded.error""",
@@ -1828,35 +1919,59 @@ class InterestReadingStore:
                     ),
                 )
             conn.commit()
-        return self.load_edition(day=day)
+            return self.load_edition(day=day, conn=conn)
 
-    def update_edition_items(self, day: str, items: list[dict[str, Any]]) -> dict[str, Any]:
-        """Update cached items_json (e.g. after backfilling generated cover images) without altering history."""
+    def update_edition_items(
+        self,
+        day: str,
+        items: list[dict[str, Any]],
+        *,
+        expected_generated_at: float | None = None,
+    ) -> bool:
+        """Update cached items_json (e.g. after backfilling generated cover images) without altering history.
+
+        When expected_generated_at is provided, performs an atomic SQLite CAS update so a stale backfill
+        can never clobber a newer edition for the same day. Returns True iff a row was updated.
+        """
         serialized = json.dumps(items, ensure_ascii=False)
         with closing(self._connect()) as conn:
-            conn.execute(
-                "UPDATE reading_editions SET items_json=? WHERE day=?",
-                (serialized, day),
-            )
+            if expected_generated_at is None:
+                cur = conn.execute(
+                    "UPDATE reading_editions SET items_json=? WHERE day=?",
+                    (serialized, day),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE reading_editions SET items_json=? WHERE day=? AND generated_at=?",
+                    (serialized, day, float(expected_generated_at)),
+                )
             conn.commit()
-        return self.load_edition(day=day)
+            return cur.rowcount > 0
 
-    def load_raw_edition_items(self, day: str) -> tuple[str | None, list[dict[str, Any]]]:
-        """Return (status, raw_items) for a specific day without filtering dismissed items."""
+    def load_raw_edition_items_with_generated_at(
+        self, day: str
+    ) -> tuple[str | None, list[dict[str, Any]], float | None]:
+        """Atomically return (status, raw_items, generated_at) for a specific day without filtering dismissed items."""
         with closing(self._connect()) as conn:
             row = conn.execute(
-                "SELECT status, items_json FROM reading_editions WHERE day=?",
+                "SELECT status, items_json, generated_at FROM reading_editions WHERE day=?",
                 (day,),
             ).fetchone()
         if row is None:
-            return None, []
+            return None, [], None
         try:
             parsed = json.loads(row["items_json"] or "[]")
             if not isinstance(parsed, list):
                 parsed = []
         except Exception:
             parsed = []
-        return str(row["status"]), [entry for entry in parsed if isinstance(entry, dict)]
+        gen_at = float(row["generated_at"]) if row["generated_at"] is not None else None
+        return str(row["status"]), [entry for entry in parsed if isinstance(entry, dict)], gen_at
+
+    def load_raw_edition_items(self, day: str) -> tuple[str | None, list[dict[str, Any]]]:
+        """Return (status, raw_items) for a specific day without filtering dismissed items."""
+        status, raw_items, _generated_at = self.load_raw_edition_items_with_generated_at(day)
+        return status, raw_items
 
     def load_edition(
         self,
@@ -2380,7 +2495,7 @@ def _detect_title_card_bytes_vision(image_bytes: bytes) -> bool:
 def _write_title_card_sidecar(image_path: Path, is_title_card: bool) -> None:
     sidecar = image_path.with_name(f"{image_path.name}.tc")
     with contextlib.suppress(OSError):
-        tmp = image_path.with_name(f".{image_path.name}.tc.{os.getpid()}.tmp")
+        tmp = image_path.with_name(f".{image_path.name}.tc.{os.getpid()}.{threading.get_ident()}.tmp")
         tmp.write_text("1" if is_title_card else "0", encoding="utf-8")
         tmp.replace(sidecar)
 
@@ -2563,7 +2678,7 @@ def _process_and_save_cover_image(
     image_dir.mkdir(parents=True, exist_ok=True)
     target = image_dir / filename
     if not target.is_file():
-        tmp = image_dir / f".{filename}.{os.getpid()}.tmp"
+        tmp = image_dir / f".{filename}.{os.getpid()}.{threading.get_ident()}.tmp"
         tmp.write_bytes(jpeg_bytes)
         tmp.replace(target)
     _write_title_card_sidecar(target, False)
@@ -2651,6 +2766,17 @@ def _make_subscribed_cover_generator(
     return _generate_one
 
 
+class _CompositeStopEvent(threading.Event):
+    """Stop event that reflects either a local abort (e.g. CAS superseding) or a parent stop event."""
+
+    def __init__(self, parent: threading.Event | None = None) -> None:
+        super().__init__()
+        self._parent = parent
+
+    def is_set(self) -> bool:
+        return super().is_set() or (self._parent is not None and self._parent.is_set())
+
+
 def fill_missing_covers(
     items: list[dict[str, Any]],
     image_dir: Path,
@@ -2658,7 +2784,7 @@ def fill_missing_covers(
     cover_generator: Callable[[dict[str, Any]], bytes | None] | None,
     title_card_detector: Callable[[bytes], bool] | None = None,
     stop: threading.Event | None = None,
-    on_item_updated: Callable[[list[dict[str, Any]]], None] | None = None,
+    on_item_updated: Callable[[list[dict[str, Any]]], bool | None] | None = None,
 ) -> int:
     """Generate and cache editorial cover images for reading items that lacked a usable live cover."""
     if not items or cover_generator is None:
@@ -2675,10 +2801,14 @@ def fill_missing_covers(
     filled = 0
     from provider_notice import BackgroundProviderPaused
     paused = threading.Event()
+    aborted = threading.Event()
     update_lock = threading.Lock()
 
+    def _should_stop() -> bool:
+        return paused.is_set() or aborted.is_set() or (stop is not None and stop.is_set())
+
     def _run_one(idx: int) -> tuple[int, str | None]:
-        if paused.is_set() or (stop is not None and stop.is_set()):
+        if _should_stop():
             return idx, None
         item = items[idx]
         try:
@@ -2686,7 +2816,7 @@ def fill_missing_covers(
         except BackgroundProviderPaused:
             paused.set()
             return idx, None
-        if not raw_bytes:
+        if not raw_bytes or _should_stop():
             return idx, None
         item_id = str(item.get("id") or f"item_{idx}")
         saved_name, _ = _process_and_save_cover_image(
@@ -2697,24 +2827,51 @@ def fill_missing_covers(
         )
         return idx, saved_name
 
-    # Bound concurrency to 2 workers to stay gentle on subscription rate limits while cutting wait time in half.
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(2, len(missing_indices))) as pool:
-        futures = [pool.submit(_run_one, idx) for idx in missing_indices]
-        for fut in concurrent.futures.as_completed(futures):
-            try:
-                idx, saved_name = fut.result()
-            except Exception as exc:
-                log.warning("Reading cover fallback worker error: %s", exc)
-                continue
-            if not saved_name:
-                continue
-            with update_lock:
-                items[idx]["image_file"] = saved_name
-                items[idx]["image_is_title_card"] = False
-                filled += 1
-                if on_item_updated is not None:
-                    with contextlib.suppress(Exception):
-                        on_item_updated(items)
+    # Bound concurrency to 2 workers and submit via a sliding window so an abort/CAS mismatch
+    # never dispatches queued items to idle workers before the main thread checks on_item_updated.
+    max_workers = min(2, len(missing_indices))
+    next_pos = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        in_flight: set[concurrent.futures.Future[tuple[int, str | None]]] = set()
+        while next_pos < len(missing_indices) and len(in_flight) < max_workers and not _should_stop():
+            in_flight.add(pool.submit(_run_one, missing_indices[next_pos]))
+            next_pos += 1
+        while in_flight:
+            done, in_flight = concurrent.futures.wait(
+                in_flight,
+                return_when=concurrent.futures.FIRST_COMPLETED,
+            )
+            for fut in done:
+                try:
+                    idx, saved_name = fut.result()
+                except Exception as exc:
+                    log.warning("Reading cover fallback worker error: %s", exc)
+                    continue
+                if not saved_name:
+                    continue
+                with update_lock:
+                    if aborted.is_set() or (stop is not None and stop.is_set()):
+                        continue
+                    prev_image_file = items[idx].get("image_file")
+                    prev_is_tc = items[idx].get("image_is_title_card")
+                    items[idx]["image_file"] = saved_name
+                    items[idx]["image_is_title_card"] = False
+                    if on_item_updated is not None:
+                        try:
+                            accepted = on_item_updated(items)
+                        except Exception:
+                            accepted = None
+                        if accepted is False:
+                            items[idx]["image_file"] = prev_image_file
+                            items[idx]["image_is_title_card"] = prev_is_tc
+                            aborted.set()
+                            break
+                    filled += 1
+            if _should_stop():
+                break
+            while next_pos < len(missing_indices) and len(in_flight) < max_workers and not _should_stop():
+                in_flight.add(pool.submit(_run_one, missing_indices[next_pos]))
+                next_pos += 1
     return filled
 
 
@@ -3230,6 +3387,7 @@ def generate_interest_reading(
     chat_db: sqlite3.Connection | None = None,
     now: float | None = None,
     max_items: int = 4,
+    fill_covers: bool = True,
     stop: threading.Event | None = None,
     llm_runner: Callable[[str, str, set[str]], str] | None = None,
     search_fn: Callable[[str, int], dict[str, Any]] | None = None,
@@ -3302,20 +3460,33 @@ def generate_interest_reading(
     )
 
     # Fall back to subscribed-account editorial cover generation for any card that lacked a real cover photo.
-    resolved_cover_gen = cover_generator
-    if resolved_cover_gen is None and llm_runner is None:
-        resolved_cover_gen = _make_subscribed_cover_generator(base, stop=stop)
+    if fill_covers:
+        effective_stop = _CompositeStopEvent(stop)
+        expected_generated_at = saved.get("generated_at")
+        resolved_cover_gen = cover_generator
+        if resolved_cover_gen is None and llm_runner is None:
+            resolved_cover_gen = _make_subscribed_cover_generator(base, stop=effective_stop)
 
-    if verified and resolved_cover_gen is not None and (stop is None or not stop.is_set()):
-        filled = fill_missing_covers(
-            verified,
-            store.images_dir,
-            cover_generator=resolved_cover_gen,
-            stop=stop,
-            on_item_updated=lambda cur: store.update_edition_items(target_day, cur),
-        )
-        if filled > 0:
-            saved = store.load_edition(day=target_day)
+        if verified and resolved_cover_gen is not None and not effective_stop.is_set():
+            def _on_gen_updated(cur: list[dict[str, Any]]) -> bool:
+                updated = store.update_edition_items(
+                    target_day,
+                    cur,
+                    expected_generated_at=expected_generated_at,
+                )
+                if not updated:
+                    effective_stop.set()
+                return updated
+
+            filled = fill_missing_covers(
+                verified,
+                store.images_dir,
+                cover_generator=resolved_cover_gen,
+                stop=effective_stop,
+                on_item_updated=_on_gen_updated,
+            )
+            if filled > 0:
+                saved = store.load_edition(day=target_day)
     return saved
 
 
@@ -3327,25 +3498,45 @@ def backfill_missing_reading_covers(
     cover_generator: Callable[[dict[str, Any]], bytes | None] | None = None,
     title_card_detector: Callable[[bytes], bool] | None = None,
     stop: threading.Event | None = None,
+    on_cover_saved: Callable[[int], None] | None = None,
 ) -> int:
     """Backfill generated editorial covers for any existing reading card missing a usable local cover."""
     base = Path(data_dir)
     now_ts = time.time() if now is None else float(now)
     target_day = day or _dt.datetime.fromtimestamp(now_ts).date().isoformat()
     store = InterestReadingStore(base)
-    status, raw_items = store.load_raw_edition_items(target_day)
-    if status != "ready" or not raw_items:
+    status, raw_items, expected_generated_at = store.load_raw_edition_items_with_generated_at(target_day)
+    if status != "ready" or not raw_items or expected_generated_at is None:
         return 0
-    resolved_cover_gen = cover_generator or _make_subscribed_cover_generator(base, stop=stop)
+    effective_stop = _CompositeStopEvent(stop)
+    resolved_cover_gen = cover_generator or _make_subscribed_cover_generator(base, stop=effective_stop)
     if resolved_cover_gen is None:
         return 0
+    saved_count = [0]
+
+    def _on_updated(cur: list[dict[str, Any]]) -> bool:
+        updated = store.update_edition_items(
+            target_day,
+            cur,
+            expected_generated_at=expected_generated_at,
+        )
+        if not updated:
+            effective_stop.set()
+            log.info("Aborting stale reading cover backfill for %s (edition superseded)", target_day)
+            return False
+        saved_count[0] += 1
+        if on_cover_saved is not None:
+            with contextlib.suppress(Exception):
+                on_cover_saved(saved_count[0])
+        return True
+
     return fill_missing_covers(
         raw_items,
         store.images_dir,
         cover_generator=resolved_cover_gen,
         title_card_detector=title_card_detector,
-        stop=stop,
-        on_item_updated=lambda cur: store.update_edition_items(target_day, cur),
+        stop=effective_stop,
+        on_item_updated=_on_updated,
     )
 
 
@@ -3389,7 +3580,7 @@ def build_today_todos_prompt(
             lines.append(f"- [id={tid}] [{cat_cn} · {age_tag}] {title}{detail_part}")
         if lines:
             active_block = (
-                "\n=== 用户清单中已在推进的待办（含从之前顺延的手动/已确认事项）===\n"
+                "\n=== 用户清单中已在推进的待办（含从之前顺延的未完成事项）===\n"
                 "处理规则（极重要）：\n"
                 "1. **严格语义消重**：上述事项已经在用户今日待办里，严禁在 `work`/`life` 中重复或换个说法再生成同义待办！\n"
                 "2. **温和完成核对（可选 `completion_hints`）**：如果下方最新录音、日志、飞书/邮件或聊天里有**明确、具体的完成证据**（例如明确提到“已经发了/办完了/对齐完了”），"
@@ -3423,7 +3614,7 @@ def build_today_todos_prompt(
     excl_block = ""
     if dismissed_or_done:
         excl_lines = "\n".join(f"- {t}" for t in dismissed_or_done[:24])
-        excl_block = f"\n=== 近期用户已完成或已删除忽略的事项（不要重复再提）===\n{excl_lines}\n"
+        excl_block = f"\n=== 近期已完成或已删除的事项（同一事项不要重复再提，有明确新请求、新期限或新一期交付时可列为新事项并注明变化）===\n{excl_lines}\n"
 
     fb_part = f"\n{feedback_block}" if feedback_block else ""
 
@@ -3488,7 +3679,7 @@ def generate_today_todos(
     target_day = day or logical_today_day(base, now=now_ts)
     store = InterestReadingStore(base)
 
-    # Tier 1: Roll over prior incomplete manual/confirmed todos in-place before extraction.
+    # Roll over eligible prior incomplete todos in-place before extraction.
     store.rollover_pending_todos(target_day)
 
     opened_chat_db: sqlite3.Connection | None = None
@@ -3529,7 +3720,11 @@ def generate_today_todos(
         it for it in existing_all
         if not it.get("completed")
         and not it.get("dismissed")
-        and (it.get("origin") == "manual" or it.get("status") == "confirmed")
+        and (
+            it.get("origin") == "manual"
+            or it.get("status") == "confirmed"
+            or int(it.get("carried_days") or 0) > 0
+        )
     ]
     active_carried_ids = {str(it["id"]) for it in active_carried}
     closed_titles = store.load_recent_closed_titles(target_day, lookback_days=2)

@@ -32,6 +32,7 @@ final class WatchApplicationDelegate: NSObject, WKApplicationDelegate {
     }
 
     func applicationDidEnterBackground() {
+        runtime?.cancelForegroundMaintenance()
         if let runtime, runtime.pendingChunkCount > 0 { scheduleRecovery() }
     }
 

@@ -954,6 +954,7 @@ final class PhoneRemoteAgent {
         setFailure(nil)
         tailnet.diagnostics.recordLink("recovery", "authenticated", details: connectionManager.traceIDs)
         notifications.foreground()
+        store?.retryPendingNotificationCatchUp()
         refreshChatContent()
         onConnectionConfirmed?()
         if isChatTabPreferredForColdStart && !hasCompletedInitialColdAncillary {
@@ -1232,6 +1233,7 @@ final class PhoneRemoteAgent {
             // Start SSE and outbox delivery in parallel with probeMac() instead of waiting
             // sequentially behind ensureForegroundReady() + GET /v1/capabilities.
             store.foreground()
+            store.retryPendingNotificationCatchUp(queueIfInFlight: false)
             if store.eventCursor != nil {
                 // Cold observation already starts with a snapshot; a warm resume otherwise relies on SSE replay.
                 Task { [weak self] in

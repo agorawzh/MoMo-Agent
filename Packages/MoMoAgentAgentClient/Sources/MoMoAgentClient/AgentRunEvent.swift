@@ -80,6 +80,10 @@ public struct RemoteReply: Codable, Sendable, Equatable {
     public private(set) var phase: String?
     public var hasText: Bool { !messages.isEmpty || !partial.isEmpty }
 
+    mutating func clearPartial() {
+        partial = ""
+    }
+
     mutating func apply(_ event: AgentRunEvent) {
         if event.event == "replay.truncated" { historyIncomplete = true; partial = ""; return }
         guard let seq = event.seq, seq >= 0, seq > (sequence ?? -1) else { return }

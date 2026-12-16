@@ -5,6 +5,7 @@ import com.momoagent.android.data.ConversationWork
 enum class TaskHint {
     WaitingForComputer,
     WaitingForConfirmation,
+    WaitingExternal,
     Queued,
     Finalizing,
     NeedsReview,
@@ -26,5 +27,6 @@ fun taskHint(work: ConversationWork): TaskHint = when {
     work.state == "dropped" -> TaskHint.Skipped
     work.state == "cancelled" -> TaskHint.Stopped
     work.state == "interrupted" -> TaskHint.Failed
+    work.waitReason == "external" -> TaskHint.WaitingExternal
     else -> TaskHint.Running
 }

@@ -99,9 +99,12 @@ it('runs prepare commands in the background, side by side, while accepts, intake
   // A Source loop's next message is stored at once, and a pass relays it while both prepare commands still run.
   const later = feishu('3', '@bot 修三')
   expect(h.runtime.receive(later)).toBe('stored')
-  await h.runtime.pump()
-  expect(h.candidates()).toEqual([...first, later].map(trigger => trigger.id))
-  prepare.resolve()
+  try {
+    await h.runtime.pump()
+    // A pass starts delivery asynchronously. The candidate must arrive before either prepare is released.
+    await waitUntil(() => h.candidates().includes(later.id))
+    expect(h.candidates()).toEqual([...first, later].map(trigger => trigger.id))
+  } finally { prepare.resolve() }
   await h.runtime.idle()
   expect(h.runtime.store.tickets.list().map(ticket => ticket.assignments.at(-1)!.state)).toEqual(['running', 'running'])
 })
@@ -556,6 +559,8 @@ describe('a worker whose work runs in the background', () => {
     h.runtime.store.triggers.save(followup)
     await h.route({ kind: 'attach', trigger_id: followup.id, ticket_id: one.ticket.id, acknowledgement: '我去查一下 Alex 是否回复。' })
     await h.runtime.idle()
+    h.step(one.sessionId)
+    await Promise.resolve()
     said(one.sessionId, 'Alex 已经回复确认周一 1-2 点，目前等待你进一步确认会议室。')
     idle(one.sessionId)
     await vi.waitFor(() => expect(h.runtime.store.tickets.get(one.ticket.id)?.answers).toContain(followup.id))

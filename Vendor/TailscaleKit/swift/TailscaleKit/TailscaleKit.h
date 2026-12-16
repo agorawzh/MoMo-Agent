@@ -238,3 +238,4 @@ extern void TsnetMoMoStreamOpenAsync(int sd, int preallocID, const char *reqJSON
 extern void TsnetMoMoStreamReadAsync(int streamID, size_t maxBytes, void *ctx, TsnetMoMoStreamReadCallback cb);
 extern int TsnetMoMoStreamClose(int streamID);
 extern int TsnetMoMoResetLane(int sd, const char *laneName);
+extern int TsnetMoMoSetCrashLogPath(const char *path);

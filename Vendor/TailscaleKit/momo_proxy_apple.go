@@ -264,6 +264,14 @@ var pacEvalCache = struct {
 
 const maxPACScriptBytes = 1 << 20 // 1 MiB
 
+// Bound concurrent Apple CFNetwork cgo calls (system proxy + PAC JS evaluation) and
+// cgo getaddrinfo DNS lookups during parallel DERP netcheck probes so Go does not
+// spawn dozens of permanent OS threads (M's) on iOS.
+var (
+	appleCFProxySem   = make(chan struct{}, 2)
+	directProbeDNSSem = make(chan struct{}, 4)
+)
+
 var pacHTTPClient = &http.Client{
 	Timeout: 1500 * time.Millisecond,
 	Transport: &http.Transport{
@@ -411,6 +419,16 @@ func defaultProbeDirectHostWithSig(target *url.URL, sysSig string) bool {
 	return reachable
 }
 
+func lookupDirectProbeIPs(ctx context.Context, host string, lookup func(context.Context, string, string) ([]net.IP, error)) ([]net.IP, error) {
+	select {
+	case directProbeDNSSem <- struct{}{}:
+		defer func() { <-directProbeDNSSem }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return lookup(ctx, "ip", host)
+}
+
 func runDirectHostProbe(host, port string, useTLS bool) (bool, time.Duration) {
 	// Single shared tight deadline (900ms) covering BOTH DNS and TLS handshake so
 	// blocked endpoints never starve netcheck's post-STUN budget.
@@ -424,7 +442,7 @@ func runDirectHostProbe(host, port string, useTLS bool) (bool, time.Duration) {
 		}
 		candidates = []net.IP{parsed}
 	} else {
-		ips, err := net.DefaultResolver.LookupIP(probeCtx, "ip", host)
+		ips, err := lookupDirectProbeIPs(probeCtx, host, net.DefaultResolver.LookupIP)
 		if err != nil || len(ips) == 0 {
 			return false, 15 * time.Second
 		}
@@ -705,6 +723,9 @@ func evalPACScript(script string, target *url.URL) (*url.URL, error) {
 }
 
 func runPACEval(script string, target *url.URL) pacEvalResult {
+	appleCFProxySem <- struct{}{}
+	defer func() { <-appleCFProxySem }()
+
 	// Sanitize any invalid non-UTF8 comments (e.g. GBK/Latin-1) and wrap FindProxyForURL safely
 	// inside try/catch (so ES6 `const FindProxyForURL = ...` scripts never throw TypeError) to
 	// normalize "SOCKS5 host:port" into Apple CFNetwork's expected "SOCKS host:port".
@@ -751,26 +772,35 @@ func resolvedProxyURLFromEval(res pacEvalResult) (*url.URL, error) {
 	}
 }
 
-func systemProxy(target *url.URL) (*url.URL, error) {
-	raw := C.CString(target.String())
+func querySystemProxyRaw(targetURL string) (kind int, hostStr, extraStr string, port int) {
+	appleCFProxySem <- struct{}{}
+	defer func() { <-appleCFProxySem }()
+
+	raw := C.CString(targetURL)
 	defer C.free(unsafe.Pointer(raw))
 	var host *C.char
-	var port C.int
+	var cPort C.int
 	var extra *C.char
-	kind := int(C.momo_system_proxy(raw, &host, &port, &extra))
-	hostStr := ""
+	kind = int(C.momo_system_proxy(raw, &host, &cPort, &extra))
 	if host != nil {
 		hostStr = C.GoString(host)
 		C.free(unsafe.Pointer(host))
 	}
-	extraStr := ""
 	if extra != nil {
 		extraStr = C.GoString(extra)
 		C.free(unsafe.Pointer(extra))
 	}
+	port = int(cPort)
+	return kind, hostStr, extraStr, port
+}
+
+func systemProxy(target *url.URL) (*url.URL, error) {
+	// Release appleCFProxySem immediately after reading CFNetwork settings so PAC evaluation
+	// (which also acquires appleCFProxySem) never nests semaphore acquisitions.
+	kind, hostStr, extraStr, port := querySystemProxyRaw(target.String())
 	switch kind {
 	case 0, 1, 2:
-		return resolvedProxyURLFromEval(pacEvalResult{kind: kind, host: hostStr, port: int(port)})
+		return resolvedProxyURLFromEval(pacEvalResult{kind: kind, host: hostStr, port: port})
 	case 3:
 		if extraStr == "" {
 			return nil, errors.New("system PAC URL missing")

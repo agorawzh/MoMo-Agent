@@ -212,7 +212,7 @@ def _cmd_health(data: Path, args: argparse.Namespace) -> dict:
         store.close()
 
 
-def _context_server_post(data: Path, path: str, body: dict) -> dict | None:
+def _context_server_request(data: Path, path: str, body: dict | None) -> dict | None:
     conn_file = data / "connection.json"
     key_file = data / "api-key"
     if not conn_file.is_file() or not key_file.is_file():
@@ -225,13 +225,13 @@ def _context_server_post(data: Path, path: str, body: dict) -> dict | None:
             return None
         req = urllib.request.Request(
             f"{base_url}{path}",
-            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+            data=None if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8"),
             headers={
                 "Authorization": f"Bearer {token}",
                 "Content-Type": "application/json",
                 "Accept": "application/json",
             },
-            method="POST",
+            method="GET" if body is None else "POST",
         )
         with urllib.request.urlopen(req, timeout=30) as resp:
             return json.loads(resp.read().decode("utf-8"))
@@ -243,7 +243,9 @@ def _context_server_post(data: Path, path: str, body: dict) -> dict | None:
         except ValueError:
             msg = raw or str(exc)
         raise ValueError(msg) from exc
-    except Exception:
+    except TimeoutError as exc:
+        raise ValueError("连接器请求超时，请先检查当前状态，避免重复提交。") from exc
+    except (OSError, ValueError):
         return None
 
 
@@ -286,16 +288,16 @@ def _cmd_connectors(data: Path, args: argparse.Namespace) -> dict:
         }
         if args.app_secret:
             payload["app_secret"] = args.app_secret
-        live = _context_server_post(data, "/v1/connectors/feishu/oauth/start", payload)
+        live = _context_server_request(data, "/v1/connectors/feishu/oauth/start", payload)
         if live is None:
             raise ValueError("MoMo 本地上下文服务未运行，请确认 MoMo Agent 已启动后重试。")
         if getattr(args, "open_browser", False) and live.get("authorize_url"):
             import subprocess
-            subprocess.Popen(["open", str(live["authorize_url"])], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            live["opened_in_browser"] = True
+            opened = subprocess.run(["open", str(live.pop("authorize_url"))], capture_output=True, timeout=10)
+            live["opened_in_browser"] = opened.returncode == 0
         return live
     if action == "sync":
-        live = _context_server_post(data, "/v1/connectors/sync", {"connector": args.connector})
+        live = _context_server_request(data, "/v1/connectors/sync", {"connector": args.connector})
         if live is not None:
             return live
         store = _open_context(data)
@@ -354,7 +356,7 @@ def _cmd_connectors(data: Path, args: argparse.Namespace) -> dict:
         target = args.connector
         if target not in ("feishu", "email"):
             raise ValueError("Specify --connector feishu or --connector email to disconnect")
-        live = _context_server_post(data, "/v1/connectors/disconnect", {"connector": target, "clear_data": False})
+        live = _context_server_request(data, "/v1/connectors/disconnect", {"connector": target, "clear_data": False})
         if live is not None:
             return live
         store = _open_context(data)
@@ -362,6 +364,10 @@ def _cmd_connectors(data: Path, args: argparse.Namespace) -> dict:
             return disconnect_connector(data, store, target)
         finally:
             store.close()
+    # Pending OAuth lives in the long-running context server, not this CLI process.
+    live = _context_server_request(data, "/v1/connectors", None)
+    if live is not None:
+        return live
     store = _open_context(data)
     try:
         return connectors_status(data, store)

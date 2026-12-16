@@ -1,14 +1,18 @@
 import AVFoundation
 import Accelerate
 import MoMoArchive
+import MoMoAudioDSP
 
 /// Queue/actor-confined decoder. At most 8,192 decoded frames are resident at once.
 final class PlaybackPCMReader {
     private static let maxInMemoryClipSeconds: Double = 120
+    let sourceURL: URL
     private let file: AVAudioFile
     private let start: AVAudioFramePosition
     private let end: AVAudioFramePosition
     let duration: Double
+    var startFrame: AVAudioFramePosition { start }
+    var endFrame: AVAudioFramePosition { end }
     var coversEntireFile: Bool { start == 0 && end == file.length }
     var canBuildInMemoryWAV: Bool {
         duration <= Self.maxInMemoryClipSeconds && (end - start) > 0 && (end - start) <= 16_000_000
@@ -16,6 +20,7 @@ final class PlaybackPCMReader {
 
     init(part: AudioPlaybackPart) throws {
         let manifest = part.lease.manifest
+        sourceURL = part.lease.audioURL
         file = try AVAudioFile(forReading: part.lease.audioURL, commonFormat: .pcmFormatFloat32, interleaved: false)
         guard file.processingFormat.sampleRate == manifest.sampleRate,
               Int(file.processingFormat.channelCount) == manifest.channels,
@@ -39,6 +44,34 @@ final class PlaybackPCMReader {
         let output = try AVAudioFile(forWriting: url, settings: file.processingFormat.settings,
                                      commonFormat: .pcmFormatFloat32, interleaved: false)
         try read(check: check) { buffer, _ in try output.write(from: buffer) }
+    }
+
+    func enhancedWAVData(
+        pipeline: SpeechPlaybackPipeline = .defaultForPlayback(),
+        check: () throws -> Void
+    ) throws -> Data {
+        try EnhancedPlaybackAudioRenderer.renderEnhancedWAV(
+            fromFile: sourceURL,
+            startFrame: start,
+            endFrame: end,
+            pipeline: pipeline,
+            cancellationCheck: check
+        )
+    }
+
+    func writeEnhancedClip(
+        to url: URL,
+        pipeline: SpeechPlaybackPipeline = .defaultForPlayback(),
+        check: () throws -> Void
+    ) throws {
+        try EnhancedPlaybackAudioRenderer.renderEnhancedCAF(
+            fromFile: sourceURL,
+            to: url,
+            startFrame: start,
+            endFrame: end,
+            pipeline: pipeline,
+            cancellationCheck: check
+        )
     }
 
     func wavData(check: () throws -> Void) throws -> Data {

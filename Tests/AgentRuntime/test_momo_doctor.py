@@ -137,6 +137,99 @@ class MoMoDoctorTests(unittest.TestCase):
             serialized = json.dumps({"summary": res.summary, "details": res.details})
             self.assertNotIn("203.0.113.42", serialized)
 
+    def test_distinguishes_receive_body_client_drops_from_mac_upstream_5xx(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log = root / "access" / "phone-link.log"
+            log.parent.mkdir(parents=True, exist_ok=True)
+            t0 = 1_797_265_000.0
+            lines = []
+            # 3 new-format 408 receive-body drops + 2 legacy 503 receive-body drops = 5 client_body_drops, 0 Mac 5xx
+            for i in range(5):
+                ts = t0 + i * 10.0
+                aid = f"00000000-0000-0000-0000-{i:012d}"
+                route = "/momo/v1/conversation/messages" if i < 3 else "/context/v1/audio/chunks"
+                code = 408 if i < 3 else 503
+                lines.append(f"{ts:.3f} {aid} received {route}")
+                lines.append(f"{ts + 3.0:.3f} {aid} upload-failure receive-body ConnectionResetError")
+                lines.append(f"{ts + 3.001:.3f} {aid} response {code}")
+            log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            res = momo_doctor.check_phone_link_log(root, window_minutes=30)
+            self.assertEqual(res.status, "WARN")
+            self.assertEqual(res.details["total_5xx"], 0)
+            self.assertEqual(res.details["total_client_body_drops"], 5)
+
+    def test_mac_app_process_health_detects_memory_leak_and_cpu_livelock(self) -> None:
+        # Healthy app does not incur second sample / sleep.
+        sleeps: list[float] = []
+        healthy = momo_doctor.check_mac_app_process_health(
+            sample_fn=lambda: [{"pid": 1001, "cpu_pct": 2.4, "rss_mib": 145.0}],
+            sleep_fn=sleeps.append,
+            sample_interval=1.0,
+            platform_name="darwin",
+        )
+        self.assertEqual(healthy.status, "PASS")
+        self.assertEqual(sleeps, [])
+
+        # Transient single-sample CPU burst drops back down -> stays PASS.
+        burst_samples = iter([
+            [{"pid": 1001, "cpu_pct": 98.0, "rss_mib": 210.0}],
+            [{"pid": 1001, "cpu_pct": 4.0, "rss_mib": 212.0}],
+        ])
+        sleeps.clear()
+        burst = momo_doctor.check_mac_app_process_health(
+            sample_fn=lambda: next(burst_samples),
+            sleep_fn=sleeps.append,
+            sample_interval=1.0,
+            platform_name="darwin",
+        )
+        self.assertEqual(burst.status, "PASS")
+        self.assertEqual(sleeps, [1.0])
+
+        # Sustained 100%+ CPU livelock across both samples -> FAIL.
+        spin_samples = iter([
+            [{"pid": 1001, "cpu_pct": 101.5, "rss_mib": 420.0}],
+            [{"pid": 1001, "cpu_pct": 100.2, "rss_mib": 680.0}],
+        ])
+        spin = momo_doctor.check_mac_app_process_health(
+            sample_fn=lambda: next(spin_samples),
+            sleep_fn=lambda _: None,
+            sample_interval=1.0,
+            platform_name="darwin",
+        )
+        self.assertEqual(spin.status, "FAIL")
+        self.assertGreaterEqual(spin.details["sustained_cpu_pct"], 95.0)
+
+        # Elevated RSS (2 GiB) -> WARN; runaway leak (3.5 GiB) -> FAIL.
+        warn_mem = momo_doctor.check_mac_app_process_health(
+            sample_fn=lambda: [{"pid": 1001, "cpu_pct": 1.0, "rss_mib": 2048.0}],
+            sleep_fn=lambda _: None,
+            platform_name="darwin",
+        )
+        self.assertEqual(warn_mem.status, "WARN")
+        fail_mem = momo_doctor.check_mac_app_process_health(
+            sample_fn=lambda: [{"pid": 1001, "cpu_pct": 1.0, "rss_mib": 3600.0}],
+            sleep_fn=lambda _: None,
+            platform_name="darwin",
+        )
+        self.assertEqual(fail_mem.status, "FAIL")
+
+        # Non-macOS or not running -> SKIP.
+        self.assertEqual(
+            momo_doctor.check_mac_app_process_health(
+                sample_fn=lambda: [],
+                platform_name="darwin",
+            ).status,
+            "SKIP",
+        )
+        self.assertEqual(
+            momo_doctor.check_mac_app_process_health(
+                sample_fn=lambda: [{"pid": 1001, "cpu_pct": 100.0, "rss_mib": 5000.0}],
+                platform_name="linux",
+            ).status,
+            "SKIP",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

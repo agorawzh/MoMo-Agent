@@ -76,41 +76,140 @@ enum WatchComposition {
                                    encoderDirectory: encoderDirectory,
                                    sourceDeviceID: deviceID,
                                    sourceBuild: sourceBuild,
-                                   controls: controls, transport: transport, archiveRecovery: archiveRecovery, recoverySleep: recoverySleep)
+                                   controls: controls, transport: transport, archiveRecovery: archiveRecovery, recoverySleep: recoverySleep,
+                                   foregroundMaintenance: {
+                                       Self.repairProtectionTreeIfNeeded(at: support) != .incomplete
+                                   })
         events.runtime = runtime
-        Task.detached(priority: .utility) {
-            Self.repairProtectionTree(at: support)
-        }
         return runtime
     }
 
-    nonisolated private static func applyProtection(to url: URL) {
-        guard (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true else { return }
-        try? FileManager.default.setAttributes(
-            [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
-            ofItemAtPath: url.path
-        )
+    enum ProtectionRepairOutcome: Equatable, Sendable {
+        case repaired
+        case alreadyRepaired
+        case incomplete
     }
 
-    nonisolated static func repairProtectionTree(at directory: URL) {
-        guard !Task.isCancelled else { return }
-        guard let values = try? directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
-              values.isSymbolicLink != true, values.isDirectory == true else { return }
-        applyProtection(to: directory)
-        guard let children = try? FileManager.default.contentsOfDirectory(
-            at: directory,
-            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey]
-        ) else { return }
+    nonisolated static let protectionRepairMarkerName = ".protection-repaired-v1"
+
+    nonisolated static func protectionRepairMarkerURL(in directory: URL) -> URL {
+        directory.appendingPathComponent(protectionRepairMarkerName)
+    }
+
+    /// One-time foreground-only migration so legacy files inherit `completeUntilFirstUserAuthentication`.
+    /// Never runs during cold WatchConnectivity background launches (2.00s CPU watchdog allowance).
+    @discardableResult
+    nonisolated static func repairProtectionTreeIfNeeded(at directory: URL) -> ProtectionRepairOutcome {
+        let markerURL = protectionRepairMarkerURL(in: directory)
+        if FileManager.default.fileExists(atPath: markerURL.path) {
+            return .alreadyRepaired
+        }
+        let skippedErrors = repairProtectionTree(at: directory)
+        guard !Task.isCancelled, skippedErrors == 0 else { return .incomplete }
+        do {
+            try Data("v1\n".utf8).write(
+                to: markerURL,
+                options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+            )
+            guard setProtectionAttribute(on: markerURL) == 0 else { return .incomplete }
+            return .repaired
+        } catch {
+            return .incomplete
+        }
+    }
+
+    nonisolated private static func isMissingFileError(_ error: Error) -> Bool {
+        if let cocoa = error as? CocoaError,
+           cocoa.code == .fileNoSuchFile || cocoa.code == .fileReadNoSuchFile {
+            return true
+        }
+        let nsError = error as NSError
+        if nsError.domain == NSPOSIXErrorDomain, nsError.code == Int(ENOENT) {
+            return true
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError,
+           underlying.domain == NSPOSIXErrorDomain, underlying.code == Int(ENOENT) {
+            return true
+        }
+        return false
+    }
+
+    @discardableResult
+    nonisolated private static func setProtectionAttribute(on url: URL) -> Int {
+        do {
+            try FileManager.default.setAttributes(
+                [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                ofItemAtPath: url.path
+            )
+            return 0
+        } catch where isMissingFileError(error) {
+            return 0
+        } catch {
+            return 1
+        }
+    }
+
+    @discardableResult
+    nonisolated private static func applyProtection(to url: URL) -> Int {
+        let values: URLResourceValues
+        do {
+            values = try url.resourceValues(forKeys: [.isSymbolicLinkKey, .fileProtectionKey])
+        } catch where isMissingFileError(error) {
+            return 0
+        } catch {
+            return 1
+        }
+        guard values.isSymbolicLink != true else { return 0 }
+        if values.fileProtection == .completeUntilFirstUserAuthentication { return 0 }
+        return setProtectionAttribute(on: url)
+    }
+
+    @discardableResult
+    nonisolated static func repairProtectionTree(at directory: URL) -> Int {
+        guard !Task.isCancelled else { return 1 }
+        let values: URLResourceValues
+        do {
+            values = try directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileProtectionKey])
+        } catch where isMissingFileError(error) {
+            return 0
+        } catch {
+            return 1
+        }
+        guard values.isSymbolicLink != true, values.isDirectory == true else { return 0 }
+        var skippedErrors = 0
+        if values.fileProtection != .completeUntilFirstUserAuthentication {
+            skippedErrors += setProtectionAttribute(on: directory)
+        }
+        let children: [URL]
+        do {
+            children = try FileManager.default.contentsOfDirectory(
+                at: directory,
+                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileProtectionKey]
+            )
+        } catch where isMissingFileError(error) {
+            return skippedErrors
+        } catch {
+            return skippedErrors + 1
+        }
         for child in children {
-            guard !Task.isCancelled else { return }
-            guard let childValues = try? child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
-                  childValues.isSymbolicLink != true else { continue }
+            guard !Task.isCancelled else { return skippedErrors + 1 }
+            let childValues: URLResourceValues
+            do {
+                childValues = try child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileProtectionKey])
+            } catch where isMissingFileError(error) {
+                continue
+            } catch {
+                skippedErrors += 1
+                continue
+            }
+            guard childValues.isSymbolicLink != true else { continue }
             if childValues.isDirectory == true {
-                repairProtectionTree(at: child)
-            } else {
-                applyProtection(to: child)
+                skippedErrors += repairProtectionTree(at: child)
+            } else if childValues.fileProtection != .completeUntilFirstUserAuthentication {
+                skippedErrors += setProtectionAttribute(on: child)
             }
         }
+        return skippedErrors
     }
 
     #if DEBUG && targetEnvironment(simulator)

@@ -64,6 +64,7 @@ struct DesktopCompanionCard: View {
                     catch { model.desktopFailure = error.localizedDescription }
                 }
             }
+            companionUpdateBanner
             if let failure = model.desktopFailure {
                 Text(failure).font(.caption).foregroundStyle(Color.red.opacity(0.9))
             }
@@ -131,6 +132,44 @@ struct DesktopCompanionCard: View {
         }
         .environment(\.colorScheme, .dark)
         .animation(reduced ? nil : .easeOut(duration: 0.16), value: showAll)
+    }
+
+    @ViewBuilder
+    private var companionUpdateBanner: some View {
+        switch model.updater.status {
+        case .available(let release, _):
+            CompanionUpdateBanner(
+                icon: "arrow.down.circle.fill",
+                tint: .white.opacity(0.9),
+                title: "发现新版本 v\(release.version.description)",
+                actionTitle: "更新"
+            ) {
+                model.updater.downloadAvailableUpdate()
+                openChat()
+            }
+        case .downloading(let release, let fraction, _, _):
+            let pct = Int((min(max(fraction, 0), 1) * 100).rounded())
+            CompanionUpdateBanner(
+                icon: "arrow.down.circle",
+                tint: .white.opacity(0.75),
+                title: "正在下载 v\(release.version.description) (\(pct)%)",
+                actionTitle: "查看"
+            ) {
+                model.updater.expandFloatingCard()
+                openChat()
+            }
+        case .readyToInstall(let release, _, _):
+            CompanionUpdateBanner(
+                icon: "sparkles",
+                tint: .green,
+                title: "v\(release.version.description) 已就绪",
+                actionTitle: "重启更新"
+            ) {
+                model.updater.restartAndInstall { model.prepareForUpdateRestart() }
+            }
+        default:
+            EmptyView()
+        }
     }
 
     private func taskRows(for state: DesktopCompanionState) -> some View {
@@ -275,5 +314,35 @@ private struct CompanionControlBanner: View {
         .padding(.horizontal, 12).padding(.vertical, 8)
         .background(.white.opacity(0.065), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(Color.orange.opacity(0.32), lineWidth: 0.5))
+    }
+}
+
+private struct CompanionUpdateBanner: View {
+    let icon: String
+    let tint: Color
+    let title: String
+    let actionTitle: String
+    let action: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon).font(.system(size: 11.5)).foregroundStyle(tint).accessibilityHidden(true)
+            Text(title).font(.system(size: 12, weight: .medium)).foregroundStyle(.white.opacity(0.92)).lineLimit(1)
+            Spacer(minLength: 8)
+            Button(action: action) {
+                Text(LocalizedStringKey(actionTitle))
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10).padding(.vertical, 5)
+                    .background(.white.opacity(hovered ? 0.24 : 0.15), in: Capsule())
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .onHover { hovered = $0 }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .background(.white.opacity(0.065), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(.white.opacity(0.14), lineWidth: 0.5))
     }
 }

@@ -112,6 +112,7 @@
 
     <string name="task_hint_waiting_computer">等待交还电脑</string>
     <string name="task_hint_waiting_confirm">等待确认</string>
+    <string name="task_hint_waiting_external">等待外部进展</string>
     <string name="task_hint_queued">排队中</string>
     <string name="task_hint_finalizing">正在整理结果</string>
     <string name="task_hint_needs_review">待核对结果</string>

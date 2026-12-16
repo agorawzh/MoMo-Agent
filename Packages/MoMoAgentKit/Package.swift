@@ -11,6 +11,7 @@ let package = Package(
         .library(name: "MoMoLink", targets: ["MoMoLink"]),
         .library(name: "MoMoArchive", targets: ["MoMoArchive"]),
         .library(name: "MoMoSpeech", targets: ["MoMoSpeech"]),
+        .library(name: "MoMoAudioDSP", targets: ["MoMoAudioDSP"]),
     ],
     dependencies: [
         .package(path: "../MoMoAgentWeb"),
@@ -23,10 +24,12 @@ let package = Package(
         .target(name: "MoMoLink", dependencies: ["MoMoContracts"]),
         .target(name: "MoMoArchive", dependencies: ["MoMoContracts", "CSQLite"]),
         .target(name: "MoMoSpeech", dependencies: ["MoMoContracts", .product(name: "MoMoSherpaBridge", package: "SherpaOnnx", condition: .when(platforms: [.iOS, .macOS]))], exclude: ["Analysis/AcousticActivity.swift"], resources: [.process("Resources")]),
+        .target(name: "MoMoAudioDSP"),
         .testTarget(name: "MoMoContractsTests", dependencies: ["MoMoContracts"]),
         .testTarget(name: "MoMoRecordingTests", dependencies: ["MoMoContracts", "MoMoRecording", "MoMoArchive"]),
         .testTarget(name: "MoMoLinkTests", dependencies: ["MoMoContracts", "MoMoLink"]),
         .testTarget(name: "MoMoArchiveTests", dependencies: ["MoMoContracts", "MoMoArchive", "MoMoLink"]),
         .testTarget(name: "MoMoSpeechTests", dependencies: ["MoMoContracts", "MoMoSpeech", "MoMoRecording"]),
+        .testTarget(name: "MoMoAudioDSPTests", dependencies: ["MoMoAudioDSP"]),
     ]
 )

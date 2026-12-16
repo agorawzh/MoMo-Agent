@@ -71,6 +71,20 @@ export class Evals extends EnginePart {
   start(threadKeyValue: string, policy: Policy): void {
     const thread = this.repo.threads.get(threadKeyValue)!
     const at = this.now()
+    // A steer may have arrived before the original request was accepted. Keep it out of the origin batch.
+    const deferred: string[] = []
+    for (const id of [...thread.pending]) {
+      const trigger = this.repo.triggers.get(id)
+      if (!trigger?.parentTriggerId) continue
+      const parent = this.repo.triggers.get(trigger.parentTriggerId)
+      if (parent && !this.owners(parent).length && (thread.pending.includes(parent.id) || deferred.includes(parent.id))) {
+        thread.pending = thread.pending.filter(item => item !== id)
+        deferred.push(id)
+      } else if (!this.owners(trigger).length && (this.repo.triggers.disposition(id)?.handbacks?.length
+        || !this.tickets.routeLinked(trigger))) {
+        this.ignore(thread, [id], [{ code: 'noAdmissible' }], policy, at)
+      }
+    }
     // A person's follow-up a ticket still decides is that ticket's: one an older version queued leaves the queue without a Decision.
     const delivered = (id: string) => {
       const trigger = this.repo.triggers.get(id)
@@ -81,7 +95,7 @@ export class Evals extends EnginePart {
       thread.pending = thread.pending.filter(id => !followups.includes(id))
       this.repo.threads.save(thread)
       for (const triggerId of followups) this.emit('trigger.followup', { triggerId })
-      if (!thread.pending.length) return
+      if (!thread.pending.length && !deferred.length) return
     }
     // Triggers that already originated a ticket cannot lend authority to a new evaluation or spawn a duplicate ticket.
     const accepted = this.accepted(thread.key)
@@ -101,6 +115,7 @@ export class Evals extends EnginePart {
     }
     if (!strongest) {
       if (thread.pending.length) this.ignore(thread, [...thread.pending], reasons.length ? reasons : [{ code: 'noAdmissible' }], policy, at)
+      thread.pending = deferred
       this.repo.threads.save(thread)
       return
     }
@@ -109,7 +124,7 @@ export class Evals extends EnginePart {
     const { strength, trigger: { actor }, basis } = strongest
     thread.evaluating = { id: evalId, threadKey: thread.key, triggerIds: thread.pending, primary: strongest.trigger.id, strength, actor, basis,
       policyVersion: policy.version, startedAt: at, deadline }
-    thread.pending = []
+    thread.pending = deferred
     this.repo.threads.save(thread)
     for (const trigger of triggers) {
       this.repo.triggers.saveDisposition(trigger.id, { ...(this.repo.triggers.disposition(trigger.id) ?? { fanout: [], at }), evalId })
@@ -146,6 +161,8 @@ export class Evals extends EnginePart {
     }
     // A follow-up that reached a ticket is its worker's to judge: the main Session may only stop the work on it.
     if (outcome.kind !== 'stop') this.leftToWorkers(trigger)
+    if (trigger.parentTriggerId && (outcome.kind === 'accept'
+      || (outcome.kind === 'stop' && !this.owners(trigger).includes(outcome.ticketId)))) throw new UserError('notReached')
     const thread = held ?? this.thread(trigger.threads[0]!)
     const evaluation = held?.evaluating ?? this.directEval(thread, trigger, outcome.kind, outcome.kind === 'stop' ? outcome.ticketId : undefined)
     // An inferred candidate is accepted only on enabled rules its assessment matched, while assessments may accept.
@@ -218,6 +235,15 @@ export class Evals extends EnginePart {
   policyChanged(from: string, to: string): void {
     for (const thread of this.repo.threads.active()) if (thread.evaluating) this.reassess(thread, { code: 'policyChanged' })
     this.emit('policy.changed', { from, to })
+  }
+  /** Re-enqueue active evaluations onto a newly rotated main Session without expiring or duplicating their evals. */
+  requeueInFlight(): void {
+    for (const thread of this.repo.threads.active()) {
+      if (!thread.evaluating) continue
+      delete thread.evaluating.delivered
+      this.repo.threads.save(thread)
+      this.options.assessor.request(this.candidateOf(thread))
+    }
   }
   /** End a Thread's Eval as unavailable for `reason` and queue its Triggers, except `without`, for a new Eval ahead of the others. */
   private reassess(thread: Thread, reason: Reason, without: string[] = []): Decision {

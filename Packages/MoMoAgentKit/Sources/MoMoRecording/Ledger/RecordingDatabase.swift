@@ -101,6 +101,8 @@ final class RecordingDatabase {
         }
     }
 
+    var isInTransaction: Bool { sqlite3_get_autocommit(connection) == 0 }
+
     static func text(_ row: OpaquePointer, _ column: Int32) -> String {
         guard let text = sqlite3_column_text(row, column) else { return "" }
         return String(cString: text)

@@ -15,6 +15,7 @@ class TaskStatusTest {
     fun mapsWaitingStatesToActions() {
         assertEquals(TaskHint.WaitingForComputer, taskHint(work(waitReason = "computer_human")))
         assertEquals(TaskHint.WaitingForConfirmation, taskHint(work(waitReason = "clarify")))
+        assertEquals(TaskHint.WaitingExternal, taskHint(work(waitReason = "external")))
         assertEquals(TaskHint.Queued, taskHint(work(state = "queued")))
         assertEquals(TaskHint.Queued, taskHint(work(waitReason = "computer_task")))
     }

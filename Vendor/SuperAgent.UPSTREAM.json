@@ -15,6 +15,26 @@
   "upstream_lock_sha256": "ba6b997c448984a04b28eeb5b620c14c7cfeff5eb170e1abd6e0734007405c39",
   "local_patches": [
     {
+      "file": "src/skill-name.ts, src/app/sessions.ts, src/app/prompts.ts, src/app/resources.ts, src/client/prompt-config.ts",
+      "reason": "Use the short connectors skill name consistently for registration, discovery and editing.",
+      "validation": "tests/runtime.spec.ts"
+    },
+    {
+      "file": "src/app/sessions.ts",
+      "reason": "Stop consecutive identical connector status polls and repeated read-only observations in MoMo inferred tasks while allowing progress.",
+      "validation": "tests/runtime.spec.ts"
+    },
+    {
+      "file": "src/app/links.ts",
+      "reason": "Remove repeated dates only on complete recording cards, preserving all speech and day boundaries.",
+      "validation": "tests/momo-source.spec.ts"
+    },
+    {
+      "file": "cordis.patch.yml",
+      "reason": "Bound pressure compaction headroom and retention so the calibrated router cap runs first on medium windows and repeated summaries do not consume the budget.",
+      "validation": "tests/bundle-patch.spec.ts and local 128K transcript replay"
+    },
+    {
       "file": "src/app/setup.ts, src/infra/environment.ts, src/app/runtime.ts, src/app/assessment.ts",
       "reason": "Allow Personal Agent deployments where sources.github.enabled is false to complete setup without a target GitHub repository or gh CLI, installing a clear disabled gh shim and skipping GitHub pull-notice polling and repository file reads.",
       "validation": "tests/momo-source.spec.ts verifies setup.run() succeeds without git/gh when sources.github.enabled is false; upstream deployment, tools, and environment test suites remain green."
@@ -117,6 +137,26 @@
       "file": "src/core/{assignments,model,replies}.ts, tests/tools.spec.ts, lib/",
       "reason": "Record the failed answer trigger on the reporting assignment. Enqueue a delayed authorized answer with its original failure outcome without replacing a newer assignment's result receipt.",
       "validation": "Offline tsc --noEmit and tsdown passed. Vitest passed 371 tests across core-engine, tools, momo-source, outbox, runtime-concurrency, runtime, stage, store and views, excluding the loopback bridge test."
+    },
+    {
+      "file": "src/core/{assignments,evals,intake,model,ports,replies,tickets}.ts, src/app/{tools/executor,views/records}.ts, src/executor/dsh.ts, src/sources/momo.ts, tests/{runtime-concurrency,tools}.spec.ts, lib/",
+      "reason": "Route linked MoMo owner messages only to the active parent ticket. Preserve original and follow-up evidence, require worker acceptance, retain pending approvals and reviews, and address terminal outcomes and later answers separately.",
+      "validation": "Offline tsc --noEmit and tsdown passed. Vitest passed 282 tests across core-engine, followups, momo-source, outbox, passes, runtime-concurrency, stage, tools and views, excluding the loopback bridge test."
+    },
+    {
+      "file": "src/core/{assignments,engine,errors,evals,model,part,ports,replies,tickets}.ts, src/executor/dsh.ts, src/client/locales.ts, src/app/{api,assessment,effects,http,resources,runtime,session-management,sessions,store,store-read,tools/executor,tools/main,views/records}.ts, prompts/{orchestrator,dispatch}.md, docs/007-architecture.md, tests/{model-surface,runtime,session-management,fixtures/panel-server}.spec.ts, lib/",
+      "reason": "Fix dropped task results and ticket pile-up from first principles and give the main Session active session management: read structured DSH LlmError.failure code/status first in transient() and preserve [code=... status=...]/PrepareFailed in failure summaries; scope failure-answer authorization explicitly via Ticket.failedAnswers (requiring waitsForPerson and no unresolved linked input on live active turns, clearing active-turn failure authorization on retry/linked-steer/non-failed reports, and draining active-turn answers when committing durable results while preserving pre-resume failed turns); keep outbox receipt IDs immutable and allocate distinct assignment-scoped durable chat-result keys on retry or post-steer completion; enforce shared EnginePart.hasUnresolvedLinkedInput across Assignments.report terminal outcomes and Tickets.unfinished PR closure; keep missing-report recovery to a single Turn-1 nudge without forging ready from unverified prose; anchor settle-failure graceMs to immutable report.at; preserve resultOutcome='cancelled' on closing notes; keep status nudges strictly observational on pending/failed launches; make accept+supersedes_ticket_ids replay idempotent even after reevaluate+ignore; synchronize live main-session rotation with in-flight deliveries via Sessions.promptMaster and re-enqueue active SQLite evals on cold-start rotation; drop obsolete effect_due index in favor of effect_kind_priority_seq and add indexed ticket.ended_at recentEndedTickets queries; add SessionManager active session board, orchestrator_session, orchestrator_ticket_manage, and raise orchestrator model-surface budget from 59000 to 61500.",
+      "validation": "LC_ALL=C pnpm --dir Vendor/SuperAgent check passed (tsc --noEmit, 63/63 active test files / 1259 passed / 1 opt-in skipped including session-management.spec.ts, class-docs.spec.ts, cards.spec.ts, docs.spec.ts, locales.spec.ts, model-surface.spec.ts, and tsdown build); populated 5000-row un-analyzed SQLite EXPLAIN QUERY PLAN verified effect_kind_priority_seq with zero temp B-tree; Tests/Support/check-architecture-invariants.py passed; Python AgentRuntime suite (test_superagent_runtime.py + test_confirmation_delivery.py + test_agy_backend.py) passed 98/98."
+    },
+    {
+      "file": "src/app/tools/executor.ts, tests/tools.spec.ts, lib/",
+      "reason": "Auto-authorize origin/active-turn answer on explicit MoMo chat worker waiting reports (without human_action or separate follow-up reply_to_trigger_id) so orchestrator can immediately relay PR creation and review milestones instead of hitting noAnswer or emitting empty replies.",
+      "validation": "LC_ALL=C pnpm --dir Vendor/SuperAgent typecheck, test (63/63 active files, 1260 passed), and build; python3 -B Tests/Support/check-architecture-invariants.py and Tests/Support/run-agent-runtime-tests.py (383 tests OK)."
+    },
+    {
+      "file": "src/core/{replies,reasons}.ts, src/client/locales.ts, src/app/tools/main.ts, tests/tools.spec.ts, lib/",
+      "reason": "Fix two false-failure chat edge cases: (1) mark unlinked MoMo chat follow-ups attached via orchestrator_route(attach) as acceptedSteer once the worker has read the input and explicitly acknowledges it, preventing false '没有收到单独答复' timeouts when the combined final result settles the turn; (2) refuse orchestrator_route(kind='ignore') on unanswered direct MoMo chat triggers unless they already have a queued/sent reply or specify covered_by_trigger_id naming a verified recent (<=120s) replied/accepted/attached direct MoMo chat sibling, recording structured reason { code: 'coveredBy', values: { trigger } }.",
+      "validation": "LC_ALL=C pnpm --dir Vendor/SuperAgent check (tsc --noEmit, 63/63 active test files / 1264 passed / 1 opt-in skipped including tools.spec.ts + locales.spec.ts + docs.spec.ts, and tsdown build) and Tests/AgentRuntime/test_superagent_runtime.py (73 tests OK)."
     }
   ]
 }

@@ -1,4 +1,4 @@
-import { n as health, r as sourceContext, t as KV, v as threadKey } from "./kv-BKzBGVb4.js";
+import { n as health, r as sourceContext, t as KV, y as threadKey } from "./kv-jWqn_Bo7.js";
 import { join, resolve } from "node:path";
 import { z } from "zod";
 import { readFile } from "node:fs/promises";
@@ -92,6 +92,7 @@ function momoTrigger(event, bridgeUrl) {
 	};
 	return {
 		id: momoTriggerId(event.id),
+		...event.stream === "chat" && event.parent_id ? { parentTriggerId: momoTriggerId(event.parent_id) } : {},
 		source: SOURCE,
 		threads: [thread],
 		actor: {
@@ -135,6 +136,7 @@ async function sendMomo(host, message) {
 			ticket_id: message.ticketId ?? null,
 			attention_id: message.attentionId,
 			result_outcome: message.resultOutcome,
+			intermediate: message.intermediate,
 			text: message.text,
 			channel: message.channel
 		}),

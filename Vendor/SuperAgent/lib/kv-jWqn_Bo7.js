@@ -48,6 +48,7 @@ const runningAssignment = (ticket) => ticket.assignments.find((assignment) => as
 */
 function reached(ticket, trigger, thread, context = true) {
 	if (ticket.origin.triggerId === trigger.id) return true;
+	if (trigger.parentTriggerId) return ticket.inputs.some((item) => item.kind === "trigger" && item.triggerId === trigger.id && !item.context);
 	const input = ticket.inputs.some((item) => item.kind === "trigger" && item.triggerId === trigger.id);
 	return trigger.threads.some((ref) => {
 		const current = thread(threadKey(ref));
@@ -55,6 +56,8 @@ function reached(ticket, trigger, thread, context = true) {
 	}) || input && (context || !trigger.threads.every((ref) => thread(threadKey(ref))?.context?.includes(ticket.id)));
 }
 const latestAssignment = (ticket) => ticket.assignments.at(-1);
+/** Only reopening a finished task changes the destination of its final result. */
+const resultTriggerId = (ticket) => ticket.inputs.findLast((input) => input.kind === "resumed")?.triggerId ?? ticket.origin.triggerId;
 /** The latest report any of a ticket's Assignments made, which is what the ticket last said. */
 const latestReport = (ticket) => ticket.assignments.findLast((assignment) => assignment.report)?.report;
 /**
@@ -71,7 +74,7 @@ function readUntil(ticket, progress = true) {
 function waitsForPerson(ticket) {
 	const report = latestAssignment(ticket)?.report;
 	if (report?.state !== "blocked" && report?.state !== "failed") return false;
-	return !ticket.inputs.some((input) => input.kind === "trigger" && input.human && !input.context && input.at > report.at);
+	return !ticket.inputs.some((input) => (input.kind === "trigger" && input.human && !input.context || input.kind === "text" && input.wakes) && input.at > report.at);
 }
 //#endregion
 //#region src/infra/text.ts
@@ -177,4 +180,4 @@ const KV = {
 	momo: { cursor: record("momo-cursor") }
 };
 //#endregion
-export { settled as _, escapeRegExp as a, waitsForPerson as b, wordCount as c, latestAssignment as d, latestReport as f, runningAssignment as g, readUntil as h, checkedImText as i, followupOwners as l, reached as m, health as n, fill as o, liveTicket as p, sourceContext as r, sameName as s, KV as t, isoTime as u, threadKey as v, ticketOutcome as y };
+export { runningAssignment as _, escapeRegExp as a, ticketOutcome as b, wordCount as c, latestAssignment as d, latestReport as f, resultTriggerId as g, readUntil as h, checkedImText as i, followupOwners as l, reached as m, health as n, fill as o, liveTicket as p, sourceContext as r, sameName as s, KV as t, isoTime as u, settled as v, waitsForPerson as x, threadKey as y };

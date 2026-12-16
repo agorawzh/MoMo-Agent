@@ -233,3 +233,4 @@ extern int TsnetMoMoEnsureClientProxy(int sd, int forceRebind, char *addr_out, s
 extern int TsnetMoMoWake(int sd, int breakDERP);
 extern int TsnetMoMoPing(int sd, const char *peerIP, const char *kind, int timeoutMs, char **json_out);
 extern int TsnetMoMoLoginInteractive(int sd);
+extern int TsnetMoMoSetCrashLogPath(const char *path);

@@ -192,11 +192,25 @@ function routes(runtime: HttpHost): Routes {
     },
     'GET tickets/:id': ({ params }) => ticketPage(runtime, params.id),
     'POST tickets/:id/settle-failure': async ({ params, body }) => {
-      const seen = z.object({ updatedAt: z.string().min(1), assignments: z.number().int().positive(), recover: z.boolean() }).parse(await body())
-      return { outcome: runtime.engine.settleFailure(ticket(params.id), seen.updatedAt, seen.assignments, seen.recover) }
+      const seen = z.object({ updatedAt: z.string().min(1), assignments: z.number().int().positive(), recover: z.boolean(),
+        graceMs: z.number().int().nonnegative().max(600_000).optional() }).parse(await body())
+      return { outcome: runtime.engine.settleFailure(ticket(params.id), seen.updatedAt, seen.assignments, seen.recover, seen.graceMs ?? 0) }
     },
     'POST tickets/:id/retry': ({ params }) => { const id = ticket(params.id); runtime.engine.retryTicket(id); return { retried: true } },
     'POST tickets/:id/stop': ({ params }) => { const id = ticket(params.id); runtime.engine.stopTicket(id); return { stopped: true } },
+    'POST tickets/:id/close': async ({ params, body }) => {
+      const id = ticket(params.id)
+      const parsed = z.object({
+        outcome: z.enum(['completed', 'stopped', 'dropped']),
+        reason: z.string().trim().min(1).max(500),
+        supersededBy: z.string().min(1).optional(),
+        expectedUpdatedAt: z.string().min(1).optional(),
+        notifyText: z.string().trim().min(1).max(4000).optional(),
+      }).parse(await body())
+      const result = runtime.engine.closeTicket(id, parsed)
+      runtime.requestPass()
+      return { closed: result.closed, ...(result.alreadyEnded ? { alreadyEnded: true as const } : {}), ...(result.unchanged ? { unchanged: true as const } : {}) }
+    },
     'POST executor/pause': async ({ body }) => runtime.settings.pause(z.object({ paused: z.boolean() }).parse(await body()).paused, 'panel'),
     'PUT settings/:block': async ({ params, body }) => {
       const block = SettingsBlockSchema.parse(params.block)

@@ -55,7 +55,7 @@ DREAM_WRITE_OPS: frozenset[str] = frozenset({
 })
 
 _FORBIDDEN_PATH_TOKENS = ("..", "\x00", ".env", "api-key", "auth.json", "momo-bridge.json")
-_VALID_CORE_MEMORY_ACTIONS = frozenset({"add", "patch", "replace", "remove"})
+_VALID_CORE_MEMORY_ACTIONS = frozenset({"add", "patch", "remove"})
 DEFAULT_DREAM_MAX_TOTAL_READS = 40
 DEFAULT_DREAM_MAX_REPEAT_READS = 3
 
@@ -138,10 +138,10 @@ def _require_non_empty_str(mapping: dict[str, Any], *keys: str, label: str) -> N
 def _validate_core_memory_action(mapping: dict[str, Any]) -> None:
     act = str(mapping.get("action") or "").strip().lower()
     if act not in _VALID_CORE_MEMORY_ACTIONS:
-        raise ValueError(f"Invalid core memory action: {act!r}")
+        raise ValueError(f"Invalid core memory action: {act!r} (expected one of: add, patch, remove)")
     if act == "add":
         _require_non_empty_str(mapping, "content", "new_text", label="content")
-    elif act in ("patch", "replace"):
+    elif act == "patch":
         _require_non_empty_str(mapping, "old_text", label="old_text")
         _require_non_empty_str(mapping, "content", "new_text", label="content")
     elif act == "remove":
@@ -181,9 +181,20 @@ def validate_dream_proposal(entry: Any) -> tuple[str, dict[str, Any]]:
             ops_list = args.get("operations")
             if not isinstance(ops_list, list) or not ops_list:
                 raise ValueError("Core memory 'operations' must be a non-empty list")
-            for sub in ops_list:
+            for idx, sub in enumerate(ops_list, 1):
                 if not isinstance(sub, dict):
                     raise ValueError("Each core memory operation must be a JSON object")
+                if "target" in sub and sub["target"] is not None:
+                    raw_sub_target = sub["target"]
+                    if not isinstance(raw_sub_target, str):
+                        raise ValueError(
+                            f"Core memory operation {idx} has invalid non-string target: {raw_sub_target!r}"
+                        )
+                    sub_target = raw_sub_target.strip().lower()
+                    if sub_target != target:
+                        raise ValueError(
+                            f"Core memory operation {idx} target {sub_target!r} does not match top-level target {target!r}"
+                        )
                 _validate_core_memory_action(sub)
         else:
             _validate_core_memory_action(args)
@@ -211,6 +222,19 @@ def validate_dream_proposal(entry: Any) -> tuple[str, dict[str, Any]]:
             if raw_seg is not None:
                 _validate_single_segment_token(raw_seg, key)
     norm_args = dict(args)
+    if op in ("memory", "update_core_memory"):
+        norm_args["target"] = str(args.get("target") or "memory").strip().lower()
+        if isinstance(norm_args.get("operations"), list):
+            norm_ops: list[dict[str, Any]] = []
+            for sub in norm_args["operations"]:
+                sub_copy = dict(sub)
+                sub_copy["action"] = str(sub_copy.get("action") or "").strip().lower()
+                if "target" in sub_copy and sub_copy["target"] is not None:
+                    sub_copy["target"] = str(sub_copy["target"]).strip().lower()
+                norm_ops.append(sub_copy)
+            norm_args["operations"] = norm_ops
+        else:
+            norm_args["action"] = str(args.get("action") or "").strip().lower()
     if op in ("relabel_speakers", "relabel_recording_speakers"):
         if norm_args.get("from_speaker") and not norm_args.get("scope") and not norm_args.get("span_ids"):
             norm_args["scope"] = "cluster"
@@ -253,7 +277,7 @@ def _build_dream_system_prompt(base_context: str = "") -> str:
         "写入操作不直接经工具执行；完成全部查证后，只输出一条纯 JSON 对象（不要 Markdown 代码围栏或额外说明），由宿主校验后原子落盘：\n"
         "{\n"
         '  "proposals": [\n'
-        '    {"op": "memory", "args": {"action": "add|replace|remove", "target": "memory|user", "content": "..."}},\n'
+        '    {"op": "memory", "args": {"action": "add|patch|remove", "target": "memory|user", "old_text": "patch/remove 必填（原条目唯一片段）", "content": "add/patch 必填（也可传 operations 批量提交）"}},\n'
         '    {"op": "notebook", "args": {"action": "write|move|remove", "path": "people/alice.md", "title": "...", "content": "...", "mode": "replace"}},\n'
         '    {"op": "relabel_speakers", "args": {"source_id": "...", "target_speaker": "...", "from_speaker": "...", "scope": "cluster", "span_ids": [], "reason": "...", "importance": "incidental", "benefit": "...", "supporting_source_ids": []}}\n'
         "  ],\n"
@@ -507,7 +531,12 @@ class AgyDreamRunner:
             client = (
                 self._client_factory(work_dir)
                 if self._client_factory
-                else AgyAcpClient(cwd=work_dir, env=self._env, add_dirs=self._add_dirs)
+                else AgyAcpClient(
+                    cwd=work_dir,
+                    env=self._env,
+                    add_dirs=self._add_dirs,
+                    dangerously_skip_permissions=False,
+                )
             )
             try:
                 client.start()

@@ -2,7 +2,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { z } from 'zod'
-import { UserError, followupOwners, key, reasonText, type Decision, type DecisionKind, type EngineForMainSession, type EngineForPeople }
+import { UserError, followupOwners, key, reasonText, threadKey, type Decision, type DecisionKind, type EngineForMainSession, type EngineForPeople }
   from '../../core/index.ts'
 import { isCreatorRequest } from '../../executor/dsh.ts'
 import { IM_WORDS, NOTE_WORDS, wordCount } from '../../infra/text.ts'
@@ -10,6 +10,7 @@ import { AssessmentSchema, EvalReadSchema, WorktreeNameSchema, type MasterAssess
 import { ticketCard } from '../cards.ts'
 import { PromptConfigSchema, savePrompts, type Prompts } from '../prompts.ts'
 import { readResource, type MainResourceHost, type ResourceHost } from '../resources.ts'
+import type { SessionManager } from '../session-management.ts'
 import type { Sessions } from '../sessions.ts'
 import type { Settings } from '../settings.ts'
 import type { Store } from '../store.ts'
@@ -20,10 +21,11 @@ const RoutingNoteSchema = z.string().trim()
   .describe(`Optional routing background or explicit human constraint, at most ${NOTE_WORDS} words. Never add implementation instructions or replace the original source.`)
 export interface MainToolsHost {
   readonly context: Context
-  readonly engine: Pick<EngineForMainSession, 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'> & EngineForPeople
-  readonly store: Pick<Store, 'tickets' | 'triggers' | 'threads' | 'atomic' | 'replyStatus' | 'settings'>
+  readonly engine: Pick<EngineForMainSession, 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note' | 'nudgeTicket' | 'closeTicket'> & EngineForPeople
+  readonly store: Pick<Store, 'tickets' | 'triggers' | 'threads' | 'decisions' | 'atomic' | 'replyStatus' | 'receipts' | 'settings'>
   readonly prompts: Pick<Prompts, 'preview' | 'save'>
   readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery' | 'modelRetry'>
+  readonly sessionManager: Pick<SessionManager, 'inspect' | 'maintain'>
   readonly settings: Pick<Settings, 'view' | 'block' | 'save' | 'pause' | 'sync'>
   readonly assessor: Pick<MasterAssessor, 'context' | 'read' | 'decide'>
   readonly resources: ResourceHost
@@ -53,7 +55,9 @@ const RouteItemSchema = z.object({
   worktree_name: z.string().nullish().describe(`accept: ${WorktreeNameSchema.description ?? ''}`),
   acknowledgement: z.string().nullish().describe(`accept and MoMo chat attach: one brief sentence of at most ${IM_WORDS} words naming the concrete change and intended result in the source language. It is posted as a reply to the original source on acceptance, so do not quote the source; quote an earlier proposal briefly only when the trigger merely confirms it and the sentence does not already state it. No generic I will handle it.`),
   note: z.string().nullish().describe(`accept and attach: ${RoutingNoteSchema.description ?? ''}`),
+  supersedes_ticket_ids: z.array(z.string().min(1)).max(10).nullish().describe('accept: optional open ticket IDs superseded and dropped.'),
   reason: z.string().nullish().describe('ignore and stop: why, at most 500 characters; an ignore needs it.'),
+  covered_by_trigger_id: z.string().min(1).nullish().describe('ignore (MoMo chat only): sibling trigger_id of a recent replied/accepted MoMo chat message that already covered this same-batch greeting or duplicate.'),
 }).strict()
 type RouteItem = z.infer<typeof RouteItemSchema>
 type Kind = RouteItem['kind']
@@ -65,14 +69,17 @@ const FIELDS: Record<Field, { check: z.ZodType; reads: readonly Kind[]; needs: r
   worktree_name: { check: WorktreeNameSchema, reads: ['accept'], needs: ['accept'] },
   acknowledgement: { check: AcknowledgementSchema, reads: ['accept', 'attach'], needs: ['accept'] },
   note: { check: RoutingNoteSchema, reads: ['accept', 'attach'], needs: [] },
+  supersedes_ticket_ids: { check: z.array(z.string().min(1)).max(10), reads: ['accept'], needs: [] },
   reason: { check: z.string().max(500), reads: ['ignore', 'stop'], needs: ['ignore'] },
+  covered_by_trigger_id: { check: z.string().min(1), reads: ['ignore'], needs: [] },
 }
 /** Why an item cannot run: a field its kind needs is missing, or one it reads breaks its limit. */
 function invalid(item: RouteItem): string | undefined {
   for (const [field, { check, reads, needs }] of Object.entries(FIELDS) as [Field, typeof FIELDS[Field]][]) {
     const value = item[field]
     if (!reads.includes(item.kind)) continue
-    if (value === undefined || value === null || value.trim() === '') {
+    if (value === undefined || value === null || (typeof value === 'string' && value.trim() === '')
+      || (Array.isArray(value) && value.length === 0)) {
       if (needs.includes(item.kind)) return `${item.kind} needs ${field}`
       continue
     }
@@ -81,7 +88,14 @@ function invalid(item: RouteItem): string | undefined {
   }
   return undefined
 }
-type Routed = { decision?: DecisionKind; reason: string; ticketId?: string | undefined; triggerIds?: readonly string[] }
+type Routed = {
+  decision?: DecisionKind
+  reason: string
+  ticketId?: string | undefined
+  triggerIds?: readonly string[]
+  superseded?: string[]
+  skipped_supersedes?: string[]
+}
 /**
  * Carry out one routing decision as its Engine command, in a transaction of its own. `decided` holds the Triggers that this
  * call's earlier items decided, with their batches.
@@ -94,15 +108,50 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
   if (earlier && item.kind === 'ignore') return { refused: `Decided in this call with ${earlier}, whose Decision took its batch` }
   switch (item.kind) {
     case 'accept': {
-      const before = host.store.triggers.disposition(item.trigger_id)?.decisionId
-      const decision = host.engine.decide(item.trigger_id, { kind: 'accept', title: item.title!, scope: item.title!, reason: { code: 'explicitRouted' },
-        acknowledgement: item.acknowledgement!, name: item.worktree_name!, ...note })
-      // A Decision that created no ticket is the item's refusal; one that existed before keeps what it was accepted with.
-      if (decision.kind !== 'accept' || !decision.ticketId) return { refused: `Ticket was not created: ${reasonText(decision.reason)}` }
-      if (decision.id === before) {
-        return { decision: 'accept', reason: `Already accepted as ${decision.ticketId}; title and acknowledgement unchanged`, ticketId: decision.ticketId }
-      }
-      return { ...fromDecision(decision), triggerIds: decision.triggerIds }
+      return host.store.atomic(() => {
+        const before = host.store.triggers.disposition(item.trigger_id)?.decisionId
+        const trigger = host.store.triggers.get(item.trigger_id)
+        const existingDecisionIds = new Set<string>([
+          ...(before ? [before] : []),
+          ...(trigger?.threads[0]
+            ? host.store.decisions.byThread(threadKey(trigger.threads[0]))
+              .filter(d => d.kind === 'accept' && d.triggerIds.includes(trigger.id))
+              .map(d => d.id)
+            : []),
+        ])
+        const decision = host.engine.decide(item.trigger_id, { kind: 'accept', title: item.title!, scope: item.title!, reason: { code: 'explicitRouted' },
+          acknowledgement: item.acknowledgement!, name: item.worktree_name!, ...note })
+        // A Decision that created no ticket is the item's refusal; one that existed before (even if the trigger was later re-evaluated)
+        // keeps what it was accepted with and MUST NOT replay supersession side effects.
+        if (decision.kind !== 'accept' || !decision.ticketId) return { refused: `Ticket was not created: ${reasonText(decision.reason)}` }
+        if (existingDecisionIds.has(decision.id)) {
+          return { decision: 'accept' as const, reason: `Already accepted as ${decision.ticketId}; title and acknowledgement unchanged`,
+            ticketId: decision.ticketId }
+        }
+        const superseded: string[] = []
+        const skippedSupersedes: string[] = []
+        if (item.supersedes_ticket_ids?.length) {
+          for (const oldId of item.supersedes_ticket_ids) {
+            if (oldId === decision.ticketId) continue
+            if (!host.store.tickets.get(oldId)) {
+              skippedSupersedes.push(oldId)
+              continue
+            }
+            const closed = host.quietly(() => host.engine.closeTicket(oldId, {
+              outcome: 'dropped',
+              reason: 'Superseded by replacement ticket',
+              supersededBy: decision.ticketId,
+            }))
+            if (closed.closed) superseded.push(oldId)
+          }
+        }
+        return {
+          ...fromDecision(decision),
+          triggerIds: decision.triggerIds,
+          ...(superseded.length ? { superseded } : {}),
+          ...(skippedSupersedes.length ? { skipped_supersedes: skippedSupersedes } : {}),
+        }
+      })
     }
     case 'attach': {
       const destination = host.store.tickets.get(item.ticket_id!)
@@ -124,6 +173,49 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
       return { ...fromDecision(decision), triggerIds: decision.triggerIds }
     }
     case 'ignore': {
+      const incoming = host.store.triggers.get(item.trigger_id)
+      const directMomoChat = Boolean(
+        incoming?.source === 'momo' && incoming.meta.stream === 'chat'
+        && incoming.human && incoming.addressed === 'direct' && incoming.channel,
+      )
+      if (directMomoChat && incoming?.channel && !host.store.receipts.replied(incoming.channel)) {
+        const coveredById = item.covered_by_trigger_id?.trim()
+        if (!coveredById) {
+          return {
+            refused: 'Direct MoMo chat messages cannot be ignored without a reply: call orchestrator_reply(purpose="answer", trigger_id=...) first, accept/attach it to a ticket, or pass covered_by_trigger_id naming a recent replied/accepted MoMo chat message that already covered it.',
+          }
+        }
+        if (coveredById === incoming.id) {
+          return { refused: 'covered_by_trigger_id must name a different sibling MoMo chat trigger.' }
+        }
+        const sibling = host.store.triggers.get(coveredById)
+        const siblingIsMomoChat = Boolean(
+          sibling?.source === 'momo' && sibling.meta.stream === 'chat'
+          && sibling.human && sibling.addressed === 'direct' && sibling.channel,
+        )
+        const deltaMs = sibling ? Math.abs(Date.parse(incoming.at) - Date.parse(sibling.at)) : Number.POSITIVE_INFINITY
+        const siblingCovered = Boolean(
+          sibling && siblingIsMomoChat && Number.isFinite(deltaMs) && deltaMs <= 120_000
+          && (
+            (sibling.channel && host.store.receipts.replied(sibling.channel))
+            || host.store.tickets.list().some(
+              t => t.origin.triggerId === sibling.id
+                || t.origin.triggerIds.includes(sibling.id)
+                || t.inputs.some(input => input.kind === 'trigger' && input.triggerId === sibling.id),
+            )
+          ),
+        )
+        if (!siblingCovered) {
+          return {
+            refused: 'covered_by_trigger_id must name a recent MoMo chat user trigger (within 120s) that already has a reply or accepted ticket.',
+          }
+        }
+        const decision = host.engine.decide(item.trigger_id, {
+          kind: 'ignore',
+          reason: { code: 'coveredBy', values: { trigger: coveredById } },
+        })
+        return { ...fromDecision(decision), triggerIds: decision.triggerIds }
+      }
       const decision = host.engine.decide(item.trigger_id, { kind: 'ignore', reason: item.reason! })
       return { ...fromDecision(decision), triggerIds: decision.triggerIds }
     }
@@ -150,6 +242,8 @@ function routeTool(host: MainToolsHost): Tool {
           for (const id of result.triggerIds ?? []) if (!decided.has(id)) decided.set(id, item.trigger_id)
           const ticket = result.ticketId ? host.store.tickets.get(result.ticketId) : undefined
           return { ...head, ...(result.decision ? { decision: result.decision } : {}), reason: result.reason,
+            ...(result.superseded ? { superseded: result.superseded } : {}),
+            ...(result.skipped_supersedes ? { skipped_supersedes: result.skipped_supersedes } : {}),
             ...(ticket ? { ticket: ticketCard(ticket) } : {}) }
         } catch (error) {
           if (error instanceof UserError) return { ...head, refused: error.message }
@@ -164,11 +258,80 @@ function routeTool(host: MainToolsHost): Tool {
 }
 /** Builds the main Session's tools; `agent` scopes prompt preview resources to that Session. */
 export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
-  const resources: MainResourceHost = { ...host.resources, sessions: host.sessions, settings: host.settings }
+  const resources: MainResourceHost = { ...host.resources, sessions: host.sessions, sessionManager: host.sessionManager, settings: host.settings }
   return [
-    readTool('Read one page of a resource the resource parameter lists, such as the ticket list or a ticket. Follow next_offset, and next_resource where a page names one.',
+    readTool('Read one page of a resource the resource parameter lists, such as sessions, the ticket list or a ticket. Follow next_offset, and next_resource where a page names one.',
       false, (resource, offset, limit, signal) => readResource(resources, resource, offset, limit, undefined, signal)),
     routeTool(host),
+    tool({
+      name: 'orchestrator_session',
+      description: 'Inspect or maintain DSH sessions: inspect overview or one ticket, or compact/rotate the main session.',
+      schema: z.object({
+        op: z.enum(['inspect', 'compact_main', 'rotate_main']),
+        ticket_id: z.string().min(1).optional().describe('Optional for inspect.'),
+        reason: z.string().trim().min(1).max(300).optional(),
+      }).strict(),
+      execute: async (args, signal) => {
+        if (args.op === 'inspect') return host.sessionManager.inspect(args.ticket_id)
+        return host.sessionManager.maintain({
+          action: args.op,
+          ...(args.reason ? { reason: args.reason } : {}),
+        }, signal)
+      },
+    }),
+    tool({
+      name: 'orchestrator_ticket_manage',
+      description: 'Actively manage an open ticket: request status, resume or steer its worker (optionally clearing pending attention), or close duplicate, obsolete or cancelled work.',
+      schema: z.object({
+        op: z.enum(['status', 'resume', 'steer', 'close']),
+        ticket_id: z.string().min(1),
+        instruction: z.string().trim().min(1).max(1000).optional().describe('Required for steer; optional for status or resume.'),
+        clear_attention: z.boolean().optional().describe('Clear pending attention before waking.'),
+        outcome: z.enum(['completed', 'stopped', 'dropped']).optional().describe('Required for close.'),
+        reason: z.string().trim().min(1).max(500).optional().describe('Required for close.'),
+        superseded_by: z.string().min(1).optional().describe('close: replacement ticket ID.'),
+        notify_text: z.string().trim().min(1).max(4000).optional().describe('close: optional closing chat note.'),
+      }).strict().superRefine((args, ctx) => {
+        if (args.op === 'steer' && !args.instruction) {
+          ctx.addIssue({ code: 'custom', path: ['instruction'], message: 'steer requires instruction' })
+        }
+        if (args.op === 'close') {
+          if (!args.outcome) ctx.addIssue({ code: 'custom', path: ['outcome'], message: 'close requires outcome' })
+          if (!args.reason) ctx.addIssue({ code: 'custom', path: ['reason'], message: 'close requires reason' })
+        }
+      }),
+      execute: async args => {
+        if (args.op === 'close') {
+          const result = host.quietly(() => host.engine.closeTicket(args.ticket_id, {
+            outcome: args.outcome!,
+            reason: args.reason!,
+            ...(args.superseded_by ? { supersededBy: args.superseded_by } : {}),
+            ...(args.notify_text ? { notifyText: args.notify_text } : {}),
+          }))
+          host.requestPass()
+          if (args.notify_text) await host.sendReplies()
+          return {
+            closed: result.closed,
+            ...(result.alreadyEnded ? { already_ended: true } : {}),
+            ticket: ticketCard(result.ticket),
+          }
+        }
+        const mode = args.op
+        const result = host.quietly(() => host.engine.nudgeTicket(args.ticket_id, {
+          mode,
+          ...(args.instruction ? { instruction: args.instruction } : {}),
+          ...(args.clear_attention ? { clearAttention: true } : {}),
+        }))
+        host.requestPass()
+        return {
+          nudged: true,
+          op: args.op,
+          action: result.action,
+          cleared_attention: result.clearedAttention,
+          ticket: ticketCard(result.ticket),
+        }
+      },
+    }),
     tool({
       name: 'orchestrator_ticket_retry',
       description: 'Start a new assignment on an explicit human request to retry a ticket whose worker reported failed or blocked, or whose input was not delivered; the stalled one ends.',

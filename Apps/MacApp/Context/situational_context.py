@@ -224,7 +224,6 @@ def _load_open_today_todos(data_dir, now_ts: float, limit: int = 16) -> list[dic
     try:
         from interest_reading import (
             InterestReadingStore,
-            TODO_ROLLOVER_AGING_DAYS,
             _EPHEMERAL_DUE_RE,
             logical_today_day,
         )
@@ -247,45 +246,93 @@ def _load_open_today_todos(data_dir, now_ts: float, limit: int = 16) -> list[dic
             origin_day_expr = "origin_day" if has_origin_day else "day AS origin_day"
             reset_day_expr = "carried_reset_day" if has_reset_day else "'' AS carried_reset_day"
             hint_expr = "completion_hint" if has_hint else "'' AS completion_hint"
-            rollover_cond = "(origin = 'manual' OR status = 'confirmed')" if has_status else "origin = 'manual'"
+            committed_cond = "(origin = 'manual' OR status = 'confirmed')" if has_status else "origin = 'manual'"
             rows = conn.execute(
                 f"""SELECT id, day, category, title, detail, due, source, {status_expr}, completed,
-                           origin, {origin_day_expr}, {reset_day_expr}, {hint_expr}
+                           origin, {origin_day_expr}, {reset_day_expr}, {hint_expr}, sort_order, created_at
                     FROM today_todos
                     WHERE dismissed = 0
                       AND completed = 0
-                      AND (day = ? OR (day < ? AND {rollover_cond}))
-                    ORDER BY CASE category WHEN 'work' THEN 0 ELSE 1 END,
+                      AND day <= ?
+                    ORDER BY CASE WHEN day = ? THEN 0 ELSE 1 END,
+                             CASE WHEN {committed_cond} THEN 0 ELSE 1 END,
+                             day DESC,
+                             CASE category WHEN 'work' THEN 0 ELSE 1 END,
                              sort_order ASC,
-                             created_at ASC
-                    LIMIT ?""",
-                (active_day, active_day, max(1, int(limit))),
+                             created_at ASC""",
+                (active_day, active_day),
             ).fetchall()
-        out: list[dict] = []
+
+            has_auto_rollover = any(
+                str(r["day"]) < active_day
+                and str(r["origin"] or "auto") != "manual"
+                and str(r["status"] or "suggested") != "confirmed"
+                for r in rows
+            )
+            seen_keys: set[str] = set()
+            latest_closed_day: dict[str, str] = {}
+            if has_auto_rollover:
+                for existing in conn.execute(
+                    "SELECT title FROM today_todos WHERE day = ?",
+                    (active_day,),
+                ).fetchall():
+                    k = InterestReadingStore._normalize_todo_key(str(existing["title"] or ""))
+                    if k:
+                        seen_keys.add(k)
+                for closed in conn.execute(
+                    """SELECT day, title
+                       FROM today_todos
+                       WHERE day <= ?
+                         AND (completed = 1 OR dismissed = 1)""",
+                    (active_day,),
+                ).fetchall():
+                    k = InterestReadingStore._normalize_todo_key(str(closed["title"] or ""))
+                    cday = str(closed["day"] or "")
+                    if k and cday > latest_closed_day.get(k, ""):
+                        latest_closed_day[k] = cday
+        staged: list[tuple[tuple[int, int, int, float], dict]] = []
         for r in rows:
             row_day = str(r["day"])
+            origin = str(r["origin"] or "auto")
+            status = str(r["status"] or "confirmed")
+            key = InterestReadingStore._normalize_todo_key(str(r["title"] or ""))
+            is_committed = origin == "manual" or status == "confirmed"
+            if row_day < active_day and not is_committed:
+                if key and (key in seen_keys or latest_closed_day.get(key, "") >= row_day):
+                    continue
+            if key:
+                seen_keys.add(key)
             origin_day = str(r["origin_day"] or "").strip() or row_day
             reset_day = str(r["carried_reset_day"] or "").strip()
             effective_day = active_day if row_day < active_day else row_day
+            base_day = reset_day or origin_day or effective_day
+            base_parsed = InterestReadingStore._parse_iso_day(base_day)
+            base_ordinal = base_parsed.toordinal() if base_parsed is not None else 0
             raw_due = str(r["due"] or "").strip()
             effective_due = "" if (row_day < active_day and raw_due and _EPHEMERAL_DUE_RE.match(raw_due)) else raw_due
             carried_days = InterestReadingStore._compute_carried_days(effective_day, origin_day, reset_day)
-            out.append({
-                "id": str(r["id"]),
-                "day": effective_day,
-                "category": str(r["category"]),
-                "title": str(r["title"]),
-                "detail": str(r["detail"] or ""),
-                "due": effective_due,
-                "source": str(r["source"] or ""),
-                "status": str(r["status"] or "confirmed"),
-                "origin": str(r["origin"] or "auto"),
-                "origin_day": origin_day,
-                "carried_days": carried_days,
-                "is_aging_backlog": carried_days > TODO_ROLLOVER_AGING_DAYS,
-                "completion_hint": str(r["completion_hint"] or "") if row_day == active_day else "",
-            })
-        return out
+            cat = str(r["category"])
+            sort_key = (0 if cat == "work" else 1, -base_ordinal, int(r["sort_order"] or 0), float(r["created_at"] or 0.0))
+            staged.append((
+                sort_key,
+                {
+                    "id": str(r["id"]),
+                    "day": effective_day,
+                    "category": cat,
+                    "title": str(r["title"]),
+                    "detail": str(r["detail"] or ""),
+                    "due": effective_due,
+                    "source": str(r["source"] or ""),
+                    "status": status,
+                    "origin": origin,
+                    "origin_day": origin_day,
+                    "carried_days": carried_days,
+                    "is_aging_backlog": False,
+                    "completion_hint": str(r["completion_hint"] or "") if row_day == active_day else "",
+                },
+            ))
+        staged.sort(key=lambda pair: pair[0])
+        return [item for _, item in staged[: max(1, int(limit))]]
     except Exception:
         return []
 

@@ -77,4 +77,13 @@ export abstract class EnginePart {
   protected reaches(ticket: Ticket, trigger: Trigger, context = true): boolean {
     return reached(ticket, trigger, k => this.repo.threads.get(k), context)
   }
+  /** True when any linked owner correction across the ticket's history remains unaccepted, unanswered, and not handed back. */
+  protected hasUnresolvedLinkedInput(ticket: Ticket, excludeTriggerId?: string): boolean {
+    return ticket.inputs.some(input => {
+      if (input.kind !== 'trigger' || !input.parentTriggerId || input.triggerId === excludeTriggerId || input.acceptedSteer) return false
+      const disposition = this.repo.triggers.disposition(input.triggerId)
+      return !disposition?.acked?.includes(ticket.id)
+        && !disposition?.handbacks?.some(item => item.ticketId === ticket.id)
+    })
+  }
 }

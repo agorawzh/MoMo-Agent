@@ -155,7 +155,11 @@ struct ChatRendererView: View {
                                             .font(.system(size: bubbleFontSize * typeScale, weight: .regular))
                                             .tracking(-0.01 * bubbleFontSize * typeScale)
                                             .lineSpacing(2 * typeScale)
+                                            // Avoid macOS 26 SwiftUI SelectionOverlay + LazyVStack layout invalidation livelock
+                                            // (NSTextFieldCell.setFont -> invalidateIntrinsicContentSize -> infinite GraphHost flush).
+                                            #if !os(macOS)
                                             .textSelection(.enabled)
+                                            #endif
                                             .foregroundStyle(MoMoPalette.canvas)
                                             .fixedSize(horizontal: false, vertical: true)
                                             .padding(.horizontal, 16).padding(.vertical, 10)
@@ -187,14 +191,19 @@ struct ChatRendererView: View {
                                         }.font(.footnote).foregroundStyle(MoMoPalette.failure)
                                     }
                                 } else if message.role == "system" {
-                                    Text(text).font(.footnote).foregroundStyle(.secondary).textSelection(.enabled)
+                                    Text(text).font(.footnote).foregroundStyle(.secondary)
+                                        #if !os(macOS)
+                                        .textSelection(.enabled)
+                                        #endif
                                         .padding(.leading, 10).padding(.vertical, 4)
                                 } else {
                                     Text(text)
                                         .font(.system(size: bubbleFontSize * typeScale, weight: .regular))
                                         .tracking(-0.01 * bubbleFontSize * typeScale)
                                         .lineSpacing(2 * typeScale)
+                                        #if !os(macOS)
                                         .textSelection(.enabled)
+                                        #endif
                                         .padding(.horizontal, 16).padding(.vertical, 10)
                                         .background(MoMoPalette.surface, in: .rect(cornerRadius: 22))
                                         .frame(maxWidth: max(0, geometry.size.width - 40) * 0.85, alignment: .leading)

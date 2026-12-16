@@ -205,14 +205,14 @@ class AccessService:
         for passthrough in ('Idempotency-Key', 'Content-Type', 'Range', 'X-MoMo-Chunk-Meta', 'X-MoMo-Filename', 'X-MoMo-Device-Kind'):
             if passthrough in request.headers:
                 headers[passthrough] = request.headers[passthrough]
-        upload = request.method == 'POST' and path in AUDIO_UPLOAD_PATHS
-        if upload:
+        has_body = request.method in ('POST', 'PATCH', 'PUT', 'DELETE')
+        if has_body:
             request[UPLOAD_STAGE] = 'receive-body'
-        body = await request.read() if request.method in ('POST', 'PATCH', 'PUT', 'DELETE') else None
-        if upload:
+        body = await request.read() if has_body else None
+        if has_body:
             request[UPLOAD_STAGE] = 'await-mac-headers'
         async with await self.upstream(request.method, target, body, context, headers) as response:
-            if upload:
+            if has_body:
                 request[UPLOAD_STAGE] = 'read-mac-response'
             data = await response.read()
             if path == '/v1/capabilities' and response.status == 200:
@@ -225,7 +225,7 @@ class AccessService:
                             data = json.dumps(parsed, separators=(',', ':')).encode('utf-8')
                     except (ValueError, TypeError):
                         pass
-            if upload:
+            if has_body:
                 request[UPLOAD_STAGE] = 'mac-response'
             resp_headers = {'Cache-Control': response.headers.get('Cache-Control', 'no-store')}
             for fwd in ('Retry-After', 'Accept-Ranges', 'Content-Range', 'X-MoMo-Chunk-Recorded-At'):
@@ -284,11 +284,23 @@ class AccessService:
     async def stream(self, request, path):
         headers = {'Accept': 'text/event-stream', 'X-MoMo-Device': self.store.device_id(self.token(request)) or 'revoked'}
         if 'Last-Event-ID' in request.headers: headers['Last-Event-ID'] = request.headers['Last-Event-ID']
-        body = await request.read() if request.method == 'POST' else None
+        has_body = request.method == 'POST'
+        if has_body:
+            request[UPLOAD_STAGE] = 'receive-body'
+        body = await request.read() if has_body else None
+        if has_body:
+            request[UPLOAD_STAGE] = 'await-mac-headers'
         async with await self.upstream(request.method, path, body=body, headers=headers, streaming=True) as upstream:
             if upstream.status != 200:
-                return web.Response(status=upstream.status, body=await upstream.read(), content_type='application/json',
+                if has_body:
+                    request[UPLOAD_STAGE] = 'read-mac-response'
+                err_body = await upstream.read()
+                if has_body:
+                    request[UPLOAD_STAGE] = 'mac-response'
+                return web.Response(status=upstream.status, body=err_body, content_type='application/json',
                     headers={'Retry-After':upstream.headers['Retry-After']} if 'Retry-After' in upstream.headers else None)
+            if has_body:
+                request[UPLOAD_STAGE] = 'mac-response'
             response = web.StreamResponse(headers={'Content-Type':'text/event-stream', 'Cache-Control':'no-store', 'X-Accel-Buffering':'no'})
             await response.prepare(request)
             iterator = upstream.content.iter_any().__aiter__()
@@ -397,9 +409,19 @@ async def errors(request, handler):
     except PermissionError:
         response = web.json_response({'error': {'code': 'unauthorized', 'message': '配对凭据不匹配'}}, status=401)
     except (OSError, ClientError, asyncio.TimeoutError) as exc:
-        if UPLOAD_STAGE in request:
+        stage = request.get(UPLOAD_STAGE)
+        if stage is not None:
             request[UPLOAD_ERROR] = type(exc).__name__
-        response = web.json_response({'error': {'code': 'unavailable', 'message': 'Mac Agent 暂时不可用，请检查运行状态。'}}, status=503)
+        if stage == 'receive-body':
+            response = web.json_response(
+                {'error': {'code': 'request_timeout', 'message': '请求体传输中断，请重试。'}},
+                status=408,
+            )
+        else:
+            response = web.json_response(
+                {'error': {'code': 'unavailable', 'message': 'Mac Agent 暂时不可用，请检查运行状态。'}},
+                status=503,
+            )
     response.headers.setdefault('Cache-Control', 'no-store')
     return response
 
@@ -445,7 +467,10 @@ def public_application(service):
             request[attempt_key] = attempt
             log.info('%.3f %s received %s', time.time(), attempt, request.path)
         response = await handler(request)
-        if request.get(attempt_key) and response.status >= 500 and (stage := request.get(UPLOAD_STAGE)):
+        stage = request.get(UPLOAD_STAGE)
+        if request.get(attempt_key) and stage and (
+            response.status >= 500 or (stage == 'receive-body' and response.status == 408)
+        ):
             log.info('%.3f %s upload-failure %s %s', time.time(), attempt, stage,
                      request.get(UPLOAD_ERROR, 'HTTP' + str(response.status)))
         return response

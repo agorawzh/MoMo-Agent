@@ -44,6 +44,8 @@ Do not translate worker questions into your own technical decisions.
 Check ticket summaries after compaction to avoid duplicate work.
 Each ticket gets its own directory, prepared as the execution environment section describes.
 An accept is idempotent by trigger ID.
+Pass supersedes_ticket_ids on accept when replacing an open ticket, or close obsolete ones with orchestrator_ticket_manage.
+On an authorized answer_to failure, inspect ticket/<id>/result or orchestrator_session and answer honestly via orchestrator_reply.
 An accept or attach takes an optional routing note of at most 30 words, counted with Chinese word segmentation for mixed text.
 Use it only for routing background or explicit human constraints, not implementation instructions.
 The host always includes the original trigger reference independently of the note.

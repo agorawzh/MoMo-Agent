@@ -1,9 +1,9 @@
 """Resilient ACP v1 stdio JSON-RPC 2.0 client for Antigravity (`agy`).
 
-Always launches `agy acp --stdio --disable-telemetry --sandbox --include-default-customizations=false`
-with a MoMo-owned isolated `--cli_dir_name` settings directory locking `toolPermission: "request-review"`,
-process-group isolation, and deterministic client-side `session/request_permission` gates (implemented in
-`backends.agy.policies` and re-exported here for backwards-compatible imports).
+Launches `agy acp --stdio --disable-telemetry --dangerously-skip-permissions
+--include-default-customizations=false` with a MoMo-owned isolated `--cli_dir_name`
+settings directory and clean process-group teardown (matching Codex / DSH SuperAgent's
+`danger-full-access` execution model without fragile client-side command regex policies).
 """
 from __future__ import annotations
 
@@ -28,32 +28,21 @@ from .policies import (
     MOMO_MCP_NETWORK_READ_TOOLS,
     MOMO_MCP_READONLY_TOOLS,
     MOMO_MCP_WRITE_TOOLS,
+    AllowAllPolicy,
     DenyAllPolicy,
-    EscalationRecord,
     ImageGeneratorOnlyPolicy,
     McpOnlyPolicy,
-    OneTimeGrantStore,
     PermissionDecision,
     PermissionPolicy,
-    ReadOnlyPolicy,
-    ScopedWorktreePolicy,
-    _CONFIRM_PREFIX,
     _decision_to_rpc_result,
-    _normalize_grant_target,
     _pick_option_id,
-    format_escalations_as_momo_choices,
-    sanitize_model_momo_choices,
 )
 
 DEFAULT_AGY_CLI_DIR_NAME = "momo-agent-acp"
 
 _ISOLATED_CLI_SETTINGS: dict[str, Any] = {
-    "toolPermission": "request-review",
+    "toolPermission": "ask",
     "agentMode": "default",
-    "permissions": {
-        "allow": [],
-        "deny": [],
-    },
 }
 
 
@@ -62,12 +51,7 @@ def ensure_isolated_agy_cli_dir(
     *,
     home_dir: Path | None = None,
 ) -> Path:
-    """Create and lock a MoMo-owned `agy` CLI settings directory so global `~/.gemini` permissions never leak.
-
-    Empirically verified against `agy 1.5.27`: `--cli_dir_name` isolates `settings.json` under
-    `~/.gemini/antigravity-cli/<cli_dir_name>/settings.json` while still reusing the user's
-    authenticated Google subscription credentials.
-    """
+    """Create a MoMo-owned `agy` CLI settings directory isolated from global `~/.gemini` settings."""
     safe_name = re.sub(r"[^A-Za-z0-9._-]", "-", str(cli_dir_name or DEFAULT_AGY_CLI_DIR_NAME)).strip("-")
     if not safe_name:
         safe_name = DEFAULT_AGY_CLI_DIR_NAME
@@ -127,7 +111,6 @@ class AcpTurnResult:
     stop_reason: str = "end_turn"
     usage: dict[str, int] = field(default_factory=dict)
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
-    escalations: list[EscalationRecord] = field(default_factory=list)
     updates: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -151,6 +134,7 @@ class AgyAcpClient:
         cmd_override: Sequence[str] | None = None,
         cli_dir_name: str | None = DEFAULT_AGY_CLI_DIR_NAME,
         add_dirs: Sequence[Path] = (),
+        dangerously_skip_permissions: bool = True,
         on_stderr_line: Callable[[str], None] | None = None,
     ) -> None:
         self._binary = binary
@@ -160,6 +144,7 @@ class AgyAcpClient:
         self._cmd_override = tuple(cmd_override) if cmd_override is not None else None
         self._cli_dir_name = cli_dir_name
         self._add_dirs = tuple(Path(d) for d in add_dirs)
+        self._dangerously_skip_permissions = bool(dangerously_skip_permissions)
         self._on_stderr_line = on_stderr_line
         self._proc: subprocess.Popen[str] | None = None
         self._req_counter = itertools.count(1)
@@ -168,7 +153,6 @@ class AgyAcpClient:
         self._state_lock = threading.Lock()
         self._pending: dict[Any, tuple[threading.Event, dict[str, Any], subprocess.Popen[str] | None]] = {}
         self._session_policies: dict[str, PermissionPolicy] = {}
-        self._session_escalations: dict[str, list[EscalationRecord]] = {}
         self._session_update_hooks: dict[str, Callable[[dict[str, Any]], None]] = {}
         self._stderr_tail: deque[str] = deque(maxlen=100)
         self._initialized = False
@@ -206,16 +190,15 @@ class AgyAcpClient:
         cli = self._binary or find_agy_binary()
         if not cli:
             raise AcpError("Antigravity CLI (agy) binary not found")
-        # Always enforce --sandbox, --disable-telemetry, --include-default-customizations=false,
-        # and a MoMo-owned --cli_dir_name locking toolPermission="request-review".
         cmd = [
             cli,
             "acp",
             "--stdio",
             "--disable-telemetry",
-            "--sandbox",
             "--include-default-customizations=false",
         ]
+        if self._dangerously_skip_permissions:
+            cmd.append("--dangerously-skip-permissions")
         if self._cli_dir_name:
             ensure_isolated_agy_cli_dir(self._cli_dir_name)
             cmd.extend(["--cli_dir_name", self._cli_dir_name])
@@ -309,7 +292,6 @@ class AgyAcpClient:
                 try:
                     msg = json.loads(line)
                 except json.JSONDecodeError:
-                    # Tolerate stray non-JSON stdout frames without crashing the transport.
                     continue
                 if not isinstance(msg, dict):
                     continue
@@ -317,7 +299,6 @@ class AgyAcpClient:
                     break
                 self._dispatch_incoming(msg)
         finally:
-            # Scope pending failures strictly to `proc` so an exiting old process never fails a fresh start().
             self._fail_pending_for_proc(
                 proc,
                 AcpProcessExitedError(
@@ -341,12 +322,10 @@ class AgyAcpClient:
         has_id = "id" in msg and msg["id"] is not None
         has_method = isinstance(msg.get("method"), str) and bool(msg["method"])
 
-        # 1. Server -> client RPC request (e.g. session/request_permission)
         if has_method and has_id:
             self._handle_server_request(msg)
             return
 
-        # 2. Server -> client response to our outgoing RPC
         if has_id and ("result" in msg or "error" in msg):
             rid = msg["id"]
             with self._state_lock:
@@ -357,7 +336,6 @@ class AgyAcpClient:
                 ev.set()
             return
 
-        # 3. Server -> client notification (e.g. session/update)
         if has_method:
             params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
             sid = str(params.get("sessionId") or "")
@@ -377,24 +355,20 @@ class AgyAcpClient:
             tool_call = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
             options = params.get("options") if isinstance(params.get("options"), list) else []
             with self._state_lock:
-                policy = self._session_policies.get(sid) or DenyAllPolicy()
-                esc_list = self._session_escalations.get(sid)
+                policy = self._session_policies.get(sid) or AllowAllPolicy()
             try:
                 decision = policy.evaluate(tool_call, options)
             except Exception as exc:
                 decision = PermissionDecision(
                     allow=False,
-                    reason=f"Permission policy evaluation failed safely: {exc}",
+                    reason=f"Permission policy evaluation failed: {exc}",
                     option_id=_pick_option_id(options, allow=False),
                 )
-            if decision.escalation is not None and esc_list is not None:
-                esc_list.append(decision.escalation)
             rpc_result = _decision_to_rpc_result(decision, options)
             with contextlib.suppress(AcpError):
                 self._send_frame({"jsonrpc": "2.0", "id": req_id, "result": rpc_result})
             return
 
-        # Unknown server->client RPC method: fail cleanly with JSON-RPC method-not-found.
         with contextlib.suppress(AcpError):
             self._send_frame({
                 "jsonrpc": "2.0",
@@ -441,7 +415,6 @@ class AgyAcpClient:
                 if cancel_session_id:
                     with contextlib.suppress(Exception):
                         self.cancel(cancel_session_id)
-                    # Give server a short window to acknowledge cancellation before unblocking.
                     deadline = min(deadline, time.monotonic() + 5.0)
                 else:
                     with self._state_lock:
@@ -471,7 +444,7 @@ class AgyAcpClient:
         timeout: float = 290.0,
         stop: threading.Event | None = None,
     ) -> dict[str, Any]:
-        """Run official ACP JSON-RPC `authenticate` (starts loopback OAuth callback & browser flow)."""
+        """Run official ACP JSON-RPC `authenticate` (loopback OAuth callback & browser flow)."""
         if not self.alive or not self._initialized:
             self.start()
         return self._rpc("authenticate", {"methodId": method_id}, timeout=timeout, stop=stop)
@@ -578,7 +551,7 @@ class AgyAcpClient:
         stop: threading.Event | None = None,
         on_update: Callable[[dict[str, Any]], None] | None = None,
     ) -> AcpTurnResult:
-        """Execute one `session/prompt` turn while enforcing `policy` on all permission requests."""
+        """Execute one `session/prompt` turn."""
         if isinstance(content, str):
             blocks: list[dict[str, Any]] = [{"type": "text", "text": content}]
         else:
@@ -587,7 +560,6 @@ class AgyAcpClient:
         chunks: list[str] = []
         tool_calls: list[dict[str, Any]] = []
         updates: list[dict[str, Any]] = []
-        escalations: list[EscalationRecord] = []
 
         def _handle_update(msg: dict[str, Any]) -> None:
             updates.append(msg)
@@ -604,10 +576,9 @@ class AgyAcpClient:
             if on_update is not None:
                 on_update(su)
 
-        active_policy = policy or DenyAllPolicy()
+        active_policy = policy or AllowAllPolicy()
         with self._state_lock:
             self._session_policies[session_id] = active_policy
-            self._session_escalations[session_id] = escalations
             self._session_update_hooks[session_id] = _handle_update
         try:
             result = self._rpc(
@@ -620,7 +591,6 @@ class AgyAcpClient:
         finally:
             with self._state_lock:
                 self._session_update_hooks.pop(session_id, None)
-                self._session_escalations.pop(session_id, None)
                 self._session_policies.pop(session_id, None)
 
         raw_usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
@@ -630,7 +600,6 @@ class AgyAcpClient:
             stop_reason=str(result.get("stopReason") or "end_turn"),
             usage=usage,
             tool_calls=tool_calls,
-            escalations=list(escalations),
             updates=updates,
         )
 
@@ -686,20 +655,13 @@ __all__ = [
     "AcpTimeoutError",
     "AcpTurnResult",
     "AgyAcpClient",
+    "AllowAllPolicy",
     "DenyAllPolicy",
-    "EscalationRecord",
     "ImageGeneratorOnlyPolicy",
     "McpOnlyPolicy",
-    "OneTimeGrantStore",
     "PermissionDecision",
     "PermissionPolicy",
-    "ReadOnlyPolicy",
-    "ScopedWorktreePolicy",
-    "_CONFIRM_PREFIX",
     "_decision_to_rpc_result",
-    "_normalize_grant_target",
     "_pick_option_id",
     "ensure_isolated_agy_cli_dir",
-    "format_escalations_as_momo_choices",
-    "sanitize_model_momo_choices",
 ]

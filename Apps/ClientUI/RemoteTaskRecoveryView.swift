@@ -497,6 +497,11 @@ struct AgentActiveTasksSnapshot: Equatable {
             || work.state == "failed"
             || work.reportState == "failed"
         )
+        let isWaitingExternal = !isRecent && (
+            work.waitReason == "external"
+            || work.nativeState == "idle"
+            || work.nativeState == "proactive:idle"
+        )
         let statusLabel: String
         if stopping {
             statusLabel = String(localized: "正在停止")
@@ -523,6 +528,8 @@ struct AgentActiveTasksSnapshot: Equatable {
             statusLabel = String(localized: "结果未送达")
         } else if work.state == "failed" {
             statusLabel = String(localized: "无法完成")
+        } else if isWaitingExternal {
+            statusLabel = String(localized: "等待外部进展")
         } else {
             statusLabel = String(localized: "正在执行")
         }
@@ -540,8 +547,15 @@ struct AgentActiveTasksSnapshot: Equatable {
             } else {
                 dateBadge = AgentTaskDateFormatter.shortTimestamp(refDate)
             }
-        } else if let ts = work.updatedAt ?? work.createdAt, ts > 0 {
-            dateBadge = AgentTaskDateFormatter.shortTimestamp(Date(timeIntervalSince1970: ts))
+        } else if let updated = work.updatedAt, updated > 0 {
+            let formatted = AgentTaskDateFormatter.shortTimestamp(Date(timeIntervalSince1970: updated))
+            if let created = work.createdAt, created > 0, (updated - created) >= 60 {
+                dateBadge = String(localized: "更新 \(formatted)")
+            } else {
+                dateBadge = formatted
+            }
+        } else if let created = work.createdAt, created > 0 {
+            dateBadge = AgentTaskDateFormatter.shortTimestamp(Date(timeIntervalSince1970: created))
         } else {
             dateBadge = nil
         }
@@ -944,7 +958,11 @@ private struct ActiveTaskItemRow: View {
             default: return MoMoPalette.ink.opacity(0.75)
             }
         }
-        return item.isUrgent ? Color.orange : MoMoPalette.ink
+        if item.isUrgent { return Color.orange }
+        if item.work.waitReason == "external" || item.work.nativeState == "idle" || item.work.nativeState == "proactive:idle" {
+            return MoMoPalette.muted.opacity(0.65)
+        }
+        return MoMoPalette.ink
     }
 
     var body: some View {

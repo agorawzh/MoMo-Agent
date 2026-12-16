@@ -1,4 +1,5 @@
 /** Pure helpers for editing prompt sections/skills and computing folded line diffs. */
+import { skillName } from '../skill-name.ts'
 import type { PromptConfig, PromptsView } from './api.ts'
 import { valueLabel, type T } from './text.ts'
 
@@ -45,7 +46,7 @@ export const changedSections = (config: PromptConfig, saved: PromptConfig): stri
     ? JSON.stringify(config.overrides?.[partKey(name)]) !== JSON.stringify(saved.overrides?.[partKey(name)])
     : sectionText(config, name) !== sectionText(saved, name))
 export const sectionLabel = (t: T, view: Pick<PromptsView, 'skillPrefix'>, name: string): string =>
-  isPart(name) ? valueLabel(t, 'promptPart', partKey(name)) : isSkill(name) ? `${view.skillPrefix}${name.slice(6)}` : valueLabel(t, 'promptPart', name)
+  isPart(name) ? valueLabel(t, 'promptPart', partKey(name)) : isSkill(name) ? skillName(name.slice(6), view.skillPrefix) : valueLabel(t, 'promptPart', name)
 export const skillNameFree = (name: string, config: PromptConfig, view: Pick<PromptsView, 'skillName' | 'builtin'>): boolean =>
   new RegExp(view.skillName).test(name) && !Object.hasOwn(config.skills, name) && !view.builtin.includes(name)
 /** Formats a team prompt part with its heading (omitted for skills, which have no heading). */

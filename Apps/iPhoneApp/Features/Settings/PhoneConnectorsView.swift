@@ -573,7 +573,7 @@ struct PhoneConnectorsView: View {
             return
         }
         let prompt = reconnect
-            ? "帮我检查一下飞书连接器的状态和同步情况，有问题的话按 connectors-setup skill 顺手帮我修好。"
+            ? "帮我检查一下飞书连接器的状态和同步情况，如有问题请帮我修好，需要我授权时告诉我。"
             : "帮我接入飞书连接器，只读同步我的飞书群聊消息和云文档。"
         do {
             try store.enqueueIndependentMessage(prompt)

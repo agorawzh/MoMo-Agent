@@ -2,7 +2,7 @@ import Foundation
 import MoMoAgentClient
 
 enum TailnetLane: String, CaseIterable {
-    case interactive, events, playback, stickers, bulk, context
+    case interactive, attachments, events, playback, stickers, bulk, context
     case desktopControl = "desktop-control"
     case desktopMedia = "desktop-media"
 
@@ -12,6 +12,11 @@ enum TailnetLane: String, CaseIterable {
             self = ["frame", "frames"].contains(url.lastPathComponent) ? .desktopMedia : .desktopControl
         } else if path == "/momo/v1/conversation/subscribe" || (path.hasPrefix("/v1/runs/") && path.hasSuffix("/events")) {
             self = .events
+        } else if path == "/momo/v1/conversation/messages", (request.httpBody?.count ?? 0) > 32 * 1024 {
+            // Isolate large photo/file chat uploads onto their own h2c lane so they neither head-of-line
+            // block lightweight interactive RPCs/probes nor get killed when `.interactive` probes reset
+            // or stall behind multi-MB `.bulk` audio chunk uploads over DERP.
+            self = .attachments
         } else if path.hasPrefix("/context/v1/life-illustrations/")
                     || path.hasPrefix("/momo/v1/briefing/reading/image/")
                     || request.value(forHTTPHeaderField: "X-MoMo-Prefetch") == "1" {

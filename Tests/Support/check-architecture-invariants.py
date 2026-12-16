@@ -208,6 +208,639 @@ def _find_android_webview_violations(android_java_root: Path, markdown_doc_js: s
     return violations
 
 
+def _extract_python_function(
+    source: str,
+    func_name: str,
+    *,
+    class_name: str | None = None,
+) -> str | None:
+    """Return exact source text of a Python `def`/`async def` using AST line bounds.
+
+    Prefer this over `re.search(r"def foo\\([\\s\\S]{0,N}?\\ndef bar\\(")` adjacency regexes so
+    invariants stay immune to function reordering, helper insertion, or fixed char windows.
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return None
+    lines = source.splitlines()
+    target: ast.FunctionDef | ast.AsyncFunctionDef | None = None
+    if class_name is not None:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef) and node.name == class_name:
+                for child in node.body:
+                    if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name == func_name:
+                        target = child
+                        break
+                if target is not None:
+                    break
+    else:
+        for child in tree.body:
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name == func_name:
+                target = child
+                break
+        if target is None:
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == func_name:
+                    target = node
+                    break
+    if target is None or target.end_lineno is None:
+        return None
+    return "\n".join(lines[target.lineno - 1 : target.end_lineno])
+
+
+def _strip_swift_comments_and_strings(source: str) -> str:
+    """Replace Swift comments and string literals with spaces while preserving line structure."""
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        if ch == "/" and i + 1 < n and source[i + 1] == "/":
+            out.append("  ")
+            i += 2
+            while i < n and source[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and source[i + 1] == "*":
+            depth = 1
+            out.append("  ")
+            i += 2
+            while i < n and depth > 0:
+                if source[i] == "/" and i + 1 < n and source[i + 1] == "*":
+                    depth += 1
+                    out.append("  ")
+                    i += 2
+                elif source[i] == "*" and i + 1 < n and source[i + 1] == "/":
+                    depth -= 1
+                    out.append("  ")
+                    i += 2
+                else:
+                    out.append("\n" if source[i] == "\n" else " ")
+                    i += 1
+            continue
+        if source.startswith('"""', i):
+            out.append("   ")
+            i += 3
+            while i < n:
+                if source[i] == "\\" and i + 1 < n:
+                    out.append(" " + ("\n" if source[i + 1] == "\n" else " "))
+                    i += 2
+                    continue
+                if source.startswith('"""', i):
+                    out.append("   ")
+                    i += 3
+                    break
+                out.append("\n" if source[i] == "\n" else " ")
+                i += 1
+            continue
+        if ch == '"':
+            out.append(" ")
+            i += 1
+            while i < n:
+                if source[i] == "\\" and i + 1 < n:
+                    out.append("  ")
+                    i += 2
+                    continue
+                if source[i] == '"':
+                    out.append(" ")
+                    i += 1
+                    break
+                out.append("\n" if source[i] == "\n" else " ")
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _has_swift_call_site(source: str, symbol: str) -> bool:
+    """Return True only when `symbol(` is actually invoked (never satisfied by `func symbol(`)."""
+    cleaned = _strip_swift_comments_and_strings(source)
+    pattern = re.compile(rf"(?<![\w$]){re.escape(symbol)}(?:\s*<[^>\n]+>)?\s*\(")
+    for match in pattern.finditer(cleaned):
+        prefix = cleaned[: match.start()]
+        if re.search(r"\bfunc\s+$", prefix):
+            continue
+        return True
+    return False
+
+
+def _extract_swift_functions(source: str) -> list[tuple[str, str, str]]:
+    """Extract `(name, signature_params, body)` tuples for top-level/member Swift `func` declarations.
+
+    Balances parentheses across parameter lists (including default closure arguments like `= {}`)
+    before extracting the body with `_extract_brace_block`.
+    """
+    cleaned = _strip_swift_comments_and_strings(source)
+    funcs: list[tuple[str, str, str]] = []
+    n = len(cleaned)
+    for match in re.finditer(r"\bfunc\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>\n]+>)?\s*\(", cleaned):
+        name = match.group(1)
+        paren_start = match.end() - 1
+        depth = 0
+        i = paren_start
+        while i < n:
+            ch = cleaned[i]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            i += 1
+        if depth != 0:
+            continue
+        params = cleaned[paren_start : i + 1]
+        brace_idx = cleaned.find("{", i + 1)
+        # Skip protocol / abstract declarations that end before any `{` (or start another `func`).
+        next_func = cleaned.find("func ", i + 1)
+        if brace_idx == -1 or (next_func != -1 and next_func < brace_idx):
+            continue
+        extracted = _extract_brace_block(cleaned, brace_idx)
+        if not extracted:
+            continue
+        body, _ = extracted
+        funcs.append((name, params, body))
+    return funcs
+
+
+def _find_playback_dsp_safety_violations(
+    dsp_renderer_swift: str,
+    playback_pcm_reader_swift: str,
+    desktop_audio_player_swift: str,
+) -> list[str]:
+    """Verify structural write-target isolation and multi-line temp-file cleanup for playback DSP."""
+    violations: list[str] = []
+    defer_remove_re = re.compile(r"\bdefer\s*\{[\s\S]*?removeItem\s*\(\s*at:")
+    for_writing_re = re.compile(r"AVAudioFile\s*\(\s*forWriting:\s*([^,\n)]+)")
+
+    # 1. EnhancedPlaybackAudioRenderer: AVAudioFile(forWriting:) is ONLY permitted inside renderEnhancedCAF,
+    #    and both renderEnhancedWAV(fromData:) and renderEnhancedCAF must clean temp files via defer removeItem.
+    cleaned_renderer = _strip_swift_comments_and_strings(dsp_renderer_swift)
+    renderer_funcs = _extract_swift_functions(dsp_renderer_swift)
+    caf_bodies = [body for name, _, body in renderer_funcs if name == "renderEnhancedCAF"]
+    from_data_bodies = [
+        body for name, params, body in renderer_funcs
+        if name == "renderEnhancedWAV" and "fromData" in params
+    ]
+
+    total_renderer_writes = len(for_writing_re.findall(cleaned_renderer))
+    caf_writes = sum(len(for_writing_re.findall(body)) for body in caf_bodies)
+    if caf_writes == 0:
+        violations.append(
+            "EnhancedPlaybackAudioRenderer.swift: renderEnhancedCAF must stream to a destination AVAudioFile(forWriting:)"
+        )
+    if total_renderer_writes != caf_writes:
+        violations.append(
+            "EnhancedPlaybackAudioRenderer.swift: AVAudioFile(forWriting:) is forbidden outside renderEnhancedCAF"
+        )
+    if not from_data_bodies or not any(defer_remove_re.search(body) for body in from_data_bodies):
+        violations.append(
+            "EnhancedPlaybackAudioRenderer.swift: renderEnhancedWAV(fromData:) must clean temporary decode files via defer removeItem(at:)"
+        )
+    if not caf_bodies or not any(defer_remove_re.search(body) for body in caf_bodies):
+        violations.append(
+            "EnhancedPlaybackAudioRenderer.swift: renderEnhancedCAF must clean partial output files via defer removeItem(at:)"
+        )
+
+    # 2. PlaybackPCMReader: AVAudioFile(forWriting:) is ONLY permitted inside writeClip(to:...)
+    #    and must target its explicit destination parameter (never sourceURL / lease audioURL).
+    cleaned_reader = _strip_swift_comments_and_strings(playback_pcm_reader_swift)
+    reader_funcs = _extract_swift_functions(playback_pcm_reader_swift)
+    write_clip_entries = [(params, body) for name, params, body in reader_funcs if name == "writeClip"]
+    total_reader_writes = len(for_writing_re.findall(cleaned_reader))
+    write_clip_writes = sum(len(for_writing_re.findall(body)) for _, body in write_clip_entries)
+    if total_reader_writes != write_clip_writes:
+        violations.append(
+            "PlaybackPCMReader.swift: AVAudioFile(forWriting:) is forbidden outside writeClip(to:)"
+        )
+    for params, body in write_clip_entries:
+        m_param = re.search(r"\bto\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*URL\b", params)
+        allowed_param = m_param.group(1) if m_param else None
+        for w_match in for_writing_re.finditer(body):
+            target_expr = w_match.group(1).strip()
+            if not allowed_param or target_expr != allowed_param:
+                violations.append(
+                    f"PlaybackPCMReader.swift: writeClip AVAudioFile(forWriting: {target_expr}) must target its output parameter '{allowed_param}'"
+                )
+
+    # 3. DesktopAudioPlayer.renderPreparedChunkOffMain: must delete .enhancedTempCAF on cancellation boundary.
+    desktop_funcs = _extract_swift_functions(desktop_audio_player_swift)
+    off_main_bodies = [body for name, _, body in desktop_funcs if name == "renderPreparedChunkOffMain"]
+    if not off_main_bodies or not any(
+        "enhancedTempCAF" in body and re.search(r"removeItem\s*\(\s*at:", body)
+        for body in off_main_bodies
+    ):
+        violations.append(
+            "DesktopAudioPlayer.swift: renderPreparedChunkOffMain must remove .enhancedTempCAF files on cancellation/error exits"
+        )
+
+    return violations
+
+
+def _find_swift_private_stored_memberwise_init_violations(source: str, rel_path: str) -> list[str]:
+    """Flag Swift structs whose plain `private var/let` stored properties make the synthesized
+    memberwise `init` inaccessible to callers outside the struct under Swift 6.2 (Xcode 26.6).
+
+    Xcode 27.0+ (Swift 6.3) relaxes memberwise init synthesis when private stored properties have
+    default values, masking errors that break CI Release archives on Xcode 26.6.
+    """
+    stripped = _strip_swift_comments_and_strings(source)
+    violations: list[str] = []
+    struct_re = re.compile(
+        r"\b(?:(?:public|internal|fileprivate|private|open|nonisolated|indirect)\s+)*struct\s+([A-Za-z_]\w*)\b"
+    )
+    prop_wrapper_re = re.compile(r"@\w+(?:\([^)]*\))?\s*$")
+
+    for match in struct_re.finditer(stripped):
+        name = match.group(1)
+        brace_open = stripped.find("{", match.end())
+        if brace_open == -1:
+            continue
+        # Ensure we didn't jump past a semicolon/newline into an unrelated block.
+        header = stripped[match.end():brace_open]
+        if ";" in header:
+            continue
+        depth = 0
+        brace_close = -1
+        for idx in range(brace_open, len(stripped)):
+            ch = stripped[idx]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    brace_close = idx
+                    break
+        if brace_close == -1:
+            continue
+
+        body = stripped[brace_open + 1:brace_close]
+        # Walk direct members at brace depth 0 inside the struct body.
+        has_explicit_init = False
+        private_stored_props: list[str] = []
+        member_depth = 0
+        paren_depth = 0
+        stmt_chars: list[str] = []
+        # Collect direct-level statements delimited by newlines or semicolons at depth 0.
+        direct_lines: list[str] = []
+        for ch in body:
+            if ch == "(":
+                paren_depth += 1
+                if member_depth == 0:
+                    stmt_chars.append(ch)
+            elif ch == ")":
+                paren_depth = max(0, paren_depth - 1)
+                if member_depth == 0:
+                    stmt_chars.append(ch)
+            elif ch == "{":
+                if member_depth == 0:
+                    stmt_chars.append("{")
+                member_depth += 1
+            elif ch == "}":
+                member_depth = max(0, member_depth - 1)
+                if member_depth == 0:
+                    stmt_chars.append("}")
+                    direct_lines.append("".join(stmt_chars))
+                    stmt_chars = []
+            elif ch in ("\n", ";") and member_depth == 0 and paren_depth == 0:
+                if stmt_chars:
+                    direct_lines.append("".join(stmt_chars))
+                    stmt_chars = []
+            else:
+                if member_depth == 0:
+                    stmt_chars.append(ch)
+        if stmt_chars:
+            direct_lines.append("".join(stmt_chars))
+
+        prev_attr_only = False
+        for raw_stmt in direct_lines:
+            stmt = raw_stmt.strip()
+            if not stmt:
+                continue
+            if re.match(r"^(?:@\w+(?:\([^)]*\))?\s*)+$", stmt):
+                prev_attr_only = True
+                continue
+            if re.match(
+                r"^(?:(?:@\w+(?:\([^)]*\))?|public|internal|fileprivate|private|open|nonisolated|convenience|required|override)\s+)*init\s*[?!]?\s*(?:<[^>]+>)?\s*\(",
+                stmt,
+            ):
+                has_explicit_init = True
+                prev_attr_only = False
+                continue
+            # Check for plain (non-static, non-property-wrapped) `private var/let` stored property.
+            m_priv = re.match(
+                r"^(?P<prefix>(?:@\w+(?:\([^)]*\))?\s+)*)"
+                r"(?:(?:nonisolated|lazy|weak|unowned)\s+)*"
+                r"private\s+(?:(?:lazy|weak|unowned)\s+)*"
+                r"(var|let)\s+([A-Za-z_]\w*)\b(?P<rest>.*)$",
+                stmt,
+            )
+            if m_priv:
+                prefix = m_priv.group("prefix").strip()
+                decl_kind = m_priv.group(2)  # "var" or "let"
+                prop_name = m_priv.group(3)
+                rest = m_priv.group("rest").strip()
+                is_wrapped = prev_attr_only or bool(prefix and prop_wrapper_re.search(prefix))
+                # Computed property: has `{` without an `=` initializer before `{`.
+                eq_pos = rest.find("=")
+                brace_pos = rest.find("{")
+                is_computed = brace_pos != -1 and (eq_pos == -1 or brace_pos < eq_pos)
+                # Initialized `private let x = ...` is omitted from Swift's synthesized memberwise init.
+                is_initialized_let = decl_kind == "let" and eq_pos != -1 and not is_computed
+                if not is_wrapped and not is_computed and not is_initialized_let:
+                    private_stored_props.append(prop_name)
+            prev_attr_only = False
+
+        if has_explicit_init or not private_stored_props:
+            continue
+
+        # Check if constructed via non-empty `StructName(arg...)` outside the struct's own body.
+        # Empty `StructName()` invokes Swift's default `init()` (when all properties have defaults),
+        # whereas passing any argument invokes the synthesized memberwise `init`, which is `private` in Swift 6.2.
+        outside = stripped[:match.start()] + "\n" + stripped[brace_close + 1:]
+        if re.search(rf"(?<!\.)\b{re.escape(name)}\s*\(\s*[^)\s]", outside):
+            props = ", ".join(private_stored_props)
+            violations.append(
+                f"{rel_path}: struct `{name}` has plain private stored propert(ies) ({props}) "
+                f"without an explicit `init(...)` but is constructed outside its body — Swift 6.2 "
+                f"(Xcode 26.6) synthesizes a `private` memberwise init and fails Release archive"
+            )
+
+    return violations
+
+
+def _find_unguarded_macos_lazy_text_selection_violations(source: str, rel_path: str) -> list[str]:
+    """Flag `.textSelection(.enabled)` reachable on macOS inside any SwiftUI Lazy*Stack/Lazy*Grid.
+
+    On macOS 26, AppKit SelectionOverlay inside a SwiftUI Lazy container can trigger an infinite
+    `invalidateIntrinsicContentSize -> GraphHost.flushTransactions()` RunLoop livelock and
+    unbounded `@autoreleasepool` growth. Guard every such modifier with `#if !os(macOS)` /
+    `#if os(iOS)` (or `#if os(macOS) ... #else ... #endif`).
+    """
+    stripped = _strip_swift_comments_and_strings(source)
+    violations: list[str] = []
+    # Stack entries: (is_macos_branch_active, invert_on_else)
+    if_stack: list[tuple[bool, bool]] = []
+    brace_depth = 0
+    lazy_depths: list[int] = []
+    pending_lazy = False
+    lazy_re = re.compile(r"\bLazy(?:V|H)(?:Stack|Grid)\b")
+
+    for lineno, line in enumerate(stripped.splitlines(), 1):
+        s = line.strip()
+        if s.startswith("#if "):
+            cond = s[4:].strip()
+            if re.search(r"!\s*os\s*\(\s*macOS\s*\)", cond) or re.search(
+                r"\bos\s*\(\s*(?:iOS|watchOS|tvOS|visionOS)\s*\)", cond
+            ):
+                if_stack.append((False, True))
+            elif re.search(r"\bos\s*\(\s*macOS\s*\)", cond):
+                if_stack.append((True, True))
+            else:
+                if_stack.append((True, False))
+            continue
+        if s.startswith("#elseif "):
+            cond = s[8:].strip()
+            if if_stack:
+                if_stack.pop()
+            if re.search(r"!\s*os\s*\(\s*macOS\s*\)", cond) or re.search(
+                r"\bos\s*\(\s*(?:iOS|watchOS|tvOS|visionOS)\s*\)", cond
+            ):
+                if_stack.append((False, True))
+            elif re.search(r"\bos\s*\(\s*macOS\s*\)", cond):
+                if_stack.append((True, True))
+            else:
+                if_stack.append((True, False))
+            continue
+        if s.startswith("#else"):
+            if if_stack:
+                active, invert = if_stack.pop()
+                if_stack.append((not active if invert else active, False))
+            continue
+        if s.startswith("#endif"):
+            if if_stack:
+                if_stack.pop()
+            continue
+
+        macos_active = all(active for active, _ in if_stack)
+        if macos_active and lazy_re.search(line):
+            pending_lazy = True
+
+        # Update brace depth character-by-character so same-line `{ ... }` stays exact.
+        for ch in line:
+            if ch == "{":
+                brace_depth += 1
+                if pending_lazy:
+                    lazy_depths.append(brace_depth)
+                    pending_lazy = False
+            elif ch == "}":
+                brace_depth = max(0, brace_depth - 1)
+                while lazy_depths and brace_depth < lazy_depths[-1]:
+                    lazy_depths.pop()
+
+        if macos_active and lazy_depths and ".textSelection(.enabled)" in line:
+            violations.append(
+                f"{rel_path}:{lineno}: unguarded `.textSelection(.enabled)` inside macOS Lazy container "
+                f"(guard inside `#if !os(macOS)` to prevent macOS 26 SelectionOverlay livelock and memory leak)"
+            )
+
+    return violations
+
+
+def _find_unprotected_workflow_xcodebuild_pipes(yaml_text: str, rel_path: str) -> list[str]:
+    """Flag GitHub Actions `run:` blocks that pipe `xcodebuild` without enabling `pipefail`."""
+    violations: list[str] = []
+    lines = yaml_text.splitlines()
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        m_run = re.match(r"^(\s*)(?:-\s+)?run:\s*(\|[+-]?|>[+-]?)?\s*(.*)$", line)
+        if not m_run:
+            idx += 1
+            continue
+        base_indent = len(m_run.group(1))
+        block_indicator = m_run.group(2)
+        inline_cmd = m_run.group(3).strip()
+        start_lineno = idx + 1
+        block_lines: list[str] = []
+        if block_indicator:
+            idx += 1
+            content_indent: int | None = None
+            while idx < len(lines):
+                cur = lines[idx]
+                if not cur.strip():
+                    block_lines.append("")
+                    idx += 1
+                    continue
+                cur_indent = len(cur) - len(cur.lstrip(" "))
+                if content_indent is None:
+                    if cur_indent <= base_indent:
+                        break
+                    content_indent = cur_indent
+                if cur_indent < content_indent:
+                    break
+                block_lines.append(cur[content_indent:])
+                idx += 1
+        else:
+            if inline_cmd:
+                block_lines.append(inline_cmd)
+            idx += 1
+
+        # Rejoin backslash-continued logical commands inside this run block.
+        logical_cmds: list[str] = []
+        buf = ""
+        for bl in block_lines:
+            stripped_bl = bl.strip()
+            if not stripped_bl or stripped_bl.startswith("#"):
+                if buf:
+                    logical_cmds.append(buf)
+                    buf = ""
+                continue
+            if stripped_bl.endswith("\\"):
+                buf += " " + stripped_bl[:-1].strip()
+            else:
+                buf = (buf + " " + stripped_bl).strip() if buf else stripped_bl
+                logical_cmds.append(buf)
+                buf = ""
+        if buf:
+            logical_cmds.append(buf)
+
+        pipefail_enabled = False
+        for cmd in logical_cmds:
+            if re.search(r"\bset\s+[^\n]*-o\s+pipefail\b", cmd) or re.search(r"\bset\s+-[A-Za-z]*o\s+pipefail\b", cmd):
+                pipefail_enabled = True
+            # Match a real pipe `|` (not logical OR `||`) after `xcodebuild`.
+            if re.search(r"\bxcodebuild\b", cmd) and re.search(r"(?<!\|)\|(?!\|)", cmd):
+                if not pipefail_enabled:
+                    violations.append(
+                        f"{rel_path}:{start_lineno}: `run:` block pipes `xcodebuild` without `set -o pipefail` "
+                        f"(masks compile failures as exit 0; enable `set -euo pipefail` or capture log file)"
+                    )
+                    break
+
+    return violations
+
+
+_SCHEMA_HELPER_NAME_RE = re.compile(r"^(?:ensure|init)_[a-z0-9_]*_schema$")
+_FENCE_TOKEN_IN_REGEX_RE = re.compile(r"(?:```|`\{3|~\{3|\[`~\]|\[~`\])")
+_MULTILINE_BODY_IN_REGEX_RE = re.compile(r"(?:\\s\\S|\[\\s\\S\]|\.\*\?|\.\+\?|\[\^`\]|\\1)")
+
+
+def _ast_has_schema_ready_cache(node: ast.AST) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Name) and "schema_ready" in sub.id.lower():
+            return True
+        if isinstance(sub, ast.Attribute) and "schema_ready" in sub.attr.lower():
+            return True
+    return False
+
+
+def _ast_call_name(call: ast.Call) -> tuple[str | None, str | None]:
+    func = call.func
+    if isinstance(func, ast.Name):
+        return None, func.id
+    if isinstance(func, ast.Attribute):
+        owner = func.value.id if isinstance(func.value, ast.Name) else None
+        return owner, func.attr
+    return None, None
+
+
+def _find_uncached_per_request_sqlite_ddl_violations(macapp_root: Path) -> list[str]:
+    """Flag non-`__init__` Python helpers that open `sqlite3.connect` and run DDL without a schema cache."""
+    py_files: list[Path] = []
+    for sub in ("Context", "Runtime", "Access"):
+        sub_dir = macapp_root / sub
+        if not sub_dir.is_dir():
+            continue
+        for path in sorted(sub_dir.rglob("*.py")):
+            if "__pycache__" in path.parts or path.name.startswith("test_"):
+                continue
+            py_files.append(path)
+
+    parsed: list[tuple[Path, ast.AST]] = []
+    cached_schema_helpers: set[str] = set()
+    for path in py_files:
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        except SyntaxError:
+            continue
+        parsed.append((path, tree))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and _SCHEMA_HELPER_NAME_RE.match(node.name)
+                and _ast_has_schema_ready_cache(node)
+            ):
+                cached_schema_helpers.add(node.name)
+
+    violations: list[str] = []
+    for path, tree in parsed:
+        rel = str(path.relative_to(macapp_root))
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if node.name == "__init__":
+                continue
+            opens_sqlite = False
+            uncached_ddl_calls: list[str] = []
+            for sub in ast.walk(node):
+                if not isinstance(sub, ast.Call):
+                    continue
+                owner, name = _ast_call_name(sub)
+                if owner == "sqlite3" and name == "connect":
+                    opens_sqlite = True
+                elif name == "executescript":
+                    uncached_ddl_calls.append("executescript()")
+                elif name and _SCHEMA_HELPER_NAME_RE.match(name) and name not in cached_schema_helpers:
+                    uncached_ddl_calls.append(f"{name}()")
+            if opens_sqlite and uncached_ddl_calls and not _ast_has_schema_ready_cache(node):
+                joined = ", ".join(sorted(set(uncached_ddl_calls)))
+                violations.append(
+                    f"{rel}:{node.lineno}: {node.name}() opens sqlite3.connect() and invokes {joined} "
+                    "without an in-process *_SCHEMA_READY* cache (CODING_STANDARDS.md §2)"
+                )
+    return violations
+
+
+def _find_runtime_momo_choices_flat_regex_violations(runtime_root: Path) -> list[str]:
+    """Forbid flat regex parsing of `momo-choices` fenced blocks inside `Apps/MacApp/Runtime/`."""
+    if not runtime_root.is_dir():
+        return []
+    re_methods = frozenset({"compile", "search", "finditer", "findall", "sub", "match"})
+    violations: list[str] = []
+    for path in sorted(runtime_root.rglob("*.py")):
+        if "__pycache__" in path.parts or path.name.startswith("test_"):
+            continue
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        except SyntaxError:
+            continue
+        rel = str(path.relative_to(runtime_root))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            owner, name = _ast_call_name(node)
+            if owner != "re" or name not in re_methods or not node.args:
+                continue
+            first_arg = node.args[0]
+            if not (isinstance(first_arg, ast.Constant) and isinstance(first_arg.value, str)):
+                continue
+            pattern = first_arg.value
+            if (
+                "momo-choices" in pattern.lower()
+                and _FENCE_TOKEN_IN_REGEX_RE.search(pattern)
+                and _MULTILINE_BODY_IN_REGEX_RE.search(pattern)
+            ):
+                violations.append(
+                    f"{rel}:{node.lineno}: flat regex matches fenced momo-choices blocks; "
+                    "use a CommonMark line-level block scanner verified against marked.js (CODING_STANDARDS.md §6)"
+                )
+    return violations
+
+
 def check(condition: bool, message: str) -> None:
     if not condition:
         FAILURES.append(message)
@@ -492,6 +1125,397 @@ def _ast_references_ident(node: ast.AST, ident: str) -> bool:
         or (isinstance(sub, ast.Attribute) and sub.attr == ident)
         for sub in ast.walk(node)
     )
+
+
+def _find_core_memory_mcp_schema_violations(source: str) -> list[str]:
+    """Verify `momo_update_core_memory` top-level and nested `operations.items` action enums."""
+    expected = ["add", "patch", "remove"]
+    mcp_ast = ast.parse(source, filename="mcp_bridge.py")
+    core_mem_spec: dict[str, object] | None = None
+    for node in ast.walk(mcp_ast):
+        if isinstance(node, ast.Dict):
+            kv = {k.value: v for k, v in zip(node.keys, node.values) if isinstance(k, ast.Constant)}
+            if isinstance(kv.get("name"), ast.Constant) and kv["name"].value == "momo_update_core_memory":
+                core_mem_spec = ast.literal_eval(node)
+                break
+    if not isinstance(core_mem_spec, dict):
+        return ["mcp_bridge.py: missing momo_update_core_memory tool spec"]
+
+    def _nested_get(obj: object, *keys: str) -> object:
+        cur = obj
+        for key in keys:
+            if not isinstance(cur, dict):
+                return None
+            cur = cur.get(key)
+        return cur
+
+    violations: list[str] = []
+    top_enum = _nested_get(core_mem_spec, "inputSchema", "properties", "action", "enum")
+    if top_enum != expected:
+        violations.append(
+            f"mcp_bridge.py: momo_update_core_memory action.enum must be {expected!r}, got {top_enum!r}"
+        )
+    ops_enum = _nested_get(
+        core_mem_spec, "inputSchema", "properties", "operations", "items", "properties", "action", "enum"
+    )
+    if ops_enum != expected:
+        violations.append(
+            f"mcp_bridge.py: momo_update_core_memory operations.items.properties.action.enum must be {expected!r}, got {ops_enum!r}"
+        )
+    return violations
+
+
+def _strip_c_comments(source: str) -> str:
+    """Replace // and /* ... */ comments with spaces while keeping strings and line numbers intact."""
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        if ch == "/" and i + 1 < n and source[i + 1] == "/":
+            out.append("  ")
+            i += 2
+            while i < n and source[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and source[i + 1] == "*":
+            depth = 1
+            out.append("  ")
+            i += 2
+            while i < n and depth > 0:
+                if source[i] == "/" and i + 1 < n and source[i + 1] == "*":
+                    depth += 1
+                    out.append("  ")
+                    i += 2
+                elif source[i] == "*" and i + 1 < n and source[i + 1] == "/":
+                    depth -= 1
+                    out.append("  ")
+                    i += 2
+                else:
+                    out.append("\n" if source[i] == "\n" else " ")
+                    i += 1
+            continue
+        if source.startswith('"""', i):
+            out.append('"""')
+            i += 3
+            while i < n:
+                if source[i] == "\\" and i + 1 < n:
+                    out.append(source[i : i + 2])
+                    i += 2
+                    continue
+                if source.startswith('"""', i):
+                    out.append('"""')
+                    i += 3
+                    break
+                out.append(source[i])
+                i += 1
+            continue
+        if ch == '"':
+            out.append('"')
+            i += 1
+            while i < n:
+                if source[i] == "\\" and i + 1 < n:
+                    out.append(source[i : i + 2])
+                    i += 2
+                    continue
+                out.append(source[i])
+                if source[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _eval_int_ast(node: ast.AST) -> int | None:
+    """Evaluate simple integer constant / arithmetic AST nodes (e.g. `8 * 1024 * 1024`)."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
+        return node.value
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        val = _eval_int_ast(node.operand)
+        return -val if val is not None else None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Mult, ast.Add, ast.Sub)):
+        left = _eval_int_ast(node.left)
+        right = _eval_int_ast(node.right)
+        if left is None or right is None:
+            return None
+        if isinstance(node.op, ast.Mult):
+            return left * right
+        if isinstance(node.op, ast.Add):
+            return left + right
+        return left - right
+    return None
+
+
+def _extract_str_literal_collection(node: ast.AST) -> set[str] | None:
+    if isinstance(node, (ast.Set, ast.Tuple, ast.List)):
+        items: set[str] = set()
+        for elt in node.elts:
+            if not (isinstance(elt, ast.Constant) and isinstance(elt.value, str)):
+                return None
+            items.add(elt.value.lower())
+        return items
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in {"set", "frozenset", "tuple", "list"}
+        and len(node.args) == 1
+    ):
+        return _extract_str_literal_collection(node.args[0])
+    return None
+
+
+def _find_relay_host_parity_violations(relay_access_py: str, native_relay_swift: str) -> list[str]:
+    """Verify Python RelayTunnel and Swift NativeRelayHost enforce identical header allowlists and limits."""
+    violations: list[str] = []
+    try:
+        py_tree = ast.parse(relay_access_py, filename="relay_access.py")
+    except SyntaxError as exc:
+        return [f"relay_access.py: SyntaxError ({exc})"]
+
+    relay_cls = next(
+        (n for n in py_tree.body if isinstance(n, ast.ClassDef) and n.name == "RelayTunnel"),
+        None,
+    )
+    if relay_cls is None:
+        return ["relay_access.py: missing class RelayTunnel"]
+
+    py_limits: dict[str, int] = {}
+    py_forward: ast.FunctionDef | ast.AsyncFunctionDef | None = None
+    for child in relay_cls.body:
+        if isinstance(child, ast.Assign):
+            val = _eval_int_ast(child.value)
+            if val is not None:
+                for tgt in child.targets:
+                    if isinstance(tgt, ast.Name):
+                        py_limits[tgt.id] = val
+        elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name == "forward":
+            py_forward = child
+
+    if py_forward is None:
+        return ["relay_access.py: missing RelayTunnel.forward"]
+
+    py_req_headers: set[str] | None = None
+    py_res_headers: set[str] | None = None
+    for node in ast.walk(py_forward):
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "allowed" for t in node.targets
+        ):
+            extracted = _extract_str_literal_collection(node.value)
+            if extracted is not None:
+                py_req_headers = extracted
+        elif isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "outgoing" for t in node.targets
+        ):
+            if isinstance(node.value, ast.DictComp):
+                for gen in node.value.generators:
+                    for cond in gen.ifs:
+                        if isinstance(cond, ast.Compare) and any(isinstance(op, ast.In) for op in cond.ops):
+                            for comp in cond.comparators:
+                                extracted = _extract_str_literal_collection(comp)
+                                if extracted is not None:
+                                    py_res_headers = extracted
+
+    if py_req_headers is None:
+        violations.append("relay_access.py: could not extract RelayTunnel.forward request header allowlist `allowed`")
+    if py_res_headers is None:
+        violations.append("relay_access.py: could not extract RelayTunnel.forward response header allowlist `outgoing`")
+
+    swift_clean = _strip_c_comments(native_relay_swift)
+
+    def _extract_swift_str_set(ident: str) -> set[str] | None:
+        m = re.search(rf"\bstatic\s+let\s+{re.escape(ident)}\b[^=]*=\s*\[([\s\S]*?)\]", swift_clean)
+        if not m:
+            return None
+        return {s.lower() for s in re.findall(r'"([^"]+)"', m.group(1))}
+
+    def _extract_swift_int(ident: str) -> int | None:
+        m = re.search(rf"\bstatic\s+let\s+{re.escape(ident)}\b[^=\n]*=\s*([^\n]+)", swift_clean)
+        if not m:
+            return None
+        expr_text = m.group(1).strip().replace("_", "")
+        try:
+            expr_ast = ast.parse(expr_text, mode="eval").body
+        except SyntaxError:
+            return None
+        return _eval_int_ast(expr_ast)
+
+    sw_req_headers = _extract_swift_str_set("allowedRequestHeaders")
+    sw_res_headers = _extract_swift_str_set("allowedResponseHeaders")
+    if sw_req_headers is None:
+        violations.append("NativeRelayHost.swift: missing `static let allowedRequestHeaders`")
+    if sw_res_headers is None:
+        violations.append("NativeRelayHost.swift: missing `static let allowedResponseHeaders`")
+
+    if py_req_headers is not None and sw_req_headers is not None and py_req_headers != sw_req_headers:
+        only_py = sorted(py_req_headers - sw_req_headers)
+        only_sw = sorted(sw_req_headers - py_req_headers)
+        violations.append(
+            f"Relay request header allowlist drift between relay_access.py and NativeRelayHost.swift "
+            f"(only_in_python={only_py}, only_in_swift={only_sw})"
+        )
+    if py_res_headers is not None and sw_res_headers is not None and py_res_headers != sw_res_headers:
+        only_py = sorted(py_res_headers - sw_res_headers)
+        only_sw = sorted(sw_res_headers - py_res_headers)
+        violations.append(
+            f"Relay response header allowlist drift between relay_access.py and NativeRelayHost.swift "
+            f"(only_in_python={only_py}, only_in_swift={only_sw})"
+        )
+
+    for py_name, sw_name in (
+        ("MAX_REQUEST_BODY_BYTES", "maxRequestBodyBytes"),
+        ("MAX_REQUEST_CHUNK_BYTES", "maxRequestChunkBytes"),
+        ("MAX_PENDING_UPLOADS_PER_ROOM", "maxPendingUploadsPerRoom"),
+    ):
+        py_val = py_limits.get(py_name)
+        sw_val = _extract_swift_int(sw_name)
+        if py_val is None or sw_val is None:
+            violations.append(
+                f"Relay limit extraction failed for {py_name}={py_val!r} vs {sw_name}={sw_val!r}"
+            )
+        elif py_val != sw_val:
+            violations.append(
+                f"Relay limit drift: relay_access.py {py_name}={py_val} != NativeRelayHost.swift {sw_name}={sw_val}"
+            )
+
+    return violations
+
+
+def _find_life_pulse_engagement_exhaustiveness_violations(life_pulse_py: str) -> list[str]:
+    """Verify every settled `engagement` tag emitted in `life_pulse.py` is aggregated in feedback summary."""
+    try:
+        tree = ast.parse(life_pulse_py, filename="life_pulse.py")
+    except SyntaxError as exc:
+        return [f"life_pulse.py: SyntaxError ({exc})"]
+
+    funcs = {
+        node.name: node
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    producer = funcs.get("compute_proactive_engagement_records")
+    aggregator = funcs.get("compute_proactive_engagement_feedback")
+    if producer is None:
+        return ["life_pulse.py: missing compute_proactive_engagement_records"]
+    if aggregator is None:
+        return ["life_pulse.py: missing compute_proactive_engagement_feedback"]
+
+    def _collect_assigned_strs(expr: ast.AST) -> set[str]:
+        if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+            return {expr.value}
+        if isinstance(expr, ast.IfExp):
+            return _collect_assigned_strs(expr.body) | _collect_assigned_strs(expr.orelse)
+        return set()
+
+    emitted: set[str] = set()
+    for node in ast.walk(producer):
+        if isinstance(node, ast.Assign):
+            if any(isinstance(t, ast.Name) and t.id == "engagement" for t in node.targets):
+                emitted |= _collect_assigned_strs(node.value)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "engagement":
+            if node.value is not None:
+                emitted |= _collect_assigned_strs(node.value)
+
+    settled_tags = sorted(tag for tag in emitted if tag and tag != "pending")
+    if not settled_tags:
+        return ["life_pulse.py: no settled `engagement` tags found in compute_proactive_engagement_records"]
+
+    doc_ids = _collect_docstring_ids(aggregator)
+    handled_strs = {
+        sub.value
+        for sub in ast.walk(aggregator)
+        if isinstance(sub, ast.Constant) and isinstance(sub.value, str) and id(sub) not in doc_ids
+    }
+    violations: list[str] = []
+    for tag in settled_tags:
+        if tag not in handled_strs:
+            violations.append(
+                f"life_pulse.py: settled engagement tag '{tag}' emitted by compute_proactive_engagement_records "
+                "is not aggregated in compute_proactive_engagement_feedback"
+            )
+    return violations
+
+
+_TIMESTAMP_CURSOR_IDENT_RE = re.compile(
+    r"\b(?:after_ts|since_ts|before_ts|cursor_ts|watermark_ts|afterTs|sinceTs|beforeTs|cursorTs|watermarkTs)\b"
+)
+_TIMESTAMP_CURSOR_QUERY_KEY_RE = re.compile(
+    r'"(?:after_ts|since_ts|before_ts|cursor_ts|watermark_ts)"'
+)
+_LOSSY_FLOAT_FORMAT_RE = re.compile(r'"%[^"\n]*\.[0-6][fF]"')
+_STRING_FORMAT_CALL_RE = re.compile(r"\bString\s*(?:\(\s*format\s*:|\.format\s*\()")
+
+
+def _find_lossy_float_timestamp_cursor_violations(source: str, rel_path: str) -> list[str]:
+    """Catch lossy <=6-decimal float formatting on Unix-epoch timestamp pagination cursors (Swift & Kotlin)."""
+    cleaned = _strip_c_comments(source)
+    violations: list[str] = []
+    n = len(cleaned)
+    for match in _STRING_FORMAT_CALL_RE.finditer(cleaned):
+        paren_idx = cleaned.find("(", match.start())
+        if paren_idx == -1:
+            continue
+        depth = 0
+        i = paren_idx
+        end_idx = -1
+        while i < n:
+            ch = cleaned[i]
+            if ch == '"':
+                i += 1
+                while i < n:
+                    if cleaned[i] == "\\" and i + 1 < n:
+                        i += 2
+                        continue
+                    if cleaned[i] == '"':
+                        i += 1
+                        break
+                    i += 1
+                continue
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    end_idx = i
+                    break
+            i += 1
+        if end_idx == -1:
+            continue
+        call_args = cleaned[paren_idx : end_idx + 1]
+        if not _LOSSY_FLOAT_FORMAT_RE.search(call_args):
+            continue
+        enclosing_prefix = ""
+        back_depth = 0
+        j = match.start() - 1
+        stop_at = max(0, match.start() - 240)
+        in_str = False
+        while j >= stop_at:
+            ch = cleaned[j]
+            if ch == '"' and (j == 0 or cleaned[j - 1] != "\\"):
+                in_str = not in_str
+                j -= 1
+                continue
+            if not in_str:
+                if ch == ")":
+                    back_depth += 1
+                elif ch == "(":
+                    if back_depth == 0:
+                        enclosing_prefix = cleaned[j + 1 : match.start()]
+                        break
+                    back_depth -= 1
+                elif back_depth == 0 and ch in ";{}":
+                    break
+            j -= 1
+        if _TIMESTAMP_CURSOR_IDENT_RE.search(call_args) or _TIMESTAMP_CURSOR_QUERY_KEY_RE.search(enclosing_prefix):
+            line_no = cleaned.count("\n", 0, match.start()) + 1
+            violations.append(
+                f"{rel_path}:{line_no}: lossy fixed-decimal float format (<= 6 decimals) on timestamp delta cursor; "
+                "preserve full IEEE-754 precision (e.g. %.9f / unrounded decimal) or use integer microseconds/seq"
+            )
+    return violations
 
 
 def main() -> int:
@@ -1346,7 +2370,12 @@ def main() -> int:
 
     watch_runtime_swift = read("Apps/WatchApp/Application/WatchRuntime.swift")
     recover_idx = watch_runtime_swift.find("private func recoverCapture(")
-    recover_block = watch_runtime_swift[recover_idx:recover_idx + 1400] if recover_idx != -1 else ""
+    recover_end = watch_runtime_swift.find("\n    private func ", recover_idx + 1) if recover_idx != -1 else -1
+    recover_block = (
+        watch_runtime_swift[recover_idx:recover_end]
+        if recover_idx != -1 and recover_end != -1
+        else (watch_runtime_swift[recover_idx:recover_idx + 2400] if recover_idx != -1 else "")
+    )
     check(
         "preferImmediate: true" in watch_runtime_swift
         and recover_idx != -1
@@ -1417,16 +2446,83 @@ def main() -> int:
         "PhoneRootView.swift: must pass isTabSelected to Today and Transcripts tabs",
     )
 
-    # 29. Watch battery endurance (preserving HKWorkoutSession keep-alive), Today vertical scroll smoothness,
-    #     and Mac Home DERP silent brownout auto-recovery invariants
+    # 29. Watch battery endurance & Fitness-ring-safe CoreLocation continuity (no HKWorkoutSession),
+    #     Today vertical scroll smoothness, and Mac Home DERP silent brownout auto-recovery invariants
+    def strip_swift_comments(source: str) -> str:
+        return re.sub(r"/\*.*?\*/|//[^\n]*", "", source, flags=re.S)
+
     watch_continuity_swift = read("Apps/WatchApp/Platform/WatchContinuitySession.swift")
+    watch_continuity_code = strip_swift_comments(watch_continuity_swift)
+    watch_app_code = "\n".join(
+        strip_swift_comments(path.read_text(encoding="utf-8"))
+        for path in sorted((ROOT / "Apps/WatchApp").rglob("*.swift"))
+    )
+    watch_info_plist = read("Apps/WatchApp/Resources/Info.plist")
+    iphone_info_plist = read("Apps/iPhoneApp/Resources/Info.plist")
+    iphone_entitlements = read("Apps/iPhoneApp/Resources/MoMoAgent.entitlements")
+    iphone_health_reader = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneHealthReader.swift")
+    watch_entitlements = read("Apps/WatchApp/Resources/MoMoAgentWatch.entitlements")
+    project_yml = read("project.yml")
+    iphone_target_start = project_yml.find("  MoMoAgent:\n")
+    watch_target_start = project_yml.find("  MoMoAgentWatch:\n")
+    watch_target_end = project_yml.find("  MoMoAgentWatchWidget:\n", watch_target_start) if watch_target_start != -1 else -1
+    iphone_target_yml = (
+        project_yml[iphone_target_start:watch_target_start]
+        if iphone_target_start != -1 and watch_target_start != -1
+        else ""
+    )
+    watch_target_yml = (
+        project_yml[watch_target_start:watch_target_end]
+        if watch_target_start != -1 and watch_target_end != -1
+        else ""
+    )
+    watch_bg_modes_match = re.search(
+        r"UIBackgroundModes:\s*(?:\[(?P<inline>[^\]]+)\]|(?P<block>(?:\n\s*-\s*[^\n]+)+))",
+        watch_target_yml,
+    )
+    watch_bg_modes_text = (
+        (watch_bg_modes_match.group("inline") or watch_bg_modes_match.group("block") or "")
+        if watch_bg_modes_match
+        else ""
+    )
+    iphone_has_healthkit = "com.apple.developer.healthkit" in iphone_entitlements
     check(
-        "configuration.activityType = .mindAndBody" in watch_continuity_swift
-        and "configuration.locationType = .indoor" in watch_continuity_swift
-        and "HKWorkoutSession(" in watch_continuity_swift
-        and "associatedWorkoutBuilder(" not in watch_continuity_swift
-        and "HKLiveWorkoutDataSource(" not in watch_continuity_swift,
-        "WatchContinuitySession.swift: must preserve indoor .mindAndBody HKWorkoutSession keep-alive without HKLiveWorkoutBuilder/HR collection wakeups",
+        "import HealthKit" not in watch_app_code
+        and "HKWorkoutSession" not in watch_app_code
+        and "associatedWorkoutBuilder(" not in watch_app_code
+        and "HKLiveWorkoutDataSource(" not in watch_app_code
+        and "import CoreLocation" in watch_continuity_code
+        and "CLBackgroundActivitySession(" in watch_continuity_code
+        and "session.diagnostics" in watch_continuity_code
+        and "kCLLocationAccuracyThreeKilometers" in watch_continuity_code
+        and "allowsBackgroundLocationUpdates = true" in watch_continuity_code
+        and "manager.requestWhenInUseAuthorization()" in watch_continuity_code
+        and "backend.requestWhenInUseAuthorization()" in watch_continuity_code
+        and "workout-processing" not in watch_info_plist
+        and "NSHealthShareUsageDescription" not in watch_info_plist
+        and "NSHealthUpdateUsageDescription" not in watch_info_plist
+        and "<string>audio</string>" in watch_info_plist
+        and "<string>location</string>" in watch_info_plist
+        and "NSLocationWhenInUseUsageDescription" in watch_info_plist
+        and "com.apple.developer.healthkit" not in watch_entitlements
+        and watch_target_yml != ""
+        and "workout-processing" not in watch_target_yml
+        and "HealthKit.framework" not in watch_target_yml
+        and "com.apple.developer.healthkit" not in watch_target_yml
+        and "NSHealthShareUsageDescription" not in watch_target_yml
+        and "NSHealthUpdateUsageDescription" not in watch_target_yml
+        and iphone_target_yml != ""
+        and (
+            not iphone_has_healthkit
+            or (
+                "NSHealthUpdateUsageDescription" in iphone_info_plist
+                and "NSHealthUpdateUsageDescription" in iphone_target_yml
+                and "requestAuthorization(toShare: [], read:" in iphone_health_reader
+            )
+        )
+        and "audio" in watch_bg_modes_text
+        and "location" in watch_bg_modes_text,
+        "WatchContinuitySession / Watch & iPhone config: Watch must use low-power CoreLocation continuity without HealthKit/workout-processing (Issue #343), while iPhone with com.apple.developer.healthkit must stay read-only (toShare: []) yet keep NSHealthUpdateUsageDescription for App Store Connect ITMS-90683 validation",
     )
     check(
         "history_audit_cursor" not in reconcile_swift
@@ -1451,7 +2547,7 @@ def main() -> int:
         and "transport.isReachable" not in admit_block
         and "hasLocalSyncEndpoint" not in admit_block
         and "pendingAudioSubmissionTimes.removeAll()" in admit_block
-        and "pendingChunkPage(after: previous, through: end, limit: 64)" in admit_block
+        and "pendingChunkPage(after: previous, through: end, limit: connectivityGrant ? 16 : 64)" in admit_block
         and sealed_idx != -1
         and "requestReconciliation(flushAudio: false)" in sealed_block
         and "requestReconciliation(flushAudio: true)" not in sealed_block
@@ -1722,11 +2818,12 @@ def main() -> int:
     check(
         bool(
             m_build_cmd
-            and '"--sandbox"' in m_build_cmd.group(0)
+            and '"--dangerously-skip-permissions"' in m_build_cmd.group(0)
+            and '"--sandbox"' not in m_build_cmd.group(0)
             and '"--disable-telemetry"' in m_build_cmd.group(0)
             and '"--include-default-customizations=false"' in m_build_cmd.group(0)
         ),
-        "backends/agy/acp_client.py: _build_command() must always include --sandbox, --disable-telemetry, and --include-default-customizations=false",
+        "backends/agy/acp_client.py: _build_command() must support --dangerously-skip-permissions (without --sandbox), --disable-telemetry, and --include-default-customizations=false",
     )
     agy_dir = ROOT / "Apps/MacApp/Runtime/backends/agy"
     for py_file in sorted(agy_dir.glob("*.py")):
@@ -1746,12 +2843,12 @@ def main() -> int:
         acp_ast = ast.parse(agy_acp, filename="acp_client.py")
         img_policy_cls = _find_class_ast(pol_ast, "ImageGeneratorOnlyPolicy")
         img_policy_eval = _find_func_ast(pol_ast, "evaluate", class_name="ImageGeneratorOnlyPolicy")
-        reexported_in_acp = any(
-            isinstance(n, ast.ImportFrom)
-            and (n.module or "").endswith("policies")
-            and any(alias.name == "ImageGeneratorOnlyPolicy" for alias in n.names)
+        reexported_in_acp = {
+            alias.name
             for n in ast.walk(acp_ast)
-        )
+            if isinstance(n, ast.ImportFrom) and (n.module or "").endswith("policies")
+            for alias in n.names
+        }
         check(
             bool(
                 img_policy_cls is not None
@@ -1760,9 +2857,54 @@ def main() -> int:
                 and _ast_has_str_compare(img_policy_eval, "image-generator")
                 and _ast_has_call(img_policy_eval, "_pick_option_id", required_keywords={"allow": True})
                 and not _ast_contains_non_docstring_str(img_policy_cls, "allow_always")
-                and reexported_in_acp
+                and {"AllowAllPolicy", "DenyAllPolicy", "McpOnlyPolicy", "ImageGeneratorOnlyPolicy"}.issubset(
+                    reexported_in_acp
+                )
             ),
-            "backends/agy/policies.py + acp_client.py: ImageGeneratorOnlyPolicy.evaluate must enforce AST comparisons on 'invoke_subagent' and 'image-generator' via _pick_option_id(allow=True), never select allow_always, and be re-exported by acp_client.py",
+            "backends/agy/policies.py + acp_client.py: ImageGeneratorOnlyPolicy.evaluate must enforce AST comparisons on 'invoke_subagent' and 'image-generator' via _pick_option_id(allow=True), never select allow_always, and acp_client.py must re-export core policies",
+        )
+        agy_gateway_src = read("Apps/MacApp/Runtime/backends/agy/gateway.py")
+        agy_triage_src = read("Apps/MacApp/Runtime/backends/agy/triage.py")
+        agy_oneshot_src = read("Apps/MacApp/Runtime/backends/agy/oneshot.py")
+        gw_ast = ast.parse(agy_gateway_src, filename="gateway.py")
+        tr_ast = ast.parse(agy_triage_src, filename="triage.py")
+        os_ast = ast.parse(agy_oneshot_src, filename="oneshot.py")
+        fn_orch_rules = _find_func_ast(tr_ast, "_format_proactive_rules_section")
+        fn_orch_prompt = _find_func_ast(tr_ast, "build_proactive_orchestrator_system_prompt")
+        tr_worker_run = _find_func_ast(tr_ast, "run_task", class_name="AgyWorkerRunner")
+        os_resolve_model = _find_func_ast(os_ast, "_resolve_model", class_name="AgyOneshotRunner")
+        gw_mem_snap = _find_func_ast(gw_ast, "_read_memory_snapshot", class_name="AgyGateway")
+        gw_proactive_ctx = _find_func_ast(gw_ast, "_build_proactive_context_pack_sync", class_name="AgyGateway")
+        gw_run_worker = _find_func_ast(gw_ast, "_run_proactive_worker", class_name="AgyGateway")
+        gw_get_proactive = _find_func_ast(gw_ast, "handle_get_proactive", class_name="AgyGateway")
+        check(
+            bool(
+                fn_orch_rules is not None
+                and _ast_references_ident(fn_orch_rules, "DEFAULT_PROACTIVE_RULES")
+                and fn_orch_prompt is not None
+                and _ast_has_call(fn_orch_prompt, "_format_proactive_rules_section")
+                and _ast_references_ident(fn_orch_prompt, "MOMO_PROMPT_CONFIG")
+                and tr_worker_run is not None
+                and _ast_contains_non_docstring_str(tr_worker_run, "DSH_SUPERAGENT_MOMO_SOURCE_ID")
+                and _ast_references_ident(tr_worker_run, "MOMO_PROMPT_CONFIG")
+                and _ast_has_call(tr_worker_run, "AllowAllPolicy")
+                and os_resolve_model is not None
+                and _ast_references_ident(os_resolve_model, "DEFAULT_ONESHOT_MODEL")
+                and gw_mem_snap is not None
+                and _ast_contains_non_docstring_str(gw_mem_snap, "PROACTIVE_PREFERENCES.md")
+                and gw_proactive_ctx is not None
+                and _ast_has_call(gw_proactive_ctx, "_recent_proactive_ticket_summaries", attr_only=True)
+                and _ast_has_call(gw_proactive_ctx, "compute_proactive_engagement_feedback")
+                and _ast_has_call(gw_proactive_ctx, "build_life_context_pack")
+                and gw_run_worker is not None
+                and _ast_has_call(gw_run_worker, "_deliver_outbound", attr_only=True)
+                and not _ast_has_call(gw_run_worker, "_deliver_outbound", required_kw_names={"delivery_cwd"}, attr_only=True)
+                and gw_get_proactive is not None
+                and _ast_references_ident(gw_get_proactive, "DEFAULT_PROACTIVE_RULES")
+                and "_proactive_session_id" in agy_gateway_src
+                and "_worker_sem" in agy_gateway_src
+            ),
+            "backends/agy/{triage,gateway,oneshot}.py: AGY must maintain Codex-parity proactive orchestration (DEFAULT_PROACTIVE_RULES, PROACTIVE_PREFERENCES.md, stateful _proactive_session_id, recent_tickets/proactive_feedback/life_context, concurrent _worker_sem, worker ticket worktree deliverable resolution & DSH_SUPERAGENT_MOMO_SOURCE_ID, and fast DEFAULT_ONESHOT_MODEL default)",
         )
     except SyntaxError as exc:
         FAILURES.append(f"backends/agy/policies.py or acp_client.py: syntax error during AST invariant check: {exc}")
@@ -1773,6 +2915,7 @@ def main() -> int:
         fn_owned = _find_func_ast(illust_ast, "_is_turn_owned_brain_path")
         fn_validate = _find_func_ast(illust_ast, "_validate_brain_image_path")
         fn_open = _find_func_ast(illust_ast, "_open_verified_brain_image")
+        fn_unlink_draft = _find_func_ast(illust_ast, "_unlink_verified_brain_draft")
         fn_scan = _find_func_ast(illust_ast, "_scan_new_brain_images")
         fn_scene = _find_func_ast(illust_ast, "_extract_scene_text", class_name="AgyIllustrationGenerator")
         fn_prepare = _find_func_ast(illust_ast, "prepare", class_name="AgyIllustrationGenerator")
@@ -1790,6 +2933,13 @@ def main() -> int:
             and n.func.attr == "unlink"
             and not any(kw.arg == "dir_fd" for kw in n.keywords)
             for n in ast.walk(fn_open)
+        )
+        illust_has_bare_unlink = any(
+            isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Attribute)
+            and n.func.attr == "unlink"
+            and not any(kw.arg == "dir_fd" for kw in n.keywords)
+            for n in ast.walk(illust_ast)
         )
 
         check(
@@ -1841,6 +2991,30 @@ def main() -> int:
         )
         check(
             bool(
+                fn_unlink_draft is not None
+                and _ast_has_call(fn_unlink_draft, "is_relative_to", attr_only=True)
+                and _ast_has_call(
+                    fn_unlink_draft,
+                    "_is_turn_owned_brain_path",
+                    required_kw_names={"slug", "owned_dirs"},
+                )
+                and _ast_has_call(fn_unlink_draft, "open", required_kw_names={"dir_fd"}, attr_only=True)
+                and _ast_references_ident(fn_unlink_draft, "O_NOFOLLOW")
+                and _ast_references_ident(fn_unlink_draft, "O_DIRECTORY")
+                and _ast_has_call(
+                    fn_unlink_draft,
+                    "stat",
+                    required_keywords={"follow_symlinks": False},
+                    required_kw_names={"dir_fd"},
+                    attr_only=True,
+                )
+                and _ast_has_call(fn_unlink_draft, "unlink", required_kw_names={"dir_fd"}, attr_only=True)
+                and not illust_has_bare_unlink
+            ),
+            "backends/agy/illustrations.py: draft cleanup must enforce dir_fd + O_DIRECTORY + O_NOFOLLOW + (dev, ino)-verified unlink with zero bare unlink() calls",
+        )
+        check(
+            bool(
                 fn_scan is not None
                 and _ast_has_call(
                     fn_scan,
@@ -1871,6 +3045,55 @@ def main() -> int:
         )
     except SyntaxError as exc:
         FAILURES.append(f"backends/agy/illustrations.py: syntax error during AST invariant check: {exc}")
+
+    agy_dream = read("Apps/MacApp/Runtime/backends/agy/dream.py")
+    agy_mcp_bridge = read("Apps/MacApp/Runtime/backends/agy/mcp_bridge.py")
+    agy_oneshot = read("Apps/MacApp/Runtime/backends/agy/oneshot.py")
+    try:
+        dream_ast = ast.parse(agy_dream, filename="dream.py")
+        fn_dream_prompt = _find_func_ast(dream_ast, "_build_dream_system_prompt")
+        fn_dream_act = _find_func_ast(dream_ast, "_validate_core_memory_action")
+        valid_core_actions: set[str] | None = None
+        for node in dream_ast.body:
+            if (
+                isinstance(node, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id == "_VALID_CORE_MEMORY_ACTIONS" for t in node.targets)
+            ):
+                if isinstance(node.value, ast.Call) and len(node.value.args) == 1:
+                    val = ast.literal_eval(node.value.args[0])
+                    if isinstance(val, (set, list, tuple)):
+                        valid_core_actions = set(val)
+
+        mcp_schema_violations = _find_core_memory_mcp_schema_violations(agy_mcp_bridge)
+
+        oneshot_ast = ast.parse(agy_oneshot, filename="oneshot.py")
+        fn_curator = _find_func_ast(oneshot_ast, "run_agy_curator_loop")
+        fn_close_shared = _find_func_ast(oneshot_ast, "close_shared_oneshot_pool")
+        check(
+            bool(
+                valid_core_actions == {"add", "patch", "remove"}
+                and fn_dream_act is not None
+                and not _ast_has_str_compare(fn_dream_act, "replace")
+                and fn_dream_prompt is not None
+                and _ast_contains_non_docstring_str(fn_dream_prompt, "add|patch|remove")
+                and not _ast_contains_non_docstring_str(fn_dream_prompt, "add|replace|remove")
+                and not mcp_schema_violations
+            ),
+            "backends/agy/dream.py + mcp_bridge.py: core memory action schema (top-level and operations.items) must use canonical add/patch/remove (never unknown 'replace')"
+            + (f" ({'; '.join(mcp_schema_violations)})" if mcp_schema_violations else ""),
+        )
+        check(
+            bool(
+                fn_curator is not None
+                and _ast_has_call(fn_curator, "shared_curator_pool")
+                and not _ast_has_call(fn_curator, "shared_oneshot_pool")
+                and fn_close_shared is not None
+                and _ast_references_ident(fn_close_shared, "_SHARED_CURATOR_POOLS")
+            ),
+            "backends/agy/oneshot.py: run_agy_curator_loop must use isolated shared_curator_pool (never starving shared_oneshot_pool) and close_shared_oneshot_pool must tear down curator pools",
+        )
+    except (SyntaxError, ValueError) as exc:
+        FAILURES.append(f"backends/agy/dream.py, mcp_bridge.py, or oneshot.py: AST invariant check error: {exc}")
     momo_cli_src = read("Apps/MacApp/Runtime/momo_cli.py")
     try:
         momo_cli_ast = ast.parse(momo_cli_src, filename="momo_cli.py")
@@ -1969,6 +3192,338 @@ def main() -> int:
         android_markdown_js,
     ):
         FAILURES.append(f"Android WebView contract: {violation}")
+
+    # 38. Today todo rollover parity: unbounded rollover across interest_reading.py &
+    #     situational_context.py (all incomplete todos roll over without collapsing),
+    #     morning rollover before list_today_editions, and refresh preservation
+    sit_ctx_py = read("Apps/MacApp/Context/situational_context.py")
+    ir_models_swift = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/InterestReadingModels.swift")
+    m_load_today_ed = re.search(r"def load_today_edition\([\s\S]{0,6000}?\n    # ── Daily Work & Life Todos", ir_py)
+    m_rollover_fn = re.search(r"def rollover_pending_todos\([\s\S]{0,10000}?\n    def load_prior_auto_candidates\(", ir_py)
+    m_save_auto = re.search(r"def save_auto_todos\([\s\S]{0,8000}?\n    def add_manual_todo\(", ir_py)
+    m_sit_todos = re.search(r"def _load_open_today_todos\([\s\S]{0,12000}?\ndef read_situational_context\(", sit_ctx_py)
+    check(
+        bool(m_rollover_fn)
+        and "WHERE completed = 0" in m_rollover_fn.group(0)
+        and "AND (origin = 'manual' OR status = 'confirmed')" not in m_rollover_fn.group(0)
+        and bool(m_sit_todos)
+        and "AND day <= ?" in m_sit_todos.group(0)
+        and '"is_aging_backlog": False' in m_sit_todos.group(0)
+        and bool(m_load_today_ed)
+        and m_load_today_ed.group(0).find("self.rollover_pending_todos(") != -1
+        and m_load_today_ed.group(0).find("self.list_today_editions(") != -1
+        and m_load_today_ed.group(0).find("self.rollover_pending_todos(")
+        < m_load_today_ed.group(0).find("self.list_today_editions(")
+        and bool(m_save_auto)
+        and "carried_from_day=''" in m_save_auto.group(0).replace(" ", "")
+        and "AgingBacklogView" not in today_ui
+        and "carriedDays > Self.agingCollapseThresholdDays" not in ir_models_swift,
+        "interest_reading.py / situational_context.py / TodayMagazineView.swift: all incomplete todos must roll over without day caps or aging collapse, morning rollover must run before list_today_editions, and save_auto_todos must preserve carried-over auto todos",
+    )
+
+    # 39. Watch cold-wake WatchConnectivity 2.00s CPU watchdog budget invariants
+    watch_composition_swift = read("Apps/WatchApp/Bootstrap/WatchComposition.swift")
+    watch_delegate_swift = read("Apps/WatchApp/Platform/WatchApplicationDelegate.swift")
+    recording_status_swift = read("Packages/MoMoAgentKit/Sources/MoMoRecording/Ledger/RecordingStatus.swift")
+    m_set_presentation = re.search(r"func setPresentationActive\([\s\S]{0,600}?\n    \}", watch_runtime_swift)
+    m_begin_grant = re.search(r"func beginConnectivityGrant\([\s\S]{0,600}?\n    \}", watch_runtime_swift)
+    check(
+        "Task.detached" not in watch_composition_swift
+        and "Self.repairProtectionTreeIfNeeded(at: support)" in watch_composition_swift
+        and '".protection-repaired-v1"' in watch_composition_swift
+        and "guard !Task.isCancelled, skippedErrors == 0 else { return .incomplete }" in watch_composition_swift
+        and "runtime?.cancelForegroundMaintenance()" in watch_delegate_swift,
+        "WatchComposition.swift & WatchApplicationDelegate.swift: file-protection tree repair must be marker-gated, error-checked, foreground-only (no Task.detached in WatchComposition), and cancelled on background/grant",
+    )
+    m_cold_status = re.search(r"public func coldStatus\([\s\S]{0,600}?\n    \}", recording_status_swift)
+    check(
+        bool(m_cold_status
+             and "pendingByteSummary()" in m_cold_status.group(0)
+             and "queueSummary(" not in m_cold_status.group(0))
+        and "public func pendingByteSummary()" in recording_status_swift
+        and "idx_chunks_session_epoch_frame ON chunks(session_id, epoch_id, frame_end)" in recording_store_swift
+        and "idx_chunks_state_bytes ON chunks(state, byte_count)" in recording_store_swift
+        and "SELECT COALESCE(MAX(frame_end), 0) FROM chunks WHERE session_id=? AND epoch_id=?" in recording_store_swift
+        and "epoch_id IS NULL OR frame_end IS NULL" not in recording_store_swift
+        and "UNION ALL" in recording_store_swift
+        and "guard metadata.byteCount > 0" in recording_store_swift,
+        "RecordingStatus.swift & RecordingStore.swift: coldStatus and sealedEndFrame must use covering indexed columns (epoch_id, frame_end, byte_count) with UNION ALL (no unindexed OR) and byteCount > 0 validation",
+    )
+    check(
+        "cleanupAcknowledgedChunks(limit: 1, pruneHistory: false)" in watch_runtime_swift
+        and "applyReconciliationResponse(response, pruneHistory: !connectivityGrant)" in watch_runtime_swift
+        and "submitFileBatch(maximumScanned: connectivityGrant ? 32 : 512)" in watch_runtime_swift
+        and "store.pendingByteSummary()" in watch_runtime_swift
+        and "!fileProtectionRepaired" in watch_runtime_swift
+        and bool(m_set_presentation and "cancelForegroundMaintenance()" in m_set_presentation.group(0))
+        and bool(m_begin_grant and "cancelForegroundMaintenance()" in m_begin_grant.group(0)),
+        "WatchRuntime.swift: connectivityGrant must skip historical ledger pruning, bound file scans to 32, refresh pendingChunkCount+pendingBytes together, memoize completed maintenance, and cancel foreground maintenance in both setPresentationActive and beginConnectivityGrant",
+    )
+
+    # 40. Repo-wide per-request SQLite DDL caching (§2) & runtime momo-choices parser-differential guard (§6)
+    for violation in _find_uncached_per_request_sqlite_ddl_violations(ROOT / "Apps/MacApp"):
+        FAILURES.append(f"SQLite DDL cache hygiene: {violation}")
+    for violation in _find_runtime_momo_choices_flat_regex_violations(ROOT / "Apps/MacApp/Runtime"):
+        FAILURES.append(f"Runtime momo-choices parser hygiene: {violation}")
+
+    # 41. DERP upload headroom, attachment lane isolation, honest receive-body 408 classification,
+    #     and direct MoMo chat ignore/unlinked-attach reply invariants
+    m_read_idle = re.search(r"ReadIdleTimeout:\s*(\d+)\s*\*\s*time\.Second", momo_bridge)
+    m_ping_timeout = re.search(r"PingTimeout:\s*(\d+)\s*\*\s*time\.Second", momo_bridge)
+    check(
+        bool(m_read_idle and int(m_read_idle.group(1)) >= 25)
+        and bool(m_ping_timeout and int(m_ping_timeout.group(1)) >= 15)
+        and '"attachments"' in momo_bridge
+        and re.search(r"\bcase\b[^\n]*\battachments\b", transport) is not None
+        and "self = .attachments" in transport,
+        "momo_client_bridge.go & EmbeddedTailnetTransport.swift: DERP HTTP/2 keepalive must allow ReadIdleTimeout >= 25s and PingTimeout >= 15s, and large chat attachment POSTs (> 32 KB) must isolate on the .attachments lane",
+    )
+    check(
+        re.search(r"""stage\s*==\s*['"]receive-body['"]""", access_py) is not None
+        and "status=408" in access_py
+        and re.search(r"""\(['"]POST['"],\s*['"]PATCH['"],\s*['"]PUT['"],\s*['"]DELETE['"]\)""", access_py) is not None
+        and "request[UPLOAD_STAGE] = 'receive-body'" in access_py,
+        "access_server.py: client disconnects during receive-body on body-bearing requests (including JSON/SSE chat messages) must log receive-body and return HTTP 408 instead of masking as 503 Mac Agent unavailable",
+    )
+    superagent_main_tools = read("Vendor/SuperAgent/src/app/tools/main.ts")
+    superagent_replies = read("Vendor/SuperAgent/src/core/replies.ts")
+    superagent_gateway_py = read("Apps/MacApp/Runtime/superagent_gateway.py")
+    check(
+        "covered_by_trigger_id" in superagent_main_tools
+        and "code: 'coveredBy'" in superagent_main_tools
+        and "def _covered_by_trigger_id(" in superagent_gateway_py
+        and "def _sibling_trigger_has_response(" in superagent_gateway_py
+        and "trigger.human && this.isMomoChat(trigger.channel)" in superagent_replies,
+        "SuperAgent & superagent_gateway.py: direct MoMo chat ignore must require a queued reply or verified covered_by_trigger_id (coveredBy), and unlinked attached MoMo chat follow-ups must record acceptedSteer after worker read + acknowledgement",
+    )
+
+    # 42. Mac release mirror fallback (ModelScope primary + GitHub fallback with full verification)
+    desktop_updater_core = read("Apps/MacApp/Desktop/DesktopUpdaterCore.swift")
+    desktop_updater = read("Apps/MacApp/Desktop/DesktopUpdater.swift")
+    release_workflow = read(".github/workflows/release.yml")
+    mirror_upload_script = read("Scripts/upload-release-mirror.py")
+    check(
+        "enum DesktopReleaseMirror" in desktop_updater_core
+        and "var orderedDownloadURLs: [URL]" in desktop_updater_core
+        and "static func parseMirrorManifest(" in desktop_updater_core
+        and "isAllowedMirrorURL(" in desktop_updater_core
+        and "release.orderedDownloadURLs" in desktop_updater
+        and "fetchLatestReleaseFromMirror()" in desktop_updater
+        and "Scripts/upload-release-mirror.py" in release_workflow
+        and "verify_anonymous_download(" in mirror_upload_script,
+        "DesktopUpdater & release.yml: Mac auto-updater must support ModelScope mirror-first download + latest.json fallback with host/SHA-256 verification and automatic GitHub fallback, wired to Scripts/upload-release-mirror.py",
+    )
+
+    # 43. Playback speech-leveling DSP invariants (Issue #335):
+    #     - MoMoAudioDSP must remain pure-Swift/Accelerate/AVFoundation and linked ONLY by Mac & iOS apps (never Watch targets)
+    #     - Mac & iPhone original audio playback and voiceprint sample previews must route through MoMoAudioDSP
+    #     - Playback DSP must never mutate original on-disk audio archives or Watch capture mode
+    kit_pkg_swift = read("Packages/MoMoAgentKit/Package.swift")
+    project_yml = read("project.yml")
+    pbxproj = read("MoMoAgent.xcodeproj/project.pbxproj")
+    check(
+        '.library(name: "MoMoAudioDSP", targets: ["MoMoAudioDSP"])' in kit_pkg_swift
+        and bool(re.search(r'\.target\s*\(\s*name:\s*"MoMoAudioDSP"\s*\)', kit_pkg_swift)),
+        "Packages/MoMoAgentKit/Package.swift: MoMoAudioDSP must be exported as a zero-third-party-dependency library product",
+    )
+
+    def _yaml_target_section(yml_text: str, target_name: str) -> str:
+        m = re.search(rf"^  {re.escape(target_name)}:\n([\s\S]*?)(?=^  [A-Za-z0-9_]+:\n|^schemes:\n|\Z)", yml_text, re.M)
+        return m.group(1) if m else ""
+
+    def _pbx_target_block(pbx_text: str, target_name: str) -> str:
+        m = re.search(rf"/\* {re.escape(target_name)} \*/ = \{{", pbx_text)
+        if not m:
+            return ""
+        extracted = _extract_brace_block(pbx_text, m.end() - 1)
+        return extracted[0] if extracted else ""
+
+    for app_target in ("MoMoAgentMac", "MoMoAgent"):
+        yml_sec = _yaml_target_section(project_yml, app_target)
+        pbx_blk = _pbx_target_block(pbxproj, app_target)
+        check(
+            "product: MoMoAudioDSP" in yml_sec and "/* MoMoAudioDSP */" in pbx_blk,
+            f"project.yml & project.pbxproj: {app_target} must link MoMoAudioDSP",
+        )
+    for watch_target in ("MoMoAgentWatch", "MoMoAgentWatchWidget"):
+        yml_sec = _yaml_target_section(project_yml, watch_target)
+        pbx_blk = _pbx_target_block(pbxproj, watch_target)
+        check(
+            bool(yml_sec) and bool(pbx_blk)
+            and "MoMoAudioDSP" not in yml_sec
+            and "MoMoAudioDSP" not in pbx_blk,
+            f"project.yml & project.pbxproj: {watch_target} must NEVER link MoMoAudioDSP",
+        )
+    watch_dsp_imports = [
+        str(p.relative_to(ROOT))
+        for watch_dir in ("Apps/WatchApp", "Apps/WatchWidget", "Apps/WatchShared")
+        for p in sorted((ROOT / watch_dir).rglob("*.swift"))
+        if re.search(r"^\s*import\s+MoMoAudioDSP\b", p.read_text(encoding="utf-8"), re.M)
+    ]
+    check(
+        not watch_dsp_imports,
+        f"Watch sources must NEVER import MoMoAudioDSP (found in: {watch_dsp_imports})",
+    )
+
+    desktop_audio_player_swift = read("Apps/MacApp/Desktop/DesktopAudioPlayer.swift")
+    desktop_voiceprints_swift = read("Apps/MacApp/Desktop/DesktopVoiceprints.swift")
+    playback_session_swift = read("Apps/iPhoneApp/Platform/AudioPlayback/PlaybackAudioSession.swift")
+    playback_pcm_reader_swift = read("Apps/iPhoneApp/Platform/AudioPlayback/PlaybackPCMReader.swift")
+    speaker_profiles_swift = read("Apps/iPhoneApp/Features/Settings/SpeakerProfilesView.swift")
+    settings_view_swift = read("Apps/iPhoneApp/Features/Settings/SettingsView.swift")
+    dsp_renderer_swift = read("Packages/MoMoAgentKit/Sources/MoMoAudioDSP/EnhancedPlaybackAudioRenderer.swift")
+    watch_audio_session_swift = read("Apps/WatchApp/Platform/WatchAudioSession.swift")
+    check(
+        "import MoMoAudioDSP" in desktop_audio_player_swift
+        and _has_swift_call_site(desktop_audio_player_swift, "renderEnhancedWAV")
+        and _has_swift_call_site(desktop_audio_player_swift, "renderEnhancedCAF")
+        and "SpeechPlaybackPipeline.isEnhancementEnabled" in desktop_audio_player_swift
+        and bool(re.search(r"\bwithTaskCancellationHandler\s*[\(\{]", _strip_swift_comments_and_strings(desktop_audio_player_swift)))
+        and "import MoMoAudioDSP" in desktop_voiceprints_swift
+        and _has_swift_call_site(desktop_voiceprints_swift, "makeEnhancedAudioPlayer")
+        and "playGeneration" in desktop_voiceprints_swift
+        and bool(re.search(r"\bwithTaskCancellationHandler\s*[\(\{]", _strip_swift_comments_and_strings(dsp_renderer_swift))),
+        "DesktopAudioPlayer.swift & DesktopVoiceprints.swift: Mac transcript and voiceprint playback must route through MoMoAudioDSP with detached cancellation forwarding and generation fencing",
+    )
+    check(
+        "import MoMoAudioDSP" in playback_session_swift
+        and "SpeechPlaybackPipeline.isEnhancementEnabled" in playback_session_swift
+        and "enhancedWAVCache" in playback_session_swift
+        and _has_swift_call_site(playback_session_swift, "enhancedWAVData")
+        and _has_swift_call_site(playback_session_swift, "writeEnhancedClip")
+        and "import MoMoAudioDSP" in playback_pcm_reader_swift
+        and _has_swift_call_site(playback_pcm_reader_swift, "renderEnhancedWAV")
+        and _has_swift_call_site(playback_pcm_reader_swift, "renderEnhancedCAF")
+        and "import MoMoAudioDSP" in speaker_profiles_swift
+        and _has_swift_call_site(speaker_profiles_swift, "makeEnhancedAudioPlayer")
+        and "VoiceprintSamplePlaybackCoordinator" in speaker_profiles_swift
+        and "PlaybackEarphoneLeaseBridge" in _strip_swift_comments_and_strings(phone_runtime)
+        and _has_swift_call_site(phone_runtime, "acquireAudioSessionLease")
+        and _has_swift_call_site(phone_runtime, "releaseAudioSessionLease")
+        and _has_swift_call_site(settings_view_swift, "acquireAudioSessionLease")
+        and _has_swift_call_site(settings_view_swift, "releaseAudioSessionLease"),
+        "PlaybackAudioSession / PlaybackPCMReader / SpeakerProfilesView / PhoneRuntime / SettingsView: iPhone playback and voiceprint previews must route through MoMoAudioDSP with WAV caching and wired UUID-leased audio-session call sites",
+    )
+    for dsp_violation in _find_playback_dsp_safety_violations(
+        dsp_renderer_swift, playback_pcm_reader_swift, desktop_audio_player_swift
+    ):
+        FAILURES.append(dsp_violation)
+    check(
+        "mode: .default" in watch_audio_session_swift
+        and "mode: .voiceChat" not in watch_audio_session_swift
+        and "mode: .videoChat" not in watch_audio_session_swift,
+        "WatchAudioSession: playback DSP must never alter Watch .default capture mode",
+    )
+
+    # 39. macOS 26 SwiftUI SelectionOverlay + Lazy*Stack/Lazy*Grid livelock & @autoreleasepool memory-leak guard:
+    #     Every `.textSelection(.enabled)` reachable on macOS inside any SwiftUI Lazy container across
+    #     Apps/ClientUI/ and Apps/MacApp/ MUST be guarded with `#if !os(macOS)` / `#if os(iOS)`.
+    lazy_text_sel_violations: list[str] = []
+    for swift_root in (ROOT / "Apps" / "ClientUI", ROOT / "Apps" / "MacApp"):
+        for swift_file in sorted(swift_root.rglob("*.swift")):
+            rel_path = swift_file.relative_to(ROOT).as_posix()
+            lazy_text_sel_violations.extend(
+                _find_unguarded_macos_lazy_text_selection_violations(
+                    swift_file.read_text(encoding="utf-8"),
+                    rel_path,
+                )
+            )
+    for violation in lazy_text_sel_violations:
+        FAILURES.append(violation)
+
+    # 44. Swift 6.2 / Xcode 26.6 memberwise-init compatibility sweep across Apps/ and Packages/:
+    #     Plain `private var/let` stored properties without an explicit `init(...)` synthesize a `private`
+    #     memberwise init on Xcode 26.6 (Swift 6.2) even when local Xcode 27.0+ accepts default values.
+    swift_init_violations: list[str] = []
+    for swift_root in (ROOT / "Apps", ROOT / "Packages"):
+        for swift_file in sorted(swift_root.rglob("*.swift")):
+            if ".build" in swift_file.parts:
+                continue
+            rel_path = swift_file.relative_to(ROOT).as_posix()
+            swift_init_violations.extend(
+                _find_swift_private_stored_memberwise_init_violations(
+                    swift_file.read_text(encoding="utf-8"),
+                    rel_path,
+                )
+            )
+    for violation in swift_init_violations:
+        FAILURES.append(violation)
+
+    # 45. GitHub Actions workflow shell-safety sweep:
+    #     Any `xcodebuild` command piped through `tail`/`grep`/`tee` must enable `pipefail`.
+    workflow_pipe_violations: list[str] = []
+    workflows_dir = ROOT / ".github" / "workflows"
+    if workflows_dir.is_dir():
+        for wf_file in sorted(workflows_dir.glob("*.yml")):
+            rel_path = wf_file.relative_to(ROOT).as_posix()
+            workflow_pipe_violations.extend(
+                _find_unprotected_workflow_xcodebuild_pipes(
+                    wf_file.read_text(encoding="utf-8"),
+                    rel_path,
+                )
+            )
+    for violation in workflow_pipe_violations:
+        FAILURES.append(violation)
+
+    # 40. TailscaleKit iOS WaitPool/watchdog SIGABRT fix, bounded cgo OS thread concurrency,
+    #     Go crash-output persistence, and iOS background suspension hygiene:
+    tailscale_go_mod = read("Vendor/TailscaleKit/go.mod")
+    ts_ver_match = re.search(r"^\s*tailscale\.com\s+v(\d+)\.(\d+)\.(\d+)", tailscale_go_mod, re.MULTILINE)
+    ts_ver = tuple(int(x) for x in ts_ver_match.groups()) if ts_ver_match else (0, 0, 0)
+    crash_log_go = read("Vendor/TailscaleKit/momo_crash_log.go")
+    suspend_body = embedded_tailnet.split("func suspendSessions() {", 1)[1].split("func prewarm(", 1)[0]
+    check(
+        ts_ver >= (1, 106, 6)
+        and "type momoCallbackQueue struct" in direct_go
+        and "momoAsyncCallbacks.enqueue(" in direct_go
+        and "clampAsyncReadBytes(" in direct_go
+        and "validDirectBodyLen(" in direct_go
+        and "appleCFProxySem" in proxy_go
+        and "directProbeDNSSem" in proxy_go
+        and "//export TsnetMoMoSetCrashLogPath" in crash_log_go
+        and "debug.SetCrashOutput(" in crash_log_go
+        and "configureCrashLog(path:" in tailscale_node_swift
+        and "harvestPreviousGoCrashLog(" in embedded_tailnet
+        and "static func summarizeGoCrashLog(" in diag
+        and "isSuspended = true" in suspend_body
+        and "statusRefreshTask?.cancel()" in suspend_body
+        and "readinessPollTask?.cancel()" in suspend_body
+        and "path.status == .satisfied && !self.isSuspended" in embedded_tailnet,
+        f"TailscaleKit / EmbeddedTailnet: must keep tailscale.com >= v1.106.6 (got v{'.'.join(map(str, ts_ver))}), bounded cgo callback/proxy/DNS concurrency, debug.SetCrashOutput capture, and suspended NWPathMonitor gating",
+    )
+
+    # 46. Python RelayTunnel <-> Swift NativeRelayHost wire-protocol parity (headers & body/chunk/upload limits)
+    relay_access_py = read("Apps/MacApp/Access/relay_access.py")
+    native_relay_swift = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/NativeRelayHost.swift")
+    for violation in _find_relay_host_parity_violations(relay_access_py, native_relay_swift):
+        FAILURES.append(f"Relay host parity: {violation}")
+
+    # 47. Life Pulse proactive engagement producer <-> aggregator exhaustiveness guard
+    life_pulse_py = read("Apps/MacApp/Context/life_pulse.py")
+    for violation in _find_life_pulse_engagement_exhaustiveness_violations(life_pulse_py):
+        FAILURES.append(f"Life Pulse engagement exhaustiveness: {violation}")
+
+    # 48. Repo-wide Swift & Kotlin lossy float timestamp-cursor formatting sweep (<=6 decimals breaks delta sync)
+    cursor_format_violations: list[str] = []
+    for client_root, ext in (
+        (ROOT / "Apps", "*.swift"),
+        (ROOT / "Packages", "*.swift"),
+        (ROOT / "Apps" / "AndroidApp" / "app" / "src" / "main", "*.kt"),
+    ):
+        if not client_root.is_dir():
+            continue
+        for src_file in sorted(client_root.rglob(ext)):
+            if ".build" in src_file.parts:
+                continue
+            rel_path = src_file.relative_to(ROOT).as_posix()
+            cursor_format_violations.extend(
+                _find_lossy_float_timestamp_cursor_violations(
+                    src_file.read_text(encoding="utf-8"),
+                    rel_path,
+                )
+            )
+    for violation in cursor_format_violations:
+        FAILURES.append(f"Timestamp cursor precision: {violation}")
 
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)
