@@ -99,6 +99,25 @@ class VoiceCallTests(unittest.TestCase):
         self.calls.mac.return_value = {"status": "unverified", "marked": True}
         self.assertNotIn("框出来", navigate(self.calls, self.call, messages, 3))
 
+    def test_counted_scroll_routes_once_and_reports_only_verified_steps(self):
+        self.assertEqual(navigation_command("我让你往下滚动。"), ("down", ""))
+        self.assertEqual(navigation_command("你往上翻三次。"), ("up", "3"))
+        self.assertIsNone(navigation_command("不要往下滑3下。"))
+        messages = [{"role": "user", "content": "你往下滑3下。"}]
+        self.calls.mac.return_value = {"status": "moved", "completed": 3}
+        self.assertIn("滚动了3下", navigate(self.calls, self.call, messages, 4))
+        self.calls.mac.assert_called_once()
+        request = self.calls.mac.call_args.args[1]
+        self.assertEqual((request["command"], request["count"]), ("down", 3))
+        self.calls.mac.return_value = {"status": "unverified", "completed": 1}
+        self.assertIn("滚动了1下", navigate(self.calls, self.call, messages, 5))
+        self.calls.mac.reset_mock()
+        self.assertIn("五下", navigate(self.calls, self.call, [{"role": "user", "content": "往下滑10次"}], 6))
+        self.calls.mac.assert_not_called()
+        for invalid in [0, -1, True, 6, "3"]:
+            with self.assertRaises(ValueError):
+                navigate_window(None, self.call, {"command": "down", "count": invalid})
+
     def test_navigation_receipt_and_replay_identity(self):
         messages = [{"role": "user", "content": "再往下翻"}]
         self.calls.mac.return_value = {"status": "unverified"}

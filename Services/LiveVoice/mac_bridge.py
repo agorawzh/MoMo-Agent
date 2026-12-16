@@ -199,7 +199,7 @@ def window_request(data, call, action, **args):
     async def invoke():
         return await asyncio.wait_for(native_request(data, dict(
             op="voice-bridge", actor="voice", call=call, action=action, **args
-        )), timeout=2.5)
+        )), timeout=4.0 if action == "navigate" and args.get("count", 1) > 1 else 2.5)
 
     try:
         return asyncio.run(invoke())
@@ -248,6 +248,9 @@ def browse_step(data, call, body):
 def navigate_window(data, call, body):
     command = body.get("command")
     target = body.get("target", "")
+    count = body.get("count", 1)
+    if type(count) is not int or not 1 <= count <= 5 or (count > 1 and command not in ("up", "down")):
+        raise ValueError("Invalid scroll count")
     if command not in ("pause", "up", "down", "find") or not isinstance(target, str):
         raise ValueError("Invalid navigation command")
     if command == "find" and not 2 <= len(target.strip()) <= 80:
@@ -258,7 +261,7 @@ def navigate_window(data, call, body):
     if command == "pause":
         return window_request(data, call, "pause", revision=revision)
     return window_request(data, call, "navigate", command=command, target=target,
-                          operation=str(uuid.UUID(body["operation"])), revision=revision)
+                          operation=str(uuid.UUID(body["operation"])), revision=revision, count=count)
 
 
 def observe_window(data, call, revision):

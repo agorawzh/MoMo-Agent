@@ -37,7 +37,7 @@ SYSTEM = (
 
 _REQUEST_PREFIX = re.compile(
     r"^(?:(?:嗯|呃|那个|好的?|[Mm]o[Mm]o|默默|莫莫)[，, ]*)*"
-    r"(?:我(?:需要|想要|想|希望)(?:让|请)?)?"
+    r"(?:我(?:需要|想要|想|希望|让)(?:让|请)?)?"
     r"(?:请你|麻烦你|麻烦|请|你)?(?:帮我|给我|帮忙)?[，, ]*"
 )
 _WINDOW_PREFIX = re.compile(
@@ -56,6 +56,11 @@ def navigation_command(question):
         return "pause", ""
     if re.search(r"不要|不用|别|不许|不想|如果|假如|比如|他说|她说|怎么|能否|[?？]", text):
         return None
+    counted = re.fullmatch(r"再?(?:往|向)?(上|下)(?:翻动?|滚动?|滑动?|移)\s*(\d{1,3}|[一二两三四五六七八九十])\s*(?:下|次|页)(?:吧|呀)?", text)
+    if counted:
+        number = counted[2].replace("两", "二")
+        count = int(number) if number.isdecimal() else "一二三四五六七八九十".index(number) + 1
+        return ("down" if counted[1] == "下" else "up"), str(count) if count != 1 else ""
     move = re.fullmatch(r"再?(?:往|向)?(上|下)(?:翻动?|滚动?|滑动?|移)(?:一?[点页下段]|一点点|一些|一小段)?儿?(?:吧|呀)?", text)
     if not move:
         move = re.fullmatch(r"(?:回到|翻到|翻|返回)?(上|下)一(?:段|页)(?:吧)?", text)
@@ -74,24 +79,37 @@ def navigate(calls, call_id, messages, turn_id):
     if not parsed:
         return None
     command, target = parsed
+    count = 1
+    if command in ("up", "down") and target:
+        count, target = int(target), ""
+        if not 1 <= count <= 5:
+            return "一次可以滚动一到五下，请告诉我滚几下。"
     operation = review_tool.operation_id(call_id, messages, turn_id)
     try:
         result = calls.mac("/desktop/navigate", {"id": call_id, "operation": operation,
-                                                "command": command, "target": target})
+                                                "command": command, "target": target, "count": count})
     except (OSError, ValueError):
         calls.journal(call_id).event("window_navigation", command=command, status="unavailable")
         return "暂时无法确认电脑操作的状态，请检查 Mac。"
     status = result.get("status") if isinstance(result, dict) else None
     marked = isinstance(result, dict) and result.get("marked") is True
     visual = result.get("visual") if isinstance(result, dict) else None
+    completed = result.get("completed", 0) if isinstance(result, dict) else 0
     calls.journal(call_id).event("window_navigation", command=command, status=status,
-                                 marked=marked, visual=visual)
+                                 marked=marked, visual=visual, count=count, completed=completed)
     if status == "private":
         if command in ("up", "down"):
             return "请先在通话页共享 Mac 整屏，选择允许滚动与定位。"
         return None
     if command == "find" and marked and status in ("visible", "moved"):
         return "找到了，我在 Mac 上框出来了。"
+    if count > 1 and completed:
+        direction = "下" if command == "down" else "上"
+        if completed == count and status == "moved":
+            return f"已往{direction}滚动了{completed}下。"
+        return f"确认往{direction}滚动了{completed}下，后面的移动没能确认。"
+    if count > 1 and status == "moved":
+        return "页面已移动，但没能确认次数。"
     if status == "moved":
         return {"down": "已往下翻了一点。", "up": "已往上翻了一点。", "find": "找到了，已经滚到那里了。"}[command]
     return {
