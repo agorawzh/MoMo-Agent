@@ -15,6 +15,7 @@ struct LiveVoiceCredentials: Codable {
     let token: String
     let expiresAt: TimeInterval
     var retainAudio: Bool?
+    var windowProof: String?
 
     static let retainAudioPreference = "liveVoice.retainDiagnosticAudio"
 

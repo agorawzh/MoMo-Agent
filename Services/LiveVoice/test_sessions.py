@@ -8,7 +8,7 @@ import wave
 import time
 from unittest.mock import Mock, patch
 
-from callback import Handler
+from callback import Handler, observe_if_requested
 from sessions import Calls, CallError
 
 
@@ -35,6 +35,33 @@ class VoiceCallTests(unittest.TestCase):
         self.calls.mac = Mock(return_value={"ready": True})
         self.calls.api = Mock(return_value={"agent_id": "test-agent"})
         self.call = str(uuid.uuid4())
+
+    def test_window_proof_is_scoped_and_only_advertised_after_mac_registration(self):
+        import hashlib
+
+        self.assertEqual(self.calls.window_credentials(self.call), {})
+        self.calls.mac.return_value = {"status": "ready"}
+        proof = self.calls.window_credentials(self.call)["windowProof"]
+        self.calls.mac.assert_called_with("/desktop/open", {
+            "id": self.call, "digest": hashlib.sha256(proof.encode()).hexdigest(),
+        })
+        self.assertEqual(proof, self.calls.window_credentials(self.call)["windowProof"])
+        self.assertNotEqual(proof, self.calls.window_credentials(str(uuid.uuid4()))["windowProof"])
+        self.calls.mac.side_effect = OSError("offline")
+        self.assertEqual(self.calls.window_credentials(self.call), {})
+
+    @patch("callback.review_tool.model")
+    def test_only_explicit_read_decision_uses_current_window_revision(self, model):
+        messages = [{"role": "user", "content": "现在呢？"}]
+        for content in ("0", "yes", None):
+            model.return_value = {"content": content}
+            self.assertIsNone(observe_if_requested(self.calls, self.call, messages, "scope"))
+        self.calls.mac.assert_not_called()
+        model.return_value = {"content": "1"}
+        self.calls.mac.return_value = {"status": "window_changed"}
+        result = observe_if_requested(self.calls, self.call, messages, "scope")
+        self.assertEqual(result["status"], "window_changed")
+        self.calls.mac.assert_called_once_with("/desktop/observe", {"id": self.call, "revision": "scope"})
 
     def test_repeated_start_and_stop_share_one_agent(self):
         first = self.calls.start(self.call)

@@ -41,7 +41,20 @@ public struct DesktopInput: Encodable, Sendable {
     }
 }
 
+public struct VoiceWindowReply: Decodable, Sendable {
+    public let status: String
+    public let app: String?
+    public let title: String?
+}
+
 extension AgentClient {
+    public func voiceWindow(call: UUID, proof: String, revision: UUID, action: String) async throws -> VoiceWindowReply {
+        let data = try JSONEncoder().encode(["call": call.uuidString.lowercased(), "proof": proof,
+                                            "revision": revision.uuidString.lowercased(), "action": action])
+        let reply = try await request(path: ["desktop", "v1", "voice-window"], method: "POST", body: data)
+        return try JSONDecoder().decode(VoiceWindowReply.self, from: reply)
+    }
+
     public func acknowledgeDesktopFrame(_ picture: DesktopPicture) async throws {
         struct Receipt: Encodable { let stream_id: String; let sequence: Int }
         _ = try await request(path: ["desktop", "v1", "frame-ack"], method: "POST",

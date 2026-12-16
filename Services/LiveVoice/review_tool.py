@@ -202,7 +202,7 @@ def is_selection(text):
     )
 
 
-def model(http, messages, **options):
+def model(http, messages, *, timeout=30, **options):
     from urllib.request import Request
 
     body = {
@@ -219,7 +219,7 @@ def model(http, messages, **options):
         data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json"},
     )
-    with http.open(req, timeout=30) as res:
+    with http.open(req, timeout=timeout) as res:
         return json.load(res)["choices"][0]["message"]
 
 

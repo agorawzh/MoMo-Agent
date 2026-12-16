@@ -1,6 +1,7 @@
 """Local-only voice context and conversation import, reached through a reverse SSH forward."""
 
 import argparse
+import asyncio
 from contextlib import closing, contextmanager
 import datetime
 import hashlib
@@ -192,6 +193,33 @@ class Archive:
             return store.append_assistant(key, ("核对结果已更新。\n\n" if previous else "") + text, time.time(), run_id=run)
 
 
+def window_request(data, call, action, **args):
+    from desktop_control import native_request
+
+    async def invoke():
+        return await asyncio.wait_for(native_request(data, dict(
+            op="voice-bridge", actor="voice", call=call, action=action, **args
+        )), timeout=2.5)
+
+    try:
+        return asyncio.run(invoke())
+    except (OSError, ValueError):
+        return {"status": "unavailable"}
+
+
+def window_status(data, call):
+    grant = window_request(data, call, "status")
+    if grant.get("status") != "shared":
+        return None
+    path = data / "access/devices.sqlite3"
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as db:
+            paired = db.execute("SELECT 1 FROM devices WHERE id=? AND state='approved'", (grant["viewer"],)).fetchone()
+    except sqlite3.Error:
+        return None
+    return grant["revision"] if paired else None
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
@@ -215,8 +243,20 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError
             body = json.loads(self.rfile.read(length))
             if self.path == "/ready":
-                return self.send(200, {"ready": True, "meeting_reviews": self.server.reviews is not None})
+                return self.send(200, {"ready": True, "desktop_observe": True, "meeting_reviews": self.server.reviews is not None})
             call = str(uuid.UUID(body["id"]))
+            data = self.server.archive.data
+            if self.path == "/desktop/open":
+                return self.send(200, window_request(data, call, "open", digest=body["digest"]))
+            if self.path == "/desktop/close":
+                return self.send(200, window_request(data, call, "close"))
+            if self.path == "/desktop/observe":
+                revision = window_status(data, call)
+                if revision and revision == body.get("revision"):
+                    result = window_request(data, call, "observe", revision=revision)
+                    if window_status(data, call) == revision:
+                        return self.send(200, result)
+                return self.send(200, {"status": "unavailable"})
             if self.path == "/tasks/review-meeting-commitments" and self.server.reviews:
                 result = self.server.reviews.admit(body)
             elif self.path == "/tasks/cancel-meeting-review" and self.server.reviews:
@@ -232,6 +272,8 @@ class Handler(BaseHTTPRequestHandler):
                 ):
                     raise ValueError
                 result = self.server.archive.context(call, q)
+                if body.get("window_status"):
+                    result["window_revision"] = window_status(data, call)
             elif self.path == "/history":
                 entries = body["contents"]
                 if not isinstance(entries, list) or not all(
