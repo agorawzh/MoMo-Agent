@@ -2,7 +2,7 @@ import AppKit
 import ApplicationServices
 import CryptoKit
 
-/// One live call, one explicitly selected AX window. Never accepts input events.
+/// One live call and one explicitly selected window. Navigation needs a separate opt-in.
 @MainActor
 final class VoiceWindow {
     private var call = ""
@@ -13,14 +13,23 @@ final class VoiceWindow {
     private var epoch = -1
     private var expires = ContinuousClock.now
     private var confirmed = false
+    private var canNavigate = false
+    private var pending: Task<String, Never>?
+    private var receipts: [String: String] = [:]
+
+    private func pause() {
+        canNavigate = false
+        pending?.cancel()
+    }
 
     private func clear() {
+        pause()
         window = nil
         revision = nil
         confirmed = false
     }
 
-    func handle(_ request: [String: Any], lease: () throws -> [String: Any]) async throws -> [String: Any] {
+    func handle(_ request: [String: Any], directory: URL, lease: () throws -> [String: Any]) async throws -> [String: Any] {
         let denied = ["status": "unavailable"]
         guard let id = request["call"] as? String, UUID(uuidString: id) != nil,
               let action = request["action"] as? String else { return denied }
@@ -28,6 +37,7 @@ final class VoiceWindow {
         if bridge, action == "open", let hash = request["digest"] as? String, hash.count == 64 {
             if call != id || digest != hash {
                 clear()
+                receipts.removeAll()
                 viewer = nil
                 call = id
                 digest = hash
@@ -43,14 +53,40 @@ final class VoiceWindow {
         }
         if .now >= expires { clear() }
         if bridge, action == "status" {
-            return ["status": confirmed ? "shared" : "private", "viewer": viewer ?? "", "revision": revision ?? ""]
+            return ["status": confirmed ? "shared" : "private", "viewer": viewer ?? "", "revision": revision ?? "",
+                    "navigation": canNavigate]
         }
         let current = try lease()
         let available = current["owner"] as? String == "agent" && current["agent_work"] == nil
         if bridge {
-            guard action == "observe", confirmed, let source = window, let token = revision,
+            guard confirmed, let source = window, let token = revision,
                   request["revision"] as? String == token else { return denied }
+            if action == "pause" {
+                pause()
+                _ = await pending?.value
+                return ["status": "paused"]
+            }
             guard available, current["epoch"] as? Int == epoch else { return ["status": "busy"] }
+            if action == "navigate" {
+                guard let command = request["command"] as? String, ["up", "down", "find"].contains(command),
+                      let operation = request["operation"] as? String, UUID(uuidString: operation) != nil else { return denied }
+                if let previous = receipts[operation] { return ["status": previous] }
+                guard canNavigate else { return ["status": "read_only"] }
+                guard pending == nil else { return ["status": "busy"] }
+                let target = request["target"] as? String ?? ""
+                guard command != "find" || (2...80).contains(target.count) else { return denied }
+                receipts[operation] = "busy"
+                let task = Task.detached(priority: .userInitiated) { [epoch, expires] in
+                    source.navigate(command, target: target, directory: directory, epoch: epoch, expires: expires)
+                }
+                pending = task
+                let result = await task.value
+                pending = nil
+                guard call == id, token == revision, confirmed, .now < expires else { return denied }
+                receipts[operation] = result
+                return ["status": result]
+            }
+            guard action == "observe" else { return denied }
             let observation = await Task.detached(priority: .userInitiated) { source.read() }.value
             let final = try lease()
             guard call == id, token == revision, confirmed, .now < expires,
@@ -66,8 +102,16 @@ final class VoiceWindow {
               SHA256.hash(data: Data(proof.utf8)).map({ String(format: "%02x", $0) }).joined() == digest,
               let token = request["revision"] as? String else { return denied }
         if action == "revoke" {
-            if token == revision { clear() }
+            if token == revision {
+                clear()
+                _ = await pending?.value
+            }
             return ["status": "private"]
+        }
+        if action == "pause", token == revision, confirmed {
+            pause()
+            _ = await pending?.value
+            return ["status": "paused"]
         }
         guard available, let version = current["epoch"] as? Int else { return ["status": "busy"] }
         guard AXIsProcessTrusted() else { return ["status": "permission"] }
@@ -82,14 +126,16 @@ final class VoiceWindow {
             window = candidate
             return ["status": "preview", "app": candidate.app, "title": candidate.title]
         }
-        guard action == "allow", token == revision, epoch == version, let source = window else { return denied }
+        guard action == "allow" || action == "allow_navigation", token == revision, epoch == version,
+              let source = window else { return denied }
         if !confirmed {
             let matches = await Task.detached { source.isCurrent(checkTitle: true) }.value
             guard matches, call == id, token == revision, .now < expires else { return ["status": "window_changed"] }
             confirmed = true
+            canNavigate = action == "allow_navigation"
             expires = .now.advanced(by: .seconds(120))
         }
-        return ["status": "shared", "app": source.app]
+        return ["status": canNavigate ? "shared_navigation" : "shared", "app": source.app]
     }
 }
 
@@ -143,6 +189,129 @@ private final class WindowText: @unchecked Sendable {
         guard AXValueGetValue(position as! AXValue, .cgPoint, &point),
               AXValueGetValue(size as! AXValue, .cgSize, &dimensions) else { return nil }
         return CGRect(origin: point, size: dimensions)
+    }
+
+    private struct ScrollArea {
+        let element: AXUIElement
+        let frame: CGRect
+        let bar: AXUIElement?
+        var position: Double? {
+            guard let bar else { return nil }
+            return (attribute(bar, "AXValue") as? NSNumber)?.doubleValue
+        }
+    }
+
+    private static func scrollArea(_ node: AXUIElement, in window: CGRect) -> ScrollArea? {
+        guard let frame = bounds(node), frame.intersects(window), frame.height > 60 else { return nil }
+        var bar: AXUIElement?
+        if let raw = attribute(node, "AXVerticalScrollBar"), CFGetTypeID(raw) == AXUIElementGetTypeID() {
+            bar = (raw as! AXUIElement)
+        }
+        return ScrollArea(element: node, frame: frame.intersection(window), bar: bar)
+    }
+
+    private func commit(_ action: () -> AXError, directory: URL, epoch: Int,
+                        expires: ContinuousClock.Instant) -> String? {
+        // Serialize the single AX mutation with phone takeover and SuperAgent's lease.
+        let lock = open(directory.appendingPathComponent("lease.lock").path, O_CREAT | O_RDWR, 0o600)
+        guard lock >= 0 else { return "busy" }
+        defer { close(lock) }
+        guard flock(lock, LOCK_EX | LOCK_NB) == 0 else { return "busy" }
+        defer { flock(lock, LOCK_UN) }
+        let file = directory.appendingPathComponent("lease.json")
+        if FileManager.default.fileExists(atPath: file.path) {
+            guard let data = try? Data(contentsOf: file),
+                  let state = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  state["owner"] as? String == "agent", state["epoch"] as? Int == epoch,
+                  state["agent_work"] == nil else { return "busy" }
+        } else if epoch != 0 { return "busy" }
+        guard !Task.isCancelled, .now < expires else { return "paused" }
+        let result = action()
+        if result == .cannotComplete { return "unverified" }
+        return result == .success ? nil : "unsupported"
+    }
+
+    func navigate(_ command: String, target: String, directory: URL, epoch: Int,
+                  expires: ContinuousClock.Instant) -> String {
+        guard let start = Self.focused(), CFEqual(element, start.element),
+              let window = Self.bounds(element) else { return "window_changed" }
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(1400))
+        let finding = command == "find"
+        var stack: [(AXUIElement, ScrollArea?)] = [(element, nil)]
+        var areas = [ScrollArea]()
+        var matches: [(AXUIElement, ScrollArea)] = []
+        var visited = 0
+        while let (node, parent) = stack.popLast() {
+            guard !Task.isCancelled else { return "paused" }
+            visited += 1
+            guard visited <= 1800, .now < deadline else { return "incomplete" }
+            guard let role = Self.attribute(node, "AXRole") as? String,
+                  !["AXToolbar", "AXMenuBar", "AXTextField", "AXSecureTextField", "AXComboBox"].contains(role)
+            else { continue }
+            var area = parent
+            if role == "AXScrollArea" {
+                guard let candidate = Self.scrollArea(node, in: window) else { continue }
+                areas.append(candidate)
+                if !finding { continue }
+                area = candidate
+            }
+            if finding, let area, role == "AXStaticText",
+               let text = Self.attribute(node, "AXValue") as? String,
+               Self.clean(text, limit: 1000).localizedStandardContains(target) {
+                matches.append((node, area))
+                if matches.count > 1 { return "ambiguous" }
+            }
+            if ["AXStaticText", "AXTextArea", "AXButton", "AXScrollBar"].contains(role) { continue }
+            let children = Self.attribute(node, "AXChildren") as? [AXUIElement] ?? []
+            guard children.count <= 1800 else { return "incomplete" }
+            for child in children.reversed() { stack.append((child, area)) }
+        }
+        guard start.isCurrent(checkTitle: true) else { return "window_changed" }
+        if finding {
+            guard let (node, area) = matches.first, let frame = Self.bounds(node) else { return "not_found" }
+            if area.frame.intersects(frame) { return "visible" }
+            let error = commit({
+                AXUIElementPerformAction(node, "AXScrollToVisible" as CFString)
+            }, directory: directory, epoch: epoch, expires: expires)
+            if let error { return error }
+            return start.verify {
+                guard let updated = Self.bounds(node),
+                      let text = Self.attribute(node, "AXValue") as? String else { return false }
+                return area.frame.intersects(updated) && text.localizedStandardContains(target)
+            }
+        }
+        let sorted = areas.filter { $0.bar != nil }.sorted {
+            $0.frame.width * $0.frame.height > $1.frame.width * $1.frame.height
+        }
+        guard let area = sorted.first, let bar = area.bar, let position = area.position,
+              (0...1).contains(position) else { return "unsupported" }
+        if sorted.count > 1, sorted[1].frame.width * sorted[1].frame.height > area.frame.width * area.frame.height * 0.8 {
+            return "ambiguous"
+        }
+        let direction = command == "down" ? 1.0 : -1.0
+        let children = Self.attribute(area.element, "AXContents") as? [AXUIElement] ?? []
+        let height = children.compactMap { Self.bounds($0)?.height }.max() ?? 0
+        let step = height > area.frame.height ? area.frame.height * 0.65 / (height - area.frame.height) : 0.08
+        let next = min(1, max(0, position + direction * step))
+        guard next != position else { return "boundary" }
+        guard start.isCurrent(checkTitle: true), area.position == position else { return "window_changed" }
+        let error = commit({
+            AXUIElementSetAttributeValue(bar, "AXValue" as CFString, NSNumber(value: next))
+        }, directory: directory, epoch: epoch, expires: expires)
+        if let error { return error }
+        return start.verify {
+            guard let updated = area.position else { return false }
+            return (updated - position) * direction > 0
+        }
+    }
+
+    private func verify(_ moved: () -> Bool) -> String {
+        for _ in 0..<5 {
+            if Task.isCancelled { return "unverified" }
+            Thread.sleep(forTimeInterval: 0.05)
+            if moved() { return isCurrent(checkTitle: true) ? "moved" : "unverified" }
+        }
+        return "unverified"
     }
 
     func read() -> (title: String, text: String)? {

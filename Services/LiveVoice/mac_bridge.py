@@ -220,6 +220,22 @@ def window_status(data, call):
     return grant["revision"] if paired else None
 
 
+def navigate_window(data, call, body):
+    command = body.get("command")
+    target = body.get("target", "")
+    if command not in ("pause", "up", "down", "find") or not isinstance(target, str):
+        raise ValueError("Invalid navigation command")
+    if command == "find" and not 2 <= len(target.strip()) <= 80:
+        raise ValueError("Invalid search text")
+    revision = window_status(data, call)
+    if not revision:
+        return {"status": "private"}
+    if command == "pause":
+        return window_request(data, call, "pause", revision=revision)
+    return window_request(data, call, "navigate", command=command, target=target,
+                          operation=str(uuid.UUID(body["operation"])), revision=revision)
+
+
 def observe_window(data, call, revision):
     unavailable = {"status": "unavailable"}
     if not revision or window_status(data, call) != revision:
@@ -269,6 +285,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, window_request(data, call, "close"))
             if self.path == "/desktop/observe":
                 return self.send(200, observe_window(data, call, body.get("revision")))
+            if self.path == "/desktop/navigate":
+                return self.send(200, navigate_window(data, call, body))
             if self.path == "/tasks/review-meeting-commitments" and self.server.reviews:
                 result = self.server.reviews.admit(body)
             elif self.path == "/tasks/cancel-meeting-review" and self.server.reviews:

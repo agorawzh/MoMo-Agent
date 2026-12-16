@@ -10,6 +10,13 @@ private struct WindowShareButton: View {
             if let notice = share.notice {
                 Text(notice).phoneText(.caption).foregroundStyle(MoMoPalette.muted)
             }
+            if share.navigationGranted {
+                Button("暂停操作", systemImage: "pause.circle.fill") { share.request("pause") }
+                    .buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
+                    .tint(MoMoPalette.ink).foregroundStyle(MoMoPalette.canvas)
+                    .disabled(share.busy)
+                    .accessibilityIdentifier("assistant.liveVoice.pauseNavigation")
+            }
             Button {
                 share.request(share.sharedApp == nil ? "preview" : "revoke")
             } label: {
@@ -28,10 +35,11 @@ private struct WindowShareButton: View {
         .alert("共享这个窗口？", isPresented: Binding(get: { share.preview != nil }, set: {
             if !$0 { share.preview = nil }
         }), presenting: share.preview) { _ in
-            Button("共享 2 分钟") { share.request("allow") }
+            Button("仅查看") { share.request("allow") }
+            Button("允许滚动与定位") { share.request("allow_navigation") }
             Button("取消", role: .cancel) {}
         } message: { target in
-            Text("\(target.app ?? "Mac") · \(target.title ?? "")\n提问时，MoMo 可将这个窗口的标题和部分文字发送给语音模型，包括同窗口切换后的标签页。通话内容会保存到聊天。可随时停止共享。")
+            Text("\(target.app ?? "Mac") · \(target.title ?? "")\n共享 2 分钟，包含同窗口切换后的标签页。提问时会将标题和部分文字发送给语音模型，通话会保存到聊天。允许操作后，可说「往下翻一点」「找到路线图」或「停」。")
         }
     }
 }
