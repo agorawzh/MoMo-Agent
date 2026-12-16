@@ -8,7 +8,7 @@ import wave
 import time
 from unittest.mock import Mock, patch
 
-from callback import Handler, attach_observation, navigate, navigation_command, observe_if_requested
+from callback import Handler, attach_observation, navigate, navigation_command, observe_if_requested, screen_reply
 from mac_bridge import navigate_window, observe_window
 from sessions import Calls, CallError
 
@@ -150,6 +150,50 @@ class VoiceCallTests(unittest.TestCase):
         status.side_effect = ["current", None]
         self.assertEqual(observe_window(None, self.call, "current"), {"status": "unavailable"})
         read.assert_called_once()
+
+    @patch("callback.review_tool.model", return_value={"content": "0"})
+    def test_screen_check_uses_fresh_frame_even_after_greeting_or_previous_denial(self, model):
+        for question in ["你能看到我的屏幕吗现在？", "我已经共享了呀。", "现在能看见我的桌面了吗？"]:
+            messages = [{"role": "user", "content": "在吗？"},
+                        {"role": "assistant", "content": "还没有收到共享的屏幕。"},
+                        {"role": "user", "content": question}]
+            journal = Mock()
+            self.calls.mac.return_value = {"scope": "display", "status": "ok", "jpeg": "YWJj"}
+            context = {"window_access": "shared", "window_revision": "scope"}
+            answer = screen_reply(self.calls, self.call, messages, context, journal)
+            self.assertIn("收到了", answer)
+            self.calls.mac.assert_called_with("/desktop/observe", {"id": self.call, "revision": "scope"})
+            self.assertNotIn("YWJj", str(journal.mock_calls))
+            self.assertNotIn("window_revision", context)
+        self.assertEqual(self.calls.mac.call_count, 3)
+        model.assert_not_called()
+
+    @patch("callback.review_tool.model", return_value={"content": "1"})
+    def test_screen_confirmation_distinguishes_permission_capture_and_refusal(self, model):
+        messages = [{"role": "user", "content": "我已经共享了呀"}]
+        for access in ["private", "unavailable", "revoked"]:
+            context = {"window_access": access, "window_revision": None}
+            answer = screen_reply(self.calls, self.call, messages, context, Mock())
+            self.assertNotIn("能看到了", answer)
+        for question in ["别看我的屏幕", "他说你能看到我的屏幕吗", "如果我已经共享了呢？"]:
+            context = {"window_access": "shared", "window_revision": "scope"}
+            self.assertIsNone(screen_reply(self.calls, self.call, [{"role": "user", "content": question}], context, Mock()))
+        self.calls.mac.assert_not_called()
+        for status in ["capture_failed", "locked", "unavailable", "ok"]:
+            self.calls.mac.return_value = {"scope": "display", "status": status}
+            answer = screen_reply(self.calls, self.call, messages, {"window_revision": "scope"}, Mock())
+            self.assertNotIn("能看到了", answer)
+        model.assert_not_called()
+
+    @patch("callback.review_tool.model", return_value={"content": "0"})
+    def test_screen_content_question_still_reaches_multimodal_answer(self, model):
+        messages = [{"role": "user", "content": "你能看到我的屏幕上有什么吗？"}]
+        self.calls.mac.return_value = {"scope": "display", "status": "ok", "jpeg": "YWJj"}
+        context = {"window_revision": "scope"}
+        self.assertIsNone(screen_reply(self.calls, self.call, messages, context, Mock()))
+        self.assertEqual(messages[-1]["content"][0]["type"], "image_url")
+        self.assertEqual(context["desktop_share"], "shared")
+        model.assert_not_called()
 
     def test_display_image_is_scoped_to_the_current_qwen_turn(self):
         original = [{"role": "user", "content": "现在呢？"}]
