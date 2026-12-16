@@ -18,6 +18,7 @@ final class VoiceWindow {
     private var confirmed = false
     private var canNavigate = false
     private var canBrowse = false
+    private var computer: VoiceComputer?
     private var browse: BrowseAgent?
     private var browseWindow: WindowText?
     private var startedGoals = Set<UUID>()
@@ -45,6 +46,8 @@ final class VoiceWindow {
     }
 
     private func pause() {
+        computer?.stop("已暂停电脑操作")
+        computer = nil
         stopBrowsing()
         canBrowse = false
         canNavigate = false
@@ -88,9 +91,10 @@ final class VoiceWindow {
             return ["status": "closed"]
         }
         if .now >= expires { clear() }
+        if computer?.stopped == true { pause() }
         if bridge, action == "status" {
             return ["status": confirmed ? "shared" : "private", "viewer": viewer ?? "", "revision": revision ?? "",
-                    "navigation": canNavigate, "browse": canBrowse]
+                    "navigation": canNavigate, "browse": canBrowse, "computer": computer?.stopped == false]
         }
         let current = try lease()
         let available = current["owner"] as? String == "agent" && current["agent_work"] == nil
@@ -109,6 +113,16 @@ final class VoiceWindow {
                     _ = await pending?.value
                 }
                 return ["status": "cancelled"]
+            }
+            if action == "computer", let computer, wholeDisplay, canNavigate {
+                guard available, current["epoch"] as? Int == epoch, pending == nil, WindowText.unlocked else {
+                    pause()
+                    return ["status": "stopped"]
+                }
+                let response = await computer.exchange(request)
+                guard call == id, revision == token, self.computer === computer, .now < expires,
+                      WindowText.unlocked else { return denied }
+                return response
             }
             guard available, current["epoch"] as? Int == epoch else { return ["status": "busy"] }
             guard WindowText.unlocked else { return ["status": "locked"] }
@@ -264,6 +278,13 @@ final class VoiceWindow {
             _ = await pending?.value
             return ["status": "paused"]
         }
+        if ["review", "approve", "decline"].contains(action) {
+            guard token == revision, confirmed, let computer, !computer.stopped else { return ["status": "paused"] }
+            let reply = await computer.phone(action, requestID: request["request_id"] as? String)
+            guard call == id, token == revision, self.computer === computer, .now < expires else { return denied }
+            if reply["status"] as? String == "paused" { pause() }
+            return reply
+        }
         guard available, let version = current["epoch"] as? Int else { return ["status": "busy"] }
         guard WindowText.unlocked else { return ["status": "locked"] }
         if action == "preview" || action == "preview_display" {
@@ -283,7 +304,7 @@ final class VoiceWindow {
             window = candidate
             return ["status": "preview", "app": candidate.app, "title": candidate.title]
         }
-        guard action == "allow" || action == "allow_navigation" || (action == "allow_browse" && wholeDisplay),
+        guard action == "allow" || action == "allow_navigation" || (["allow_browse", "allow_computer"].contains(action) && wholeDisplay),
               token == revision, epoch == version else { return denied }
         if !confirmed {
             if action != "allow" && !AXIsProcessTrusted() { return ["status": "permission"] }
@@ -297,9 +318,23 @@ final class VoiceWindow {
             confirmed = true
             canBrowse = action == "allow_browse"
             canNavigate = action == "allow_navigation" || canBrowse
+            if action == "allow_computer" {
+                canNavigate = true
+                computer = VoiceComputer { [weak self] in
+                    guard let self, self.confirmed, self.revision == token, self.call == id, self.canNavigate,
+                          .now < self.expires, WindowText.unlocked, AXIsProcessTrusted(),
+                          CGPreflightScreenCaptureAccess() else { return false }
+                    let file = directory.appendingPathComponent("lease.json")
+                    guard FileManager.default.fileExists(atPath: file.path) else { return version == 0 }
+                    guard let data = try? Data(contentsOf: file),
+                          let state = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+                    return state["owner"] as? String == "agent" && state["epoch"] as? Int == version && state["agent_work"] == nil
+                }
+            }
             if canNavigate || !wholeDisplay { prepareWebContent() }
             expires = .now.advanced(by: .seconds(120))
         }
+        if computer != nil { return ["status": "shared_computer", "app": "Mac · 跨应用", "scope": "display"] }
         return ["status": canNavigate ? "shared_navigation" : "shared", "app": window?.app ?? "Mac 整屏",
                 "scope": wholeDisplay ? "display" : "window"]
     }

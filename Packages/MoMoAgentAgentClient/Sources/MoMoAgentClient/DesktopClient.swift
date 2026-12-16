@@ -46,12 +46,18 @@ public struct VoiceWindowReply: Decodable, Sendable {
     public let app: String?
     public let title: String?
     public let scope: String?
+    public let reviewID: UUID?
+    public let commands: String?
+    public let previewJPEG: String?
 }
 
 extension AgentClient {
-    public func voiceWindow(call: UUID, proof: String, revision: UUID, action: String) async throws -> VoiceWindowReply {
-        let data = try JSONEncoder().encode(["call": call.uuidString.lowercased(), "proof": proof,
-                                            "revision": revision.uuidString.lowercased(), "action": action])
+    public func voiceWindow(call: UUID, proof: String, revision: UUID, action: String,
+                            requestID: UUID? = nil) async throws -> VoiceWindowReply {
+        var payload = ["call": call.uuidString.lowercased(), "proof": proof,
+                       "revision": revision.uuidString.lowercased(), "action": action]
+        payload["request_id"] = requestID?.uuidString.lowercased()
+        let data = try JSONEncoder().encode(payload)
         let reply = try await request(path: ["desktop", "v1", "voice-window"], method: "POST", body: data)
         return try JSONDecoder().decode(VoiceWindowReply.self, from: reply)
     }

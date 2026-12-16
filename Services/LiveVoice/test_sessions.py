@@ -130,14 +130,14 @@ class VoiceCallTests(unittest.TestCase):
         self.assertNotEqual(first, self.calls.mac.call_args.args[1]["operation"])
 
     @patch("mac_bridge.window_request")
-    @patch("mac_bridge.window_status")
+    @patch("mac_bridge.window_access")
     def test_window_navigation_rejects_unpaired_unsupported_and_routes_pause(self, status, request):
-        status.return_value = None
+        status.return_value = ("private", None)
         self.assertEqual(navigate_window(None, self.call, {"command": "up"}), {"status": "private"})
         with self.assertRaises(ValueError):
             navigate_window(None, self.call, {"command": "click"})
         request.assert_not_called()
-        status.return_value = "scope"
+        status.return_value = ("shared", "scope")
         navigate_window(None, self.call, {"command": "pause"})
         request.assert_called_once_with(None, self.call, "pause", revision="scope")
 

@@ -45,6 +45,8 @@ targets:
       - path: Apps/MacApp/Desktop
         excludes: [MemoryWeb, MacAppIcon.icon]
       - path: Vendor/OpenDive/Sources/OpenDive/InkOverlay.swift
+      - path: Vendor/OpenDive/Sources/OpenDive/Companion.swift
+      - path: Vendor/OpenDive/Sources/OpenDive/Overlays.swift
       - path: Vendor/OpenDive/LICENSE
         buildPhase:
           copyFiles:

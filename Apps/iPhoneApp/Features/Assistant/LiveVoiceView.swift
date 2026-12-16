@@ -47,13 +47,39 @@ private struct WindowShareButton: View {
             Button("允许滚动与定位") { share.request("allow_navigation") }
             if share.preview?.scope == "display" {
                 Button("允许连续浏览") { share.request("allow_browse") }
+                Button("允许跨应用操作") { share.request("allow_computer") }
             }
             Button("取消", role: .cancel) {}
         } message: { target in
             if target.scope == "display" {
-                Text("共享 2 分钟。鼠标所在屏幕的截图会按需发给自部署的 Qwen，包含其他应用和通知。连续浏览可按你的目标多次截图、翻页、定位文字和打开当前 GitHub 项目的提交记录。可随时暂停。通话会保存到聊天。")
+                Text("共享 2 分钟。整屏截图会按需发给自部署的 Qwen，包含其他应用和通知。跨应用模式可打开应用、移动鼠标和滚动，点击、拖拽与输入前会在手机上确认。可随时暂停。通话会保存到聊天。")
             } else {
                 Text("\(target.app ?? "Mac") · \(target.title ?? "")\n共享 2 分钟，包含同窗口切换后的标签页。提问时会将标题和部分文字发送给语音模型，通话会保存到聊天。允许操作后，可说「往下翻一点」「找到路线图」或「停」。")
+            }
+        }
+        .task(id: share.computerGranted) { await share.watchReviews() }
+        .sheet(isPresented: Binding(get: { share.review != nil }, set: { _ in })) {
+            if let prompt = share.review, let id = prompt.reviewID {
+                VStack(spacing: 18) {
+                    Text("确认 Mac 操作").font(.headline)
+                    if let data = share.reviewImage, let image = UIImage(data: data) {
+                        Image(uiImage: image).resizable().scaledToFit()
+                            .accessibilityLabel("当前 Mac 画面")
+                    }
+                    ScrollView {
+                        Text(prompt.commands ?? "").font(.body.monospaced())
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    HStack {
+                        Button("停止", role: .destructive) { share.request("decline", requestID: id) }
+                            .buttonStyle(.bordered)
+                        Button("允许这次操作") { share.request("approve", requestID: id) }
+                            .buttonStyle(.borderedProminent).tint(MoMoPalette.ink)
+                    }
+                    .controlSize(.large).disabled(share.busy)
+                }
+                .padding()
+                .interactiveDismissDisabled()
             }
         }
     }
