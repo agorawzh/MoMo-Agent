@@ -136,7 +136,9 @@ class DesktopBridge:
             # Pairing is the durable trust decision; clients cannot supply this private IPC assertion.
             payload = dict(op=operation, actor='human', viewer=viewer, paired=True, name=device['name'])
             if operation == 'voice-window':
-                if method != 'POST' or value.get('action') not in ('preview', 'allow', 'allow_navigation', 'pause', 'revoke'):
+                if method != 'POST' or value.get('action') not in (
+                    'preview', 'preview_display', 'allow', 'allow_navigation', 'pause', 'revoke'
+                ):
                     raise ValueError('Invalid voice window operation')
                 payload.update(call=str(uuid.UUID(value['call'])), action=value['action'],
                                proof=value['proof'], revision=str(uuid.UUID(value['revision'])))

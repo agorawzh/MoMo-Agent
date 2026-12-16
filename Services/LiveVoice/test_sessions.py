@@ -8,7 +8,7 @@ import wave
 import time
 from unittest.mock import Mock, patch
 
-from callback import Handler, navigate, navigation_command, observe_if_requested
+from callback import Handler, attach_observation, navigate, navigation_command, observe_if_requested
 from mac_bridge import navigate_window, observe_window
 from sessions import Calls, CallError
 
@@ -150,6 +150,32 @@ class VoiceCallTests(unittest.TestCase):
         status.side_effect = ["current", None]
         self.assertEqual(observe_window(None, self.call, "current"), {"status": "unavailable"})
         read.assert_called_once()
+
+    def test_display_image_is_scoped_to_the_current_qwen_turn(self):
+        original = [{"role": "user", "content": "现在呢？"}]
+        turn = list(original)
+        metadata = attach_observation(turn, {"scope": "display", "status": "ok", "jpeg": "YWJj"})
+        self.assertEqual(metadata, {"scope": "display", "status": "ok"})
+        self.assertEqual(original[0]["content"], "现在呢？")
+        image, question = turn[0]["content"]
+        self.assertEqual(image["image_url"]["url"], "data:image/jpeg;base64,YWJj")
+        self.assertEqual(question["text"], "现在呢？")
+        for status in ("unavailable", "locked", "capture_failed"):
+            turn = list(original)
+            result = attach_observation(turn, {"scope": "display", "status": status, "jpeg": "YWJj"})
+            self.assertNotIn("jpeg", result)
+            self.assertEqual(turn, original)
+
+    @patch("mac_bridge.window_request")
+    @patch("mac_bridge.window_status")
+    def test_display_avoids_second_capture_and_drops_revoked_frame(self, status, read):
+        status.return_value = "scope"
+        read.return_value = {"scope": "display", "status": "ok", "jpeg": "YWJj"}
+        self.assertEqual(observe_window(None, self.call, "scope"), read.return_value)
+        read.assert_called_once()
+        status.side_effect = ["scope", None]
+        self.assertEqual(observe_window(None, self.call, "scope"), {"status": "unavailable"})
+        self.assertEqual(read.call_count, 2)
 
     def test_repeated_start_and_stop_share_one_agent(self):
         first = self.calls.start(self.call)

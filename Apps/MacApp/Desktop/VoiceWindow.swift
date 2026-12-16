@@ -4,7 +4,7 @@ import CryptoKit
 import DiveKit
 import ScreenCaptureKit
 
-/// One live call and one explicitly selected window. Navigation needs a separate opt-in.
+/// A live call can share one window or the display under the pointer.
 @MainActor
 final class VoiceWindow {
     private var call = ""
@@ -12,6 +12,7 @@ final class VoiceWindow {
     private var viewer: String?
     private var revision: String?
     private var window: WindowText?
+    private var wholeDisplay = false
     private var epoch = -1
     private var expires = ContinuousClock.now
     private var confirmed = false
@@ -29,6 +30,7 @@ final class VoiceWindow {
     private func clear() {
         pause()
         window = nil
+        wholeDisplay = false
         revision = nil
         confirmed = false
     }
@@ -63,7 +65,7 @@ final class VoiceWindow {
         let current = try lease()
         let available = current["owner"] as? String == "agent" && current["agent_work"] == nil
         if bridge {
-            guard confirmed, let source = window, let token = revision,
+            guard confirmed, let token = revision,
                   request["revision"] as? String == token else { return denied }
             if action == "pause" {
                 pause()
@@ -71,6 +73,7 @@ final class VoiceWindow {
                 return ["status": "paused"]
             }
             guard available, current["epoch"] as? Int == epoch else { return ["status": "busy"] }
+            guard WindowText.unlocked else { return ["status": "locked"] }
             if action == "navigate" {
                 guard let command = request["command"] as? String, ["up", "down", "find"].contains(command),
                       let operation = request["operation"] as? String, UUID(uuidString: operation) != nil else { return denied }
@@ -81,8 +84,10 @@ final class VoiceWindow {
                 guard command != "find" || (2...80).contains(target.count) else { return denied }
                 receipts[operation] = "busy"
                 ink.clear()
-                let task = Task.detached(priority: .userInitiated) { [epoch, expires] in
-                    await source.perform(command, target: target, directory: directory, epoch: epoch, expires: expires)
+                let task = Task.detached(priority: .userInitiated) { [epoch, expires, window, wholeDisplay] in
+                    let source = wholeDisplay ? WindowText.onPointerDisplay() : window
+                    guard let source else { return NavigationResult(status: "no_window") }
+                    return await source.perform(command, target: target, directory: directory, epoch: epoch, expires: expires)
                 }
                 pending = task
                 let result = await task.value
@@ -97,6 +102,25 @@ final class VoiceWindow {
                 return ["status": result.status, "visual": result.visual, "marked": marked]
             }
             guard action == "observe" else { return denied }
+            if wholeDisplay {
+                guard CGPreflightScreenCaptureAccess() else { return ["status": "screen_permission"] }
+                let display = ScreenCapture.displayUnderPointer()
+                let frame: Frame
+                do {
+                    frame = try await ScreenCapture.capture(display: display, includeOwnWindows: true)
+                } catch {
+                    return ["status": "capture_failed"]
+                }
+                let final = try lease()
+                guard call == id, token == revision, confirmed, wholeDisplay, .now < expires,
+                      WindowText.unlocked, ScreenCapture.displayUnderPointer() == display,
+                      final["epoch"] as? Int == epoch, final["owner"] as? String == "agent",
+                      final["agent_work"] == nil else { return denied }
+                // The private desktop IPC has a 3 MiB line limit including JSON/base64.
+                guard frame.jpeg.count <= 1_500_000 else { return ["status": "capture_failed"] }
+                return ["status": "ok", "scope": "display", "jpeg": frame.jpeg.base64EncodedString()]
+            }
+            guard let source = window else { return denied }
             let observation = await Task.detached(priority: .userInitiated) { source.read() }.value
             let final = try lease()
             guard call == id, token == revision, confirmed, .now < expires,
@@ -124,28 +148,40 @@ final class VoiceWindow {
             return ["status": "paused"]
         }
         guard available, let version = current["epoch"] as? Int else { return ["status": "busy"] }
-        guard AXIsProcessTrusted() else { return ["status": "permission"] }
-        if action == "preview" {
+        guard WindowText.unlocked else { return ["status": "locked"] }
+        if action == "preview" || action == "preview_display" {
             clear()
             viewer = device
             revision = token
             epoch = version
             expires = .now.advanced(by: .seconds(30))
+            if action == "preview_display" {
+                guard CGPreflightScreenCaptureAccess() else { return ["status": "screen_permission"] }
+                wholeDisplay = true
+                return ["status": "preview", "scope": "display", "app": "Mac 整屏"]
+            }
+            guard AXIsProcessTrusted() else { return ["status": "permission"] }
             let candidate = await Task.detached { WindowText.focused() }.value
             guard call == id, revision == token, let candidate else { return ["status": "window_changed"] }
             window = candidate
             return ["status": "preview", "app": candidate.app, "title": candidate.title]
         }
-        guard action == "allow" || action == "allow_navigation", token == revision, epoch == version,
-              let source = window else { return denied }
+        guard action == "allow" || action == "allow_navigation", token == revision, epoch == version else { return denied }
         if !confirmed {
-            let matches = await Task.detached { source.isCurrent(checkTitle: true) }.value
-            guard matches, call == id, token == revision, .now < expires else { return ["status": "window_changed"] }
+            if action == "allow_navigation" && !AXIsProcessTrusted() { return ["status": "permission"] }
+            if wholeDisplay {
+                guard CGPreflightScreenCaptureAccess() else { return ["status": "screen_permission"] }
+            } else {
+                guard let window else { return denied }
+                let matches = await Task.detached { window.isCurrent(checkTitle: true) }.value
+                guard matches, call == id, token == revision, .now < expires else { return ["status": "window_changed"] }
+            }
             confirmed = true
             canNavigate = action == "allow_navigation"
             expires = .now.advanced(by: .seconds(120))
         }
-        return ["status": canNavigate ? "shared_navigation" : "shared", "app": source.app]
+        return ["status": canNavigate ? "shared_navigation" : "shared", "app": window?.app ?? "Mac 整屏",
+                "scope": wholeDisplay ? "display" : "window"]
     }
 }
 
@@ -243,14 +279,24 @@ private final class WindowText: @unchecked Sendable {
         return value
     }
 
+    static var unlocked: Bool {
+        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+        return session["CGSSessionScreenIsLocked"] as? Bool != true &&
+            session["kCGSSessionOnConsoleKey"] as? Bool == true
+    }
+
+    static func onPointerDisplay() -> WindowText? {
+        guard let current = focused(), let frame = bounds(current.element),
+              CGDisplayBounds(ScreenCapture.displayUnderPointer()).intersects(frame) else { return nil }
+        return current
+    }
+
     static func focused() -> WindowText? {
-        guard AXIsProcessTrusted(), let session = CGSessionCopyCurrentDictionary() as? [String: Any],
-              session["CGSSessionScreenIsLocked"] as? Bool != true,
-              session["kCGSSessionOnConsoleKey"] as? Bool == true,
-              let app = NSWorkspace.shared.frontmostApplication else { return nil }
+        guard AXIsProcessTrusted(), unlocked, let app = NSWorkspace.shared.frontmostApplication else { return nil }
         let process = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(process, 0.2)
-        guard let raw = attribute(process, "AXFocusedWindow"), CFGetTypeID(raw) == AXUIElementGetTypeID() else { return nil }
+        guard let raw = attribute(process, "AXFocusedWindow") ?? attribute(process, "AXMainWindow"),
+              CFGetTypeID(raw) == AXUIElementGetTypeID() else { return nil }
         let window = raw as! AXUIElement
         guard attribute(window, "AXMinimized") as? Bool != true else { return nil }
         return WindowText(window, app: app.localizedName ?? "Mac")

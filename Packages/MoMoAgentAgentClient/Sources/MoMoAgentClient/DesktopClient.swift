@@ -45,6 +45,7 @@ public struct VoiceWindowReply: Decodable, Sendable {
     public let status: String
     public let app: String?
     public let title: String?
+    public let scope: String?
 }
 
 extension AgentClient {
