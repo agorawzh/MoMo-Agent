@@ -56,6 +56,12 @@ class VoiceCallTests(unittest.TestCase):
             ("MoMo，帮我往下翻一点。", ("down", "")), ("再往上滑一下", ("up", "")),
             ("回到上一段", ("up", "")), ("等一下，停", ("pause", "")), ("先暂停操作", ("pause", "")),
             ("找到「声网路线图」那一段", ("find", "声网路线图")), ("定位到 Roadmap", ("find", "Roadmap")),
+            ("你把这个桌面往上滑一点。", ("up", "")),
+            ("嗯，我需要找到项目路线图。", ("find", "项目路线图")),
+            ("麻烦你帮我把当前的网页向下翻一小段", ("down", "")),
+            ("我希望你在这个窗口里找到 Release Notes", ("find", "Release Notes")),
+            ("帮我把 Mac 上的页面上翻一点", ("up", "")),
+            ("嗯，先暂停操作。", ("pause", "")),
         ]:
             self.assertEqual(navigation_command(question), expected)
         for question in ["不要往下翻", "他说往下翻一点", "如果往下翻会怎样", "怎么往下翻？",
@@ -63,6 +69,24 @@ class VoiceCallTests(unittest.TestCase):
             messages = [{"role": "user", "content": "往下翻"}, {"role": "user", "content": question}]
             self.assertIsNone(navigate(self.calls, self.call, messages, "turn"))
         self.calls.mac.assert_not_called()
+
+    def test_spoken_window_request_reports_diagnosis_from_mac(self):
+        for question in ["你别把这个桌面往上滑", "你把这个页面往下翻了吗？",
+                         "嗯，我需要找到会议承诺后回电", "我需要你解释怎么往下翻"]:
+            self.assertIsNone(navigation_command(question))
+        messages = [{"role": "user", "content": "嗯，我需要找到项目路线图。"}]
+        self.calls.mac.return_value = {"status": "not_found"}
+        reply = navigate(self.calls, self.call, messages, 7)
+        path, body = self.calls.mac.call_args.args
+        self.assertEqual((path, body["command"], body["target"]), ("/desktop/navigate", "find", "项目路线图"))
+        self.assertIn("项目路线图", reply)
+        log = self.calls.journal(self.call).directory / "gateway.jsonl"
+        event = json.loads(log.read_text().splitlines()[-1])
+        self.assertEqual((event["event"], event["command"], event["status"]),
+                         ("window_navigation", "find", "not_found"))
+        self.assertNotIn("项目路线图", str(event))
+        self.calls.mac.return_value = {"status": "read_only"}
+        self.assertIn("只能查看", navigate(self.calls, self.call, messages, 8))
 
     def test_navigation_receipt_and_replay_identity(self):
         messages = [{"role": "user", "content": "再往下翻"}]
