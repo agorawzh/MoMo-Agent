@@ -219,11 +219,31 @@ def window_access(data, call, context=None):
         return "unavailable", None
     if paired and context is not None and grant.get("browse") is True:
         context["continuous_browse"] = True
+    if paired and context is not None and grant.get("computer") is True:
+        context["computer_control"] = True
     return ("shared", grant["revision"]) if paired else ("revoked", None)
 
 
 def window_status(data, call):
     return window_access(data, call)[1]
+
+
+def computer_step(data, call, body):
+    scope = {}
+    access, revision = window_access(data, call, scope)
+    if access != "shared" or not revision or revision != body.get("revision") or not scope.get("computer_control"):
+        return {"status": "private"}
+    goal = str(uuid.UUID(body["goal"]))
+    command = body["command"]
+    if command not in ("start", "step", "poll", "interrupt", "cancel", "steer", "resume"):
+        raise ValueError("Unknown computer command")
+    text = body.get("text", "")
+    if not isinstance(text, str) or len(text.encode()) > 4096:
+        raise ValueError("Invalid computer input")
+    frame = str(uuid.UUID(body["frame"])) if command == "step" else ""
+    result = window_request(data, call, "computer", revision=revision, goal=goal,
+                            command=command, frame=frame, text=text)
+    return result if window_status(data, call) == revision else {"status": "private"}
 
 
 def browse_step(data, call, body):
@@ -255,11 +275,14 @@ def navigate_window(data, call, body):
         raise ValueError("Invalid navigation command")
     if command == "find" and not 2 <= len(target.strip()) <= 80:
         raise ValueError("Invalid search text")
-    revision = window_status(data, call)
+    capabilities = {}
+    _, revision = window_access(data, call, capabilities)
     if not revision:
         return {"status": "private"}
     if command == "pause":
         return window_request(data, call, "pause", revision=revision)
+    if capabilities.get("computer_control"):
+        return {"status": "computer_mode"}
     return window_request(data, call, "navigate", command=command, target=target,
                           operation=str(uuid.UUID(body["operation"])), revision=revision, count=count)
 
@@ -317,6 +340,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, navigate_window(data, call, body))
             if self.path == "/desktop/browse":
                 return self.send(200, browse_step(data, call, body))
+            if self.path == "/desktop/computer":
+                return self.send(200, computer_step(data, call, body))
             if self.path == "/tasks/review-meeting-commitments" and self.server.reviews:
                 result = self.server.reviews.admit(body)
             elif self.path == "/tasks/cancel-meeting-review" and self.server.reviews:

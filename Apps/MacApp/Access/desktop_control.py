@@ -137,11 +137,14 @@ class DesktopBridge:
             payload = dict(op=operation, actor='human', viewer=viewer, paired=True, name=device['name'])
             if operation == 'voice-window':
                 if method != 'POST' or value.get('action') not in (
-                    'preview', 'preview_display', 'allow', 'allow_navigation', 'allow_browse', 'pause', 'revoke'
+                    'preview', 'preview_display', 'allow', 'allow_navigation', 'allow_browse', 'allow_computer',
+                    'pause', 'revoke', 'review', 'approve', 'decline'
                 ):
                     raise ValueError('Invalid voice window operation')
                 payload.update(call=str(uuid.UUID(value['call'])), action=value['action'],
                                proof=value['proof'], revision=str(uuid.UUID(value['revision'])))
+                if value['action'] in ('approve', 'decline'):
+                    payload['request_id'] = str(uuid.UUID(value['request_id']))
             if operation == 'offer':
                 if value.get('version') != 1 or not isinstance(value.get('sdp'), str) or len(value['sdp'].encode()) > 131072:
                     raise ValueError('Invalid video offer')

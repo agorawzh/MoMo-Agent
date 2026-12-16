@@ -15,6 +15,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 from sessions import Calls, CallError, TTS_SAMPLE_RATE_HZ
 import review_tool
 import desktop_loop
+import computer_agent
 
 
 HTTP = build_opener(ProxyHandler({}))
@@ -92,6 +93,8 @@ def navigate(calls, call_id, messages, turn_id):
         calls.journal(call_id).event("window_navigation", command=command, status="unavailable")
         return "暂时无法确认电脑操作的状态，请检查 Mac。"
     status = result.get("status") if isinstance(result, dict) else None
+    if status == "computer_mode":
+        return None
     marked = isinstance(result, dict) and result.get("marked") is True
     visual = result.get("visual") if isinstance(result, dict) else None
     completed = result.get("completed", 0) if isinstance(result, dict) else 0
@@ -353,7 +356,16 @@ class Handler(BaseHTTPRequestHandler):
         try:
             context = calls.mac("/context", {"id": call_id, "queries": questions[-3:], "window_status": True})
             browse = context.pop("continuous_browse", False)
+            computer = context.pop("computer_control", False)
             revision = context.get("window_revision")
+            if computer and revision and turn and not turn.cancelled.is_set() and screen_request(messages) != "confirm":
+                mode = computer_agent.intent(HTTP, question, previous_goal)
+                if mode in ("start", "resume") and not turn.cancelled.is_set():
+                    turn.computer = True
+                    turn.revision = context.pop("window_revision")
+                    turn.goal = question
+                    return self.voice_delta(chunks=computer_agent.run(
+                        calls, HTTP, call_id, turn, context, mode, previous_goal))
             if (browse and revision and turn and not turn.cancelled.is_set()
                     and screen_request(messages) not in ("confirm", "skip")
                     and desktop_loop.wants_task(HTTP, question, previous_goal)):

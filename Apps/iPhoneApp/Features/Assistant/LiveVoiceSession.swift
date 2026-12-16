@@ -15,6 +15,9 @@ final class VoiceWindowShare {
     private(set) var busy = false
     private(set) var notice: String?
     var preview: VoiceWindowReply?
+    private(set) var computerGranted = false
+    private(set) var review: VoiceWindowReply?
+    private(set) var reviewImage: Data?
     @ObservationIgnored private var expiry: Task<Void, Never>?
 
     init(client: AgentClient, call: UUID, proof: String) {
@@ -23,7 +26,37 @@ final class VoiceWindowShare {
         self.proof = proof
     }
 
-    func request(_ action: String) {
+    func watchReviews() async {
+        let token = revision
+        while computerGranted, token == revision, !Task.isCancelled {
+            do {
+                let result = try await client.voiceWindow(call: call, proof: proof, revision: token, action: "review")
+                guard computerGranted, token == revision, !Task.isCancelled else { return }
+                if result.status == "paused" || result.status == "private" {
+                    disableComputer()
+                    navigationGranted = false
+                    notice = String(localized: "电脑操作已停止")
+                    return
+                }
+                if review?.reviewID != result.reviewID {
+                    review = result.reviewID == nil ? nil : result
+                    reviewImage = result.previewJPEG.flatMap { Data(base64Encoded: $0) }
+                }
+                if result.reviewID != nil { try await Task.sleep(for: .seconds(1)) }
+            } catch {
+                if Task.isCancelled { return }
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
+    }
+
+    private func disableComputer() {
+        computerGranted = false
+        review = nil
+        reviewImage = nil
+    }
+
+    func request(_ action: String, requestID: UUID? = nil) {
         guard !busy else { return }
         if action == "preview" || action == "preview_display" { revision = UUID() }
         let token = revision
@@ -32,23 +65,30 @@ final class VoiceWindowShare {
         Task {
             defer { if token == revision { busy = false } }
             do {
-                let reply = try await client.voiceWindow(call: call, proof: proof, revision: token, action: action)
+                let reply = try await client.voiceWindow(call: call, proof: proof, revision: token, action: action,
+                                                         requestID: requestID)
                 guard token == revision else { return }
                 switch reply.status {
                 case "preview": preview = reply
-                case "shared", "shared_navigation":
-                    navigationGranted = reply.status == "shared_navigation"
+                case "shared", "shared_navigation", "shared_computer":
+                    navigationGranted = reply.status != "shared"
+                    computerGranted = reply.status == "shared_computer"
                     sharedApp = reply.app ?? "Mac"
                     expiry = Task { [weak self] in
                         do { try await Task.sleep(for: .seconds(120)) } catch { return }
                         self?.sharedApp = nil
                         self?.navigationGranted = false
+                        self?.disableComputer()
                         self?.notice = String(localized: "本次共享已到期")
                     }
+                case "reviewed":
+                    if review?.reviewID == requestID { review = nil; reviewImage = nil }
                 case "paused":
+                    disableComputer()
                     navigationGranted = false
                     notice = String(localized: "已暂停操作。重新共享可再次授权。")
                 case "private":
+                    disableComputer()
                     expiry?.cancel()
                     sharedApp = nil
                     navigationGranted = false
@@ -61,7 +101,7 @@ final class VoiceWindowShare {
                 }
             } catch {
                 guard token == revision else { return }
-                if action == "allow" || action == "allow_navigation" || action == "allow_browse" {
+                if action.hasPrefix("allow") {
                     sharedApp = "Mac"
                     busy = false
                     request("revoke")
@@ -73,6 +113,7 @@ final class VoiceWindowShare {
     }
 
     func close() {
+        disableComputer()
         expiry?.cancel()
         let token = revision
         revision = UUID()

@@ -14,6 +14,7 @@ class Turn:
     cancelled: threading.Event = field(default_factory=threading.Event)
     revision: str = ""
     goal: str = ""
+    computer: bool = False
 
 
 class BrowseTurns:
@@ -107,7 +108,11 @@ def cancel(calls, call, turn):
         return
     turn.cancelled.set()
     try:
-        step(calls, call, turn, "cancel")
+        if turn.computer:
+            calls.mac("/desktop/computer", {"id": call, "goal": turn.operation, "revision": turn.revision,
+                                             "command": "interrupt"})
+        else:
+            step(calls, call, turn, "cancel")
     except (OSError, ValueError):
         calls.journal(call).event("browse_cancel_unconfirmed")
 
