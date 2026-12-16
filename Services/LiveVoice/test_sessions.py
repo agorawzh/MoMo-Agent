@@ -9,6 +9,7 @@ import time
 from unittest.mock import Mock, patch
 
 from callback import Handler, observe_if_requested
+from mac_bridge import observe_window
 from sessions import Calls, CallError
 
 
@@ -62,6 +63,22 @@ class VoiceCallTests(unittest.TestCase):
         result = observe_if_requested(self.calls, self.call, messages, "scope")
         self.assertEqual(result["status"], "window_changed")
         self.calls.mac.assert_called_once_with("/desktop/observe", {"id": self.call, "revision": "scope"})
+
+    @patch("mac_bridge.time.sleep")
+    @patch("mac_bridge.window_request")
+    @patch("mac_bridge.window_status")
+    def test_short_window_read_rechecks_grant_and_discards_stale_content(self, status, read, sleep):
+        chrome = {"status": "ok", "excerpt": "浏览器"}
+        page = {"status": "ok", "excerpt": "浏览器\n测试正文"}
+        status.return_value = "current"
+        read.side_effect = [chrome, page]
+        self.assertEqual(observe_window(None, self.call, "current"), page)
+        sleep.assert_called_once()
+        read.reset_mock()
+        read.side_effect = [chrome]
+        status.side_effect = ["current", None]
+        self.assertEqual(observe_window(None, self.call, "current"), {"status": "unavailable"})
+        read.assert_called_once()
 
     def test_repeated_start_and_stop_share_one_agent(self):
         first = self.calls.start(self.call)

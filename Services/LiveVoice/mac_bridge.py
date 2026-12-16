@@ -220,6 +220,23 @@ def window_status(data, call):
     return grant["revision"] if paired else None
 
 
+def observe_window(data, call, revision):
+    unavailable = {"status": "unavailable"}
+    if not revision or window_status(data, call) != revision:
+        return unavailable
+    started = time.monotonic()
+    result = window_request(data, call, "observe", revision=revision)
+    # WebKit can expose window chrome before its web process publishes the AX tree.
+    if result.get("status") == "ok" and len(result.get("excerpt", "")) < 120:
+        delay = 0.4 - (time.monotonic() - started)
+        if delay > 0:
+            time.sleep(delay)
+            if window_status(data, call) != revision:
+                return unavailable
+            result = window_request(data, call, "observe", revision=revision)
+    return result if window_status(data, call) == revision else unavailable
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
@@ -251,12 +268,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/desktop/close":
                 return self.send(200, window_request(data, call, "close"))
             if self.path == "/desktop/observe":
-                revision = window_status(data, call)
-                if revision and revision == body.get("revision"):
-                    result = window_request(data, call, "observe", revision=revision)
-                    if window_status(data, call) == revision:
-                        return self.send(200, result)
-                return self.send(200, {"status": "unavailable"})
+                return self.send(200, observe_window(data, call, body.get("revision")))
             if self.path == "/tasks/review-meeting-commitments" and self.server.reviews:
                 result = self.server.reviews.admit(body)
             elif self.path == "/tasks/cancel-meeting-review" and self.server.reviews:
