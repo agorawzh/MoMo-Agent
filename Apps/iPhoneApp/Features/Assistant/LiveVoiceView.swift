@@ -18,28 +18,40 @@ private struct WindowShareButton: View {
                     .accessibilityIdentifier("assistant.liveVoice.pauseNavigation")
             }
             Button {
-                share.request(share.sharedApp == nil ? "preview" : "revoke")
+                share.request(share.sharedApp == nil ? "preview_display" : "revoke")
             } label: {
                 if let app = share.sharedApp {
                     Label("停止共享 · \(app)", systemImage: "xmark.circle")
                 } else {
-                    Label("共享 Mac 当前窗口", systemImage: "macwindow")
+                    Label("共享 Mac 整屏", systemImage: "display")
                 }
             }
             .disabled(share.busy)
             .buttonStyle(.bordered).buttonBorderShape(.capsule)
             .tint(MoMoPalette.ink)
             .accessibilityIdentifier("assistant.liveVoice.window")
+            .contextMenu {
+                if share.sharedApp == nil {
+                    Button("仅共享 Mac 当前窗口", systemImage: "macwindow") { share.request("preview") }
+                }
+            }
+            .accessibilityAction(named: "仅共享 Mac 当前窗口") {
+                if share.sharedApp == nil { share.request("preview") }
+            }
         }
         .padding(.horizontal)
-        .alert("共享这个窗口？", isPresented: Binding(get: { share.preview != nil }, set: {
+        .alert(share.preview?.scope == "display" ? "共享 Mac 整屏？" : "共享这个窗口？", isPresented: Binding(get: { share.preview != nil }, set: {
             if !$0 { share.preview = nil }
         }), presenting: share.preview) { _ in
             Button("仅查看") { share.request("allow") }
             Button("允许滚动与定位") { share.request("allow_navigation") }
             Button("取消", role: .cancel) {}
         } message: { target in
-            Text("\(target.app ?? "Mac") · \(target.title ?? "")\n共享 2 分钟，包含同窗口切换后的标签页。提问时会将标题和部分文字发送给语音模型，通话会保存到聊天。允许操作后，可说「往下翻一点」「找到路线图」或「停」。")
+            if target.scope == "display" {
+                Text("共享 2 分钟。询问屏幕时，鼠标所在显示器的整张截图会发送给自部署的 Qwen，包含其他应用和通知。允许操作后，可滚动和定位当前前台窗口。通话内容会保存到聊天。")
+            } else {
+                Text("\(target.app ?? "Mac") · \(target.title ?? "")\n共享 2 分钟，包含同窗口切换后的标签页。提问时会将标题和部分文字发送给语音模型，通话会保存到聊天。允许操作后，可说「往下翻一点」「找到路线图」或「停」。")
+            }
         }
     }
 }

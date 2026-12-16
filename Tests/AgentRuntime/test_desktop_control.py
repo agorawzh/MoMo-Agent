@@ -119,6 +119,21 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(code, 403)
             native.assert_awaited_once()
 
+    async def test_display_preview_is_paired_and_cannot_directly_capture(self):
+        path = '/desktop/v1/voice-window'
+        body = dict(call=str(uuid.uuid4()), revision=str(uuid.uuid4()), proof='test', action='preview_display',
+                    actor='voice', op='voice-bridge', display=2)
+        with patch('desktop_control.native_request', new=AsyncMock(return_value=dict(status='preview', scope='display'))) as native:
+            code, result = await self.bridge.handle('POST', path, json.dumps(body), self.token)
+            self.assertEqual((code, result['scope']), (200, 'display'))
+            payload = native.await_args.args[1]
+            self.assertEqual((payload['op'], payload['actor'], payload['action']), ('voice-window', 'human', 'preview_display'))
+            self.assertNotIn('display', payload)
+            self.service.store.revoke(self.device['id'])
+            code, _ = await self.bridge.handle('POST', path, json.dumps(body), self.token)
+            self.assertEqual(code, 403)
+            native.assert_awaited_once()
+
     async def test_data_channel_retains_lease_and_rejects_revoked_or_disabled_viewer(self):
         with patch('desktop_control.native_request', new=AsyncMock(return_value=dict(approved=True, screen=True, input=True))) as native:
             viewer = self.device['id']

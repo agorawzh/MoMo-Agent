@@ -25,7 +25,7 @@ final class VoiceWindowShare {
 
     func request(_ action: String) {
         guard !busy else { return }
-        if action == "preview" { revision = UUID() }
+        if action == "preview" || action == "preview_display" { revision = UUID() }
         let token = revision
         busy = true
         notice = nil
@@ -54,7 +54,9 @@ final class VoiceWindowShare {
                     navigationGranted = false
                 case "permission": notice = String(localized: "请在 Mac 上为 MoMo Agent 开启辅助功能权限")
                 case "busy": notice = String(localized: "电脑正在被操作，请稍后重试")
-                case "window_changed": notice = String(localized: "请在 Mac 上选中要共享的窗口后重试")
+                case "screen_permission": notice = String(localized: "请在 Mac 上为 MoMo Agent 开启屏幕录制权限")
+                case "locked": notice = String(localized: "请先解锁 Mac")
+                case "window_changed": notice = String(localized: "当前窗口不可用，点「共享 Mac 整屏」可直接共享屏幕")
                 default: notice = String(localized: "窗口授权已过期，请重新选择")
                 }
             } catch {

@@ -243,7 +243,7 @@ def observe_window(data, call, revision):
     started = time.monotonic()
     result = window_request(data, call, "observe", revision=revision)
     # WebKit can expose window chrome before its web process publishes the AX tree.
-    if result.get("status") == "ok" and len(result.get("excerpt", "")) < 120:
+    if result.get("status") == "ok" and result.get("scope") != "display" and len(result.get("excerpt", "")) < 120:
         delay = 0.4 - (time.monotonic() - started)
         if delay > 0:
             time.sleep(delay)
