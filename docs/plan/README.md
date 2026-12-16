@@ -6,6 +6,7 @@
 
 | 文档 | 内容 |
 | --- | --- |
+| [通话中的 Mac 桌面协作](live-voice-desktop.md) | 设计提案。先在电话里问当前窗口，再逐步加入受控操作、改口与接管、视觉指引和带记忆的回拨。 |
 | [通话反馈与长期记忆施工方案](voice-feedback-memory.md) | 复用 VoiceMem 的反馈判断，先离线验证 Qwen4，再接入 Dream 和会议回拨开场。 |
 | [语音交办与任务完成回拨](voice-meeting-delegation.md) | 首版试用。用户在通话里交办会议承诺核对，Mac 持久接单并在挂断后执行，完成时通过前台来电交付可追溯的结果。 |
 | [Mac 与手机连接升级方案](mac-phone-connection-upgrade-20261114.md) | 2026-11-14：两轮 Gemini 复审完成；P1/P2 首批代码及主机/模拟器验证完成，真机验收与 P3/P5 后续推进 |
