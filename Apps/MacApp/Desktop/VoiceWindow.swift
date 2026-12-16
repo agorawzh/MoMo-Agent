@@ -22,8 +22,21 @@ final class VoiceWindow {
     private var browseWindow: WindowText?
     private var startedGoals = Set<UUID>()
     private var pending: Task<NavigationResult, Never>?
-    private var receipts: [String: String] = [:]
+    private var receipts: [String: [String: Any]] = [:]
     private let ink = WindowInk()
+    private var chromeProcess: AXUIElement?
+
+    // Chromium debounces AXEnhancedUserInterface for two seconds. Repeated requests
+    // during a call restart its timer, so make one request per Chrome process.
+    private func prepareWebContent() {
+        guard let app = NSWorkspace.shared.frontmostApplication,
+              app.bundleIdentifier == "com.google.Chrome", AXIsProcessTrusted() else { return }
+        let process = AXUIElementCreateApplication(app.processIdentifier)
+        if let chromeProcess, CFEqual(chromeProcess, process) { return }
+        AXUIElementSetMessagingTimeout(process, 0.1)
+        AXUIElementSetAttributeValue(process, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        chromeProcess = process
+    }
 
     private func stopBrowsing() {
         browse?.stop()
@@ -41,6 +54,10 @@ final class VoiceWindow {
 
     private func clear() {
         pause()
+        if let chromeProcess {
+            AXUIElementSetAttributeValue(chromeProcess, "AXEnhancedUserInterface" as CFString, kCFBooleanFalse)
+            self.chromeProcess = nil
+        }
         window = nil
         wholeDisplay = false
         revision = nil
@@ -95,6 +112,7 @@ final class VoiceWindow {
             }
             guard available, current["epoch"] as? Int == epoch else { return ["status": "busy"] }
             guard WindowText.unlocked else { return ["status": "locked"] }
+            if wholeDisplay && canNavigate { prepareWebContent() }
             if action == "browse" {
                 guard wholeDisplay, canBrowse, canNavigate, pending == nil,
                       let goal = (request["goal"] as? String).flatMap(UUID.init(uuidString:)),
@@ -156,30 +174,49 @@ final class VoiceWindow {
             if action == "navigate" {
                 guard let command = request["command"] as? String, ["up", "down", "find"].contains(command),
                       let operation = request["operation"] as? String, UUID(uuidString: operation) != nil else { return denied }
-                if let previous = receipts[operation] { return ["status": previous] }
+                if let previous = receipts[operation] { return previous }
                 guard canNavigate else { return ["status": "read_only"] }
                 guard pending == nil else { return ["status": "busy"] }
                 stopBrowsing()
                 let target = request["target"] as? String ?? ""
                 guard command != "find" || (2...80).contains(target.count) else { return denied }
-                receipts[operation] = "busy"
+                let count = request["count"] as? Int ?? 1
+                guard (1...5).contains(count), count == 1 || command != "find" else { return denied }
+                receipts[operation] = ["status": "busy"]
                 ink.clear()
                 let task = Task.detached(priority: .userInitiated) { [epoch, expires, window, wholeDisplay] in
                     let source = wholeDisplay ? WindowText.onPointerDisplay() : window
                     guard let source else { return NavigationResult(status: "no_window") }
-                    return await source.perform(command, target: target, directory: directory, epoch: epoch, expires: expires)
+                    var completed = 0
+                    var result = NavigationResult(status: "paused")
+                    for _ in 0..<count {
+                        guard !Task.isCancelled, .now < expires, source.isCurrent(checkTitle: true) else {
+                            result = NavigationResult(status: "unverified")
+                            break
+                        }
+                        result = await source.perform(command, target: target, directory: directory, epoch: epoch, expires: expires)
+                        guard result.status == "moved" else { break }
+                        completed += 1
+                    }
+                    result.completed = completed
+                    return result
                 }
                 pending = task
                 let result = await task.value
                 pending = nil
                 guard call == id, token == revision, confirmed, .now < expires else { return denied }
-                receipts[operation] = result.status
                 let final = try lease()
                 guard canNavigate, final["owner"] as? String == "agent", final["epoch"] as? Int == epoch,
-                      final["agent_work"] == nil else { return ["status": "unverified"] }
+                      final["agent_work"] == nil else {
+                    receipts[operation] = ["status": "unverified"]
+                    return ["status": "unverified"]
+                }
                 var marked = false
                 if let mark = result.mark { marked = await ink.show(mark, expires: expires) }
-                return ["status": result.status, "visual": result.visual, "marked": marked]
+                let reply: [String: Any] = ["status": result.status, "visual": result.visual,
+                                            "marked": marked, "completed": result.completed]
+                receipts[operation] = reply
+                return reply
             }
             guard action == "observe" else { return denied }
             if wholeDisplay {
@@ -260,6 +297,7 @@ final class VoiceWindow {
             confirmed = true
             canBrowse = action == "allow_browse"
             canNavigate = action == "allow_navigation" || canBrowse
+            if canNavigate || !wholeDisplay { prepareWebContent() }
             expires = .now.advanced(by: .seconds(120))
         }
         return ["status": canNavigate ? "shared_navigation" : "shared", "app": window?.app ?? "Mac 整屏",
@@ -269,6 +307,7 @@ final class VoiceWindow {
 
 private struct NavigationResult: Sendable {
     var status: String
+    var completed = 0
     var visual = "unavailable"
     var mark: WindowMark?
 }
@@ -415,6 +454,40 @@ private final class WindowText: @unchecked Sendable {
         }
     }
 
+    /// OpenDive targets the viewport under the pointer. Keep the action inside the granted window.
+    private func scrollWebPage(_ command: String, viewport: CGRect, directory: URL, epoch: Int,
+                               expires: ContinuousClock.Instant) async -> String {
+        let point = CGPoint(x: viewport.midX, y: viewport.midY)
+        let system = AXUIElementCreateSystemWide()
+        var hit: AXUIElement?
+        guard isCurrent(checkTitle: true),
+              AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &hit) == .success,
+              let hit, let window = Self.attribute(hit, "AXWindow"), CFEqual(window, element)
+        else { return "window_changed" }
+        let origin = Self.bounds(hit)?.minY
+        if let error = await sendWheel(command, at: point, directory: directory, epoch: epoch, expires: expires) {
+            return error
+        }
+        for _ in 0..<5 {
+            guard !Task.isCancelled else { return "unverified" }
+            try? await Task.sleep(for: .milliseconds(40))
+            if let origin, let y = Self.bounds(hit)?.minY, (y - origin) * (command == "down" ? -1 : 1) > 2 {
+                return isCurrent(checkTitle: true) ? "moved" : "unverified"
+            }
+        }
+        return "wheel_sent"
+    }
+
+    @MainActor private func sendWheel(_ command: String, at point: CGPoint, directory: URL, epoch: Int,
+                                      expires: ContinuousClock.Instant) async -> String? {
+        let driver = DiveKit.InputDriver()
+        driver.defaultSpeed = .fast
+        guard !Task.isCancelled, .now < expires else { return "paused" }
+        if let error = commit({ .success }, directory: directory, epoch: epoch, expires: expires) { return error }
+        await driver.scroll(at: point, direction: command == "down" ? .down : .up, notches: 1)
+        return nil
+    }
+
     private static func scrollArea(_ node: AXUIElement, in window: CGRect) -> ScrollArea? {
         guard let frame = bounds(node), frame.intersects(window), frame.height > 60 else { return nil }
         var bar: AXUIElement?
@@ -480,9 +553,20 @@ private final class WindowText: @unchecked Sendable {
                  expires: ContinuousClock.Instant) async -> NavigationResult {
         let before = await capture()
         var anchor: WindowMark?
-        let status = navigate(command, target: target, directory: directory, epoch: epoch, expires: expires,
-                              anchor: &anchor)
+        var viewport: CGRect?
+        var status = navigate(command, target: target, directory: directory, epoch: epoch, expires: expires,
+                              anchor: &anchor, viewport: &viewport)
+        if let viewport {
+            status = await scrollWebPage(command, viewport: viewport, directory: directory, epoch: epoch, expires: expires)
+        }
         var result = NavigationResult(status: status)
+        if status == "wheel_sent" {
+            guard !Task.isCancelled, .now < expires, let before, let after = await capture(),
+                  isCurrent(checkTitle: false),
+                  FrameDiff.scrolled(before, after, down: command == "down")
+            else { return NavigationResult(status: "unverified") }
+            return NavigationResult(status: "moved", visual: "changed")
+        }
         guard status == "moved" || status == "visible" else { return result }
         if status == "moved", let before, !Task.isCancelled, .now < expires, let after = await capture() {
             let region = FrameDiff.region(around: 500, 500, radius: 450)
@@ -509,7 +593,7 @@ private final class WindowText: @unchecked Sendable {
     }
 
     private func navigate(_ command: String, target: String, directory: URL, epoch: Int,
-                          expires: ContinuousClock.Instant, anchor: inout WindowMark?) -> String {
+                          expires: ContinuousClock.Instant, anchor: inout WindowMark?, viewport: inout CGRect?) -> String {
         guard let start = Self.focused(), CFEqual(element, start.element),
               let window = Self.bounds(element) else { return "window_changed" }
         let deadline = ContinuousClock.now.advanced(by: .milliseconds(1400))
@@ -519,6 +603,7 @@ private final class WindowText: @unchecked Sendable {
         var links: [(AXUIElement, URL)] = []
         var stack: [(AXUIElement, ScrollArea?)] = [(element, nil)]
         var areas = [ScrollArea]()
+        var webViewport: CGRect?
         var matches: [(AXUIElement, ScrollArea)] = []
         var visited = 0
         while let (node, parent) = stack.popLast() {
@@ -529,10 +614,15 @@ private final class WindowText: @unchecked Sendable {
                   !["AXToolbar", "AXMenuBar", "AXTextField", "AXSecureTextField", "AXComboBox"].contains(role)
             else { continue }
             var area = parent
+            if role == "AXWebArea", let web = Self.scrollArea(node, in: window) {
+                if webViewport == nil { webViewport = web.frame }
+                if area == nil { area = web }
+                if !finding && !history { continue }
+            }
             if role == "AXScrollArea" {
                 guard let candidate = Self.scrollArea(node, in: window) else { continue }
                 areas.append(candidate)
-                if !finding && !history { continue }
+                if !finding && !history && candidate.bar != nil { continue }
                 area = candidate
             }
             if history, let url = Self.attribute(node, "AXURL") as? URL,
@@ -587,7 +677,14 @@ private final class WindowText: @unchecked Sendable {
             $0.frame.width * $0.frame.height > $1.frame.width * $1.frame.height
         }
         guard let area = sorted.first, let bar = area.bar, let position = area.position,
-              (0...1).contains(position) else { return "unsupported" }
+              (0...1).contains(position) else {
+            var pid: pid_t = 0
+            let chrome = AXUIElementGetPid(element, &pid) == .success &&
+                NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "com.google.Chrome"
+            guard webViewport != nil || chrome else { return "unsupported" }
+            viewport = webViewport ?? window
+            return "wheel"
+        }
         if sorted.count > 1, sorted[1].frame.width * sorted[1].frame.height > area.frame.width * area.frame.height * 0.8 {
             return "ambiguous"
         }
