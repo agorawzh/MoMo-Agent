@@ -1,6 +1,8 @@
 import AppKit
 import ApplicationServices
 import CryptoKit
+import DiveKit
+import ScreenCaptureKit
 
 /// One live call and one explicitly selected window. Navigation needs a separate opt-in.
 @MainActor
@@ -14,12 +16,14 @@ final class VoiceWindow {
     private var expires = ContinuousClock.now
     private var confirmed = false
     private var canNavigate = false
-    private var pending: Task<String, Never>?
+    private var pending: Task<NavigationResult, Never>?
     private var receipts: [String: String] = [:]
+    private let ink = WindowInk()
 
     private func pause() {
         canNavigate = false
         pending?.cancel()
+        ink.clear()
     }
 
     private func clear() {
@@ -76,15 +80,21 @@ final class VoiceWindow {
                 let target = request["target"] as? String ?? ""
                 guard command != "find" || (2...80).contains(target.count) else { return denied }
                 receipts[operation] = "busy"
+                ink.clear()
                 let task = Task.detached(priority: .userInitiated) { [epoch, expires] in
-                    source.navigate(command, target: target, directory: directory, epoch: epoch, expires: expires)
+                    await source.perform(command, target: target, directory: directory, epoch: epoch, expires: expires)
                 }
                 pending = task
                 let result = await task.value
                 pending = nil
                 guard call == id, token == revision, confirmed, .now < expires else { return denied }
-                receipts[operation] = result
-                return ["status": result]
+                receipts[operation] = result.status
+                let final = try lease()
+                guard canNavigate, final["owner"] as? String == "agent", final["epoch"] as? Int == epoch,
+                      final["agent_work"] == nil else { return ["status": "unverified"] }
+                var marked = false
+                if let mark = result.mark { marked = await ink.show(mark, expires: expires) }
+                return ["status": result.status, "visual": result.visual, "marked": marked]
             }
             guard action == "observe" else { return denied }
             let observation = await Task.detached(priority: .userInitiated) { source.read() }.value
@@ -139,6 +149,82 @@ final class VoiceWindow {
     }
 }
 
+private struct NavigationResult: Sendable {
+    var status: String
+    var visual = "unavailable"
+    var mark: WindowMark?
+}
+
+/// The only strings sent to DiveKit's executor are generated drawing coordinates.
+@MainActor
+private final class WindowInk {
+    private let overlay = InkOverlay()
+    private var lifetime: Task<Void, Never>?
+    private var generation = UUID()
+
+    func clear() {
+        generation = UUID()
+        lifetime?.cancel()
+        lifetime = nil
+        overlay.handle(.clear(id: nil))
+    }
+
+    func show(_ mark: WindowMark, expires: ContinuousClock.Instant) async -> Bool {
+        clear()
+        let token = generation
+        guard let initial = await Task.detached(operation: { mark.currentBox() }).value,
+              generation == token, .now < expires else { return false }
+        let drawn = await draw(initial, in: mark.window, token: token)
+        guard generation == token else { return false }
+        guard drawn, .now < expires else { clear(); return false }
+        lifetime = Task { [weak self] in
+            let deadline = min(expires, .now.advanced(by: .seconds(3)))
+            while !Task.isCancelled, .now < deadline {
+                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+                let box = await Task.detached { mark.currentBox() }.value
+                if box != initial { break }
+            }
+            if !Task.isCancelled { self?.clear() }
+        }
+        return true
+    }
+
+    private func draw(_ box: CGRect, in window: CGRect, token: UUID) async -> Bool {
+        let frame = Frame(jpeg: Data(), pixelSize: window.size, bounds: window, displayID: CGMainDisplayID())
+        let rect = box.insetBy(dx: -5, dy: -4).intersection(window.insetBy(dx: 2, dy: 2))
+        guard !rect.isEmpty, let a = frame.grid(rect.origin),
+              let b = frame.grid(CGPoint(x: rect.maxX, y: rect.maxY)) else { return false }
+        let y = a.y > 180 ? a.y : b.y
+        let from = y == a.y ? max(0, y - 120) : min(1000, y + 120)
+        let x = (a.x + b.x) / 2
+        let lines = ["rect \(a.x),\(a.y) \(b.x),\(b.y) orange id target",
+                     "arrow \(min(1000, x + 65)),\(from) \(x),\(y) orange id pointer"]
+        let executor = DiveKit.Executor()
+        executor.onInk = { [weak self] event in
+            guard let self, self.generation == token else { return }
+            self.overlay.handle(event)
+        }
+        let result = await executor.run(lines, on: frame, step: 0)
+        return !result.failed && result.results.count == lines.count
+    }
+}
+
+private struct WindowMark: @unchecked Sendable {
+    let source: WindowText
+    let node: AXUIElement
+    let window: CGRect
+    let viewport: CGRect
+    let target: String
+
+    func currentBox() -> CGRect? {
+        guard source.isCurrent(checkTitle: true), WindowText.bounds(source.element) == window,
+              let text = WindowText.attribute(node, "AXValue") as? String,
+              text.localizedStandardContains(target), let frame = WindowText.bounds(node) else { return nil }
+        let clipped = frame.intersection(viewport)
+        return clipped.isEmpty ? nil : clipped
+    }
+}
+
 /// Immutable AX reference. All cross-process accessibility calls run off the UI thread.
 private final class WindowText: @unchecked Sendable {
     let element: AXUIElement
@@ -151,7 +237,7 @@ private final class WindowText: @unchecked Sendable {
         title = Self.clean(Self.attribute(element, "AXTitle") as? String ?? "", limit: 120)
     }
 
-    private static func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+    static func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
         return value
@@ -181,7 +267,7 @@ private final class WindowText: @unchecked Sendable {
         return value.range(of: sensitive, options: .regularExpression) == nil ? value : ""
     }
 
-    private static func bounds(_ node: AXUIElement) -> CGRect? {
+    static func bounds(_ node: AXUIElement) -> CGRect? {
         guard let position = attribute(node, "AXPosition"), CFGetTypeID(position) == AXValueGetTypeID(),
               let size = attribute(node, "AXSize"), CFGetTypeID(size) == AXValueGetTypeID() else { return nil }
         var point = CGPoint.zero
@@ -231,8 +317,71 @@ private final class WindowText: @unchecked Sendable {
         return result == .success ? nil : "unsupported"
     }
 
-    func navigate(_ command: String, target: String, directory: URL, epoch: Int,
-                  expires: ContinuousClock.Instant) -> String {
+    /// Capture only the granted window. Full-display capture would include unrelated apps.
+    private func capture() async -> Frame? {
+        guard CGPreflightScreenCaptureAccess(), !Task.isCancelled, isCurrent(checkTitle: false),
+              let bounds = Self.bounds(element), bounds.width > 1, bounds.height > 1 else { return nil }
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(element, &pid) == .success else { return nil }
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            let matches = content.windows.filter {
+                $0.owningApplication?.processID == pid && $0.windowLayer == 0 && $0.frame == bounds
+            }
+            guard matches.count == 1, let window = matches.first, !Task.isCancelled,
+                  let display = content.displays.first(where: { $0.frame.intersects(bounds) }) else { return nil }
+            let filter = SCContentFilter(desktopIndependentWindow: window)
+            let config = SCStreamConfiguration()
+            let scale = min(1, 720 / max(bounds.width, bounds.height))
+            config.width = max(1, Int(bounds.width * scale))
+            config.height = max(1, Int(bounds.height * scale))
+            config.showsCursor = false
+            config.ignoreShadowsSingleWindow = true
+            let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+            guard !Task.isCancelled, isCurrent(checkTitle: false), Self.bounds(element) == bounds,
+                  let jpeg = ScreenCapture.encodeJPEG(image) else { return nil }
+            return Frame(jpeg: jpeg, pixelSize: CGSize(width: image.width, height: image.height),
+                         bounds: bounds, displayID: display.displayID)
+        } catch {
+            // A revoked recording grant or a closing window leaves AX validation available.
+            return nil
+        }
+    }
+
+    func perform(_ command: String, target: String, directory: URL, epoch: Int,
+                 expires: ContinuousClock.Instant) async -> NavigationResult {
+        let before = await capture()
+        var anchor: WindowMark?
+        let status = navigate(command, target: target, directory: directory, epoch: epoch, expires: expires,
+                              anchor: &anchor)
+        var result = NavigationResult(status: status)
+        guard status == "moved" || status == "visible" else { return result }
+        if status == "moved", let before, !Task.isCancelled, .now < expires, let after = await capture() {
+            let region = FrameDiff.region(around: 500, 500, radius: 450)
+            if let delta = FrameDiff.change(before, after, region: region) {
+                result.visual = delta < 0.6 ? "quiet" : "changed"
+                if delta < 0.6 {
+                    // A settled animation can lag behind the AX update.
+                    try? await Task.sleep(for: .milliseconds(90))
+                    if !Task.isCancelled, .now < expires, let retry = await capture(),
+                       let change = FrameDiff.change(before, retry, region: region), change >= 0.6 {
+                        result.visual = "changed"
+                    }
+                }
+            }
+        }
+        guard !Task.isCancelled, .now < expires, isCurrent(checkTitle: false) else {
+            return NavigationResult(status: "unverified")
+        }
+        if let anchor {
+            guard anchor.currentBox() != nil else { return NavigationResult(status: "unverified") }
+            result.mark = anchor
+        }
+        return result
+    }
+
+    private func navigate(_ command: String, target: String, directory: URL, epoch: Int,
+                          expires: ContinuousClock.Instant, anchor: inout WindowMark?) -> String {
         guard let start = Self.focused(), CFEqual(element, start.element),
               let window = Self.bounds(element) else { return "window_changed" }
         let deadline = ContinuousClock.now.advanced(by: .milliseconds(1400))
@@ -269,6 +418,7 @@ private final class WindowText: @unchecked Sendable {
         guard start.isCurrent(checkTitle: true) else { return "window_changed" }
         if finding {
             guard let (node, area) = matches.first, let frame = Self.bounds(node) else { return "not_found" }
+            anchor = WindowMark(source: start, node: node, window: window, viewport: area.frame, target: target)
             if area.frame.intersects(frame) { return "visible" }
             let error = commit({
                 AXUIElementPerformAction(node, "AXScrollToVisible" as CFString)

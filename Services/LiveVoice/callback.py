@@ -58,7 +58,7 @@ def navigation_command(question):
         move = re.fullmatch(r"(?:回到|翻到|翻|返回)?(上|下)一(?:段|页)(?:吧)?", text)
     if move:
         return ("down" if move[1] == "下" else "up"), ""
-    match = re.fullmatch(r"(?:找到|定位到|滚动到|翻到|跳到|找一下|找一找|搜一下)[：: ]*(.+)", text)
+    match = re.fullmatch(r"(?:找到|定位到|滚动到|翻到|跳到|找一下|找一找|搜一下|圈出|标出|框出)[：: ]*(.+)", text)
     if match:
         target = re.sub(r"(?:的?那一段|这一段|那部分)$", "", match[1]).strip(" “”（）「」‘’\"'")
         if 2 <= len(target) <= 80 and not re.search(r"[，,。；;！!\n]|然后|并且|再点|答应|承诺|回电|回拨|核对", target):
@@ -79,11 +79,16 @@ def navigate(calls, call_id, messages, turn_id):
         calls.journal(call_id).event("window_navigation", command=command, status="unavailable")
         return "暂时无法确认电脑操作的状态，请检查 Mac。"
     status = result.get("status") if isinstance(result, dict) else None
-    calls.journal(call_id).event("window_navigation", command=command, status=status)
+    marked = isinstance(result, dict) and result.get("marked") is True
+    visual = result.get("visual") if isinstance(result, dict) else None
+    calls.journal(call_id).event("window_navigation", command=command, status=status,
+                                 marked=marked, visual=visual)
     if status == "private":
         if command in ("up", "down"):
             return "请先在通话页共享 Mac 当前窗口，选择允许滚动与定位。"
         return None
+    if command == "find" and marked and status in ("visible", "moved"):
+        return "找到了，我在 Mac 上框出来了。"
     if status == "moved":
         return {"down": "已往下翻了一点。", "up": "已往上翻了一点。", "find": "找到了，已经滚到那里了。"}[command]
     return {
