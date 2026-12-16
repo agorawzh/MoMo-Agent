@@ -249,6 +249,7 @@ public final class RemoteTaskStore {
     @ObservationIgnored private let file: URL
     @ObservationIgnored private let sessionID: String
     @ObservationIgnored private var observing: Task<Void, Never>?
+    public var isObserving: Bool { observing != nil }
     @ObservationIgnored private var observationID: UUID?
     @ObservationIgnored private var eventTasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var subscription: ConversationSubscription?
@@ -293,6 +294,10 @@ public final class RemoteTaskStore {
     @ObservationIgnored private var notificationCatchUp: Task<Void, Never>?
     @ObservationIgnored private var notificationCatchUpID: UUID?
     @ObservationIgnored private var retryNotificationAfterRead = false
+    @ObservationIgnored private var inNotificationSnapshotConfirmation = false
+    public var hasActiveNotificationCatchUp: Bool {
+        notificationCatchUp != nil || catchingUpNotificationInbox != nil || loadingOlderMessagesForNotification
+    }
     @ObservationIgnored private var snapshotRunHistory: Task<Void, Never>?
     @ObservationIgnored private var snapshotRunsBefore: Int?
     public private(set) var eventCursor: Int?
@@ -327,6 +332,10 @@ public final class RemoteTaskStore {
     /// Invoked when the Mac SSE stream pushes an ephemeral domain invalidation (`resource.changed`)
     /// so illustrations, memories, summaries, Today, transcripts, and voiceprints refresh immediately.
     @ObservationIgnored public var onResourceInvalidated: ((ConversationDomainResource) -> Void)?
+    /// Invoked when a targeted notification catch-up hits a transient socket/link error so the
+    /// transport supervisor can trigger silent-socket checks or alternate-route failover without
+    /// putting chat outbox sends into global backoff.
+    @ObservationIgnored public var onNotificationCatchUpLinkFailure: ((Error) -> Void)?
     @ObservationIgnored private let now: () -> Date
     #if DEBUG
     @ObservationIgnored public var journalWriteCount: Int { journalWriter.writeCount }
@@ -1429,27 +1438,32 @@ public final class RemoteTaskStore {
         settlePendingNotification(.satisfied)
     }
 
+    private func cancelActiveNotificationCatchUpWork() {
+        notificationCatchUp?.cancel()
+        notificationCatchUp = nil
+        notificationCatchUpID = nil
+        // A snapshot or older-page read started for an earlier tap or pre-recovery link
+        // may predate the reply we need now or remain wedged on a half-open socket.
+        catchingUpNotificationInbox?.cancel()
+        catchingUpNotificationInbox = nil
+        catchingUpNotificationInboxID = nil
+        if loadingOlderMessagesForNotification {
+            loadingOlderMessages?.cancel()
+            loadingOlderMessages = nil
+            loadingOlderMessagesID = nil
+            isLoadingOlderMessages = false
+            loadingOlderMessagesForNotification = false
+        }
+        retryNotificationAfterRead = false
+    }
+
     /// Keeps the latest tap pending across a failed read, suspension, or same-Mac route change.
     public func requestNotificationCatchUp(
         throughMessageID id: String,
         onSettled: ((NotificationCatchUpOutcome) -> Void)? = nil
     ) {
         if pendingNotificationMessageID != id {
-            notificationCatchUp?.cancel()
-            notificationCatchUp = nil
-            notificationCatchUpID = nil
-            // A snapshot or older-page read started for the previous tap may predate the reply we need now.
-            catchingUpNotificationInbox?.cancel()
-            catchingUpNotificationInbox = nil
-            catchingUpNotificationInboxID = nil
-            if loadingOlderMessagesForNotification {
-                loadingOlderMessages?.cancel()
-                loadingOlderMessages = nil
-                loadingOlderMessagesID = nil
-                isLoadingOlderMessages = false
-                loadingOlderMessagesForNotification = false
-            }
-            retryNotificationAfterRead = false
+            cancelActiveNotificationCatchUpWork()
             pendingNotificationMessageID = id
             pendingNotificationSettled = onSettled
         } else {
@@ -1460,19 +1474,26 @@ public final class RemoteTaskStore {
     }
 
     /// Triggered by foreground entry and verified connection recovery, not a polling loop.
-    public func retryPendingNotificationCatchUp(queueIfInFlight: Bool = true) {
+    /// Pass `supersedeInFlight: true` when the connection supervisor just proved a fresh/recovered
+    /// route so a pre-wake or stale-socket snapshot is replaced immediately instead of timing out.
+    public func retryPendingNotificationCatchUp(
+        queueIfInFlight: Bool = true,
+        supersedeInFlight: Bool = false
+    ) {
         guard let id = pendingNotificationMessageID else { return }
         if notificationMessageIsReady(id) {
-            notificationCatchUp?.cancel()
-            notificationCatchUp = nil
-            notificationCatchUpID = nil
+            cancelActiveNotificationCatchUpWork()
             settlePendingNotification(.satisfied)
             return
         }
         guard canContactServer, !serverIsThrottling else { return }
-        if notificationCatchUp != nil {
-            if queueIfInFlight { retryNotificationAfterRead = true }
-            return
+        if hasActiveNotificationCatchUp {
+            if supersedeInFlight, !inNotificationSnapshotConfirmation {
+                cancelActiveNotificationCatchUpWork()
+            } else {
+                if queueIfInFlight { retryNotificationAfterRead = true }
+                return
+            }
         }
         let generation = lifetime
         let taskID = UUID()
@@ -1561,10 +1582,29 @@ public final class RemoteTaskStore {
         }
     }
 
-    private func readInboxSnapshot() async throws -> Bool {
-        let snapshot = try await request(source: "inboxCatchUp", bestEffort: true) { try await client.conversationSnapshot() }
+    private func snapshotContainsUnappliedTail(_ snapshot: ConversationSnapshot) -> Bool {
+        let knownIDs = Set(messages.lazy.map(\.id))
+        if snapshot.messages.data.contains(where: { !knownIDs.contains($0.id) }) {
+            return true
+        }
+        if let targetID = pendingNotificationMessageID,
+           !notificationMessageIsReady(targetID),
+           snapshot.messages.data.contains(where: { $0.id == targetID }) {
+            return true
+        }
+        return false
+    }
+
+    private func readInboxSnapshot(lane: InboxReadLane) async throws -> Bool {
+        let timeout: TimeInterval? = lane == .notification ? 10 : nil
+        let snapshot = try await request(source: "inboxCatchUp", bestEffort: true) {
+            try await client.conversationSnapshot(timeout: timeout)
+        }
         guard canContactServer, !serverIsThrottling else { return false }
-        if eventCursor.map({ snapshot.cursor > $0 }) ?? true {
+        let previousConfirmationGuard = inNotificationSnapshotConfirmation
+        if lane == .notification { inNotificationSnapshotConfirmation = true }
+        defer { inNotificationSnapshotConfirmation = previousConfirmationGuard }
+        if (eventCursor.map({ snapshot.cursor > $0 }) ?? true) || snapshotContainsUnappliedTail(snapshot) {
             // A concurrent cold subscription may have started replay while this read was in flight.
             try applyConversationSnapshot(snapshot, preservingReplay: eventCursor != nil || messageCursor != 0)
         } else {
@@ -1602,12 +1642,18 @@ public final class RemoteTaskStore {
                     }
                 }
             }
-            await discoverConversation(bestEffort: true)
+            await discoverConversation(
+                bestEffort: true,
+                timeout: lane == .notification ? 10 : nil,
+                onBestEffortLinkFailure: lane == .notification ? { [weak self] error in
+                    self?.onNotificationCatchUpLinkFailure?(error)
+                } : nil
+            )
             guard !Task.isCancelled, canContactServer, !serverIsThrottling, conversation != nil else { return false }
             do {
                 let emptyInbox = eventCursor == nil && messageCursor == 0
                 if supportsCursorPagination, lane == .notification || emptyInbox || hasUnsettledInboxRuns {
-                    return try await readInboxSnapshot()
+                    return try await readInboxSnapshot(lane: lane)
                 }
                 // Bound the extra foreground traffic; SSE still handles a longer backlog.
                 for _ in 0..<3 {
@@ -1618,7 +1664,7 @@ public final class RemoteTaskStore {
                     try Self.validateMessagePage(page, after: after)
                     // SSE may have exposed a partial reply or controls since this page was requested.
                     if supportsCursorPagination, !page.data.isEmpty, hasUnsettledInboxRuns {
-                        return try await readInboxSnapshot()
+                        return try await readInboxSnapshot(lane: lane)
                     }
                     if messageCursor != after {
                         if messageCursor > after, messageCursor < page.nextCursor || page.hasMore { continue }
@@ -1640,6 +1686,10 @@ public final class RemoteTaskStore {
             } catch {
                 // Best effort: keep cached rows and let the existing connection/replay logic recover.
                 if error is StoreError { failures[.synchronization] = connectionErrorDescription(error) }
+                if lane == .notification, !Task.isCancelled, !AgentTransportFailure.isCancelled(error),
+                   AgentTransportFailure.isSocketOrLinkFailure(error) {
+                    onNotificationCatchUpLinkFailure?(error)
+                }
                 return false
             }
         }
@@ -1658,12 +1708,14 @@ public final class RemoteTaskStore {
     @discardableResult public func refreshInboxInBackground() async throws -> Bool {
         guard observing == nil else { return false }
         guard canContactServer, !serverIsThrottling else { throw URLError(.resourceUnavailable) }
-        await discoverConversation()
+        await discoverConversation(bestEffort: true, timeout: 12)
         try Task.checkCancellation()
         guard observing == nil else { return false }
         guard conversation != nil else { throw URLError(.resourceUnavailable) }
         let previous = eventCursor
-        let snapshot = try await request { try await client.conversationSnapshot() }
+        let snapshot = try await request(source: "backgroundInboxRefresh", bestEffort: true) {
+            try await client.conversationSnapshot(timeout: 12)
+        }
         guard observing == nil, previous == eventCursor else { return false }
         try applyConversationSnapshot(snapshot, persistImmediately: true)
         return eventCursor != previous
@@ -1883,10 +1935,15 @@ public final class RemoteTaskStore {
         } catch { record(error, id: id) }
     }
 
-    private func discoverConversation(refreshContract: Bool = false, bestEffort: Bool = false) async {
+    private func discoverConversation(
+        refreshContract: Bool = false,
+        bestEffort: Bool = false,
+        timeout: TimeInterval? = nil,
+        onBestEffortLinkFailure: ((Error) -> Void)? = nil
+    ) async {
         guard conversation == nil || refreshContract else { return }
         do {
-            let found = try await request(bestEffort: bestEffort) { try await client.conversation() }
+            let found = try await request(bestEffort: bestEffort) { try await client.conversation(timeout: timeout) }
             guard found.assistantID == connection.assistantID, found.instanceID == connection.instanceID,
                   found.sessionID == sharedSessionID else { throw StoreError.invalidResponse }
             guard found.capabilities.sharedConversation, found.capabilities.serverOwnedCompletion else { throw StoreError.unsupportedServer }
@@ -1903,7 +1960,14 @@ public final class RemoteTaskStore {
         } catch {
             // Legacy journals remain readable and reconcile their original run identities.
             // They never create a hidden completion turn on the client's behalf.
-            if bestEffort || AgentTransportFailure.isCancelled(error) { return }
+            if bestEffort {
+                if !Task.isCancelled, !AgentTransportFailure.isCancelled(error),
+                   AgentTransportFailure.isSocketOrLinkFailure(error) {
+                    onBestEffortLinkFailure?(error)
+                }
+                return
+            }
+            if AgentTransportFailure.isCancelled(error) { return }
             refreshConversationOnRecovery = conversation != nil
             if case AgentClientError.http(let status, _, _, _) = error, [404, 405, 501].contains(status) {
                 markUnavailable(error, operation: #function)

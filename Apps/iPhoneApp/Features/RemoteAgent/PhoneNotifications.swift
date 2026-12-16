@@ -157,19 +157,35 @@ final class PhoneNotifications {
         navigationRevision += 1
         guard let agent, let store = agent.store, target.matches(store.connection) else { return }
         agent.connectionManager.wakeIfBackedOff()
+        agent.prepareForNotificationOpen()
         if target.kind == "final", let messageID = target.messageID {
-            agent.prewarmForLaunch()
-            store.requestNotificationCatchUp(throughMessageID: messageID) { [weak self] outcome in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    if outcome == .exhausted, self.route.pending?.messageID == messageID {
-                        self.route.clear()
+            let startCatchUp: @MainActor () -> Void = { [weak self, weak agent, weak store] in
+                guard let self, let agent, let store, self.agent === agent, agent.store === store else { return }
+                store.requestNotificationCatchUp(throughMessageID: messageID) { [weak self] outcome in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        if outcome == .exhausted, self.route.pending?.messageID == messageID {
+                            self.route.clear()
+                        }
+                        await self.restoreTarget()
                     }
-                    await self.restoreTarget()
                 }
+                if store.hasActiveNotificationCatchUp {
+                    agent.armNotificationSilentSocketWatchdog()
+                }
+            }
+            if agent.needsStaleRelayResetForNotificationOpen {
+                Task { @MainActor in
+                    await agent.resetStaleRelayForNotificationOpenIfNeeded()
+                    startCatchUp()
+                }
+            } else {
+                startCatchUp()
             }
         } else {
             Task {
+                await agent.resetStaleRelayForNotificationOpenIfNeeded()
+                await store.catchUpInbox()
                 await store.refresh(userInitiated: true)
                 await restoreTarget()
             }

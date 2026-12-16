@@ -623,6 +623,108 @@ import XCTest
         XCTAssertEqual(requestsAfter, requestsBefore)
     }
 
+    func testNotificationSupersedeCancelsHungPreWakeSnapshotOnConnectionRecovery() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.appendMessage("cached")
+        try await store.refreshInboxInBackground()
+        await wire.appendMessage("tapped reply after long suspension")
+        let rawTarget = await wire.lastMessageID()
+        let target = try XCTUnwrap(rawTarget)
+        await wire.holdSnapshots([2])
+
+        var outcomes: [RemoteTaskStore.NotificationCatchUpOutcome] = []
+        store.requestNotificationCatchUp(throughMessageID: target) { outcomes.append($0) }
+        try await eventually { await wire.snapshots == 2 }
+        XCTAssertTrue(store.hasActiveNotificationCatchUp)
+        XCTAssertFalse(store.messages.contains { $0.id == target })
+
+        // Supervisor proved the link ready after breaking DERP / resetting Relay: supersede
+        // the hung pre-wake snapshot #2 immediately without waiting for its timeout.
+        store.retryPendingNotificationCatchUp(queueIfInFlight: true, supersedeInFlight: true)
+        try await eventually { outcomes == [.satisfied] }
+        XCTAssertTrue(store.messages.contains { $0.id == target })
+        XCTAssertFalse(store.hasActiveNotificationCatchUp)
+        let snapshots = await wire.snapshots
+        XCTAssertEqual(snapshots, 3)
+        await wire.holdSnapshots([])
+    }
+
+    func testNotificationSupersedeDuringOwnSnapshotConfirmationDoesNotCancelOlderPageLookup() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.appendMessage("older tapped reply")
+        let rawTarget = await wire.lastMessageID()
+        let target = try XCTUnwrap(rawTarget)
+        await wire.seed(70)
+
+        var restoredCallbacks = 0
+        store.onConnectionRestored = { [weak store] in
+            restoredCallbacks += 1
+            // Mirrors PhoneRemoteAgent.startConnectedServices(): must never cancel the
+            // very notification catch-up whose snapshot just confirmed the connection.
+            store?.retryPendingNotificationCatchUp(queueIfInFlight: true, supersedeInFlight: true)
+        }
+
+        var outcomes: [RemoteTaskStore.NotificationCatchUpOutcome] = []
+        store.requestNotificationCatchUp(throughMessageID: target) { outcomes.append($0) }
+        try await eventually { outcomes == [.satisfied] }
+        XCTAssertTrue(store.messages.contains { $0.id == target })
+        XCTAssertGreaterThanOrEqual(restoredCallbacks, 1)
+        let snapshots = await wire.snapshots
+        XCTAssertEqual(snapshots, 1, "Self-confirmation from readInboxSnapshot must not trigger a redundant second snapshot")
+    }
+
+    func testNotificationLinkFailureNotifiesSupervisorWithBoundedTimeoutWithoutBackingOffOutbox() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.appendMessage("cached")
+        try await store.refreshInboxInBackground()
+        await wire.appendMessage("tapped on silent foreground link")
+        let rawTarget = await wire.lastMessageID()
+        let target = try XCTUnwrap(rawTarget)
+        await wire.failNextSnapshot(with: .timedOut)
+
+        var reportedFailures: [Error] = []
+        store.onNotificationCatchUpLinkFailure = { reportedFailures.append($0) }
+
+        var outcomes: [RemoteTaskStore.NotificationCatchUpOutcome] = []
+        store.requestNotificationCatchUp(throughMessageID: target) { outcomes.append($0) }
+        try await eventually { reportedFailures.count == 1 }
+        XCTAssertEqual((reportedFailures.first as? URLError)?.code, .timedOut)
+        XCTAssertTrue(outcomes.isEmpty)
+        XCTAssertEqual(store.connectionState, .ready)
+        XCTAssertNil(store.nextConnectionAttempt)
+
+        let lastSnapshotReq = await wire.requests.last(where: { $0.url?.path == "/momo/v1/conversation/snapshot" })
+        XCTAssertEqual(lastSnapshotReq?.timeoutInterval, 10)
+    }
+
+    func testNotificationAppliesMissingTailMessageEvenWhenSnapshotCursorMatchesEventCursor() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.appendMessage("cached")
+        try await store.refreshInboxInBackground()
+        let target = await wire.appendMessageWithoutCursorAdvance("same-cursor tail reply")
+
+        var outcomes: [RemoteTaskStore.NotificationCatchUpOutcome] = []
+        store.requestNotificationCatchUp(throughMessageID: target) { outcomes.append($0) }
+        try await eventually { outcomes == [.satisfied] }
+        XCTAssertTrue(store.messages.contains { $0.id == target && $0.content == "same-cursor tail reply" })
+    }
+
+    func testBackgroundInboxRefreshFailureDoesNotBackOffForegroundConnection() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.appendMessage("cached")
+        try await store.refreshInboxInBackground()
+        await wire.failNextSnapshot(with: .networkConnectionLost)
+
+        do {
+            _ = try await store.refreshInboxInBackground()
+            XCTFail("Expected background refresh failure")
+        } catch {
+            XCTAssertEqual((error as? URLError)?.code, .networkConnectionLost)
+        }
+        XCTAssertEqual(store.connectionState, .ready)
+        XCTAssertNil(store.nextConnectionAttempt)
+    }
+
     func testCatchUpSocketFailureDoesNotBackOffPendingSends() async throws {
         let (wire, store, _, _) = try fixture()
         try await store.refreshInboxInBackground()
@@ -1538,6 +1640,12 @@ private actor LiveWire: AgentTransport {
         message["source_key"] = sourceKey
         message["run_id"] = run; message["operation_id"] = operation
         messages.append(message); emit("message.created", ["message":message], broadcast: broadcast)
+    }
+    func appendMessageWithoutCursorAdvance(_ content: String) -> String {
+        let id = UUID().uuidString
+        let message: [String: Any] = ["id": id, "seq": messages.count + 1, "role": "assistant", "content": content, "created_at": 1]
+        messages.append(message)
+        return id
     }
     func emit(_ kind: String, _ payload: [String: Any], broadcast: Bool = true) {
         var value = payload; value["kind"] = kind; value["conversation_id"] = conversationID; value["cursor"] = events.count + 1

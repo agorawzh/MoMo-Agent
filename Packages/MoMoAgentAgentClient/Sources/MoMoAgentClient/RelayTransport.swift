@@ -509,7 +509,7 @@ private actor RelaySessionPool {
 
         let id = UUID().uuidString
         let frames = RelayTransport.buildRequestFrames(for: request, id: id)
-        let headerTimeout = min(max(request.timeoutInterval, 15), 120)
+        let headerTimeout = min(max(request.timeoutInterval, 5), 120)
         let generation = conn.generation
 
         return try await withTaskCancellationHandler {
@@ -871,7 +871,7 @@ private actor DedicatedRelayExchange {
             for frame in RelayTransport.buildRequestFrames(for: request, id: id) {
                 try await socket.send(.data(cipher.seal(frame)))
             }
-            let resolvedHeaderTimeout = headerTimeout ?? min(max(request.timeoutInterval, 15), 120)
+            let resolvedHeaderTimeout = headerTimeout ?? min(max(request.timeoutInterval, 5), 120)
             guard case .data(let data) = try await receive(timeout: resolvedHeaderTimeout) else { throw RelayError.protocolFailure }
             let head = try cipher.open(data)
             if head.t == "herr" { throw RelayError.unavailable }

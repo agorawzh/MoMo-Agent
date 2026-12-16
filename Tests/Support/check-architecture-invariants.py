@@ -3525,6 +3525,23 @@ def main() -> int:
     for violation in cursor_format_violations:
         FAILURES.append(f"Timestamp cursor precision: {violation}")
 
+    # 49. iPhone notification-tap fast catch-up: Pass-1 breakDERP/stale-Relay wake hygiene,
+    #     superseding hung pre-wake snapshots on verified recovery, Relay probe-failure reset,
+    #     forced SSE resync after transport resets, and silent-socket foreground watchdog:
+    check(
+        "prepareForNotificationOpen()" in phone_notifications
+        and "armNotificationSilentSocketWatchdog()" in phone_notifications
+        and "supersedeInFlight: true" in phone_remote
+        and "func prepareForNotificationWake(" in embedded_tailnet
+        and "activeProxyCheckWakeLevel" in embedded_tailnet
+        and "inNotificationSnapshotConfirmation" in remote_store
+        and "onNotificationCatchUpLinkFailure" in remote_store
+        and "supersedeInFlight: Bool = false" in remote_store
+        and "await relayTransport?.resetConnection()" in phone_remote
+        and "breakDERP: true" in phone_remote.split("func refreshInboxInBackground()", 1)[1].split("private func suspendTransportIfIdle()", 1)[0],
+        "Notification-tap chat delivery: must arm Pass-1 breakDERP/stale-Relay wake, supersede hung pre-wake snapshots on recovery with self-confirmation guard, reset Relay on probe failures, and arm silent-socket watchdog",
+    )
+
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)
         for item in FAILURES:

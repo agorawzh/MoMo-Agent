@@ -1314,6 +1314,40 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         precondition(goCrashEntry != nil, "Previous Go crash summary must be persisted to TailnetDiagnostics")
         await crashNet.close()
         print("PASS: Go crash log privacy sanitization and startup harvest verified")
+
+        // 7. Verify notification-tap wake breaks half-open DERP on Pass 1, resets lanes, and coalesces
+        //    with the immediately-following foreground ensureForegroundReady(breakDERP: true) without
+        //    running a second destructive break-derp-conns that would tear down the snapshot stream.
+        let notifDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: notifDir) }
+        try FileManager.default.createDirectory(at: notifDir, withIntermediateDirectories: true)
+        Probe.configureState("Running", peers: ["100.118.16.18"], health: [])
+        let notifNet = EmbeddedTailnet(directory: notifDir, device: "notif-wake")
+        try await notifNet.start()
+        notifNet.suspendSessions()
+        Probe.resetWakes()
+        Probe.resetDirectStats()
+        Probe.setWakeDelay(.milliseconds(120))
+        notifNet.prepareForNotificationWake(peer: "100.118.16.18")
+        let snapReq = URLRequest(url: URL(string: "http://100.118.16.18:8767/momo/v1/conversation/snapshot")!)
+        let snapTask = Task { try await notifNet.openDirectByteStream(snapReq, lane: .interactive) }
+        try await Task.sleep(for: .milliseconds(25))
+        // Simulate scenePhase == .active arriving while Pass 1 (breakDERP: true) is in flight.
+        await notifNet.ensureForegroundReady(peer: "100.118.16.18", breakDERP: true)
+        let snapStream = try await snapTask.value
+        snapStream.cancel()
+        precondition(Probe.wakes == [true], "Notification wake + concurrent foreground check must coalesce into a single breakDERP=true wake; got \(Probe.wakes)")
+        precondition(Probe.directOpens.count == 1 && Probe.directOpens[0].resetLane == true,
+                     "Notification snapshot must open with resetLane=true after notification wake; got \(Probe.directOpens)")
+        // Immediate follow-up ensureForegroundReady within the 1s coalescing window must also avoid a duplicate breakDERP.
+        await notifNet.ensureForegroundReady(peer: "100.118.16.18", breakDERP: true)
+        precondition(Probe.wakes == [true], "Immediate follow-up ensureForegroundReady must reuse the just-completed breakDERP wake; got \(Probe.wakes)")
+        // Explicit manual reconnect (`forceWake: true`) must still run a fresh breakDERP wake.
+        await notifNet.ensureForegroundReady(peer: "100.118.16.18", breakDERP: true, forceWake: true)
+        precondition(Probe.wakes == [true, true], "Manual forceWake must still execute a fresh breakDERP wake; got \(Probe.wakes)")
+        Probe.setWakeDelay(nil)
+        await notifNet.close()
+        print("PASS: Notification-tap Tailnet wake coalescing and Pass-1 breakDERP verified")
     }
 }
 
