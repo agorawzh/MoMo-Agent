@@ -17,11 +17,23 @@ final class VoiceWindow {
     private var expires = ContinuousClock.now
     private var confirmed = false
     private var canNavigate = false
+    private var canBrowse = false
+    private var browse: BrowseAgent?
+    private var browseWindow: WindowText?
+    private var startedGoals = Set<UUID>()
     private var pending: Task<NavigationResult, Never>?
     private var receipts: [String: String] = [:]
     private let ink = WindowInk()
 
+    private func stopBrowsing() {
+        browse?.stop()
+        browse = nil
+        browseWindow = nil
+    }
+
     private func pause() {
+        stopBrowsing()
+        canBrowse = false
         canNavigate = false
         pending?.cancel()
         ink.clear()
@@ -44,6 +56,7 @@ final class VoiceWindow {
             if call != id || digest != hash {
                 clear()
                 receipts.removeAll()
+                startedGoals.removeAll()
                 viewer = nil
                 call = id
                 digest = hash
@@ -60,7 +73,7 @@ final class VoiceWindow {
         if .now >= expires { clear() }
         if bridge, action == "status" {
             return ["status": confirmed ? "shared" : "private", "viewer": viewer ?? "", "revision": revision ?? "",
-                    "navigation": canNavigate]
+                    "navigation": canNavigate, "browse": canBrowse]
         }
         let current = try lease()
         let available = current["owner"] as? String == "agent" && current["agent_work"] == nil
@@ -72,14 +85,81 @@ final class VoiceWindow {
                 _ = await pending?.value
                 return ["status": "paused"]
             }
+            if action == "cancel_browse" {
+                if browse?.id.uuidString.lowercased() == request["goal"] as? String {
+                    stopBrowsing()
+                    pending?.cancel()
+                    _ = await pending?.value
+                }
+                return ["status": "cancelled"]
+            }
             guard available, current["epoch"] as? Int == epoch else { return ["status": "busy"] }
             guard WindowText.unlocked else { return ["status": "locked"] }
+            if action == "browse" {
+                guard wholeDisplay, canBrowse, canNavigate, pending == nil,
+                      let goal = (request["goal"] as? String).flatMap(UUID.init(uuidString:)),
+                      let command = request["command"] as? String else { return denied }
+                if command == "start" {
+                    guard startedGoals.insert(goal).inserted else { return ["status": "replay"] }
+                    stopBrowsing()
+                    ink.clear()
+                    let agent = BrowseAgent(id: goal, display: ScreenCapture.displayUnderPointer())
+                    browse = agent
+                    let source = await Task.detached {
+                        let focused = WindowText.onPointerDisplay()
+                        // Opening the web accessibility subtree lazily publishes scroll bars and links.
+                        _ = focused?.read()
+                        return focused?.isCurrent(checkTitle: false) == true ? focused : nil
+                    }.value
+                    guard browse === agent, let source else { return ["status": "no_window"] }
+                    guard canBrowse, .now < expires else { return denied }
+                    browseWindow = source
+                }
+                guard let agent = browse, agent.id == goal, let source = browseWindow else { return denied }
+                var effect = "start"
+                if command != "start" {
+                    guard ["up", "down", "find", "commits", "verify", "finish"].contains(command),
+                          let frame = (request["frame"] as? String).flatMap(UUID.init(uuidString:)),
+                          await agent.accept(frame, command: command), browse === agent,
+                          .now < expires else { return ["status": "stale"] }
+                    guard await Task.detached(operation: { source.isCurrent(checkTitle: false) }).value,
+                          browse === agent, agent.active, .now < expires else { return ["status": "window_changed"] }
+                    if command == "finish" {
+                        stopBrowsing()
+                        return ["status": "finished"]
+                    }
+                    if command != "verify" {
+                        let target = request["target"] as? String ?? ""
+                        guard command != "find" || (2...80).contains(target.count) else { return denied }
+                        let task = Task.detached(priority: .userInitiated) { [epoch, expires] in
+                            await source.perform(command, target: target, directory: directory, epoch: epoch, expires: expires)
+                        }
+                        pending = task
+                        let result = await task.value
+                        pending = nil
+                        guard browse === agent, canBrowse, .now < expires else { return denied }
+                        effect = result.status
+                        if !["moved", "opened", "visible", "not_found", "ambiguous", "boundary", "unsupported", "incomplete"].contains(effect) {
+                            return ["status": effect]
+                        }
+                    }
+                }
+                guard let snapshot = await agent.observe(after: effect == "moved" || effect == "opened"),
+                      snapshot.frame.jpeg.count <= 1_500_000 else { return ["status": "capture_failed"] }
+                let final = try lease()
+                guard await Task.detached(operation: { source.isCurrent(checkTitle: false) }).value,
+                      browse === agent, agent.active, .now < expires, final["owner"] as? String == "agent",
+                      final["epoch"] as? Int == epoch, final["agent_work"] == nil else { return denied }
+                return ["status": "ok", "scope": "display", "effect": effect,
+                        "frame": snapshot.token.uuidString.lowercased(), "jpeg": snapshot.frame.jpeg.base64EncodedString()]
+            }
             if action == "navigate" {
                 guard let command = request["command"] as? String, ["up", "down", "find"].contains(command),
                       let operation = request["operation"] as? String, UUID(uuidString: operation) != nil else { return denied }
                 if let previous = receipts[operation] { return ["status": previous] }
                 guard canNavigate else { return ["status": "read_only"] }
                 guard pending == nil else { return ["status": "busy"] }
+                stopBrowsing()
                 let target = request["target"] as? String ?? ""
                 guard command != "find" || (2...80).contains(target.count) else { return denied }
                 receipts[operation] = "busy"
@@ -166,9 +246,10 @@ final class VoiceWindow {
             window = candidate
             return ["status": "preview", "app": candidate.app, "title": candidate.title]
         }
-        guard action == "allow" || action == "allow_navigation", token == revision, epoch == version else { return denied }
+        guard action == "allow" || action == "allow_navigation" || (action == "allow_browse" && wholeDisplay),
+              token == revision, epoch == version else { return denied }
         if !confirmed {
-            if action == "allow_navigation" && !AXIsProcessTrusted() { return ["status": "permission"] }
+            if action != "allow" && !AXIsProcessTrusted() { return ["status": "permission"] }
             if wholeDisplay {
                 guard CGPreflightScreenCaptureAccess() else { return ["status": "screen_permission"] }
             } else {
@@ -177,7 +258,8 @@ final class VoiceWindow {
                 guard matches, call == id, token == revision, .now < expires else { return ["status": "window_changed"] }
             }
             confirmed = true
-            canNavigate = action == "allow_navigation"
+            canBrowse = action == "allow_browse"
+            canNavigate = action == "allow_navigation" || canBrowse
             expires = .now.advanced(by: .seconds(120))
         }
         return ["status": canNavigate ? "shared_navigation" : "shared", "app": window?.app ?? "Mac 整屏",
@@ -432,6 +514,9 @@ private final class WindowText: @unchecked Sendable {
               let window = Self.bounds(element) else { return "window_changed" }
         let deadline = ContinuousClock.now.advanced(by: .milliseconds(1400))
         let finding = command == "find"
+        let history = command == "commits"
+        var document: URL?
+        var links: [(AXUIElement, URL)] = []
         var stack: [(AXUIElement, ScrollArea?)] = [(element, nil)]
         var areas = [ScrollArea]()
         var matches: [(AXUIElement, ScrollArea)] = []
@@ -447,8 +532,18 @@ private final class WindowText: @unchecked Sendable {
             if role == "AXScrollArea" {
                 guard let candidate = Self.scrollArea(node, in: window) else { continue }
                 areas.append(candidate)
-                if !finding { continue }
+                if !finding && !history { continue }
                 area = candidate
+            }
+            if history, let url = Self.attribute(node, "AXURL") as? URL,
+               url.scheme == "https", url.host == "github.com" {
+                if role == "AXWebArea" {
+                    if document != nil && document != url { return "ambiguous" }
+                    document = url
+                } else if role == "AXLink", url.pathComponents.count >= 4,
+                          url.pathComponents[3] == "commits" {
+                    links.append((node, url))
+                }
             }
             if finding, let area, role == "AXStaticText",
                let text = Self.attribute(node, "AXValue") as? String,
@@ -462,6 +557,18 @@ private final class WindowText: @unchecked Sendable {
             for child in children.reversed() { stack.append((child, area)) }
         }
         guard start.isCurrent(checkTitle: true) else { return "window_changed" }
+        if history {
+            guard let document, document.pathComponents.count >= 3 else { return "unsupported" }
+            let repo = document.pathComponents.prefix(3)
+            if document.pathComponents.dropFirst(3).first == "commits" { return "visible" }
+            guard let (link, url) = links.first(where: { $0.1.pathComponents.prefix(3) == repo }),
+                  Self.attribute(link, "AXURL") as? URL == url else { return "not_found" }
+            let error = commit({
+                AXUIElementPerformAction(link, "AXPress" as CFString)
+            }, directory: directory, epoch: epoch, expires: expires)
+            // The next frame and Qwen's verification establish whether the page loaded.
+            return error ?? "opened"
+        }
         if finding {
             guard let (node, area) = matches.first, let frame = Self.bounds(node) else { return "not_found" }
             anchor = WindowMark(source: start, node: node, window: window, viewport: area.frame, target: target)

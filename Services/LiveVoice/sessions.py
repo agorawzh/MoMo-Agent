@@ -16,6 +16,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 from agora_agent.agentkit.token import generate_client_token, generate_convo_ai_token
 from diagnostics import CallJournal
+from desktop_loop import BrowseTurns
 import review_tool
 
 HTTP = build_opener(ProxyHandler({}))
@@ -31,6 +32,7 @@ class Calls:
     def __init__(self, env, state):
         self.env = env
         self.lock = threading.RLock()
+        self.browsing = BrowseTurns()
         self.invite_changed = threading.Condition()
         self.path = Path(state) / "calls.sqlite"
         with closing(self.db()) as db:
@@ -373,6 +375,7 @@ class Calls:
             )
 
     def stop(self, call_id):
+        self.browsing.close(call_id)
         with self.lock, closing(self.db()) as db:
             db.execute(
                 "INSERT OR IGNORE INTO calls(id,state,created) VALUES(?,'stopped',?)",

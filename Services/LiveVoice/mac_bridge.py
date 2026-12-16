@@ -207,7 +207,7 @@ def window_request(data, call, action, **args):
         return {"status": "unavailable"}
 
 
-def window_access(data, call):
+def window_access(data, call, context=None):
     grant = window_request(data, call, "status")
     if grant.get("status") != "shared":
         return ("private" if grant.get("status") == "private" else "unavailable"), None
@@ -217,11 +217,32 @@ def window_access(data, call):
             paired = db.execute("SELECT 1 FROM devices WHERE id=? AND state='approved'", (grant["viewer"],)).fetchone()
     except sqlite3.Error:
         return "unavailable", None
+    if paired and context is not None and grant.get("browse") is True:
+        context["continuous_browse"] = True
     return ("shared", grant["revision"]) if paired else ("revoked", None)
 
 
 def window_status(data, call):
     return window_access(data, call)[1]
+
+
+def browse_step(data, call, body):
+    revision = body.get("revision")
+    if not revision or revision != window_status(data, call):
+        return {"status": "private"}
+    goal = str(uuid.UUID(body["goal"]))
+    command = body["command"]
+    if command == "cancel":
+        return window_request(data, call, "cancel_browse", revision=revision, goal=goal)
+    if command not in ("start", "up", "down", "find", "commits", "verify", "finish"):
+        raise ValueError("Invalid step")
+    frame = str(uuid.UUID(body["frame"])) if command != "start" else ""
+    target = body.get("target", "")
+    if not isinstance(target, str) or len(target) > 80:
+        raise ValueError("Invalid step target")
+    result = window_request(data, call, "browse", revision=revision, goal=goal,
+                            frame=frame, command=command, target=target)
+    return result if window_status(data, call) == revision else {"status": "private"}
 
 
 def navigate_window(data, call, body):
@@ -291,6 +312,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, observe_window(data, call, body.get("revision")))
             if self.path == "/desktop/navigate":
                 return self.send(200, navigate_window(data, call, body))
+            if self.path == "/desktop/browse":
+                return self.send(200, browse_step(data, call, body))
             if self.path == "/tasks/review-meeting-commitments" and self.server.reviews:
                 result = self.server.reviews.admit(body)
             elif self.path == "/tasks/cancel-meeting-review" and self.server.reviews:
@@ -307,7 +330,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError
                 result = self.server.archive.context(call, q)
                 if body.get("window_status"):
-                    result["window_access"], result["window_revision"] = window_access(data, call)
+                    result["window_access"], result["window_revision"] = window_access(data, call, result)
             elif self.path == "/history":
                 entries = body["contents"]
                 if not isinstance(entries, list) or not all(

@@ -45,10 +45,13 @@ private struct WindowShareButton: View {
         }), presenting: share.preview) { _ in
             Button("仅查看") { share.request("allow") }
             Button("允许滚动与定位") { share.request("allow_navigation") }
+            if share.preview?.scope == "display" {
+                Button("允许连续浏览") { share.request("allow_browse") }
+            }
             Button("取消", role: .cancel) {}
         } message: { target in
             if target.scope == "display" {
-                Text("共享 2 分钟。询问屏幕时，鼠标所在显示器的整张截图会发送给自部署的 Qwen，包含其他应用和通知。允许操作后，可滚动和定位当前前台窗口。通话内容会保存到聊天。")
+                Text("共享 2 分钟。鼠标所在屏幕的截图会按需发给自部署的 Qwen，包含其他应用和通知。连续浏览可按你的目标多次截图、翻页、定位文字和打开当前 GitHub 项目的提交记录。可随时暂停。通话会保存到聊天。")
             } else {
                 Text("\(target.app ?? "Mac") · \(target.title ?? "")\n共享 2 分钟，包含同窗口切换后的标签页。提问时会将标题和部分文字发送给语音模型，通话会保存到聊天。允许操作后，可说「往下翻一点」「找到路线图」或「停」。")
             }
