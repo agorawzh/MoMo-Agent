@@ -207,17 +207,21 @@ def window_request(data, call, action, **args):
         return {"status": "unavailable"}
 
 
-def window_status(data, call):
+def window_access(data, call):
     grant = window_request(data, call, "status")
     if grant.get("status") != "shared":
-        return None
+        return ("private" if grant.get("status") == "private" else "unavailable"), None
     path = data / "access/devices.sqlite3"
     try:
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as db:
             paired = db.execute("SELECT 1 FROM devices WHERE id=? AND state='approved'", (grant["viewer"],)).fetchone()
     except sqlite3.Error:
-        return None
-    return grant["revision"] if paired else None
+        return "unavailable", None
+    return ("shared", grant["revision"]) if paired else ("revoked", None)
+
+
+def window_status(data, call):
+    return window_access(data, call)[1]
 
 
 def navigate_window(data, call, body):
@@ -303,7 +307,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError
                 result = self.server.archive.context(call, q)
                 if body.get("window_status"):
-                    result["window_revision"] = window_status(data, call)
+                    result["window_access"], result["window_revision"] = window_access(data, call)
             elif self.path == "/history":
                 entries = body["contents"]
                 if not isinstance(entries, list) or not all(
