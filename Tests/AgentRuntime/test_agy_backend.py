@@ -3101,7 +3101,7 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
                         "title": "历史跟进事项",
                         "state": "ended",
                         "summary": "已完成历史查证",
-                        "updatedAt": "2026-12-15T10:00:00Z",
+                        "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3600)),
                     }
                 )
 
