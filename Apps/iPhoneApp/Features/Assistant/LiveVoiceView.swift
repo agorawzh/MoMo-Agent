@@ -2,6 +2,40 @@ import AVFAudio
 import SwiftUI
 import UniformTypeIdentifiers
 
+private struct WindowShareButton: View {
+    let share: VoiceWindowShare
+
+    var body: some View {
+        VStack(spacing: 8) {
+            if let notice = share.notice {
+                Text(notice).phoneText(.caption).foregroundStyle(MoMoPalette.muted)
+            }
+            Button {
+                share.request(share.sharedApp == nil ? "preview" : "revoke")
+            } label: {
+                if let app = share.sharedApp {
+                    Label("停止共享 · \(app)", systemImage: "xmark.circle")
+                } else {
+                    Label("共享 Mac 当前窗口", systemImage: "macwindow")
+                }
+            }
+            .disabled(share.busy)
+            .buttonStyle(.bordered).buttonBorderShape(.capsule)
+            .tint(MoMoPalette.ink)
+            .accessibilityIdentifier("assistant.liveVoice.window")
+        }
+        .padding(.horizontal)
+        .alert("共享这个窗口？", isPresented: Binding(get: { share.preview != nil }, set: {
+            if !$0 { share.preview = nil }
+        }), presenting: share.preview) { _ in
+            Button("共享 2 分钟") { share.request("allow") }
+            Button("取消", role: .cancel) {}
+        } message: { target in
+            Text("\(target.app ?? "Mac") · \(target.title ?? "")\n提问时，MoMo 可将这个窗口的标题和部分文字发送给语音模型，包括同窗口切换后的标签页。通话内容会保存到聊天。可随时停止共享。")
+        }
+    }
+}
+
 struct LiveVoiceView: View {
     let session: LiveVoiceSession
     let start: () -> Void
@@ -58,6 +92,10 @@ struct LiveVoiceView: View {
             }
             .padding(.horizontal, 28)
             Spacer()
+            if let share = session.windowShare, session.phase == .connected {
+                WindowShareButton(share: share)
+                    .padding(.bottom, 24)
+            }
             HStack(spacing: 26) {
                 Button { session.toggleMute() } label: {
                     Image(systemName: session.muted ? "mic.slash.fill" : "mic.fill")
@@ -157,7 +195,8 @@ struct ForegroundVoiceCalls: ViewModifier {
                 }
             }) { item in
                 ForegroundVoiceWindow(invitation: item.invitation, session: session) {
-                    session.start(earphone: runtime.earphone, invitationID: item.invitation?.id) {
+                    session.start(earphone: runtime.earphone, client: runtime.remoteAgent.desktopClient,
+                                  invitationID: item.invitation?.id) {
                         await runtime.playback.stop(deactivateImmediately: true)
                     }
                 }

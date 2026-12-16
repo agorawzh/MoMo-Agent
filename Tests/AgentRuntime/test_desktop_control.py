@@ -99,6 +99,26 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
                 code, _ = await self.bridge.handle('POST', '/desktop/v2/offer', json.dumps(offer), self.token)
                 self.assertEqual(400, code); forwarded.assert_not_awaited()
 
+    async def test_voice_window_requires_paired_device_and_filters_ipc_fields(self):
+        path = '/desktop/v1/voice-window'
+        self.assertIsNotNone(permitted_route('POST', path))
+        self.assertIsNone(permitted_route('POST', '/desktop/v1/voice-bridge'))
+        body = dict(call=str(uuid.uuid4()), revision=str(uuid.uuid4()), action='preview',
+                    proof='test', actor='voice', viewer='spoof', op='voice-bridge')
+        with patch('desktop_control.native_request', new=AsyncMock(return_value=dict(status='preview'))) as native:
+            code, _ = await self.bridge.handle('POST', path, json.dumps(body), self.token)
+            self.assertEqual(code, 200)
+            payload = native.await_args.args[1]
+            self.assertEqual((payload['actor'], payload['viewer'], payload['op']),
+                             ('human', self.device['id'], 'voice-window'))
+            for action in ('observe', 'open', 'close'):
+                code, _ = await self.bridge.handle('POST', path, json.dumps(dict(body, action=action)), self.token)
+                self.assertEqual(code, 400)
+            self.service.store.revoke(self.device['id'])
+            code, _ = await self.bridge.handle('POST', path, json.dumps(body), self.token)
+            self.assertEqual(code, 403)
+            native.assert_awaited_once()
+
     async def test_data_channel_retains_lease_and_rejects_revoked_or_disabled_viewer(self):
         with patch('desktop_control.native_request', new=AsyncMock(return_value=dict(approved=True, screen=True, input=True))) as native:
             viewer = self.device['id']

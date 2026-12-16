@@ -34,7 +34,7 @@ def permitted_route(method, path):
     if method == 'GET' and parts.path == '/desktop/v1/frames' and not parts.query:
         return parts.path, False, True
     if not parts.query and ((method == 'GET' and parts.path in ('/desktop/v1/status', '/desktop/v1/frame')) or
-            (method == 'POST' and parts.path in ('/desktop/v1/request', '/desktop/v1/claim', '/desktop/v1/release', '/desktop/v1/heartbeat', '/desktop/v1/input', '/desktop/v1/frame-ack', '/desktop/v2/offer'))):
+            (method == 'POST' and parts.path in ('/desktop/v1/request', '/desktop/v1/claim', '/desktop/v1/release', '/desktop/v1/heartbeat', '/desktop/v1/input', '/desktop/v1/frame-ack', '/desktop/v1/voice-window', '/desktop/v2/offer'))):
         return parts.path, False, False
     target = parts.path[len('/context'):] if context else parts.path
     if context and target.startswith('/v1/life-illustrations/'):

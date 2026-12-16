@@ -1,7 +1,76 @@
 import AVFAudio
+import MoMoAgentClient
 import Observation
 import OSLog
 @preconcurrency import AgoraRtcKit
+
+@MainActor @Observable
+final class VoiceWindowShare {
+    private let client: AgentClient
+    private let call: UUID
+    private let proof: String
+    private var revision = UUID()
+    private(set) var sharedApp: String?
+    private(set) var busy = false
+    private(set) var notice: String?
+    var preview: VoiceWindowReply?
+    @ObservationIgnored private var expiry: Task<Void, Never>?
+
+    init(client: AgentClient, call: UUID, proof: String) {
+        self.client = client
+        self.call = call
+        self.proof = proof
+    }
+
+    func request(_ action: String) {
+        guard !busy else { return }
+        if action == "preview" { revision = UUID() }
+        let token = revision
+        busy = true
+        notice = nil
+        Task {
+            defer { if token == revision { busy = false } }
+            do {
+                let reply = try await client.voiceWindow(call: call, proof: proof, revision: token, action: action)
+                guard token == revision else { return }
+                switch reply.status {
+                case "preview": preview = reply
+                case "shared":
+                    sharedApp = reply.app ?? "Mac"
+                    expiry = Task { [weak self] in
+                        do { try await Task.sleep(for: .seconds(120)) } catch { return }
+                        self?.sharedApp = nil
+                        self?.notice = String(localized: "本次共享已到期")
+                    }
+                case "private":
+                    expiry?.cancel()
+                    sharedApp = nil
+                case "permission": notice = String(localized: "请在 Mac 上为 MoMo Agent 开启辅助功能权限")
+                case "busy": notice = String(localized: "电脑正在被操作，请稍后重试")
+                case "window_changed": notice = String(localized: "请在 Mac 上选中要共享的窗口后重试")
+                default: notice = String(localized: "窗口授权已过期，请重新选择")
+                }
+            } catch {
+                guard token == revision else { return }
+                if action == "allow" {
+                    sharedApp = "Mac"
+                    busy = false
+                    request("revoke")
+                }
+                notice = sharedApp == nil ? String(localized: "暂时连不到已配对的 Mac") :
+                    String(localized: "共享状态尚未确认，请停止共享或挂断")
+            }
+        }
+    }
+
+    func close() {
+        expiry?.cancel()
+        let token = revision
+        revision = UUID()
+        guard sharedApp != nil || busy else { return }
+        Task { _ = try? await client.voiceWindow(call: call, proof: proof, revision: token, action: "revoke") }
+    }
+}
 
 @MainActor @Observable
 final class LiveVoiceSession {
@@ -25,7 +94,9 @@ final class LiveVoiceSession {
     @ObservationIgnored private var deadline: Task<Void, Never>?
     @ObservationIgnored private var journal: PhoneVoiceJournal?
 
-    func start(earphone: EarphoneCaptureRuntime?, invitationID: UUID? = nil, stopPlayback: @escaping () async -> Void) {
+    private(set) var windowShare: VoiceWindowShare?
+
+    func start(earphone: EarphoneCaptureRuntime?, client: AgentClient? = nil, invitationID: UUID? = nil, stopPlayback: @escaping () async -> Void) {
         end()
         let previous = prepare
         let lastClose = closing
@@ -64,6 +135,9 @@ final class LiveVoiceSession {
                 journal?.event("session_requested", ["retain_audio": retainAudio])
                 do {
                     credentials = try await access.start(id, retainAudio: retainAudio, invitationID: invitationID)
+                    if generation == id, let proof = credentials.windowProof, let client {
+                        windowShare = VoiceWindowShare(client: client, call: id, proof: proof)
+                    }
                     if generation == id {
                         journal?.wantsAudio = retainAudio && credentials.retainAudio == true
                     }
@@ -134,6 +208,8 @@ final class LiveVoiceSession {
     }
 
     func end() {
+        windowShare?.close()
+        windowShare = nil
         generation = UUID()
         prepare?.cancel()
         deadline?.cancel()

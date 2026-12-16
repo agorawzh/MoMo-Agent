@@ -82,6 +82,15 @@ class Calls:
     def journal(self, call_id):
         return CallJournal(self.path.parent, call_id)
 
+    def window_credentials(self, call_id):
+        # Retries of the same admission return the same proof. Only its digest goes to the Mac.
+        proof = hmac.new(self.callback_key(call_id).encode(), b"voice-window", hashlib.sha256).hexdigest()
+        try:
+            result = self.mac("/desktop/open", {"id": call_id, "digest": hashlib.sha256(proof.encode()).hexdigest()})
+        except (OSError, ValueError):
+            return {}
+        return {"windowProof": proof} if result.get("status") == "ready" else {}
+
     def tool_key(self, call_id):
         return hmac.new(self.callback_key(call_id).encode(), b"meeting-review", hashlib.sha256).hexdigest()
 
@@ -318,6 +327,7 @@ class Calls:
                 ),
                 "expiresAt": time.time() + expires - 5,
                 "retainAudio": self.retains_audio(call_id),
+                **self.window_credentials(call_id),
             }
 
     def collect(self, db, row):
@@ -371,6 +381,10 @@ class Calls:
             row = db.execute("SELECT * FROM calls WHERE id=?", (call_id,)).fetchone()
             if row["state"] != "stopped":
                 db.execute("UPDATE calls SET state='stopping' WHERE id=?", (call_id,))
+                try:
+                    self.mac("/desktop/close", {"id": call_id})
+                except (OSError, ValueError):
+                    pass  # The phone also revokes directly. Native grants expire independently.
                 agent = row["agent"] or self.discover(call_id)
                 if agent:
                     if row["agent"]:

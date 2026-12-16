@@ -20,6 +20,7 @@ final class DesktopControlHost {
     private let key: String
     private let inputDriver = DesktopInputDriver()
     private let accessibilityDriver = AgentDesktopDriver()
+    private let voiceWindow = VoiceWindow()
     private let pimDriver = DesktopPIMDriver()
     private let screenStream = DesktopScreenStream()
     private var videoHost: DesktopVideoHost!
@@ -232,6 +233,9 @@ final class DesktopControlHost {
             guard UUID(uuidString: viewer) != nil, request["paired"] as? Bool == true else { throw DesktopError.message("请先配对这台手机。") }
         }
         reconcileInput()
+        if op == "voice-window" || op == "voice-bridge" {
+            return try await voiceWindow.handle(request, lease: lease)
+        }
         // Pairing is approved locally once. Remote polling never opens another host approval dialog.
         if op == "status" || op == "request" {
             let current = try lease(), yours = current["viewer"] as? String == viewer
