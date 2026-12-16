@@ -1,0 +1,76 @@
+import Foundation
+
+/// Per-task log: ~/Library/Logs/OpenDive/<time>/{log.jsonl, step-N.jpg}.
+/// Never receives credentials.
+///
+/// Level (`defaults write io.opendive.agent logLevel off|metrics|debug`):
+/// - `off`: nothing is written.
+/// - `metrics` (default): timings, event types, command verbs and errors. No screenshots, and
+///   no task, speech, transcript or typed text.
+/// - `debug`: everything, including every screenshot the model saw.
+public final class TaskLog: @unchecked Sendable {
+    public enum Level: String { case off, metrics, debug }
+
+    public static var level: Level {
+        UserDefaults.standard.string(forKey: "logLevel").flatMap(Level.init(rawValue:)) ?? .metrics
+    }
+
+    public let folder: URL
+    public let level: Level
+    private let file: FileHandle?
+    private let start = Date()
+    /// Disk writes happen here, off the agent's main actor.
+    private let queue = DispatchQueue(label: "opendive.tasklog", qos: .utility)
+
+    public static var root: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/OpenDive")
+    }
+
+    /// Fields that can carry what the user said, typed or saw. Kept only at `debug`.
+    static let contentKeys: Set<String> = ["text", "context", "commands", "speech", "output", "summary", "claim", "note"]
+
+    public init(task: String, level: Level = TaskLog.level) {
+        self.level = level
+        let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
+        folder = Self.root.appendingPathComponent(stamp)
+        if level == .off {
+            file = nil
+        } else {
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let url = folder.appendingPathComponent("log.jsonl")
+            FileManager.default.createFile(atPath: url.path, contents: nil)
+            file = try? FileHandle(forWritingTo: url)
+        }
+        event("task", ["text": task])
+    }
+
+    /// What a field becomes at the `metrics` level.
+    static func redact(_ fields: [String: Any]) -> [String: Any] {
+        var out = fields
+        for (key, value) in fields {
+            if key == "line", let line = value as? String {
+                // Keep the command verb ("click", "type"), drop its arguments.
+                out[key] = String(line.split(separator: " ").first ?? "")
+            } else if contentKeys.contains(key), let text = value as? String {
+                out[key] = "(\(text.count) chars)"
+            }
+        }
+        return out
+    }
+
+    public func event(_ type: String, _ fields: [String: Any] = [:]) {
+        guard let file else { return }
+        var f = level == .debug ? fields : Self.redact(fields)
+        f["type"] = type
+        f["t"] = (Date().timeIntervalSince(start) * 1000).rounded() / 1000
+        guard let data = try? JSONSerialization.data(withJSONObject: f, options: [.sortedKeys]) else { return }
+        queue.async { file.write(data + Data("\n".utf8)) }
+    }
+
+    public func frame(_ step: Int, _ jpeg: Data) {
+        guard level == .debug else { return }
+        let url = folder.appendingPathComponent("step-\(step).jpg")
+        queue.async { try? jpeg.write(to: url) }
+        event("frame", ["step": step, "bytes": jpeg.count])
+    }
+}

@@ -8,6 +8,8 @@ options:
     macOS: "15.0"
   xcodeVersion: "27.0"
 packages:
+  OpenDive:
+    path: Vendor/OpenDive
   ShengwangAudio_iOS:
     url: https://github.com/Shengwang-Lab/ShengwangAudio_iOS.git
     exactVersion: 4.7.1
@@ -42,6 +44,17 @@ targets:
     sources:
       - path: Apps/MacApp/Desktop
         excludes: [MemoryWeb, MacAppIcon.icon]
+      - path: Vendor/OpenDive/Sources/OpenDive/InkOverlay.swift
+      - path: Vendor/OpenDive/LICENSE
+        buildPhase:
+          copyFiles:
+            destination: resources
+            subpath: OpenDiveLicenses
+      - path: Vendor/OpenDive/THIRD_PARTY_NOTICES.md
+        buildPhase:
+          copyFiles:
+            destination: resources
+            subpath: OpenDiveLicenses
       - path: Apps/MacApp/Desktop/MacAppIcon.icon
         type: file
         buildPhase: resources
@@ -102,6 +115,8 @@ targets:
             "100.64.0.0/10":
               NSExceptionAllowsInsecureHTTPLoads: true
     dependencies:
+      - package: OpenDive
+        product: DiveKit
       - framework: Vendor/TailscaleKit/Build/TailscaleKit.xcframework
         embed: true
       - package: MoMoAgentAgentClient

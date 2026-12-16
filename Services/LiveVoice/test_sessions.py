@@ -62,6 +62,8 @@ class VoiceCallTests(unittest.TestCase):
             ("我希望你在这个窗口里找到 Release Notes", ("find", "Release Notes")),
             ("帮我把 Mac 上的页面上翻一点", ("up", "")),
             ("嗯，先暂停操作。", ("pause", "")),
+            ("请帮我圈出路线图", ("find", "路线图")),
+            ("把这个网页标出 Roadmap", ("find", "Roadmap")),
         ]:
             self.assertEqual(navigation_command(question), expected)
         for question in ["不要往下翻", "他说往下翻一点", "如果往下翻会怎样", "怎么往下翻？",
@@ -87,6 +89,15 @@ class VoiceCallTests(unittest.TestCase):
         self.assertNotIn("项目路线图", str(event))
         self.calls.mac.return_value = {"status": "read_only"}
         self.assertIn("只能查看", navigate(self.calls, self.call, messages, 8))
+
+    def test_highlight_requires_mac_acknowledgement(self):
+        messages = [{"role": "user", "content": "框出路线图"}]
+        self.calls.mac.return_value = {"status": "visible"}
+        self.assertNotIn("框出来", navigate(self.calls, self.call, messages, 1))
+        self.calls.mac.return_value = {"status": "moved", "marked": True, "visual": "changed"}
+        self.assertIn("框出来", navigate(self.calls, self.call, messages, 2))
+        self.calls.mac.return_value = {"status": "unverified", "marked": True}
+        self.assertNotIn("框出来", navigate(self.calls, self.call, messages, 3))
 
     def test_navigation_receipt_and_replay_identity(self):
         messages = [{"role": "user", "content": "再往下翻"}]
