@@ -61,7 +61,7 @@ final class VoiceWindowShare {
                 }
             } catch {
                 guard token == revision else { return }
-                if action == "allow" || action == "allow_navigation" {
+                if action == "allow" || action == "allow_navigation" || action == "allow_browse" {
                     sharedApp = "Mac"
                     busy = false
                     request("revoke")

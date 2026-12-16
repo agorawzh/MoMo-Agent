@@ -14,6 +14,7 @@ from urllib.error import URLError
 from urllib.request import ProxyHandler, Request, build_opener
 from sessions import Calls, CallError, TTS_SAMPLE_RATE_HZ
 import review_tool
+import desktop_loop
 
 
 HTTP = build_opener(ProxyHandler({}))
@@ -302,7 +303,14 @@ class Handler(BaseHTTPRequestHandler):
             result = review_tool.receipt(calls, call_id, last["tool_call_id"])
             return self.voice_delta(text=review_tool.spoken_receipt(HTTP, result, last["tool_call_id"]))
         question = questions[-1]
+        turn = None
+        previous_goal = ""
         if last["role"] == "user":
+            operation = review_tool.operation_id(call_id, messages, body.get("turn_id"))
+            turn, previous = calls.browsing.enter(call_id, operation)
+            if previous and previous.revision:
+                previous_goal = previous.goal
+                desktop_loop.cancel(calls, call_id, previous)
             receipt = navigate(calls, call_id, messages, body.get("turn_id"))
             if receipt:
                 return self.voice_delta(text=receipt)
@@ -326,6 +334,15 @@ class Handler(BaseHTTPRequestHandler):
         journal.event("user_input", text=questions[-1])
         try:
             context = calls.mac("/context", {"id": call_id, "queries": questions[-3:], "window_status": True})
+            browse = context.pop("continuous_browse", False)
+            revision = context.get("window_revision")
+            if (browse and revision and turn and not turn.cancelled.is_set()
+                    and screen_request(messages) not in ("confirm", "skip")
+                    and desktop_loop.wants_task(HTTP, question, previous_goal)):
+                turn.revision = revision
+                turn.goal = question
+                context.pop("window_revision")
+                return self.voice_delta(chunks=desktop_loop.run(calls, HTTP, call_id, turn, context, previous_goal))
             response = screen_reply(calls, call_id, messages, context, journal)
             if response:
                 return self.voice_delta(text=response)
@@ -390,20 +407,32 @@ class Handler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError, TimeoutError):
                 return
 
-    def voice_delta(self, text=None, choice=None):
-        delta = {"role": "assistant", "tool_calls": [choice]} if choice else {"role": "assistant", "content": text}
+    def voice_delta(self, text=None, choice=None, chunks=None):
         event_id = "chatcmpl-" + uuid.uuid4().hex
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Accel-Buffering", "no")
         self.end_headers()
-        for chunk, finish in ((delta, None), ({}, "tool_calls" if choice else "stop")):
+        def write(chunk, finish=None):
             frame = {"id": event_id, "object": "chat.completion.chunk", "created": int(time.time()), "model": "momo-voice",
                      "choices": [{"index": 0, "delta": chunk, "finish_reason": finish}]}
             self.wfile.write(("data: " + json.dumps(frame) + "\n\n").encode())
-        self.wfile.write(b"data: [DONE]\n\n")
-        self.wfile.flush()
+            self.wfile.flush()
+        try:
+            if choice:
+                write({"role": "assistant", "tool_calls": [choice]})
+            else:
+                for index, part in enumerate(chunks if chunks is not None else [text]):
+                    write({"role": "assistant", "content": part} if index == 0 else {"content": part})
+            write({}, "tool_calls" if choice else "stop")
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            return
+        finally:
+            if chunks is not None:
+                chunks.close()
 
     def choose_review(self, calls, call, messages, parent, turn_id):
         question = messages[-1]["content"]
