@@ -159,6 +159,16 @@ class ComputerAgentTests(unittest.TestCase):
         self.assertEqual([p["frame"] for p in payloads[3:]], ["f1", "f2"])
         self.assertNotIn("click", str(self.calls.journal.return_value.mock_calls))
 
+    @patch("computer_agent.commands", return_value="open Calculator")
+    def test_direct_share_executes_first_frame_without_task_review(self, decide):
+        self.calls.mac.side_effect = [{"status": "decide", "frame": "f1"},
+                                      {"status": "finished", "answer": "已打开计算器"}]
+        spoken = list(computer_agent.run(self.calls, None, self.call, self.turn, {}, "start"))
+        self.assertEqual(spoken, ["好，我来操作。", "已打开计算器"])
+        self.assertEqual([c.args[1]["command"] for c in self.calls.mac.call_args_list], ["start", "step"])
+        self.assertEqual(self.calls.mac.call_args.args[1]["frame"], "f1")
+        decide.assert_called_once()
+
     @patch("computer_agent.time.sleep")
     @patch("computer_agent.commands")
     def test_corrected_task_is_shown_before_decision_and_decline_stops_it(self, decide, sleep):

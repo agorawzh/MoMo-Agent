@@ -19,7 +19,7 @@ MoMo Agent 的 Mac 通话标注与窗口画面比对使用 [OpenDive 18806c62e3e
 
 - [Agent.swift](Sources/DiveKit/Agent/Agent.swift) 移植自[上游任务循环](https://github.com/zicojiao/opendive/blob/18806c62e3e2bf9dbae8869189cd298ebe2b3678/Sources/DiveKit/Agent/Agent.swift)。保留任务启动、截图、稳定检测、命令批次、回读、接管监控、改口、恢复和停止。上游的 Gemini Live 和本机麦克风路径由异步决策接口替换，声网负责通话，[computer_agent.py](../../Services/LiveVoice/computer_agent.py) 负责 Qwen 工具调用。完成复核阶段只接受单行 done。
 - [Companion.swift](Sources/OpenDive/Companion.swift) 保留伴随光标、状态、字幕、位置布局和停止交互，使用 MoMo 头像，移除上游隐藏系统光标的私有 API。[Overlays.swift](Sources/OpenDive/Overlays.swift) 提取关闭按钮等配套视图。MoMo 自有应用入口和通话界面负责发起任务。
-- [VoiceComputer.swift](../../Apps/MacApp/Desktop/VoiceComputer.swift) 在 Mac 上绑定本次通话的授权与目标，管理画面凭据、手机确认、超时和回执。上述适配文件与前述 9 个原样文件分开统计。
+- [VoiceComputer.swift](../../Apps/MacApp/Desktop/VoiceComputer.swift) 在 Mac 上绑定本次通话的授权与目标，管理画面凭据、共享期间的直接执行、旧客户端任务确认、超时和回执。上述适配文件与前述 9 个原样文件分开统计。
 
 原有「允许连续浏览」的 [BrowseAgent.swift](Sources/DiveKit/Agent/BrowseAgent.swift) 与 [desktop_loop.py](../../Services/LiveVoice/desktop_loop.py) 继续限制在单窗口浏览权限内。
 

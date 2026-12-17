@@ -8,6 +8,7 @@ final class VoiceComputer {
     private let companion = Companion()
     private let ink = InkOverlay()
     private let allowed: () -> Bool
+    let direct: Bool
     private var goal: String?
     private var admitted = Set<String>()
     private var decision: CheckedContinuation<String?, Never>?
@@ -26,7 +27,8 @@ final class VoiceComputer {
     private var activePID: pid_t?
     private var resumable = false
 
-    init(allowed: @escaping () -> Bool) {
+    init(direct: Bool, allowed: @escaping () -> Bool) {
+        self.direct = direct
         self.allowed = allowed
         agent.settings.model = "Qwen"
         agent.isAuthorized = { [weak self] in self?.taskAuthorized == true }
@@ -165,7 +167,13 @@ final class VoiceComputer {
         return ["status": "reviewed"]
     }
 
-    private func requestReview(_ text: String, id: String) {
+    private func startTask(_ text: String, id: String) {
+        if direct {
+            approvedGoal = id
+            agent.start(text)
+            return
+        }
+        // A legacy phone granted control on the understanding it would review each goal.
         approvedGoal = nil
         prompt = TaskReview(goal: id, text: text)
         companion.status("等待确认任务", working: true)
@@ -185,7 +193,7 @@ final class VoiceComputer {
         lastContact = .now
         if kind == "start" || kind == "resume" {
             guard let text = request["text"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  !agent.running, decision == nil, prompt == nil,
+                  !agent.running, decision == nil, prompt == nil, approvedGoal == nil,
                   admitted.insert(id).inserted else { return ["status": "busy"] }
             if kind == "resume" && (!resumable || !agent.canResume) { return ["status": "no_task"] }
             resumable = false
@@ -196,7 +204,7 @@ final class VoiceComputer {
                 approvedGoal = id
                 agent.resume()
             } else {
-                requestReview(text, id: id)
+                startTask(text, id: id)
             }
         } else {
             guard goal == id else { return ["status": "stale"] }
@@ -214,7 +222,7 @@ final class VoiceComputer {
                 decision?.resume(returning: nil)
                 decision = nil
                 output = nil
-                requestReview(original + "\n本次修正：" + text, id: id)
+                startTask(original + "\n本次修正：" + text, id: id)
             case "poll": break
             default: return ["status": "invalid"]
             }

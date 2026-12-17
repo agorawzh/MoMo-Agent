@@ -113,7 +113,7 @@ import AppKit
           where TEXT is the result in the user's language.
         - A command that ran may have missed its target. Verify the requested outcome on screen.
           If the result is unclear, report the uncertainty. Avoid repeating actions with side effects.
-        - The user approved the task before it started. Stay within that exact goal. Do not request
+        - Computer control is authorized for this share. Stay within the user's spoken goal. Do not request
           per-step confirmation. A draft is never permission to send. Stop if a destination or
           irreversible action is ambiguous, or if you cannot verify the intended recipient.
         - Drawings (rect, circle, arrow, line, label) appear only to the user, never in your screenshots.

@@ -278,6 +278,10 @@ final class VoiceWindow {
             _ = await pending?.value
             return ["status": "paused"]
         }
+        if action == "computer_status" {
+            guard token == revision, confirmed else { return ["status": "private"] }
+            return ["status": computer?.direct == true ? "active" : "paused"]
+        }
         if ["review", "approve", "decline"].contains(action) {
             guard token == revision, confirmed, let computer, !computer.stopped else { return ["status": "paused"] }
             let reply = await computer.phone(action, requestID: request["request_id"] as? String)
@@ -304,7 +308,8 @@ final class VoiceWindow {
             window = candidate
             return ["status": "preview", "app": candidate.app, "title": candidate.title]
         }
-        guard action == "allow" || action == "allow_navigation" || (["allow_browse", "allow_computer"].contains(action) && wholeDisplay),
+        let computerAccess = action == "allow_computer" || action == "allow_computer_direct"
+        guard action == "allow" || action == "allow_navigation" || ((action == "allow_browse" || computerAccess) && wholeDisplay),
               token == revision, epoch == version else { return denied }
         if !confirmed {
             if action != "allow" && !AXIsProcessTrusted() { return ["status": "permission"] }
@@ -318,9 +323,9 @@ final class VoiceWindow {
             confirmed = true
             canBrowse = action == "allow_browse"
             canNavigate = action == "allow_navigation" || canBrowse
-            if action == "allow_computer" {
+            if computerAccess {
                 canNavigate = true
-                computer = VoiceComputer { [weak self] in
+                computer = VoiceComputer(direct: action == "allow_computer_direct") { [weak self] in
                     guard let self, self.confirmed, self.revision == token, self.call == id, self.canNavigate,
                           .now < self.expires, WindowText.unlocked, AXIsProcessTrusted(),
                           CGPreflightScreenCaptureAccess() else { return false }
@@ -334,7 +339,9 @@ final class VoiceWindow {
             if canNavigate || !wholeDisplay { prepareWebContent() }
             expires = .now.advanced(by: .seconds(120))
         }
-        if computer != nil { return ["status": "shared_computer", "app": "Mac · 跨应用", "scope": "display"] }
+        if let computer {
+            return ["status": computer.direct ? "shared_direct" : "shared_computer", "app": "Mac · 跨应用", "scope": "display"]
+        }
         return ["status": canNavigate ? "shared_navigation" : "shared", "app": window?.app ?? "Mac 整屏",
                 "scope": wholeDisplay ? "display" : "window"]
     }
