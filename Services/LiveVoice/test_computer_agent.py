@@ -193,6 +193,47 @@ class ComputerAgentTests(unittest.TestCase):
             with self.assertRaises(computer_agent.TaskBlocked):
                 computer_agent.grounded_command("click 180,157", dict(screen, bbox_2d=box), task)
 
+    def test_contact_search_fallback_only_fires_once_and_keeps_exact_name(self):
+        screen = dict(view="search", bbox_2d=[])
+        task = dict(recipient="林舟", search_shortcut=True)
+        self.assertEqual(computer_agent.grounded_command("click 128,99", screen, task), "press cmd+f")
+        focused = dict(screen, bbox_2d=[100, 80, 220, 120])
+        self.assertEqual(computer_agent.grounded_command("click 120,95\ntype 林舟", focused, task), "click 160,100")
+        self.assertEqual(computer_agent.grounded_command("hotkey Command+F", screen, task), "press cmd+f")
+        self.assertEqual(computer_agent.grounded_command('type "林舟"', screen, task), "type 林舟")
+        with self.assertRaises(computer_agent.TaskBlocked):
+            computer_agent.grounded_command('type "林洲"', screen, task)
+        for change in (dict(search_shortcut=False), dict(search_attempted=True)):
+            with self.assertRaises(computer_agent.TaskBlocked):
+                computer_agent.grounded_command("click 128,99", screen, dict(task, **change))
+
+    @patch("computer_agent.model")
+    def test_scroll_count_limits_motion_before_two_frame_verification(self, model):
+        self.turn.scroll_direction = "down"
+        self.turn.scroll_count = 3
+        model.side_effect = [
+            {"tool_calls": [{"function": {"name": "computer", "arguments": {"commands": "scroll 500,500 down 5"}}}]}
+        ] * 3 + [{"content": '{"verified":true,"answer":"页面已下移。"}'}]
+        frames = [dict(status="decide", jpeg=f"image{i}", frame=f"frame{i}", context="page", system="test")
+                  for i in range(5)]
+        frames[-1]["context"] = "Before finishing, look carefully at this new screenshot"
+        self.calls.mac.side_effect = frames + [dict(status="finished", answer="页面已下移。")]
+        list(computer_agent.run(self.calls, None, self.call, self.turn, {}, "start"))
+        steps = [c.args[1]["text"] for c in self.calls.mac.call_args_list if c.args[1]["command"] == "step"]
+        self.assertEqual(steps[:3], ["scroll 500,500 down 5"] * 3)
+        self.assertTrue(all(step.startswith("done ") for step in steps[3:]))
+        self.assertEqual(model.call_count, 4)
+        self.assertIn("image0", str(model.call_args.args[1]))
+        self.assertIn("image4", str(model.call_args.args[1]))
+
+    @patch("computer_agent.model")
+    def test_navigation_relocation_requires_unique_navigation_evidence(self, model):
+        event = {"jpeg": "fixture"}
+        model.return_value = {"content": '{"navigation":false,"bbox_2d":[20,80,60,120]}'}
+        self.assertIsNone(computer_agent.locate_navigation(None, event, "切换视图", 2))
+        model.return_value = {"content": '{"navigation":true,"bbox_2d":[20,80,60,120]}'}
+        self.assertEqual(computer_agent.locate_navigation(None, event, "切换视图", 2), "click 40,100")
+
     @patch("computer_agent.model")
     def test_draft_is_not_authority_to_send_and_submitted_task_only_verifies(self, model):
         task = dict(recipient="林舟", message="周五见", deliver=False, composed=True)
