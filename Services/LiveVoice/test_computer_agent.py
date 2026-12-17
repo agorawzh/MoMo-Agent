@@ -1,3 +1,4 @@
+import base64
 import json
 import time
 import unittest
@@ -9,6 +10,7 @@ import callback
 import computer_agent
 import desktop_loop
 import mac_bridge
+from PIL import Image
 
 
 class ComputerAgentTests(unittest.TestCase):
@@ -206,6 +208,34 @@ class ComputerAgentTests(unittest.TestCase):
         for change in (dict(search_shortcut=False), dict(search_attempted=True)):
             with self.assertRaises(computer_agent.TaskBlocked):
                 computer_agent.grounded_command("click 128,99", screen, dict(task, **change))
+
+    @patch("computer_agent.model")
+    def test_contact_row_verifier_reads_the_actual_click_without_name_hint(self, model):
+        image = BytesIO()
+        Image.new("RGB", (900, 600), "white").save(image, format="JPEG")
+        jpeg = base64.b64encode(image.getvalue()).decode()
+        contact = dict(section="联系人", kind="contact", name="林舟")
+        for change in (dict(section="文档"), dict(kind="document"), dict(name="林洲"), dict(section="")):
+            model.return_value = {"content": json.dumps(dict(contact, **change))}
+            with self.assertRaises(computer_agent.TaskBlocked):
+                computer_agent.verify_contact_row(None, jpeg, "click 320,450", "林舟", 4)
+        model.return_value = {"content": json.dumps(contact)}
+        computer_agent.verify_contact_row(None, jpeg, "click 320,450", "林舟", 4)
+        messages = model.call_args.args[1]
+        self.assertNotIn("林舟", str(messages))
+        marked = messages[1]["content"][0]["image_url"]["url"].split(",", 1)[1]
+        self.assertNotEqual(marked, jpeg)
+
+    @patch("computer_agent.model")
+    def test_selection_never_reopens_search_or_types_into_a_document(self, model):
+        task = dict(recipient="林舟", message="周五见", deliver=True, selected=True)
+        event = dict(jpeg="fixture", context="Frontmost app: 企业微信.", system="OpenDive")
+        model.return_value = {"content": '{"view":"search","matches":0,"bbox_2d":[10,20,40,50]}'}
+        self.assertEqual(computer_agent.commands(None, event, task, 5), "wait 650")
+        model.return_value = {"content": '{"view":"other","matches":0}'}
+        with self.assertRaisesRegex(computer_agent.TaskBlocked, "目标单聊"):
+            computer_agent.commands(None, event, task, 5)
+        self.assertTrue(all("tools" not in call.kwargs for call in model.call_args_list))
 
     @patch("computer_agent.model")
     def test_scroll_count_limits_motion_before_two_frame_verification(self, model):
