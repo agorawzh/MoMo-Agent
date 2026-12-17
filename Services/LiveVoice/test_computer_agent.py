@@ -1,4 +1,5 @@
 import json
+import time
 import unittest
 import uuid
 from unittest.mock import Mock, patch
@@ -16,13 +17,14 @@ class ComputerAgentTests(unittest.TestCase):
         self.turn = desktop_loop.Turn(str(uuid.uuid4()), revision=str(uuid.uuid4()), goal="打开计算器", computer=True)
         self.calls = Mock()
 
-    def route_mail(self, granted):
+    def route_mail(self, granted, initial_errors=()):
         calls = self.calls
         calls.authorize_callback.return_value = self.call
         calls.event_for_call.return_value = {"title": "来电测试"}
         calls.browsing = desktop_loop.BrowseTurns()
         calls.db.return_value.execute.return_value.fetchone.return_value = None
         calls.mac.side_effect = [
+            *initial_errors,
             {"sources": [], "window_revision": "scope", "computer_control": granted},
             {"status": "review"}, {"status": "stopped", "answer": "已取消任务。"},
         ]
@@ -65,6 +67,62 @@ class ComputerAgentTests(unittest.TestCase):
         self.assertIn("允许跨应用操作", spoken)
         self.assertNotIn("请在手机上确认", spoken)
         self.calls.mac.assert_called_once()
+
+    def test_context_timeout_retries_only_the_read(self):
+        spoken = self.route_mail(False, [TimeoutError()])
+        self.assertIn("允许跨应用操作", spoken)
+        first, second = self.calls.mac.call_args_list
+        self.assertEqual(first, second)
+        self.assertEqual(first.args[0], "/context")
+
+    def test_prompt_echo_and_progress_do_not_supersede_recovering_task(self):
+        self.calls.browsing = desktop_loop.BrowseTurns()
+        turn, _ = self.calls.browsing.enter(self.call, "original")
+        turn.status = "reconnecting"
+        turn.goal = "打开 Outlook"
+        turn.review_spoken_at = time.monotonic()
+        self.calls.authorize_callback.return_value = self.call
+        for text, expected in [("请在手机上。", ""), ("请在手机上。 打开了吗？", "重新连接")]:
+            handler = Mock()
+            handler.server.calls = self.calls
+            handler.path = "/v1/chat/completions"
+            content = json.dumps({"stream": True, "messages": [{"role": "user", "content": text}]}).encode()
+            handler.headers = {"Content-Length": str(len(content)), "Authorization": "Bearer fixture"}
+            handler.rfile = BytesIO(content)
+            callback.Handler.do_POST(handler)
+            self.assertIn(expected, handler.voice_delta.call_args.kwargs["text"])
+            self.assertFalse(turn.cancelled.is_set())
+        self.calls.mac.assert_not_called()
+
+    @patch("computer_agent.time.sleep")
+    @patch("computer_agent.commands", return_value="open Microsoft Outlook")
+    def test_lost_poll_and_step_receipts_resume_same_task_once(self, decide, sleep):
+        self.calls.mac.side_effect = [{"status": "review"}, TimeoutError(), {"status": "review"},
+                                      {"status": "decide", "frame": "frame1"}, ConnectionResetError(),
+                                      {"status": "finished", "answer": "已打开"}]
+        spoken = list(computer_agent.run(self.calls, None, self.call, self.turn, {}, "start"))
+        self.assertEqual(spoken, [computer_agent.REVIEW_PROMPT, "好，我来操作。", "已打开"])
+        requests = [c.args[1] for c in self.calls.mac.call_args_list]
+        self.assertEqual([r["command"] for r in requests], ["start", "poll", "poll", "poll", "step", "poll"])
+        self.assertEqual({r["goal"] for r in requests}, {self.turn.operation})
+        self.assertNotIn("text", requests[-1])
+        decide.assert_called_once()
+
+    @patch("computer_agent.commands", return_value="press return")
+    def test_uncertain_step_cannot_reuse_old_frame(self, decide):
+        frame = {"status": "decide", "frame": "frame1"}
+        self.calls.mac.side_effect = [frame, TimeoutError(), frame, {"status": "cancelled"}]
+        list(computer_agent.run(self.calls, None, self.call, self.turn, {}, "start"))
+        self.assertEqual([c.args[1]["command"] for c in self.calls.mac.call_args_list],
+                         ["start", "step", "poll", "interrupt"])
+        decide.assert_called_once()
+
+    def test_outage_is_bounded_and_does_not_replay_start(self):
+        self.calls.mac.side_effect = TimeoutError()
+        spoken = list(computer_agent.run(self.calls, None, self.call, self.turn, {}, "start"))
+        self.assertIn("连接中断", spoken[-1])
+        self.assertEqual([c.args[1]["command"] for c in self.calls.mac.call_args_list],
+                         ["start", "poll", "interrupt"])
 
     @patch("mac_bridge.window_request")
     @patch("mac_bridge.window_access")
