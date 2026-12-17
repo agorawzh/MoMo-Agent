@@ -138,7 +138,7 @@ class DesktopBridge:
             if operation == 'voice-window':
                 if method != 'POST' or value.get('action') not in (
                     'preview', 'preview_display', 'allow', 'allow_navigation', 'allow_browse', 'allow_computer',
-                    'pause', 'revoke', 'review', 'approve', 'decline'
+                    'allow_computer_direct', 'computer_status', 'pause', 'revoke', 'review', 'approve', 'decline'
                 ):
                     raise ValueError('Invalid voice window operation')
                 payload.update(call=str(uuid.UUID(value['call'])), action=value['action'],
