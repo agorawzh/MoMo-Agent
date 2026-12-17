@@ -130,23 +130,21 @@ class ComputerAgentTests(unittest.TestCase):
         self.assertEqual((path, body["command"]), ("/desktop/computer", "cancel"))
 
     @patch("computer_agent.model")
-    def test_search_advances_only_on_safari_receipts_and_verifies_loading(self, model):
-        task = {"search_query": "今天的新闻"}
-        event = dict(jpeg="fixture", context="Task: 搜索\nFrontmost app: Finder.", system="OpenDive")
-        for command in ("open Safari", "press cmd+t", "wait 450", "press cmd+l", "type 今天的新闻",
-                        "press return", "wait 3000", "wait 2500"):
-            self.assertEqual(computer_agent.commands(None, event, task, 2), command)
-            event["context"] = "✓ " + command + "\nFrontmost app: Safari浏览器.\nEarlier commands may already have taken effect."
-        self.assertTrue(computer_agent.commands(None, event, task, 2).startswith("done "))
-        model.assert_not_called()
-        for receipt in ("✓ press cmd+l\nFrontmost app: Mail.", "✗ press cmd+l\nFrontmost app: Safari."):
-            with self.assertRaises(ValueError):
-                computer_agent.commands(None, dict(event, context=receipt), task, 2)
-        event["context"] = "Before finishing, look carefully at this new screenshot"
-        model.return_value = {"content": '{"state":"loading"}'}
+    def test_browser_task_uses_latest_frame_and_read_only_verification(self, model):
+        task = {"goal": "在 Safari 搜索今天的新闻"}
+        event = {"jpeg": "frame1", "context": "Frontmost app: Safari浏览器.", "system": "OpenDive"}
+        model.return_value = {"tool_calls": [{"function": {"name": "computer",
+                              "arguments": json.dumps({"commands": "wait 800"})}}]}
+        self.assertEqual(computer_agent.commands(None, event, task, 2), "wait 800")
+        self.assertFalse(model.call_args.kwargs["parallel_tool_calls"])
+        self.assertIn("frame1", str(model.call_args.args[1]))
+        event.update(jpeg="frame2", context="Before finishing, look carefully at this new screenshot")
+        model.return_value = {"content": '{"verified":false,"state":"loading"}'}
         self.assertIn("加载", computer_agent.commands(None, event, task, 2))
-        model.return_value = {"content": '{"state":"results"}'}
-        self.assertIn("已显示", computer_agent.commands(None, event, task, 2))
+        self.assertNotIn("tools", model.call_args.kwargs)
+        self.assertIn("frame2", str(model.call_args.args[1]))
+        model.return_value = {"content": '{"verified":true,"answer":"已显示新闻结果。"}'}
+        self.assertEqual(computer_agent.commands(None, event, task, 2), "done 已显示新闻结果。")
 
     @patch("computer_agent.model")
     def test_malformed_calls_retry_same_frame_once_before_any_execution(self, model):

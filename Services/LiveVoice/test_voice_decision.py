@@ -16,11 +16,11 @@ class VoiceDecisionTests(unittest.TestCase):
         self.turns = BrowseTurns()
         self.model = self.enterContext(patch("review_tool.model"))
 
-    def route(self, question, decision, offered=False, revision="scope"):
+    def route(self, question, decision, offered=False, revision="scope", **grants):
         self.turn, _ = self.turns.enter(self.call, str(uuid.uuid4()))
         self.model.return_value = {"content": json.dumps(decision)}
         context = {"window_access": "shared", "window_revision": revision,
-                   "computer_control": True, "sources": [{"text": "个人资料"}]}
+                   "computer_control": True, "sources": [{"text": "个人资料"}], **grants}
         messages = [{"role": "user", "content": question}]
         return callback.route_turn(self.calls, self.call, messages, context, self.turn, offered)
 
@@ -74,13 +74,33 @@ class VoiceDecisionTests(unittest.TestCase):
         self.assertFalse(voice_decision.progress_check("你操作了吗？先停一下。"))
         self.assertFalse(voice_decision.progress_check("改成发给小李"))
 
-    def test_search_query_must_come_from_the_current_request(self):
-        for query in ("其他内容", "新闻\npress return", "javascript:news"):
-            result = self.route("用 Safari 搜索新闻", {"action": "search", "query": query})
-            self.assertIn("text", result)
-        result = self.route("用 Safari 搜索新闻", {"action": "search", "query": "新闻"})
-        self.assertIn("chunks", result)
-        self.assertEqual(self.turn.search_query, "新闻")
+    def test_computer_grant_uses_one_opendive_entry_for_all_desktop_goals(self):
+        for question, decision in (
+            ("用 Safari 搜索新闻", {"action": "computer", "goal": "用 Safari 搜索新闻"}),
+            ("打开 Outlook", {"action": "computer", "goal": "打开 Outlook"}),
+            ("往下翻三次", {"action": "down", "count": 3}),
+            ("圈出路线图", {"action": "find", "target": "路线图"}),
+            ("浏览文档查找部署要求", {"action": "browse", "goal": "浏览文档查找部署要求"}),
+        ):
+            with self.subTest(question=question):
+                self.calls.mac.reset_mock()
+                self.calls.mac.return_value = {"status": "stopped"}
+                result = self.route(question, decision, continuous_browse=True, window_navigation=True)
+                list(result["chunks"])
+                self.calls.mac.assert_called_once()
+                path, body = self.calls.mac.call_args.args
+                self.assertEqual((path, body["command"], body["text"]), ("/desktop/computer", "start", question))
+
+    def test_limited_browse_grant_cannot_start_an_opendive_computer_task(self):
+        self.calls.mac.return_value = {"status": "private"}
+        result = self.route("查看部署要求", {"action": "browse", "goal": "查看部署要求"},
+                            continuous_browse=True, computer_control=False)
+        list(result["chunks"])
+        self.assertEqual({c.args[0] for c in self.calls.mac.call_args_list}, {"/desktop/browse"})
+        self.calls.mac.reset_mock()
+        result = self.route("用浏览器搜索新闻", {"action": "computer", "goal": "用浏览器搜索新闻"},
+                            continuous_browse=True, computer_control=False)
+        self.assertIn("允许跨应用操作", result["text"])
         self.calls.mac.assert_not_called()
 
     def test_visual_grounding_is_bounded_and_scoped(self):
