@@ -146,6 +146,17 @@ def route_turn(calls, call, messages, context, turn, offered):
         "review": offered,
         "select": bool(offered and parent),
     }
+    candidate, turn.pending_contact = turn.pending_contact, None
+    if candidate and voice_decision.confirms_contact(question):
+        if not tools["computer"] or candidate.revision != revision or time.monotonic() >= candidate.expires:
+            return {"text": "刚才的联系人位置已过期，请重新告诉我联系人姓名。"}
+        turn.confirmed_contact = candidate
+        turn.computer = True
+        turn.revision = revision
+        turn.goal = candidate.goal
+        turn.delivery = candidate.delivery.copy()
+        journal.event("contact_correction")
+        return {"chunks": computer_agent.run(calls, HTTP, call, turn, context, "start")}
     # Only a request for visual grounding can trigger a second decision.
     while not turn.cancelled.is_set():
         start = time.monotonic()

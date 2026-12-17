@@ -16,6 +16,7 @@ up / down 单纯滚动，count 是原话中的次数，默认 1，不截断。fi
 browse 在当前文档、页面或项目中主动查找资料并汇报，例如查最近更新、找部署要求。只问眼前内容用 observe。
 computer 明确让你操作电脑、打开应用、点击、输入、写邮件、发送、跨应用，或补全、修改之前交代的任务。
 浏览器搜索、操作应用以及跨应用任务都用 computer。保留用户指定的应用、搜索词、次数与限制，goal 只描述目标，具体步骤交给电脑端。
+换一个词、换搜、重新搜索时沿用之前的浏览器，在目标里明确替换旧词，搜索内容只包含本轮的新主题和用户保留的限定条件。
 computer 和 browse 必须给 goal，完整、简短、可直接执行。只在用户明确要求操作时交办，沿用上文明确的应用、对象和内容，保留限制。
 例如打开 Outlook 后说给某人发邮件，应沿用 Outlook。没有明确要求发送只能起草；改口只存草稿就去掉发送。
 在即时通讯应用给指定联系人发消息时，仍用 computer。额外返回 recipient 和 message，分别逐字摘录用户说的姓名和完整正文。deliver 仅在用户明确要求发送时为 true，草稿为 false。
@@ -48,6 +49,14 @@ def progress_check(question):
     return bool(re.fullmatch(
         r"(?:你|现在|刚才|已经|还|在)*(?:打开|操作|执行|完成|做完|弄好|搞定|处理完|发出去了|发完)(?:了|完|好)?(?:吗|没|没有|了吗|了没)"
         r"|(?:现在|任务|操作)*(?:进度怎么样|到哪一步了|怎么样了)", text))
+
+
+def confirms_contact(question):
+    """Only a direct answer to the last unresolved row can disambiguate it."""
+    text = re.sub(r"[\s，。！,.!]", "", question)
+    return bool(re.fullmatch(
+        r"(?:嗯|啊|对的?|是的?|没错|目标联系人)*这(?:一?行|一?个|一?条|个人|位)"
+        r"(?:就?是|就是我说的|就是我要找的)(?:我的?|那个|目标)?(?:联系人|同事|人)(?:啊|呀|了)?", text))
 
 
 def unchanged_resume(question):
@@ -96,6 +105,8 @@ def decide(http, messages, context, tasks, tools):
         response_format={"type": "json_object"}, max_tokens=320, timeout=5,
     )
     choice = json.loads(reply["content"])
+    if isinstance(choice, dict) and "action" not in choice and isinstance(choice.get("json"), dict):
+        choice = choice["json"]
     if not isinstance(choice, dict):
         raise ValueError("Expected a voice decision")
     action = choice.get("action")
