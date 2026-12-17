@@ -229,6 +229,8 @@ def route_turn(calls, call, messages, context, turn, offered):
     turn.computer = True
     turn.revision = revision
     turn.goal = goal
+    if action == "search":
+        turn.search_query = choice["query"]
     mode = "resume" if action == "resume" else "start"
     return {"chunks": computer_agent.run(calls, HTTP, call, turn, context, mode)}
 
@@ -336,6 +338,11 @@ class Handler(BaseHTTPRequestHandler):
         if last["role"] != "user":
             return self.reply(400, {"error": "missing_user_turn"})
         operation = review_tool.operation_id(call_id, messages, body.get("turn_id"))
+        if voice_decision.progress_check(questions[-1]):
+            progress = calls.browsing.progress(call_id)
+            if progress:
+                calls.journal(call_id).event("computer_progress")
+                return self.voice_delta(text=progress)
         turn, previous = calls.browsing.enter(call_id, operation)
         if not turn:
             receipt = review_tool.receipt(calls, call_id, "call_" + uuid.UUID(operation).hex)

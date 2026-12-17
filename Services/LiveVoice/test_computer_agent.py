@@ -129,6 +129,34 @@ class ComputerAgentTests(unittest.TestCase):
         path, body = self.calls.mac.call_args.args
         self.assertEqual((path, body["command"]), ("/desktop/computer", "cancel"))
 
+    @patch("computer_agent.model")
+    def test_search_advances_only_on_safari_receipts_and_verifies_loading(self, model):
+        task = {"search_query": "今天的新闻"}
+        event = dict(jpeg="fixture", context="Task: 搜索\nFrontmost app: Finder.", system="OpenDive")
+        for command in ("open Safari", "press cmd+t", "wait 450", "press cmd+l", "type 今天的新闻",
+                        "press return", "wait 3000", "wait 2500"):
+            self.assertEqual(computer_agent.commands(None, event, task, 2), command)
+            event["context"] = "✓ " + command + "\nFrontmost app: Safari浏览器.\nEarlier commands may already have taken effect."
+        self.assertTrue(computer_agent.commands(None, event, task, 2).startswith("done "))
+        model.assert_not_called()
+        for receipt in ("✓ press cmd+l\nFrontmost app: Mail.", "✗ press cmd+l\nFrontmost app: Safari."):
+            with self.assertRaises(ValueError):
+                computer_agent.commands(None, dict(event, context=receipt), task, 2)
+        event["context"] = "Before finishing, look carefully at this new screenshot"
+        model.return_value = {"content": '{"state":"loading"}'}
+        self.assertIn("加载", computer_agent.commands(None, event, task, 2))
+        model.return_value = {"content": '{"state":"results"}'}
+        self.assertIn("已显示", computer_agent.commands(None, event, task, 2))
+
+    @patch("computer_agent.model")
+    def test_malformed_calls_retry_same_frame_once_before_any_execution(self, model):
+        tool = {"function": {"name": "computer", "arguments": {"commands": "press cmd+n"}}}
+        model.side_effect = [{"tool_calls": [tool, tool]}, {"tool_calls": [tool]}]
+        event = dict(jpeg="fixture", context="screen", system="OpenDive")
+        self.assertEqual(computer_agent.commands(None, event, {}, 5), "press cmd+n")
+        self.assertEqual(model.call_count, 2)
+        self.assertFalse(model.call_args.kwargs["parallel_tool_calls"])
+
     @patch("computer_agent.commands", side_effect=ValueError("bad tool response"))
     def test_failed_model_turn_interrupts_only_current_task(self, decide):
         self.calls.mac.return_value = {"status": "decide", "frame": "fixture"}
