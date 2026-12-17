@@ -213,7 +213,7 @@ def route_turn(calls, call, messages, context, turn, offered):
         goal = turn.resume_goal
     else:
         goal = choice["goal"].strip()
-        if action == "browse" and tools["browse"]:
+        if action == "browse" and tools["browse"] and not tools["computer"]:
             turn.revision = revision
             turn.goal = goal
             turn.status = "working"
@@ -229,8 +229,6 @@ def route_turn(calls, call, messages, context, turn, offered):
     turn.computer = True
     turn.revision = revision
     turn.goal = goal
-    if action == "search":
-        turn.search_query = choice["query"]
     mode = "resume" if action == "resume" else "start"
     return {"chunks": computer_agent.run(calls, HTTP, call, turn, context, mode)}
 

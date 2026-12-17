@@ -15,7 +15,7 @@ inspect 明确要求按画面操作，但需要先看当前画面才能确定指
 up / down 单纯滚动，count 是原话中的次数，默认 1，不截断。find 定位、圈出或标出文字，target 是原关键词。
 browse 在当前文档、页面或项目中主动查找资料并汇报，例如查最近更新、找部署要求。只问眼前内容用 observe。
 computer 明确让你操作电脑、打开应用、点击、输入、写邮件、发送、跨应用，或补全、修改之前交代的任务。
-search 仅用于在 Safari 中搜索关键词并显示结果，query 逐字复制用户原话中的搜索词。指定网站、要求阅读总结或其他多步任务用 computer。
+浏览器搜索、操作应用以及跨应用任务都用 computer。保留用户指定的应用、搜索词、次数与限制，goal 只描述目标，具体步骤交给电脑端。
 computer 和 browse 必须给 goal，完整、简短、可以单独交给用户确认执行。沿用上文明确的应用、对象和内容，保留限制。
 例如打开 Outlook 后说给某人发邮件，应沿用 Outlook。没有明确要求发送只能起草；改口只存草稿就去掉发送。
 口述邮箱中有同音中文或地址不完整时，用 clarify，missing 为 address。禁止猜测邮箱拼写，补充正确地址后再结合上文恢复任务。
@@ -105,13 +105,6 @@ def decide(http, messages, context, tasks, tools):
             raise ValueError("Invalid task goal")
         if uncertain_address(payload["current"], goal, messages):
             return {"action": "clarify", "missing": "address"}
-    elif action == "search":
-        query = choice.get("query")
-        if not isinstance(query, str) or not re.fullmatch(r"[\w\u4e00-\u9fff][\w 、，-]{0,119}", query):
-            return {"action": "clarify", "missing": "target"}
-        if query not in payload["current"]:
-            return {"action": "clarify", "missing": "target"}
-        choice["goal"] = f"在 Safari 新标签页搜索「{query}」"
     elif action in ("up", "down"):
         if type(choice.get("count", 1)) is not int:
             raise ValueError("Invalid count")

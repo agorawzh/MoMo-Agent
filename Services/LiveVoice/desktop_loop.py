@@ -20,7 +20,6 @@ class Turn:
     history: list = field(default_factory=list)
     resume_goal: str = ""
     resume_revision: str = ""
-    search_query: str = ""
 
 
 class BrowseTurns:
