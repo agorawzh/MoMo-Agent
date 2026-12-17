@@ -1,1 +1,2 @@
 agora-agents==2.16.0
+pillow==13.0.0
