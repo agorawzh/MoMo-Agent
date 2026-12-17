@@ -217,6 +217,8 @@ def window_access(data, call, context=None):
             paired = db.execute("SELECT 1 FROM devices WHERE id=? AND state='approved'", (grant["viewer"],)).fetchone()
     except sqlite3.Error:
         return "unavailable", None
+    if paired and context is not None and grant.get("navigation") is True:
+        context["window_navigation"] = True
     if paired and context is not None and grant.get("browse") is True:
         context["continuous_browse"] = True
     if paired and context is not None and grant.get("computer") is True:
@@ -281,6 +283,8 @@ def navigate_window(data, call, body):
         return {"status": "private"}
     if command == "pause":
         return window_request(data, call, "pause", revision=revision)
+    if body.get("revision") != revision:
+        return {"status": "window_changed"}
     if capabilities.get("computer_control"):
         return {"status": "computer_mode"}
     return window_request(data, call, "navigate", command=command, target=target,

@@ -47,16 +47,13 @@ class ReviewTests(unittest.TestCase):
         ]
 
     def test_default_chat_does_not_request_review(self):
-        self.assertFalse(review_tool.is_selection("我还有一个问题。"))
-        self.assertFalse(review_tool.is_selection("第二段说的是什么？"))
-        self.assertTrue(review_tool.is_selection("就核对第二段。"))
         for text in (
             "我刚才答应了什么？",
             "他说让我核对会议，查完打给我。",
             "别给我打电话核对会议",
         ):
-            self.assertFalse(review_tool.asks_for_review(text))
-        self.assertTrue(review_tool.asks_for_review(self.body["question"]))
+            self.assertFalse(review_tool.authorizes_callback(text))
+        self.assertTrue(review_tool.authorizes_callback(self.body["question"]))
 
     def test_tool_is_scoped_and_retry_reuses_admission(self):
         calls = Calls(
@@ -163,8 +160,6 @@ class ReviewTests(unittest.TestCase):
     def test_cancel_queued_review_prevents_delivery(self):
         with patch("meeting_review.read_options", return_value=[self.scope]):
             self.jobs.admit(self.body)
-        self.assertTrue(review_tool.asks_to_cancel("请取消刚才的会议核对。"))
-        self.assertFalse(review_tool.asks_to_cancel("他说要取消会议核对。"))
         self.assertIn("已取消", self.jobs.cancel(self.call)["message"])
         self.assertFalse(self.jobs.step())
         self.assertEqual(self.jobs.admit(self.body)["status"], "cancelled")

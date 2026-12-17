@@ -15,6 +15,11 @@ class Turn:
     revision: str = ""
     goal: str = ""
     computer: bool = False
+    status: str = "pending"
+    answer: str = ""
+    history: list = field(default_factory=list)
+    resume_goal: str = ""
+    resume_revision: str = ""
 
 
 class BrowseTurns:
@@ -31,9 +36,23 @@ class BrowseTurns:
                 return None, None
             history.add(operation)
             previous = self.current.get(call)
+            turn = Turn(operation)
             if previous:
                 previous.cancelled.set()
-            turn = Turn(operation)
+                turn.history = previous.history
+                if previous.goal:
+                    status = previous.status
+                    if status in ("working", "review", "pending"):
+                        status = "interrupted"
+                    turn.history = previous.history[-2:] + [{
+                        "goal": previous.goal, "status": status, "answer": previous.answer[:400],
+                    }]
+                if previous.computer and previous.status in ("working", "failed"):
+                    turn.resume_goal = previous.goal
+                    turn.resume_revision = previous.revision
+                elif not previous.goal:
+                    turn.resume_goal = previous.resume_goal
+                    turn.resume_revision = previous.resume_revision
             self.current[call] = turn
             return turn, previous
 
@@ -43,24 +62,6 @@ class BrowseTurns:
             if previous:
                 previous.cancelled.set()
             self.seen.pop(call, None)
-
-
-def wants_task(http, question, previous_goal=""):
-    prompt = (
-        "只输出 JSON 对象，字段 browse 是布尔值。用户明确要求你在当前页面、文档或项目中自行查找、"
-        "浏览、核对资料并汇报结果时为 true。例如：帮我查这个项目最近有没有声网更新；"
-        "帮我往下找部署要求并读给我。对已在执行的浏览任务改口也为 true。"
-        "单纯问眼前画面、聊天、问记忆、否定、转述、举例、询问做法、要求输入或提交、"
-        "未明确要求浏览和不确定的情况都为 false。仅当前用户原话能授权任务。"
-    )
-    query = json.dumps({"previous_goal": previous_goal, "user": question}, ensure_ascii=False)
-    try:
-        reply = model(http, [{"role": "system", "content": prompt}, {"role": "user", "content": query}],
-                      response_format={"type": "json_object"}, max_tokens=32, timeout=2.5)
-        parsed = json.loads(reply["content"])
-        return isinstance(parsed, dict) and parsed.get("browse") is True
-    except (OSError, ValueError, TypeError, KeyError, IndexError):
-        return False
 
 
 POLICY = """你是 MoMo 的 Mac 浏览决策器。依据当轮截图、用户目标和已执行结果，每次只输出一个 JSON 对象。
@@ -117,10 +118,10 @@ def cancel(calls, call, turn):
         calls.journal(call).event("browse_cancel_unconfirmed")
 
 
-def run(calls, http, call, turn, context, previous_goal=""):
+def run(calls, http, call, turn, context):
     """Yield a spoken acceptance and then a verified answer in the same ConvAI stream."""
     deadline = time.monotonic() + 20
-    task = {"goal": turn.goal, "previous_goal": previous_goal, "steps": [],
+    task = {"goal": turn.goal, "steps": [],
             "context": {k: context[k] for k in ("now", "sources", "current_topics") if k in context}}
     command, target, frame = "start", "", ""
     finished = False
@@ -137,6 +138,8 @@ def run(calls, http, call, turn, context, previous_goal=""):
             journal.event("browse_step", action=command, status=status, effect=result.get("effect"))
             if command == "finish" and status == "finished":
                 finished = True
+                turn.status = "finished"
+                turn.answer = task["verified"]
                 yield task["verified"]
                 return
             if status != "ok" or not result.get("jpeg") or not result.get("frame"):
@@ -193,5 +196,4 @@ def run(calls, http, call, turn, context, previous_goal=""):
     finally:
         if not finished:
             cancel(calls, call, turn)
-        turn.goal = ""
-        turn.revision = ""
+            turn.status = "interrupted"

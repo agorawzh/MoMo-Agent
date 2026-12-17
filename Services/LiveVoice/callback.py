@@ -16,6 +16,7 @@ from sessions import Calls, CallError, TTS_SAMPLE_RATE_HZ
 import review_tool
 import desktop_loop
 import computer_agent
+import voice_decision
 
 
 HTTP = build_opener(ProxyHandler({}))
@@ -37,74 +38,24 @@ SYSTEM = (
 )
 
 
-_REQUEST_PREFIX = re.compile(
-    r"^(?:(?:嗯|呃|那个|好的?|[Mm]o[Mm]o|默默|莫莫)[，, ]*)*"
-    r"(?:我(?:需要|想要|想|希望|让)(?:让|请)?)?"
-    r"(?:请你|麻烦你|麻烦|请|你)?(?:帮我|给我|帮忙)?[，, ]*"
-)
-_WINDOW_PREFIX = re.compile(
-    r"^(?:把|将|在)?\s*(?:这个|那个|当前的?|现在的?|这)?"
-    r"(?:(?:电脑|Mac)\s*上?的?)?(?:桌面|屏幕|页面|窗口|网页|界面|文档|内容)"
-    r"(?:上面|里面|中|里|上(?=找|搜|定位))?[，, ]*", re.IGNORECASE
-)
-
-
-def navigation_command(question):
-    """Only a direct instruction in the final user turn can request a window mutation."""
-    text = _REQUEST_PREFIX.sub("", question.strip().rstrip("。！!.，, "), count=1)
-    text = _WINDOW_PREFIX.sub("", text, count=1)
-    stop = r"(?:先)?(?:停(?:下|一停|止|一下)?|暂停|等一下|等下|别再?[翻滚]了)"
-    if re.fullmatch(stop + r"(?:操作|滚动|一下|吧)?(?:[，, ]*(?:先停|停一下|停下|停|我来|我自己来))?", text):
-        return "pause", ""
-    if re.search(r"不要|不用|别|不许|不想|如果|假如|比如|他说|她说|怎么|能否|[?？]", text):
-        return None
-    counted = re.fullmatch(r"再?(?:往|向)?(上|下)(?:翻动?|滚动?|滑动?|移)\s*(\d{1,3}|[一二两三四五六七八九十])\s*(?:下|次|页)(?:吧|呀)?", text)
-    if counted:
-        number = counted[2].replace("两", "二")
-        count = int(number) if number.isdecimal() else "一二三四五六七八九十".index(number) + 1
-        return ("down" if counted[1] == "下" else "up"), str(count) if count != 1 else ""
-    move = re.fullmatch(r"再?(?:往|向)?(上|下)(?:翻动?|滚动?|滑动?|移)(?:一?[点页下段]|一点点|一些|一小段)?儿?(?:吧|呀)?", text)
-    if not move:
-        move = re.fullmatch(r"(?:回到|翻到|翻|返回)?(上|下)一(?:段|页)(?:吧)?", text)
-    if move:
-        return ("down" if move[1] == "下" else "up"), ""
-    match = re.fullmatch(r"(?:找到|定位到|滚动到|翻到|跳到|找一下|找一找|搜一下|圈出|标出|框出)[：: ]*(.+)", text)
-    if match:
-        target = re.sub(r"(?:的?那一段|这一段|那部分)$", "", match[1]).strip(" “”（）「」‘’\"'")
-        if 2 <= len(target) <= 80 and not re.search(r"[，,。；;！!\n]|然后|并且|再点|答应|承诺|回电|回拨|核对", target):
-            return "find", target
-    return None
-
-
-def navigate(calls, call_id, messages, turn_id):
-    parsed = navigation_command(messages[-1]["content"])
-    if not parsed:
-        return None
-    command, target = parsed
-    count = 1
-    if command in ("up", "down") and target:
-        count, target = int(target), ""
-        if not 1 <= count <= 5:
-            return "一次可以滚动一到五下，请告诉我滚几下。"
-    operation = review_tool.operation_id(call_id, messages, turn_id)
+def navigate(calls, call_id, operation, command, revision=None, target="", count=1):
     try:
         result = calls.mac("/desktop/navigate", {"id": call_id, "operation": operation,
-                                                "command": command, "target": target, "count": count})
+                                                "command": command, "target": target, "count": count,
+                                                "revision": revision})
     except (OSError, ValueError):
         calls.journal(call_id).event("window_navigation", command=command, status="unavailable")
         return "暂时无法确认电脑操作的状态，请检查 Mac。"
     status = result.get("status") if isinstance(result, dict) else None
     if status == "computer_mode":
-        return None
+        return "共享权限已变化，请重新交代任务。"
     marked = isinstance(result, dict) and result.get("marked") is True
     visual = result.get("visual") if isinstance(result, dict) else None
     completed = result.get("completed", 0) if isinstance(result, dict) else 0
     calls.journal(call_id).event("window_navigation", command=command, status=status,
                                  marked=marked, visual=visual, count=count, completed=completed)
     if status == "private":
-        if command in ("up", "down"):
-            return "请先在通话页共享 Mac 整屏，选择允许滚动与定位。"
-        return None
+        return "当前没有有效的共享授权。"
     if command == "find" and marked and status in ("visible", "moved"):
         return "找到了，我在 Mac 上框出来了。"
     if count > 1 and completed:
@@ -132,64 +83,15 @@ def navigate(calls, call_id, messages, turn_id):
     }.get(status, "这次操作的结果还无法确认。")
 
 
-def screen_request(messages):
-    """Route explicit live checks before asking the model to resolve indirect references."""
-    if not messages or messages[-1]["role"] != "user":
-        return "skip"
-    text = re.sub(r"[\s，。！？,.!?、～~]", "", messages[-1]["content"])
-    if re.search(r"不要看|别看|不用看|不许看|不让你看|不想让你看|不要读|不要截|别截|停止共享|取消共享|关闭共享", text):
-        return "skip"
-    if re.search(r"如果|假如|假设|比如|举例|他说|她说|转述|刚才说的|之前说的|[「」“”]", text):
-        return "skip"
-    screen = r"(?:我(?:的)?|我的电脑|这边的|这块|这个)?(?:Mac|电脑)?(?:整屏|屏幕|桌面|画面|窗口|屏幕共享|共享的屏幕)"
-    check = r"(?:看得见|看到|看见|看得到|看到过|收到|接收到|能看到|能看见|可以看到|可以看见|能不能看到|能不能看见|有没有看到)"
-    if re.fullmatch(r"(?:嗯|哎|可是|但是|我|这边|明明|已经|都|刚刚|刚|现在|早就|点了|开启了|打开了)*"
-                    r"(?:共享|分享)(?:了)?(?:我的|Mac|电脑|屏幕|整屏|桌面|画面)*(?:了|呀|啊|吧|呢|哦|啦)*", text, re.I):
-        return "confirm"
-    if re.fullmatch(r"(?:默默|萌萌|MoMo|那|你|那你|现在|这会儿|还|已经)*" + check +
-                    r"(?:了)?" + screen + r"(?:了|吗|嘛|没|没有|现在|呢|呀|啊|吧|么)*", text, re.I):
-        return "confirm"
-    if re.search(r"(?:看看|看下|看一下|看到|看见|看得到|看得见|描述一下)" + screen +
-                 r"|" + screen + r"(?:里|上|中|显示|左|右|中间|现在|是什么|有什|你能看)", text, re.I):
-        return "observe"
-    return "classify"
-
-
-def observe_if_requested(calls, call_id, messages, revision, route=None):
-    """Keep the read-only tool in the authenticated callback, outside conversation history."""
-    route = route or screen_request(messages)
-    if not revision or route == "skip":
-        return None
-    instruction = {"role": "system", "content": (
-        "你是二分类器，只输出数字1或0。用户正在共享Mac屏幕或窗口。判断末句是否需要读取当前画面。"
-        "询问当前桌面、图像、颜色、布局、页面、控件、前台应用、对当前文档的追问为1，包括‘你看到了什么’‘现在呢’‘他们计划做声网吗’。"
-        "普通聊天、回忆、假设、转述、拒绝查看、要求操作电脑为0。不确定选0。"
-    )}
+def screen_reply(calls, call_id, messages, context, journal, revision, route):
+    if not revision:
+        if context["desktop_share"] == "private":
+            return "Mac 当前没有有效的共享授权，请在通话页点「共享 Mac 整屏」并确认。"
+        return "我暂时无法核实 Mac 的共享状态，请稍后再问我一次。"
     try:
-        if route == "classify":
-            query = {"role": "user", "content": json.dumps(
-                {"context": messages[-5:-1], "current_question": messages[-1]["content"]}, ensure_ascii=False)}
-            decision = review_tool.model(HTTP, [instruction, query], max_tokens=4, timeout=2.5)
-            if not isinstance(decision, dict) or str(decision.get("content")).strip() != "1":
-                return None
-        return calls.mac("/desktop/observe", {"id": call_id, "revision": revision})
-    except (OSError, KeyError, ValueError, TypeError, IndexError):
-        return {"status": "unavailable"}
-
-
-def screen_reply(calls, call_id, messages, context, journal):
-    revision = context.pop("window_revision", None)
-    access = context.pop("window_access", "shared" if revision else "unknown")
-    context["desktop_share"] = access
-    route = screen_request(messages)
-    observation = observe_if_requested(calls, call_id, messages, revision, route)
-    journal.event("window_route", access=access, route=route, requested=observation is not None)
-    if not observation:
-        if route in ("confirm", "observe"):
-            if access == "private":
-                return "Mac 当前没有有效的共享授权，请在通话页点「共享 Mac 整屏」并确认。"
-            return "我暂时无法核实 Mac 的共享状态，请稍后再问我一次。"
-        return None
+        observation = calls.mac("/desktop/observe", {"id": call_id, "revision": revision})
+    except (OSError, ValueError):
+        return "这次没能取得 Mac 画面，请稍后再问我一次。"
     evidence = attach_observation(messages, observation)
     context["desktop_observation"] = evidence
     status = evidence.get("status")
@@ -222,6 +124,113 @@ def attach_observation(messages, observation):
             {"type": "text", "text": messages[-1]["content"]},
         ]}
     return evidence
+
+
+def route_turn(calls, call, messages, context, turn, offered):
+    journal = calls.journal(call)
+    question = messages[-1]["content"]
+    revision = context.pop("window_revision", None)
+    access = context.pop("window_access", "shared" if revision else "unknown")
+    context["desktop_share"] = access
+    if access != "shared":
+        revision = None
+    parent = review_tool.last_scope(calls, call)
+    tools = {
+        "observe": bool(revision),
+        "navigation": context.pop("window_navigation", False) is True and bool(revision),
+        "browse": context.pop("continuous_browse", False) is True and bool(revision),
+        "computer": context.pop("computer_control", False) is True and bool(revision),
+        "resume": bool(turn.resume_goal and revision == turn.resume_revision
+                       and voice_decision.unchanged_resume(question)),
+        "review": offered,
+        "select": bool(offered and parent),
+    }
+    # Only a request for visual grounding can trigger a second decision.
+    while not turn.cancelled.is_set():
+        start = time.monotonic()
+        try:
+            choice = voice_decision.decide(HTTP, messages, context, turn.history, tools)
+        except (OSError, ValueError, TypeError, KeyError, IndexError):
+            journal.event("voice_decision", action="unavailable")
+            return {"text": "这次没能判断你的请求，请再说一次。"}
+        if turn.cancelled.is_set():
+            return {"text": ""}
+        action = choice["action"]
+        journal.event("voice_decision", action=action, access=access,
+                      milliseconds=round((time.monotonic() - start) * 1000))
+        if action not in ("inspect", "observe", "confirm"):
+            break
+        if "desktop_observation" in context:
+            return None
+        response = screen_reply(calls, call, messages, context, journal, revision, action)
+        if response:
+            return {"text": response}
+        if action == "observe":
+            return None
+    else:
+        return {"text": ""}
+
+    if action == "chat":
+        return None
+    if action == "clarify":
+        turn.goal = question
+        turn.status = "clarify"
+        turn.answer = voice_decision.QUESTIONS[choice["missing"]]
+        return {"text": turn.answer}
+    if action == "pause":
+        return {"text": navigate(calls, call, turn.operation, "pause")}
+    if action == "cancel_review":
+        try:
+            result = calls.mac("/tasks/cancel-meeting-review", {"id": call})
+            return {"text": result["message"]}
+        except (OSError, ValueError, KeyError):
+            return {"text": "暂时无法确认是否取消，请稍后查询。"}
+    if action in ("review", "select"):
+        if not offered or (action == "select" and not parent):
+            return {"text": "本次通话暂时无法接下这项会议核对。"}
+        if action == "review" and not review_tool.authorizes_callback(question):
+            return None
+        try:
+            return {"choice": review_tool.record_choice(
+                calls, call, turn.operation, question, choice.get("hint", "刚才"),
+                parent if action == "select" else None)}
+        except ValueError:
+            return {"text": "请再说一次要核对哪场会议。"}
+
+    if action in ("up", "down", "find"):
+        count = choice.get("count", 1) if action != "find" else 1
+        if not 1 <= count <= 5:
+            return {"text": "一次可以滚动一到五下，请告诉我滚几下。"}
+        if not tools["computer"]:
+            if not tools["navigation"]:
+                return {"text": "请先在通话页共享 Mac 整屏，选择允许滚动与定位。"}
+            target = choice["target"] if action == "find" else ""
+            return {"text": navigate(calls, call, turn.operation, action, revision, target, count)}
+        goal = question
+    elif action == "resume":
+        if not tools["resume"]:
+            return {"text": "这次授权里还没有可继续的任务。"}
+        goal = turn.resume_goal
+    else:
+        goal = choice["goal"].strip()
+        if action == "browse" and tools["browse"]:
+            turn.revision = revision
+            turn.goal = goal
+            turn.status = "working"
+            return {"chunks": desktop_loop.run(calls, HTTP, call, turn, context)}
+    if not tools["computer"]:
+        if action == "browse":
+            return {"text": "请先在通话页共享 Mac 整屏，选择允许连续浏览。"}
+        return {"text": "请先在通话页共享 Mac 整屏，选择允许跨应用操作。"}
+    if action != "resume" and goal != question:
+        goal = f"任务：{goal}\n本轮原话：{question}"
+    if len(goal.encode()) > 4096:
+        return {"text": "任务描述太长了，请简短说一下目标。"}
+    turn.computer = True
+    turn.revision = revision
+    turn.goal = goal
+    mode = "resume" if action == "resume" else "start"
+    return {"chunks": computer_agent.run(calls, HTTP, call, turn, context, mode)}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -324,79 +333,40 @@ class Handler(BaseHTTPRequestHandler):
         if last["role"] == "tool":
             result = review_tool.receipt(calls, call_id, last["tool_call_id"])
             return self.voice_delta(text=review_tool.spoken_receipt(HTTP, result, last["tool_call_id"]))
-        question = questions[-1]
-        turn = None
-        previous_goal = ""
-        if last["role"] == "user":
-            operation = review_tool.operation_id(call_id, messages, body.get("turn_id"))
-            turn, previous = calls.browsing.enter(call_id, operation)
-            if previous and previous.revision:
-                previous_goal = previous.goal
-                desktop_loop.cancel(calls, call_id, previous)
-            receipt = navigate(calls, call_id, messages, body.get("turn_id"))
-            if receipt:
-                return self.voice_delta(text=receipt)
-        if last["role"] == "user" and review_tool.asks_to_cancel(question):
-            try:
-                result = calls.mac("/tasks/cancel-meeting-review", {"id": call_id})
-            except OSError:
-                return self.voice_delta(text="暂时无法确认是否取消，请稍后查询。")
-            return self.voice_delta(text=result["message"])
-        parent = review_tool.last_scope(calls, call_id)
-        selecting = parent and review_tool.is_selection(question)
+        if last["role"] != "user":
+            return self.reply(400, {"error": "missing_user_turn"})
+        operation = review_tool.operation_id(call_id, messages, body.get("turn_id"))
+        turn, previous = calls.browsing.enter(call_id, operation)
+        if not turn:
+            receipt = review_tool.receipt(calls, call_id, "call_" + uuid.UUID(operation).hex)
+            return self.voice_delta(text=receipt["message"] if receipt else "这条请求已经收到。")
+        if previous and previous.revision and previous.status in ("pending", "review", "working", "interrupted"):
+            desktop_loop.cancel(calls, call_id, previous)
+        if voice_decision.emergency_stop(questions[-1]):
+            return self.voice_delta(text=navigate(calls, call_id, operation, "pause"))
+
+        messages = [m for m in messages if m["role"] != "tool" and not m.get("tool_calls")]
         offered = any(isinstance(t, dict) and (t.get("function") or {}).get("name") == review_tool.NAME
                       for t in body.get("tools") or [])
-        candidate = offered and last["role"] == "user" and (review_tool.asks_for_review(question) or selecting)
-        if candidate:
-            return self.choose_review(calls, call_id, messages, parent if selecting else None, body.get("turn_id"))
-        # Completed tool messages are already represented by spoken receipts.
-        messages = [m for m in messages if m["role"] != "tool" and not m.get("tool_calls")]
         start = time.monotonic()
         journal = calls.journal(call_id)
         journal.event("user_input", text=questions[-1])
         try:
             context = calls.mac("/context", {"id": call_id, "queries": questions[-3:], "window_status": True})
-            browse = context.pop("continuous_browse", False)
-            computer = context.pop("computer_control", False)
-            revision = context.get("window_revision")
-            mail = computer_agent.mail_request(question)
-            if mail and (not computer or not revision):
-                journal.event("computer_route", mode="missing_grant")
-                return self.voice_delta(text="这次还没创建邮件任务。请在通话页共享 Mac 整屏，选择允许跨应用操作。")
-            if mail and not turn:
-                return self.voice_delta(text="这是重复的邮件指令，我没有再次创建任务。")
-            if computer and revision and turn and not turn.cancelled.is_set() and screen_request(messages) != "confirm":
-                mode = computer_agent.intent(HTTP, question, previous_goal)
-                journal.event("computer_route", mode=mode)
-                if mode == "unavailable":
-                    return self.voice_delta(text="这次没能判断你的操作请求，还没创建任务，请再说一次。")
-                if mode in ("start", "resume") and not turn.cancelled.is_set():
-                    turn.computer = True
-                    turn.revision = context.pop("window_revision")
-                    turn.goal = question
-                    if mail and "outlook" not in question.lower() and not previous_goal:
-                        last_app = next((q for q in reversed(questions[:-1]) if re.search(r"打开|切换到|启动", q)), "")
-                        if "outlook" in last_app.lower() and not re.search(r"邮箱|客户端|gmail|网页|苹果邮件", question, re.I):
-                            turn.goal = "使用 Outlook：" + question
-                    return self.voice_delta(chunks=computer_agent.run(
-                        calls, HTTP, call_id, turn, context, mode, previous_goal))
-            if (browse and revision and turn and not turn.cancelled.is_set()
-                    and screen_request(messages) not in ("confirm", "skip")
-                    and desktop_loop.wants_task(HTTP, question, previous_goal)):
-                turn.revision = revision
-                turn.goal = question
-                context.pop("window_revision")
-                return self.voice_delta(chunks=desktop_loop.run(calls, HTTP, call_id, turn, context, previous_goal))
-            response = screen_reply(calls, call_id, messages, context, journal)
-            if response:
-                return self.voice_delta(text=response)
             sources = context["sources"]
             event = calls.event_for_call(call_id)
             if event:
                 context["incoming_call_event"] = event
-        except (URLError, TimeoutError, ValueError, KeyError):
-            return self.reply(502, {"error": "mac_context_unavailable"})
+        except (OSError, ValueError, KeyError):
+            return self.voice_delta(text="这次没能连接 Mac 读取上下文，请稍后再试。")
         context_ms = (time.monotonic() - start) * 1000
+        result = route_turn(calls, call_id, messages, context, turn, offered)
+        if result is not None:
+            return self.voice_delta(**result)
+        if turn.cancelled.is_set():
+            return self.voice_delta(text="")
+        if turn.history:
+            context["recent_tasks"] = turn.history
         messages.insert(
             0,
             {
@@ -477,28 +447,6 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             if chunks is not None:
                 chunks.close()
-
-    def choose_review(self, calls, call, messages, parent, turn_id):
-        question = messages[-1]["content"]
-        operation = review_tool.operation_id(call, messages, turn_id)
-        existing = review_tool.receipt(calls, call, "call_" + uuid.UUID(operation).hex)
-        if existing:
-            return self.voice_delta(text=existing["message"])
-        calls.journal(call).event("user_input", text=question)
-        decision = [{"role": "system", "content": "用户明确要求核对会议承诺并回电时，请调用 review_meeting_commitments。会议范围由工具查询并澄清，即便不知道具体哪一场也应传递用户自己的会议线索。普通提问、转述、假设或否定时不用工具。"}]
-        if parent:
-            decision.append({"role": "system", "content": "正在等待用户选择会议。传递用户本轮所选序号或时间。"})
-        decision.append({"role": "user", "content": question})
-        try:
-            result = review_tool.model(HTTP, decision, tools=[{"type": "function", "function": review_tool.FUNCTION}], tool_choice="auto")
-            functions = result.get("tool_calls") or []
-            if len(functions) == 1 and functions[0]["function"]["name"] == review_tool.NAME:
-                hint = json.loads(functions[0]["function"]["arguments"])["meeting_hint"]
-                choice = review_tool.record_choice(calls, call, operation, question, hint, parent)
-                return self.voice_delta(choice=choice)
-        except (OSError, ValueError, KeyError, TypeError):
-            return self.voice_delta(text="刚才没能确认交办内容，请再说一次要核对哪场会议。")
-        return self.voice_delta(text="你想让我核对哪场会议里的承诺，再打给你吗？")
 
     def speech(self, body, call_id):
         text = body.get("input")
