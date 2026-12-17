@@ -16,19 +16,10 @@ class ComputerAgentTests(unittest.TestCase):
         self.turn = desktop_loop.Turn(str(uuid.uuid4()), revision=str(uuid.uuid4()), goal="打开计算器", computer=True)
         self.calls = Mock()
 
-    @patch("computer_agent.model", side_effect=TimeoutError)
-    def test_explicit_mail_request_bypasses_classifier(self, model):
-        for text in ("我需要你给测试联系人发送一封邮件。", "帮我用 Outlook 给小陈写一封邮件",
-                     "请给 test@example.invalid 发邮件", "然后帮我起草一封邮件"):
-            self.assertEqual(computer_agent.intent(None, text), "start")
-        model.assert_not_called()
-        for text in ("你是怎么发邮件的？", "我不要你发邮件", "他说帮我发一封邮件", "给他发邮件了吗？",
-                     "我已经给他发过邮件了", "打开邮箱看看收件箱"):
-            self.assertFalse(computer_agent.mail_request(text))
-
     def route_mail(self, granted):
         calls = self.calls
         calls.authorize_callback.return_value = self.call
+        calls.event_for_call.return_value = {"title": "来电测试"}
         calls.browsing = desktop_loop.BrowseTurns()
         calls.db.return_value.execute.return_value.fetchone.return_value = None
         calls.mac.side_effect = [
@@ -41,13 +32,20 @@ class ComputerAgentTests(unittest.TestCase):
         content = json.dumps({"stream": True, "turn_id": 7, "messages": [
             {"role": "user", "content": "帮我打开我的 Outlook。"},
             {"role": "assistant", "content": "好，我来操作。"},
-            {"role": "user", "content": "我需要你给测试联系人发送一封邮件。"},
+            {"role": "user", "content": "我需要你给测试联系人发送一封邮件，说周五见。"},
         ]}).encode()
         handler.headers = {"Content-Length": str(len(content)), "Authorization": "Bearer fixture"}
         handler.rfile = BytesIO(content)
         handler.wfile = BytesIO()
         handler.voice_delta.side_effect = lambda **kw: callback.Handler.voice_delta(handler, **kw)
-        callback.Handler.do_POST(handler)
+        goal = "使用 Outlook 给测试联系人发邮件，说周五见"
+        with patch("review_tool.model", return_value={"content": json.dumps({"action": "computer", "goal": goal})}) as model:
+            callback.Handler.do_POST(handler)
+            model.assert_called_once()
+            payload = json.loads(model.call_args.args[1][-1]["content"])
+            self.assertIn("Outlook", payload["history"][0]["content"])
+            self.assertEqual(payload["memory"]["incoming_call_event"]["title"], "来电测试")
+            self.assertEqual(payload["tools"]["computer"], granted)
         return "".join(json.loads(line[6:])["choices"][0]["delta"].get("content", "")
                        for line in handler.wfile.getvalue().splitlines() if line.startswith(b"data: {"))
 
@@ -59,7 +57,7 @@ class ComputerAgentTests(unittest.TestCase):
         requests = [entry.args for entry in self.calls.mac.call_args_list]
         self.assertEqual([path for path, _ in requests], ["/context", "/desktop/computer", "/desktop/computer"])
         self.assertEqual(requests[1][1]["command"], "start")
-        self.assertEqual(requests[1][1]["text"], "使用 Outlook：我需要你给测试联系人发送一封邮件。")
+        self.assertEqual(requests[1][1]["text"], "任务：使用 Outlook 给测试联系人发邮件，说周五见\n本轮原话：我需要你给测试联系人发送一封邮件，说周五见。")
         self.assertEqual(requests[2][1]["command"], "poll")
 
     def test_expired_grant_cannot_announce_confirmation(self):
@@ -108,9 +106,9 @@ class ComputerAgentTests(unittest.TestCase):
     def test_corrected_task_is_shown_before_decision_and_decline_stops_it(self, decide, sleep):
         self.turn.goal = "只保存草稿"
         self.calls.mac.side_effect = [{"status": "review"}, {"status": "stopped", "answer": "已取消这个任务。"}]
-        spoken = list(computer_agent.run(self.calls, None, self.call, self.turn, {}, "start", "在 Outlook 发送邮件"))
+        spoken = list(computer_agent.run(self.calls, None, self.call, self.turn, {}, "start"))
         self.assertEqual(spoken, ["请在手机上确认一下任务。", "已取消这个任务。"])
-        self.assertEqual(self.calls.mac.call_args_list[0].args[1]["text"], "原任务：在 Outlook 发送邮件\n本次修正：只保存草稿")
+        self.assertEqual(self.calls.mac.call_args_list[0].args[1]["text"], "只保存草稿")
         decide.assert_not_called()
 
     @patch("computer_agent.model")

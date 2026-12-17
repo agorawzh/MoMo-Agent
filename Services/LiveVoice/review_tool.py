@@ -45,7 +45,7 @@ def tool(base_url, credential):
     }
 
 
-def asks_for_review(text):
+def authorizes_callback(text):
     text = re.sub(r"[\s，,。！!?？]", "", text)
     if re.search(
         r"(?:不要|不用|不需要|别|取消).{0,10}(?:打|来电|回电|回拨|核对)|(?:他说|她说|转述|举例|假如|假设).*?(?:回电|打给|电话|回拨)",
@@ -56,11 +56,7 @@ def asks_for_review(text):
         r"回电|回个电话|回拨|打给我|打(?:个)?电话(?:给我|告诉我)|给我(?:打|回)(?:个|一通)?电话|打回来",
         text,
     )
-    subject = re.search(
-        r"会[议上]|开会|会上|评审|联调|刚才的会|刚才那场会|承诺|答应|交付|待办|答复|跟进",
-        text,
-    )
-    return bool(callback and subject)
+    return bool(callback)
 
 
 def message_list(items):
@@ -191,17 +187,6 @@ def execute(calls, call, body):
         return result
 
 
-def is_selection(text):
-    if re.search(r"不用|不要|取消|算了|别查|什么|为什么|[？?]", text):
-        return False
-    return bool(
-        re.search(
-            r"第[一二三123](?:个|场|段)|\d{1,2}[:：]\d{2}(?:的|那)|(?:上午|下午|晚上|早上).{0,8}(?:那场|那段|那个)",
-            text,
-        )
-    )
-
-
 def model(http, messages, *, timeout=30, **options):
     from urllib.request import Request
 
@@ -260,15 +245,6 @@ def analyze(http, body):
         if not all(type(i) is int and 1 <= i <= len(spans) for i in item["refs"]):
             raise ValueError("invalid citation")
     return {"items": items}
-
-
-def asks_to_cancel(text):
-    return bool(
-        re.fullmatch(
-            r"[请帮我]*(?:取消|停止|不用|不要)(?:刚才|这次|那次|那个|这个|的|再|帮我)*(?:会议核对|核对会议|核对承诺|会议回拨|会议核对任务)(?:了|吧|任务|回电)*[。！!，,\s]*",
-            text,
-        )
-    )
 
 
 def spoken_receipt(http, result, tool_id):

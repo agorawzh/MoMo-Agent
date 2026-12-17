@@ -20,45 +20,6 @@ TOOL = {
 }
 
 
-def mail_request(question):
-    """Explicit composition requests go to the existing task review, even without an app name."""
-    text = re.sub(r"[\s，,。！!]", "", question).lower()
-    if not re.search(r"邮件|电邮|email|e-mail", text):
-        return False
-    if re.search(r"不需要|不要|别发|不想|不用|停止|取消|如果|假如|假设|比如|举例|转述|他说|她说|怎么|如何|是否|了吗|过吗|是什么意思|[？?]", text):
-        return False
-    text = re.sub(r"^(?:嗯|呃|啊|好|那|现在|接下来|然后|默默|momo)*", "", text)
-    request = re.match(
-        r"^(?:我(?:需要|希望|想让|要)你|请你?|麻烦你?|你)?(?:帮我|替我|给我)?"
-        r"(?:(?:用|在|通过)?(?:outlook|邮箱|邮件客户端)(?:里|中)?)?"
-        r"(?:给|向|发|写|撰写|起草|拟|新建|创建|回复|转发|寄|把|将)",
-        text,
-    )
-    return bool(request and re.search(r"发(?:送)?|写|起草|拟|新建|创建|回复|转发|寄", text))
-
-
-def intent(http, question, previous=""):
-    if mail_request(question):
-        return "start"
-    if re.fullmatch(r"(?:好[的吧]?，?)?(?:继续|恢复)(?:刚才的)?(?:操作|任务|执行)?[吧。！]?", question.strip()):
-        return "resume"
-    instruction = (
-        "只输出JSON，字段 action 取值 start 或 chat。用户在本轮明确交办操作电脑、打开或切换应用、"
-        "跨应用任务、查找资料并行动、按键、点击、拖拽、输入、标注、要求电脑执行，或纠正正在执行的目标时为 start。"
-        "打开某个应用后，用户继续要求在该应用中写邮件、发送邮件、查询网页或搜索内容时也为 start，"
-        "即使本轮没有重复应用名或还需要补充具体内容。仅询问当前画面、讨论操作方法、否定、假设、转述、聊天、不确定时为 chat。"
-        "上一条任务只用于理解指代。"
-    )
-    try:
-        result = model(http, [{"role": "system", "content": instruction},
-                              {"role": "user", "content": json.dumps({"previous": previous, "user": question}, ensure_ascii=False)}],
-                       response_format={"type": "json_object"}, max_tokens=32, timeout=3)
-        mode = json.loads(result["content"]).get("action")
-        return mode if mode in ("start", "chat") else "unavailable"
-    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
-        return "unavailable"
-
-
 def commands(http, event, task, timeout):
     system = event["system"] + (
         "\n你是 MoMo，使用中文。只调用 computer。每批只做一项会改变焦点或状态的操作，然后观察结果。"
@@ -102,12 +63,10 @@ def commands(http, event, task, timeout):
     return re.sub(r"(?im)^open\s+-a\s+([^\n]+)$", lambda m: "open " + m[1].strip().strip('"'), text.strip())
 
 
-def run(calls, http, call, turn, context, mode, previous=""):
+def run(calls, http, call, turn, context, mode):
     deadline = time.monotonic() + 90
     journal = calls.journal(call)
     goal = turn.goal
-    if previous and mode == "start":
-        goal = f"原任务：{previous}\n本次修正：{turn.goal}"
     task = {"goal": goal, "memory": {
         k: context[k] for k in ("now", "sources", "current_topics", "user_profile", "interaction_preferences")
         if k in context}}
@@ -126,19 +85,23 @@ def run(calls, http, call, turn, context, mode, previous=""):
             journal.event("computer_step", command=request["command"], status=status)
             if status in ("finished", "failed", "stopped", "no_task", "busy", "private", "stale"):
                 terminal = True
-                yield event.get("answer") or {
+                turn.status = status
+                turn.answer = event.get("answer") or {
                     "no_task": "这次授权里还没有可继续的任务。",
                     "private": "跨应用授权已结束。",
                     "busy": "电脑正在处理另一项操作。",
                 }.get(status, "电脑状态已变化，我先停下了。")
+                yield turn.answer
                 return
             request = dict(base, command="poll")
             if status == "review":
+                turn.status = "review"
                 if not reviewing:
                     yield "请在手机上确认一下任务。"
                 reviewing = True
                 time.sleep(0.6)
                 continue
+            turn.status = "working"
             if not started:
                 yield "好，我来操作。"
                 started = True
@@ -165,5 +128,5 @@ def run(calls, http, call, turn, context, mode, previous=""):
                 calls.mac("/desktop/computer", dict(base, command=abort))
             except (ValueError, OSError):
                 journal.event("computer_cancel_unconfirmed")
-        turn.revision = ""
-        turn.goal = ""
+        if not terminal:
+            turn.status = "interrupted"

@@ -8,7 +8,9 @@ import wave
 import time
 from unittest.mock import Mock, patch
 
-from callback import Handler, attach_observation, navigate, navigation_command, observe_if_requested, screen_reply
+from callback import Handler, attach_observation, route_turn
+from desktop_loop import Turn
+from voice_decision import emergency_stop
 from mac_bridge import navigate_window, observe_window
 from sessions import Calls, CallError
 
@@ -51,34 +53,22 @@ class VoiceCallTests(unittest.TestCase):
         self.calls.mac.side_effect = OSError("offline")
         self.assertEqual(self.calls.window_credentials(self.call), {})
 
-    def test_navigation_requires_a_direct_instruction_and_only_uses_the_last_turn(self):
-        for question, expected in [
-            ("MoMo，帮我往下翻一点。", ("down", "")), ("再往上滑一下", ("up", "")),
-            ("回到上一段", ("up", "")), ("等一下，停", ("pause", "")), ("先暂停操作", ("pause", "")),
-            ("找到「声网路线图」那一段", ("find", "声网路线图")), ("定位到 Roadmap", ("find", "Roadmap")),
-            ("你把这个桌面往上滑一点。", ("up", "")),
-            ("嗯，我需要找到项目路线图。", ("find", "项目路线图")),
-            ("麻烦你帮我把当前的网页向下翻一小段", ("down", "")),
-            ("我希望你在这个窗口里找到 Release Notes", ("find", "Release Notes")),
-            ("帮我把 Mac 上的页面上翻一点", ("up", "")),
-            ("嗯，先暂停操作。", ("pause", "")),
-            ("请帮我圈出路线图", ("find", "路线图")),
-            ("把这个网页标出 Roadmap", ("find", "Roadmap")),
-        ]:
-            self.assertEqual(navigation_command(question), expected)
-        for question in ["不要往下翻", "他说往下翻一点", "如果往下翻会怎样", "怎么往下翻？",
-                         "找到承诺后回电", "找到设置然后点击", "往下翻，发送", "你看到什么？"]:
-            messages = [{"role": "user", "content": "往下翻"}, {"role": "user", "content": question}]
-            self.assertIsNone(navigate(self.calls, self.call, messages, "turn"))
-        self.calls.mac.assert_not_called()
+    def route(self, question, action, **options):
+        messages = [{"role": "user", "content": question}]
+        context = {"window_revision": "scope", "window_navigation": True}
+        turn = Turn(str(uuid.uuid4()))
+        with patch("review_tool.model", return_value={"content": json.dumps(dict(action=action, **options))}):
+            return route_turn(self.calls, self.call, messages, context, turn, False)["text"]
+
+    def test_stop_is_independent_of_model_and_history(self):
+        for question in ("等一下，停", "先暂停操作", "嗯，先暂停操作。", "我自己来"):
+            self.assertTrue(emergency_stop(question))
+        for question in ("他说先停一下", "为什么停了", "别停", "继续操作"):
+            self.assertFalse(emergency_stop(question))
 
     def test_spoken_window_request_reports_diagnosis_from_mac(self):
-        for question in ["你别把这个桌面往上滑", "你把这个页面往下翻了吗？",
-                         "嗯，我需要找到会议承诺后回电", "我需要你解释怎么往下翻"]:
-            self.assertIsNone(navigation_command(question))
-        messages = [{"role": "user", "content": "嗯，我需要找到项目路线图。"}]
         self.calls.mac.return_value = {"status": "not_found"}
-        reply = navigate(self.calls, self.call, messages, 7)
+        reply = self.route("嗯，我需要找到项目路线图。", "find", target="项目路线图")
         path, body = self.calls.mac.call_args.args
         self.assertEqual((path, body["command"], body["target"]), ("/desktop/navigate", "find", "项目路线图"))
         self.assertIn("项目路线图", reply)
@@ -88,46 +78,30 @@ class VoiceCallTests(unittest.TestCase):
                          ("window_navigation", "find", "not_found"))
         self.assertNotIn("项目路线图", str(event))
         self.calls.mac.return_value = {"status": "read_only"}
-        self.assertIn("只能查看", navigate(self.calls, self.call, messages, 8))
+        self.assertIn("只能查看", self.route("找项目路线图", "find", target="项目路线图"))
 
     def test_highlight_requires_mac_acknowledgement(self):
-        messages = [{"role": "user", "content": "框出路线图"}]
         self.calls.mac.return_value = {"status": "visible"}
-        self.assertNotIn("框出来", navigate(self.calls, self.call, messages, 1))
+        self.assertNotIn("框出来", self.route("框出路线图", "find", target="路线图"))
         self.calls.mac.return_value = {"status": "moved", "marked": True, "visual": "changed"}
-        self.assertIn("框出来", navigate(self.calls, self.call, messages, 2))
+        self.assertIn("框出来", self.route("框出路线图", "find", target="路线图"))
         self.calls.mac.return_value = {"status": "unverified", "marked": True}
-        self.assertNotIn("框出来", navigate(self.calls, self.call, messages, 3))
+        self.assertNotIn("框出来", self.route("框出路线图", "find", target="路线图"))
 
     def test_counted_scroll_routes_once_and_reports_only_verified_steps(self):
-        self.assertEqual(navigation_command("我让你往下滚动。"), ("down", ""))
-        self.assertEqual(navigation_command("你往上翻三次。"), ("up", "3"))
-        self.assertIsNone(navigation_command("不要往下滑3下。"))
-        messages = [{"role": "user", "content": "你往下滑3下。"}]
         self.calls.mac.return_value = {"status": "moved", "completed": 3}
-        self.assertIn("滚动了3下", navigate(self.calls, self.call, messages, 4))
+        self.assertIn("滚动了3下", self.route("你往下滑3下", "down", count=3))
         self.calls.mac.assert_called_once()
         request = self.calls.mac.call_args.args[1]
         self.assertEqual((request["command"], request["count"]), ("down", 3))
         self.calls.mac.return_value = {"status": "unverified", "completed": 1}
-        self.assertIn("滚动了1下", navigate(self.calls, self.call, messages, 5))
+        self.assertIn("滚动了1下", self.route("你往下滑3下", "down", count=3))
         self.calls.mac.reset_mock()
-        self.assertIn("五下", navigate(self.calls, self.call, [{"role": "user", "content": "往下滑10次"}], 6))
+        self.assertIn("五下", self.route("往下滑10次", "down", count=10))
         self.calls.mac.assert_not_called()
         for invalid in [0, -1, True, 6, "3"]:
             with self.assertRaises(ValueError):
                 navigate_window(None, self.call, {"command": "down", "count": invalid})
-
-    def test_navigation_receipt_and_replay_identity(self):
-        messages = [{"role": "user", "content": "再往下翻"}]
-        self.calls.mac.return_value = {"status": "unverified"}
-        self.assertIn("无法确认", navigate(self.calls, self.call, messages, 2))
-        first = self.calls.mac.call_args.args[1]["operation"]
-        self.calls.mac.return_value = {"status": "moved"}
-        self.assertIn("已往下", navigate(self.calls, self.call, messages, 2))
-        self.assertEqual(first, self.calls.mac.call_args.args[1]["operation"])
-        navigate(self.calls, self.call, messages, 3)
-        self.assertNotEqual(first, self.calls.mac.call_args.args[1]["operation"])
 
     @patch("mac_bridge.window_request")
     @patch("mac_bridge.window_access")
@@ -141,18 +115,9 @@ class VoiceCallTests(unittest.TestCase):
         navigate_window(None, self.call, {"command": "pause"})
         request.assert_called_once_with(None, self.call, "pause", revision="scope")
 
-    @patch("callback.review_tool.model")
-    def test_only_explicit_read_decision_uses_current_window_revision(self, model):
-        messages = [{"role": "user", "content": "现在呢？"}]
-        for content in ("0", "yes", None):
-            model.return_value = {"content": content}
-            self.assertIsNone(observe_if_requested(self.calls, self.call, messages, "scope"))
-        self.calls.mac.assert_not_called()
-        model.return_value = {"content": "1"}
-        self.calls.mac.return_value = {"status": "window_changed"}
-        result = observe_if_requested(self.calls, self.call, messages, "scope")
-        self.assertEqual(result["status"], "window_changed")
-        self.calls.mac.assert_called_once_with("/desktop/observe", {"id": self.call, "revision": "scope"})
+        self.assertEqual(navigate_window(None, self.call, {"command": "up", "revision": "old"}),
+                         {"status": "window_changed"})
+        request.assert_called_once()
 
     @patch("mac_bridge.time.sleep")
     @patch("mac_bridge.window_request")
@@ -170,49 +135,47 @@ class VoiceCallTests(unittest.TestCase):
         self.assertEqual(observe_window(None, self.call, "current"), {"status": "unavailable"})
         read.assert_called_once()
 
-    @patch("callback.review_tool.model", return_value={"content": "0"})
+    @patch("review_tool.model", return_value={"content": '{"action":"confirm"}'})
     def test_screen_check_uses_fresh_frame_even_after_greeting_or_previous_denial(self, model):
         for question in ["你能看到我的屏幕吗现在？", "我已经共享了呀。", "现在能看见我的桌面了吗？"]:
             messages = [{"role": "user", "content": "在吗？"},
                         {"role": "assistant", "content": "还没有收到共享的屏幕。"},
                         {"role": "user", "content": question}]
-            journal = Mock()
             self.calls.mac.return_value = {"scope": "display", "status": "ok", "jpeg": "YWJj"}
             context = {"window_access": "shared", "window_revision": "scope"}
-            answer = screen_reply(self.calls, self.call, messages, context, journal)
+            answer = route_turn(self.calls, self.call, messages, context, Turn("op"), False)["text"]
             self.assertIn("收到了", answer)
             self.calls.mac.assert_called_with("/desktop/observe", {"id": self.call, "revision": "scope"})
-            self.assertNotIn("YWJj", str(journal.mock_calls))
+            self.assertNotIn("YWJj", self.calls.journal(self.call).directory.joinpath("gateway.jsonl").read_text())
             self.assertNotIn("window_revision", context)
         self.assertEqual(self.calls.mac.call_count, 3)
-        model.assert_not_called()
 
-    @patch("callback.review_tool.model", return_value={"content": "1"})
+    @patch("review_tool.model", return_value={"content": '{"action":"confirm"}'})
     def test_screen_confirmation_distinguishes_permission_capture_and_refusal(self, model):
         messages = [{"role": "user", "content": "我已经共享了呀"}]
         for access in ["private", "unavailable", "revoked"]:
             context = {"window_access": access, "window_revision": None}
-            answer = screen_reply(self.calls, self.call, messages, context, Mock())
+            answer = route_turn(self.calls, self.call, messages, context, Turn("op"), False)["text"]
             self.assertNotIn("能看到了", answer)
+        model.return_value = {"content": '{"action":"chat"}'}
         for question in ["别看我的屏幕", "他说你能看到我的屏幕吗", "如果我已经共享了呢？"]:
             context = {"window_access": "shared", "window_revision": "scope"}
-            self.assertIsNone(screen_reply(self.calls, self.call, [{"role": "user", "content": question}], context, Mock()))
+            self.assertIsNone(route_turn(self.calls, self.call, [{"role": "user", "content": question}], context, Turn("op"), False))
         self.calls.mac.assert_not_called()
+        model.return_value = {"content": '{"action":"confirm"}'}
         for status in ["capture_failed", "locked", "unavailable", "ok"]:
             self.calls.mac.return_value = {"scope": "display", "status": status}
-            answer = screen_reply(self.calls, self.call, messages, {"window_revision": "scope"}, Mock())
+            answer = route_turn(self.calls, self.call, messages, {"window_revision": "scope"}, Turn("op"), False)["text"]
             self.assertNotIn("能看到了", answer)
-        model.assert_not_called()
 
-    @patch("callback.review_tool.model", return_value={"content": "0"})
+    @patch("review_tool.model", return_value={"content": '{"action":"observe"}'})
     def test_screen_content_question_still_reaches_multimodal_answer(self, model):
         messages = [{"role": "user", "content": "你能看到我的屏幕上有什么吗？"}]
         self.calls.mac.return_value = {"scope": "display", "status": "ok", "jpeg": "YWJj"}
         context = {"window_revision": "scope"}
-        self.assertIsNone(screen_reply(self.calls, self.call, messages, context, Mock()))
+        self.assertIsNone(route_turn(self.calls, self.call, messages, context, Turn("op"), False))
         self.assertEqual(messages[-1]["content"][0]["type"], "image_url")
         self.assertEqual(context["desktop_share"], "shared")
-        model.assert_not_called()
 
     def test_display_image_is_scoped_to_the_current_qwen_turn(self):
         original = [{"role": "user", "content": "现在呢？"}]

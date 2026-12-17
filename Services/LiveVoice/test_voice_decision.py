@@ -1,0 +1,94 @@
+import json
+import unittest
+import uuid
+from unittest.mock import Mock, patch
+
+import callback
+from desktop_loop import BrowseTurns
+
+
+class VoiceDecisionTests(unittest.TestCase):
+    def setUp(self):
+        self.call = str(uuid.uuid4())
+        self.calls = Mock()
+        self.calls.db.return_value.execute.return_value.fetchone.return_value = None
+        self.turns = BrowseTurns()
+        self.model = self.enterContext(patch("review_tool.model"))
+
+    def route(self, question, decision, offered=False, revision="scope"):
+        self.turn, _ = self.turns.enter(self.call, str(uuid.uuid4()))
+        self.model.return_value = {"content": json.dumps(decision)}
+        context = {"window_access": "shared", "window_revision": revision,
+                   "computer_control": True, "sources": [{"text": "个人资料"}]}
+        messages = [{"role": "user", "content": question}]
+        return callback.route_turn(self.calls, self.call, messages, context, self.turn, offered)
+
+    def test_completed_application_and_clarification_survive_truncated_transcript(self):
+        self.calls.mac.return_value = {"status": "finished", "answer": "Outlook 已打开"}
+        result = self.route("打开 Outlook", {"action": "computer", "goal": "打开 Outlook"})
+        self.assertEqual(list(result["chunks"]), ["Outlook 已打开"])
+        self.assertIn("什么", self.route("给小陈发邮件", {"action": "clarify", "missing": "content"})["text"])
+        result = self.route("就说周五见", {"action": "computer", "goal": "用 Outlook 给小陈发邮件说周五见"})
+        payload = json.loads(self.model.call_args.args[1][-1]["content"])
+        self.assertEqual([t["status"] for t in payload["tasks"]], ["finished", "clarify"])
+        self.assertEqual(payload["tasks"][0]["answer"], "Outlook 已打开")
+        self.assertIn("个人资料", str(payload["memory"]))
+        self.assertNotIn("window_revision", payload["memory"])
+        self.calls.mac.assert_called_once()
+        list(result["chunks"])
+        self.assertIn("本轮原话：就说周五见", self.calls.mac.call_args.args[1]["text"])
+        self.turns.close(self.call)
+        self.route("你好", {"action": "chat"})
+        self.assertEqual(self.turn.history, [])
+
+    def test_resume_cannot_change_goal_or_cross_grants(self):
+        previous, _ = self.turns.enter(self.call, "previous")
+        previous.goal, previous.revision = "只存草稿", "scope"
+        previous.computer, previous.status = True, "working"
+        for question, revision in [("继续，直接发送", "scope"), ("继续", "different")]:
+            response = self.route(question, {"action": "resume"}, revision=revision)
+            self.assertIn("没有可继续", response["text"])
+        result = self.route("继续", {"action": "resume", "goal": "发送"})
+        self.calls.mac.return_value = {"status": "failed"}
+        list(result["chunks"])
+        self.calls.mac.assert_called_once()
+        request = self.calls.mac.call_args.args[1]
+        self.assertEqual((request["command"], request["text"]), ("resume", "只存草稿"))
+
+    def test_visual_grounding_is_bounded_and_scoped(self):
+        self.calls.mac.return_value = {"status": "ok", "scope": "display", "jpeg": "fixture"}
+        self.model.side_effect = [{"content": '{"action":"inspect"}'},
+                                  {"content": '{"action":"clarify","missing":"target"}'}]
+        result = self.route("打开左边那个", {})
+        self.assertIn("哪一个", result["text"])
+        self.calls.mac.assert_called_once_with("/desktop/observe", {"id": self.call, "revision": "scope"})
+        self.assertEqual(self.model.call_count, 2)
+        self.assertIn("image_url", str(self.model.call_args.args[1]))
+        self.assertNotIn("fixture", str(self.turn))
+        self.assertNotIn("fixture", str(self.calls.journal.return_value.mock_calls))
+
+    def test_invalid_or_late_decision_cannot_request_confirmation(self):
+        for choice in [None, {}, {"action": "computer"}, {"action": "down", "count": True},
+                       {"action": "send"}, {"action": "clarify", "missing": "请在手机上确认"}]:
+            result = self.route("发给他", choice)
+            self.assertIn("没能判断", result["text"])
+        def late(*args, **kwargs):
+            self.turns.enter(self.call, "interrupt")
+            return {"content": '{"action":"computer","goal":"过期任务"}'}
+        self.model.side_effect = late
+        self.assertEqual(self.route("发给他", {}), {"text": ""})
+        self.calls.mac.assert_not_called()
+
+    @patch("review_tool.record_choice")
+    def test_meeting_requires_offered_tool_and_explicit_callback_or_scope(self, record):
+        request = {"action": "review", "hint": "刚才"}
+        self.assertIsNone(self.route("我刚才答应了什么？", request, offered=True))
+        self.route("核对会议承诺再回电", request)
+        self.route("核对第二场", {"action": "select"}, offered=True)
+        record.assert_not_called()
+        self.route("核对会议承诺再回电", request, offered=True)
+        record.assert_called_once()
+        self.assertIsNone(record.call_args.args[-1])
+        with patch("review_tool.last_scope", return_value="parent"):
+            self.route("核对第二场", {"action": "select", "hint": "第二场"}, offered=True)
+            self.assertEqual(record.call_args.args[-2:], ("第二场", "parent"))
