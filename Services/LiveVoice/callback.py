@@ -9,8 +9,9 @@ import sys
 import threading
 import time
 import uuid
+from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 from sessions import Calls, CallError, TTS_SAMPLE_RATE_HZ
 import review_tool
@@ -336,7 +337,17 @@ class Handler(BaseHTTPRequestHandler):
         if last["role"] != "user":
             return self.reply(400, {"error": "missing_user_turn"})
         operation = review_tool.operation_id(call_id, messages, body.get("turn_id"))
-        if voice_decision.progress_check(questions[-1]):
+        question = questions[-1]
+        if calls.browsing.recent_review(call_id):
+            # ConvAI can prepend part of the spoken review prompt to the next ASR turn.
+            prefix, _, rest = question.partition("。")
+            if len(prefix) >= 5 and computer_agent.REVIEW_PROMPT.startswith(prefix):
+                question = rest.strip()
+                if not question:
+                    return self.voice_delta(text="")
+                questions[-1] = question
+                last["content"] = question
+        if voice_decision.progress_check(question):
             progress = calls.browsing.progress(call_id)
             if progress:
                 calls.journal(call_id).event("computer_progress")
@@ -345,7 +356,7 @@ class Handler(BaseHTTPRequestHandler):
         if not turn:
             receipt = review_tool.receipt(calls, call_id, "call_" + uuid.UUID(operation).hex)
             return self.voice_delta(text=receipt["message"] if receipt else "这条请求已经收到。")
-        if previous and previous.revision and previous.status in ("pending", "review", "working", "interrupted"):
+        if previous and previous.revision and previous.status in ("pending", "review", "working", "interrupted", "reconnecting"):
             desktop_loop.cancel(calls, call_id, previous)
         if voice_decision.emergency_stop(questions[-1]):
             return self.voice_delta(text=navigate(calls, call_id, operation, "pause"))
@@ -357,12 +368,24 @@ class Handler(BaseHTTPRequestHandler):
         journal = calls.journal(call_id)
         journal.event("user_input", text=questions[-1])
         try:
-            context = calls.mac("/context", {"id": call_id, "queries": questions[-3:], "window_status": True})
+            query = {"id": call_id, "queries": questions[-3:], "window_status": True}
+            try:
+                context = calls.mac("/context", query)
+            except HTTPError:
+                raise
+            except (OSError, IncompleteRead) as error:
+                journal.event("context_recover", reason=type(error).__name__)
+                if turn.cancelled.wait(0.25):
+                    return self.voice_delta(text="")
+                context = calls.mac("/context", query)
             sources = context["sources"]
             event = calls.event_for_call(call_id)
             if event:
                 context["incoming_call_event"] = event
-        except (OSError, ValueError, KeyError):
+        except (OSError, IncompleteRead, ValueError, KeyError) as error:
+            journal.event("context_unavailable", reason=type(error).__name__)
+            if turn.cancelled.is_set():
+                return self.voice_delta(text="")
             return self.voice_delta(text="这次没能连接 Mac 读取上下文，请稍后再试。")
         context_ms = (time.monotonic() - start) * 1000
         result = route_turn(calls, call_id, messages, context, turn, offered)

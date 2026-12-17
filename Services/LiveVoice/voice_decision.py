@@ -44,7 +44,7 @@ def progress_check(question):
     """Only standalone receipt queries may bypass supersession of the active task."""
     text = re.sub(r"[\s，。！？,.!?]", "", question)
     return bool(re.fullmatch(
-        r"(?:你|现在|刚才|已经|还|在)*(?:操作|执行|完成|做完|弄好|搞定|处理完|发出去了|发完)(?:了|完|好)?(?:吗|没|没有|了吗|了没)"
+        r"(?:你|现在|刚才|已经|还|在)*(?:打开|操作|执行|完成|做完|弄好|搞定|处理完|发出去了|发完)(?:了|完|好)?(?:吗|没|没有|了吗|了没)"
         r"|(?:现在|任务|操作)*(?:进度怎么样|到哪一步了|怎么样了)", text))
 
 

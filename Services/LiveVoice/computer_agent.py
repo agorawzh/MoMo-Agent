@@ -2,8 +2,12 @@
 import json
 import re
 import time
+from http.client import IncompleteRead
+from urllib.error import HTTPError
 
 from review_tool import model
+
+REVIEW_PROMPT = "请在手机上确认一下任务。"
 
 TOOL = {
     "type": "function",
@@ -107,14 +111,36 @@ def run(calls, http, call, turn, context, mode):
     reviewing = False
     started = False
     phase = "start"
+    recovering = False
+    submitted_frame = None
     try:
         while not turn.cancelled.is_set() and time.monotonic() < deadline:
             phase = request["command"]
-            event = calls.mac("/desktop/computer", request)
+            sent = time.monotonic()
+            try:
+                event = calls.mac("/desktop/computer", request)
+            except HTTPError:
+                raise
+            except (OSError, IncompleteRead) as error:
+                if recovering or turn.cancelled.is_set():
+                    raise
+                # The Mac may have accepted the command before the response was lost.
+                # Only ask about that goal. Never replay a start, resume or step.
+                journal.event("computer_recover", command=phase, reason=type(error).__name__,
+                              milliseconds=round((time.monotonic() - sent) * 1000))
+                recovering = True
+                turn.status = "reconnecting"
+                request = dict(base, command="poll")
+                turn.cancelled.wait(0.25)
+                continue
             if turn.cancelled.is_set():
                 return
             status = event["status"]
-            journal.event("computer_step", command=request["command"], status=status)
+            journal.event("computer_step", command=phase, status=status, recovered=recovering,
+                          milliseconds=round((time.monotonic() - sent) * 1000))
+            recovering = False
+            if status == "decide" and submitted_frame and event.get("frame") == submitted_frame:
+                raise ValueError("Mac did not advance past submitted frame")
             if status in ("finished", "failed", "stopped", "no_task", "busy", "private", "stale"):
                 terminal = True
                 turn.status = status
@@ -129,7 +155,8 @@ def run(calls, http, call, turn, context, mode):
             if status == "review":
                 turn.status = "review"
                 if not reviewing:
-                    yield "请在手机上确认一下任务。"
+                    turn.review_spoken_at = time.monotonic()
+                    yield REVIEW_PROMPT
                 reviewing = True
                 time.sleep(0.6)
                 continue
@@ -146,20 +173,22 @@ def run(calls, http, call, turn, context, mode):
                 break
             phase = "model"
             text = commands(http, event, task, min(12, remaining))
-            request = dict(base, command="step", frame=event["frame"], text=text)
+            submitted_frame = event["frame"]
+            request = dict(base, command="step", frame=submitted_frame, text=text)
         if not turn.cancelled.is_set():
             yield "这次操作时间到了，我先停下了。"
-    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError) as error:
+    except (OSError, IncompleteRead, ValueError, TypeError, KeyError, IndexError, AttributeError) as error:
         # A failed decision ends this task. A disconnected stream revokes the whole grant.
         abort = "interrupt"
         journal.event("computer_unverified", command=phase, reason=type(error).__name__)
         if not turn.cancelled.is_set():
-            yield "这次操作没能核实，我先停下了。"
+            yield ("与 Mac 的连接中断了，还没确认操作结果。" if recovering
+                   else "这次操作没能核实，我先停下了。")
     finally:
         if not terminal and not turn.cancelled.is_set():
             try:
                 calls.mac("/desktop/computer", dict(base, command=abort))
-            except (ValueError, OSError):
+            except (ValueError, OSError, IncompleteRead):
                 journal.event("computer_cancel_unconfirmed")
         if not terminal:
             turn.status = "interrupted"

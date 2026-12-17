@@ -16,6 +16,7 @@ class Turn:
     goal: str = ""
     computer: bool = False
     status: str = "pending"
+    review_spoken_at: float = 0
     answer: str = ""
     history: list = field(default_factory=list)
     resume_goal: str = ""
@@ -36,11 +37,18 @@ class BrowseTurns:
                 return None
             if turn.status == "review":
                 return "任务还在等手机确认。"
+            if turn.status == "reconnecting":
+                return "我正在重新连接 Mac，核实刚才的任务。"
             if turn.status == "working" and not turn.cancelled.is_set():
                 return "还在操作，还没收到完成结果。"
             if turn.status == "interrupted":
                 return "刚才的操作中断了，还没确认结果。"
             return turn.answer or None
+
+    def recent_review(self, call):
+        with self.lock:
+            turn = self.current.get(call)
+            return bool(turn and turn.review_spoken_at and time.monotonic() - turn.review_spoken_at < 20)
 
     def enter(self, call, operation):
         with self.lock:
@@ -55,7 +63,7 @@ class BrowseTurns:
                 turn.history = previous.history
                 if previous.goal:
                     status = previous.status
-                    if status in ("working", "review", "pending"):
+                    if status in ("working", "review", "pending", "reconnecting"):
                         status = "interrupted"
                     turn.history = previous.history[-2:] + [{
                         "goal": previous.goal, "status": status, "answer": previous.answer[:400],
