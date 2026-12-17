@@ -4,6 +4,7 @@ import uuid
 from unittest.mock import Mock, patch
 
 import callback
+import voice_decision
 from desktop_loop import BrowseTurns
 
 
@@ -54,6 +55,33 @@ class VoiceDecisionTests(unittest.TestCase):
         self.calls.mac.assert_called_once()
         request = self.calls.mac.call_args.args[1]
         self.assertEqual((request["command"], request["text"]), ("resume", "只存草稿"))
+
+    def test_misheard_or_invented_address_never_reaches_the_mac(self):
+        for question in ("给小明@升网点cn发送一封测试邮件", "确认小明@生网点CN是邮件地址", "给小明发邮件"):
+            result = self.route(question, {"action": "computer", "goal": "在 Outlook 给 user@example.invalid 发邮件"})
+            self.assertIn("邮箱", result["text"])
+        self.calls.mac.assert_not_called()
+        result = self.route("给 user@example.invalid 发邮件说周五见",
+                            {"action": "computer", "goal": "在 Outlook 给 user@example.invalid 发邮件说周五见"})
+        self.assertIn("chunks", result)
+
+    def test_progress_is_read_only_and_corrections_still_interrupt(self):
+        turn, _ = self.turns.enter(self.call, "active")
+        turn.goal, turn.status = "打开 Outlook", "working"
+        self.assertTrue(voice_decision.progress_check("你操作了吗？"))
+        self.assertIn("还在操作", self.turns.progress(self.call))
+        self.assertFalse(turn.cancelled.is_set())
+        self.assertFalse(voice_decision.progress_check("你操作了吗？先停一下。"))
+        self.assertFalse(voice_decision.progress_check("改成发给小李"))
+
+    def test_search_query_must_come_from_the_current_request(self):
+        for query in ("其他内容", "新闻\npress return", "javascript:news"):
+            result = self.route("用 Safari 搜索新闻", {"action": "search", "query": query})
+            self.assertIn("text", result)
+        result = self.route("用 Safari 搜索新闻", {"action": "search", "query": "新闻"})
+        self.assertIn("chunks", result)
+        self.assertEqual(self.turn.search_query, "新闻")
+        self.calls.mac.assert_not_called()
 
     def test_visual_grounding_is_bounded_and_scoped(self):
         self.calls.mac.return_value = {"status": "ok", "scope": "display", "jpeg": "fixture"}

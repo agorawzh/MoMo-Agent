@@ -20,6 +20,7 @@ class Turn:
     history: list = field(default_factory=list)
     resume_goal: str = ""
     resume_revision: str = ""
+    search_query: str = ""
 
 
 class BrowseTurns:
@@ -28,6 +29,19 @@ class BrowseTurns:
         self.lock = threading.Lock()
         self.current = {}
         self.seen = {}
+
+    def progress(self, call):
+        with self.lock:
+            turn = self.current.get(call)
+            if not turn or not turn.goal:
+                return None
+            if turn.status == "review":
+                return "任务还在等手机确认。"
+            if turn.status == "working" and not turn.cancelled.is_set():
+                return "还在操作，还没收到完成结果。"
+            if turn.status == "interrupted":
+                return "刚才的操作中断了，还没确认结果。"
+            return turn.answer or None
 
     def enter(self, call, operation):
         with self.lock:

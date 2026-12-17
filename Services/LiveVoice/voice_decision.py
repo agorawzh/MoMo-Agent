@@ -15,8 +15,10 @@ inspect 明确要求按画面操作，但需要先看当前画面才能确定指
 up / down 单纯滚动，count 是原话中的次数，默认 1，不截断。find 定位、圈出或标出文字，target 是原关键词。
 browse 在当前文档、页面或项目中主动查找资料并汇报，例如查最近更新、找部署要求。只问眼前内容用 observe。
 computer 明确让你操作电脑、打开应用、点击、输入、写邮件、发送、跨应用，或补全、修改之前交代的任务。
+search 仅用于在 Safari 中搜索关键词并显示结果，query 逐字复制用户原话中的搜索词。指定网站、要求阅读总结或其他多步任务用 computer。
 computer 和 browse 必须给 goal，完整、简短、可以单独交给用户确认执行。沿用上文明确的应用、对象和内容，保留限制。
 例如打开 Outlook 后说给某人发邮件，应沿用 Outlook。没有明确要求发送只能起草；改口只存草稿就去掉发送。
+口述邮箱中有同音中文或地址不完整时，用 clarify，missing 为 address。禁止猜测邮箱拼写，补充正确地址后再结合上文恢复任务。
 clarify 用户想交办但缺少关键对象、收件人、要说的内容或指代不清。missing 取 recipient、content、recipient_content、target、goal 之一。
 缺具体信息先追问，不猜测，不把交办当聊天。补充齐全后直接给完整任务。单纯打开应用、新建空白邮件无需补充。
 resume 仅原样继续被中断的任务。任何新要求、改动都要用 computer 重新确认。pause 立即停止操作。
@@ -38,6 +40,14 @@ def emergency_stop(question):
         r"(?:操作|滚动|一下|吧|先停|停一下|停下|停|我来|我自己来|了)*", text, re.I))
 
 
+def progress_check(question):
+    """Only standalone receipt queries may bypass supersession of the active task."""
+    text = re.sub(r"[\s，。！？,.!?]", "", question)
+    return bool(re.fullmatch(
+        r"(?:你|现在|刚才|已经|还|在)*(?:操作|执行|完成|做完|弄好|搞定|处理完|发出去了|发完)(?:了|完|好)?(?:吗|没|没有|了吗|了没)"
+        r"|(?:现在|任务|操作)*(?:进度怎么样|到哪一步了|怎么样了)", text))
+
+
 def unchanged_resume(question):
     """Resuming bypasses task review, so accept only an unqualified continuation."""
     return bool(re.fullmatch(
@@ -46,12 +56,28 @@ def unchanged_resume(question):
 
 
 QUESTIONS = {
+    "address": "邮箱地址没听清。请逐个拼读邮箱和域名，或者说出 Outlook 里的联系人全名。",
     "recipient": "要发给谁？",
     "content": "想告诉对方什么？",
     "recipient_content": "要发给谁，想说些什么？",
     "target": "你指的是哪一个？",
     "goal": "你希望我具体做什么？",
 }
+
+
+EMAIL = re.compile(r"[a-zA-Z0-9_+%-]+(?:\.[a-zA-Z0-9_+%-]+)*@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*\.[a-zA-Z]{2,}")
+
+
+def uncertain_address(question, goal, messages):
+    """An ASR homophone or a model-generated address cannot select a recipient."""
+    if not re.search(r"邮件|邮箱|outlook|e-?mail", question + goal, re.I):
+        return False
+    for text in (question, goal):
+        if re.search(r"[@＠]|艾特", EMAIL.sub("", text)):
+            return True
+    spoken = {address.lower() for m in messages if m["role"] == "user"
+              for address in EMAIL.findall(m["content"] if isinstance(m["content"], str) else m["content"][-1]["text"])}
+    return any(address.lower() not in spoken for address in EMAIL.findall(goal))
 
 
 def decide(http, messages, context, tasks, tools):
@@ -77,6 +103,15 @@ def decide(http, messages, context, tasks, tools):
         goal = choice.get("goal")
         if not isinstance(goal, str) or not goal.strip() or len(goal) > 800:
             raise ValueError("Invalid task goal")
+        if uncertain_address(payload["current"], goal, messages):
+            return {"action": "clarify", "missing": "address"}
+    elif action == "search":
+        query = choice.get("query")
+        if not isinstance(query, str) or not re.fullmatch(r"[\w\u4e00-\u9fff][\w 、，-]{0,119}", query):
+            return {"action": "clarify", "missing": "target"}
+        if query not in payload["current"]:
+            return {"action": "clarify", "missing": "target"}
+        choice["goal"] = f"在 Safari 新标签页搜索「{query}」"
     elif action in ("up", "down"):
         if type(choice.get("count", 1)) is not int:
             raise ValueError("Invalid count")
@@ -85,6 +120,8 @@ def decide(http, messages, context, tasks, tools):
         if not isinstance(target, str) or not 2 <= len(target.strip()) <= 80:
             raise ValueError("Invalid navigation target")
     elif action == "clarify":
+        if uncertain_address(payload["current"], "", messages):
+            return {"action": "clarify", "missing": "address"}
         if choice.get("missing") not in QUESTIONS:
             raise ValueError("Unknown clarification")
     elif action not in ("chat", "observe", "confirm", "inspect", "pause", "resume",
