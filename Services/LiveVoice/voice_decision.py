@@ -18,6 +18,8 @@ computer 明确让你操作电脑、打开应用、点击、输入、写邮件�
 浏览器搜索、操作应用以及跨应用任务都用 computer。保留用户指定的应用、搜索词、次数与限制，goal 只描述目标，具体步骤交给电脑端。
 computer 和 browse 必须给 goal，完整、简短、可直接执行。只在用户明确要求操作时交办，沿用上文明确的应用、对象和内容，保留限制。
 例如打开 Outlook 后说给某人发邮件，应沿用 Outlook。没有明确要求发送只能起草；改口只存草稿就去掉发送。
+在即时通讯应用给指定联系人发消息时，仍用 computer。额外返回 recipient 和 message，分别逐字摘录用户说的姓名和完整正文。deliver 仅在用户明确要求发送时为 true，草稿为 false。
+追问正文后，去掉“嗯，就说”等引导词，保留后面全部原话（包括数量词），不得概括或改写。收件人和正文也写进 goal。
 口述邮箱中有同音中文或地址不完整时，用 clarify，missing 为 address。禁止猜测邮箱拼写，补充正确地址后再结合上文恢复任务。
 clarify 用户想交办但缺少关键对象、收件人、要说的内容或指代不清。missing 取 recipient、content、recipient_content、target、goal 之一。
 缺具体信息先追问，不猜测，不把交办当聊天。补充齐全后直接给完整任务。单纯打开应用、新建空白邮件无需补充。
@@ -105,6 +107,15 @@ def decide(http, messages, context, tasks, tools):
             raise ValueError("Invalid task goal")
         if uncertain_address(payload["current"], goal, messages):
             return {"action": "clarify", "missing": "address"}
+        if action == "computer" and "recipient" in choice:
+            utterances = [m["content"] for m in payload["history"] if m["role"] == "user"]
+            utterances.append(payload["current"])
+            for field, missing in (("recipient", "recipient"), ("message", "content")):
+                value = choice.get(field)
+                if not isinstance(value, str) or not value.strip() or not any(value in u for u in utterances):
+                    return {"action": "clarify", "missing": missing}
+            choice["delivery"] = {"recipient": choice["recipient"], "message": choice["message"],
+                                  "deliver": choice.get("deliver") is True}
     elif action in ("up", "down"):
         if type(choice.get("count", 1)) is not int:
             raise ValueError("Invalid count")

@@ -212,6 +212,7 @@ def route_turn(calls, call, messages, context, turn, offered):
         if not tools["resume"]:
             return {"text": "这次授权里还没有可继续的任务。"}
         goal = turn.resume_goal
+        turn.delivery = turn.resume_delivery
     else:
         goal = choice["goal"].strip()
         if action == "browse" and tools["browse"] and not tools["computer"]:
@@ -230,6 +231,8 @@ def route_turn(calls, call, messages, context, turn, offered):
     turn.computer = True
     turn.revision = revision
     turn.goal = goal
+    if action == "computer" and choice.get("recipient"):
+        turn.delivery = choice["delivery"]
     mode = "resume" if action == "resume" else "start"
     return {"chunks": computer_agent.run(calls, HTTP, call, turn, context, mode)}
 

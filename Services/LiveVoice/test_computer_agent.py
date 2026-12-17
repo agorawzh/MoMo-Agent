@@ -169,6 +169,45 @@ class ComputerAgentTests(unittest.TestCase):
         self.assertEqual(self.calls.mac.call_args.args[1]["frame"], "f1")
         decide.assert_called_once()
 
+    @patch("computer_agent.commands", return_value="click 180,157")
+    def test_repeated_click_stops_before_third_attempt(self, decide):
+        self.calls.mac.side_effect = [{"status": "decide", "frame": str(i)} for i in range(3)] + [
+            {"status": "cancelled"}]
+        spoken = list(computer_agent.run(self.calls, None, self.call, self.turn, {}, "start"))
+        self.assertIn("重复", spoken[-1])
+        self.assertEqual([c.args[1]["command"] for c in self.calls.mac.call_args_list],
+                         ["start", "step", "step", "interrupt"])
+
+    @patch("computer_agent.model")
+    def test_contact_click_uses_current_box_and_blocks_ambiguous_results(self, model):
+        task = dict(recipient="林舟", message="周五见", deliver=True)
+        screen = dict(view="results", matches=1, bbox_2d=[115, 200, 251, 250])
+        self.assertEqual(computer_agent.grounded_command("click 180,157", screen, task), "click 183,225")
+        for invalid in [dict(matches=2), dict(view="missing"), dict(view="chat", title="其他人"),
+                        dict(view="chat", title="林舟", draft="其他草稿", sent=False),
+                        dict(view="chat", title="林舟", draft="", sent=True)]:
+            model.return_value = {"content": json.dumps(dict(screen, **invalid))}
+            with self.assertRaises(computer_agent.TaskBlocked):
+                computer_agent.message_screen(None, {}, task, 1)
+        for box in ([], [10, 10, 0, 0], [0, 0, 1001, 1001]):
+            with self.assertRaises(computer_agent.TaskBlocked):
+                computer_agent.grounded_command("click 180,157", dict(screen, bbox_2d=box), task)
+
+    @patch("computer_agent.model")
+    def test_draft_is_not_authority_to_send_and_submitted_task_only_verifies(self, model):
+        task = dict(recipient="林舟", message="周五见", deliver=False, composed=True)
+        screen = dict(view="chat", title="林舟", matches=1, draft="周五见", sent=False)
+        for command in ["press return", "click 930,940", "type 周五见\npress return"]:
+            with self.assertRaises(computer_agent.TaskBlocked):
+                computer_agent.grounded_command(command, screen, task)
+        task["deliver"] = True
+        self.assertEqual(computer_agent.grounded_command("press return", screen, task), "press return")
+        model.return_value = {"content": json.dumps(screen)}
+        event = dict(context="✓ press return", jpeg="fixture", system="OpenDive")
+        self.assertTrue(computer_agent.commands(None, event, task, 3).startswith("done "))
+        model.assert_called_once()
+        self.assertNotIn("tools", model.call_args.kwargs)
+
     @patch("computer_agent.time.sleep")
     @patch("computer_agent.commands")
     def test_corrected_task_is_shown_before_decision_and_decline_stops_it(self, decide, sleep):
