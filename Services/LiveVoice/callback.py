@@ -207,6 +207,9 @@ def route_turn(calls, call, messages, context, turn, offered):
                 return {"text": "请先在通话页共享 Mac 整屏，选择允许滚动与定位。"}
             target = choice["target"] if action == "find" else ""
             return {"text": navigate(calls, call, turn.operation, action, revision, target, count)}
+        if action in ("up", "down"):
+            turn.scroll_direction = action
+            turn.scroll_count = count
         goal = question
     elif action == "resume":
         if not tools["resume"]:

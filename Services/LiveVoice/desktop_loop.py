@@ -24,6 +24,8 @@ class Turn:
     delivery: dict = field(default_factory=dict)
     resume_delivery: dict = field(default_factory=dict)
     progress_text: str = ""
+    scroll_direction: str = ""
+    scroll_count: int = 0
 
 
 class BrowseTurns:
