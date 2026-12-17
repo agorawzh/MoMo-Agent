@@ -30,8 +30,11 @@ import AppKit
     private var monitor: Any?
     private var lastEsc: TimeInterval = 0
     public var isAuthorized: () -> Bool = { false }
-    public var decision: ((Frame, String) async -> String?)?
-    public var authorizeBatch: ((Frame, [String]) async -> Bool)?
+    public enum BatchCheck {
+        case allow, deny, refresh(Frame)
+    }
+    public var decision: ((Frame, String, Bool) async -> String?)?
+    public var authorizeBatch: ((Frame, [String]) async -> BatchCheck)?
     public var onTakeover: (() -> Void)?
     private var steering: [String] = []
     private let startedAt = ProcessInfo.processInfo.systemUptime
@@ -237,10 +240,11 @@ import AppKit
         guard var frame = await capture() else { return fail(gen, "未取得当前画面") }
         var context = "Task: \(text)\n" + describe(frame)
         var lastFailed: String?
+        var refreshes = 0
         while isCurrent(gen), !Task.isCancelled, isAuthorized() {
             emit(gen, .thinking)
             let current = frame
-            guard let commands = await decision(current, context) else { return fail(gen, "决策已中止") }
+            guard let commands = await decision(current, context, refreshes > 0) else { return fail(gen, "决策已中止") }
             guard isCurrent(gen), !Task.isCancelled, isAuthorized() else { break }
             if !steering.isEmpty {
                 guard let updated = await capture() else { break }
@@ -258,9 +262,23 @@ import AppKit
                     return fail(gen, "无法核实完成状态，已停止重复操作")
                 }
             }
-            guard (1...8).contains(lines.count), commands != lastFailed,
-                  await authorizeBatch(current, lines), isAuthorized(), isCurrent(gen),
-                  !Task.isCancelled else { return fail(gen, "操作已停止或当前画面发生变化") }
+            guard (1...8).contains(lines.count), commands != lastFailed else {
+                return fail(gen, "操作指令无效或重复失败，已停止")
+            }
+            let check = await authorizeBatch(current, lines)
+            guard isAuthorized(), isCurrent(gen), !Task.isCancelled else { break }
+            switch check {
+            case .deny:
+                return fail(gen, "前台窗口、显示器或操作权限已变化，已停止")
+            case .refresh(let updated):
+                guard refreshes < 2 else { return fail(gen, "页面持续变化，暂时无法安全操作") }
+                refreshes += 1
+                frame = updated
+                context = "Previous batch rejected before execution. Re-evaluate the current screen.\n" + describe(updated)
+                continue
+            case .allow:
+                refreshes = 0
+            }
             executor.userInterrupted = false
             var batch = await executor.run(lines, on: current, step: step)
             guard isCurrent(gen), !Task.isCancelled, isAuthorized() else { break }

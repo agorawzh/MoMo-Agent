@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 
 import callback
 import voice_decision
-from desktop_loop import BrowseTurns
+from desktop_loop import BrowseTurns, ContactCandidate
 
 
 class VoiceDecisionTests(unittest.TestCase):
@@ -73,6 +73,23 @@ class VoiceDecisionTests(unittest.TestCase):
         self.assertFalse(turn.cancelled.is_set())
         self.assertFalse(voice_decision.progress_check("你操作了吗？先停一下。"))
         self.assertFalse(voice_decision.progress_check("改成发给小李"))
+
+    def test_contact_correction_only_reuses_the_immediately_pending_goal_and_grant(self):
+        previous, _ = self.turns.enter(self.call, "first")
+        pending = ContactCandidate("scope", "发消息给林舟", {"recipient": "林舟", "message": "收到",
+                                                       "deliver": True}, (100, 250), b"fixture", float("inf"))
+        previous.pending_contact = pending
+        reply = self.route("啊是目标联系人。这一行是目标联系人。", {})
+        self.assertIn("chunks", reply)
+        self.assertEqual(self.turn.delivery, pending.delivery)
+        self.assertEqual(self.turn.goal, pending.goal)
+        self.assertIsNone(previous.pending_contact)
+        self.model.assert_not_called()
+        self.assertFalse(voice_decision.confirms_contact("这行不是目标联系人。"))
+        self.assertFalse(voice_decision.confirms_contact("这一行是目标联系人吗？"))
+        self.turn.pending_contact = pending
+        self.assertIn("过期", self.route("这一行就是目标联系人。", {}, revision="new")["text"])
+        self.calls.mac.assert_not_called()
 
     def test_computer_grant_uses_one_opendive_entry_for_all_desktop_goals(self):
         for question, decision in (

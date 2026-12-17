@@ -8,6 +8,16 @@ import time
 from review_tool import model
 
 
+@dataclass(frozen=True)
+class ContactCandidate:
+    revision: str
+    goal: str
+    delivery: dict
+    point: tuple[int, int]
+    fingerprint: bytes
+    expires: float
+
+
 @dataclass
 class Turn:
     operation: str
@@ -26,6 +36,8 @@ class Turn:
     progress_text: str = ""
     scroll_direction: str = ""
     scroll_count: int = 0
+    pending_contact: ContactCandidate | None = None
+    confirmed_contact: ContactCandidate | None = None
 
 
 class BrowseTurns:
@@ -69,6 +81,8 @@ class BrowseTurns:
             turn = Turn(operation)
             if previous:
                 previous.cancelled.set()
+                turn.pending_contact = previous.pending_contact
+                previous.pending_contact = None
                 turn.history = previous.history
                 if previous.goal:
                     status = previous.status

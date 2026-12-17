@@ -32,9 +32,11 @@ final class VoiceComputer {
         self.allowed = allowed
         agent.settings.model = "Qwen"
         agent.isAuthorized = { [weak self] in self?.taskAuthorized == true }
-        agent.decision = { [weak self] frame, context in await self?.ask(frame, context) }
+        agent.decision = { [weak self] frame, context, refreshed in
+            await self?.ask(frame, context, refreshed: refreshed)
+        }
         agent.authorizeBatch = { [weak self] frame, lines in
-            guard let self else { return false }
+            guard let self else { return .deny }
             return await self.validateBatch(frame, lines)
         }
         agent.onConfirm = { [weak self] _, _, _ in self?.taskAuthorized == true }
@@ -101,41 +103,43 @@ final class VoiceComputer {
         }
     }
 
-    private func ask(_ frame: Frame, _ context: String) async -> String? {
+    private func ask(_ frame: Frame, _ context: String, refreshed: Bool) async -> String? {
         guard taskAuthorized, frame.jpeg.count < 1_500_000 else { return nil }
         activeDisplay = frame.displayID
         activePID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         return await withCheckedContinuation { continuation in
             decision = continuation
             output = ["status": "decide", "frame": UUID().uuidString.lowercased(),
-                      "jpeg": frame.jpeg.base64EncodedString(), "context": context,
+                      "jpeg": frame.jpeg.base64EncodedString(), "context": context, "rejected_before_execution": refreshed,
                       "system": DiveKit.Agent.systemPrompt()]
         }
     }
 
-    private func validateBatch(_ frame: Frame, _ lines: [String]) async -> Bool {
-        guard taskAuthorized, let approvedGoal else { return false }
+    private func validateBatch(_ frame: Frame, _ lines: [String]) async -> DiveKit.Agent.BatchCheck {
+        guard taskAuthorized, let approvedGoal else { return .deny }
         var actions = 0
         for line in lines {
-            guard case .success(let command)? = CommandParser.parse(line) else { return false }
+            guard case .success(let command)? = CommandParser.parse(line) else { return .deny }
             if command.touchesDesktop { actions += 1 }
             switch command {
-            case .ignored: return false
+            case .ignored: return .deny
             case .done:
-                guard lines.count == 1 else { return false }
+                guard lines.count == 1 else { return .deny }
             default: break
             }
         }
         guard actions <= 8, activeDisplay == ScreenCapture.displayUnderPointer(),
-              activePID == NSWorkspace.shared.frontmostApplication?.processIdentifier else { return false }
+              activePID == NSWorkspace.shared.frontmostApplication?.processIdentifier else { return .deny }
         if actions > 0 {
             guard let current = try? await ScreenCapture.capture(display: frame.displayID),
                   let change = FrameDiff.change(frame, current, region: CGRect(x: 0, y: 0, width: 1000, height: 1000)),
-                  change < 3, taskAuthorized, approvedGoal == self.approvedGoal,
+                  taskAuthorized, approvedGoal == self.approvedGoal,
+                  activeDisplay == ScreenCapture.displayUnderPointer(),
                   activePID == NSWorkspace.shared.frontmostApplication?.processIdentifier
-            else { return false }
+            else { return .deny }
+            if change >= 3 { return .refresh(current) }
         }
-        return true
+        return .allow
     }
 
     func phone(_ action: String, requestID: String?) async -> [String: Any] {

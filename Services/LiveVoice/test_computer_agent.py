@@ -171,6 +171,54 @@ class ComputerAgentTests(unittest.TestCase):
         self.assertEqual(self.calls.mac.call_args.args[1]["frame"], "f1")
         decide.assert_called_once()
 
+    def test_browser_replacement_overwrites_without_submitting_or_running_extra_lines(self):
+        def parse(text, app):
+            tool = {"function": {"name": "computer", "arguments": {"commands": text}}}
+            return computer_agent.parse_commands({"tool_calls": [tool]}, "Frontmost app: " + app + ".")
+        self.assertEqual(parse("replace Meta 最新新闻", "Google Chrome"), "press cmd+a\ntype Meta 最新新闻")
+        for text, app in [("replace Meta", "Notes"), ("replace Meta\npress return", "Safari"),
+                          ("replace Meta\\npress return", "Google Chrome")]:
+            with self.assertRaises(ValueError):
+                parse(text, app)
+
+    @patch("computer_agent.model")
+    def test_rejected_scroll_is_redecided_and_only_consumes_one_step(self, model):
+        self.turn.scroll_count, self.turn.scroll_direction = 1, "down"
+        def command(point):
+            return {"tool_calls": [{"function": {"name": "computer",
+                    "arguments": {"commands": f"scroll {point} down 4"}}}]}
+        model.side_effect = [command("170,290"), command("520,610"), {"content": '{"verified":true,"answer":"已移动"}'}]
+        frames = [dict(status="decide", jpeg=f"image{i}", frame=f"frame{i}", context="page", system="test")
+                  for i in range(4)]
+        frames[1]["rejected_before_execution"] = True
+        frames[3]["context"] = "Before finishing, look carefully at this new screenshot"
+        self.calls.mac.side_effect = frames + [dict(status="finished", answer="已移动")]
+        list(computer_agent.run(self.calls, None, self.call, self.turn, {}, "start"))
+        steps = [c.args[1] for c in self.calls.mac.call_args_list if c.args[1]["command"] == "step"]
+        self.assertEqual([(s["frame"], s["text"]) for s in steps[:2]],
+                         [("frame0", "scroll 170,290 down 4"), ("frame1", "scroll 520,610 down 4")])
+        self.assertTrue(all(s["text"].startswith("done ") for s in steps[2:]))
+
+    @patch("computer_agent.model")
+    def test_spoken_correction_is_bound_to_the_same_row_and_cannot_select_a_document(self, model):
+        def photo(color):
+            buf = BytesIO()
+            Image.new("RGB", (800, 600), color).save(buf, "JPEG")
+            return base64.b64encode(buf.getvalue()).decode()
+        model.return_value = {"content": '{"section":"","kind":"contact","name":"林舟"}'}
+        self.turn.delivery = dict(recipient="林舟", message="测试", deliver=True)
+        def verify(color="white"):
+            computer_agent.verify_contact_row(None, photo(color), "click 200,320", "林舟", 3, self.turn)
+        with self.assertRaisesRegex(computer_agent.TaskBlocked, "分组"):
+            verify()
+        self.turn.confirmed_contact = self.turn.pending_contact
+        verify()
+        with self.assertRaisesRegex(computer_agent.TaskBlocked, "变化"):
+            verify("black")
+        model.return_value = {"content": '{"section":"文档","kind":"contact","name":"林舟"}'}
+        with self.assertRaisesRegex(computer_agent.TaskBlocked, "单人联系人"):
+            verify()
+
     @patch("computer_agent.commands", return_value="click 180,157")
     def test_repeated_click_stops_before_third_attempt(self, decide):
         self.calls.mac.side_effect = [{"status": "decide", "frame": str(i)} for i in range(3)] + [
