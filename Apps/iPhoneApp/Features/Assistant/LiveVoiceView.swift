@@ -52,7 +52,7 @@ private struct WindowShareButton: View {
             Button("取消", role: .cancel) {}
         } message: { target in
             if target.scope == "display" {
-                Text("共享 2 分钟。整屏截图会按需发给自部署的 Qwen，包含其他应用和通知。跨应用模式可打开应用、移动鼠标和滚动，点击、拖拽与输入前会在手机上确认。可随时暂停。通话会保存到聊天。")
+                Text("共享 2 分钟。整屏截图会按需发给自部署的 Qwen，包含其他应用和通知。跨应用模式下，每项任务确认一次后自动执行，可随时暂停。通话会保存到聊天。")
             } else {
                 Text("\(target.app ?? "Mac") · \(target.title ?? "")\n共享 2 分钟，包含同窗口切换后的标签页。提问时会将标题和部分文字发送给语音模型，通话会保存到聊天。允许操作后，可说「往下翻一点」「找到路线图」或「停」。")
             }
@@ -61,24 +61,31 @@ private struct WindowShareButton: View {
         .sheet(isPresented: Binding(get: { share.review != nil }, set: { _ in })) {
             if let prompt = share.review, let id = prompt.reviewID {
                 VStack(spacing: 18) {
-                    Text("确认 Mac 操作").font(.headline)
+                    Text(prompt.task == nil ? "确认 Mac 操作" : "确认任务").font(.headline)
                     if let data = share.reviewImage, let image = UIImage(data: data) {
                         Image(uiImage: image).resizable().scaledToFit()
                             .accessibilityLabel("当前 Mac 画面")
                     }
                     ScrollView {
-                        Text(prompt.commands ?? "").font(.body.monospaced())
+                        Text(verbatim: prompt.task ?? prompt.commands ?? "")
+                            .font(prompt.task == nil ? .body.monospaced() : .body)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    if prompt.task != nil {
+                        Text("确认后，MoMo 会自动执行这项任务，包括你明确要求的发送或提交。")
+                            .font(.footnote).foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     HStack {
-                        Button("停止", role: .destructive) { share.request("decline", requestID: id) }
+                        Button(prompt.task == nil ? "停止" : "取消任务", role: .destructive) { share.request("decline", requestID: id) }
                             .buttonStyle(.bordered)
-                        Button("允许这次操作") { share.request("approve", requestID: id) }
+                        Button(prompt.task == nil ? "允许这次操作" : "确认并执行") { share.request("approve", requestID: id) }
                             .buttonStyle(.borderedProminent).tint(MoMoPalette.ink)
                     }
                     .controlSize(.large).disabled(share.busy)
                 }
                 .padding()
+                .presentationDetents([.medium, .large])
                 .interactiveDismissDisabled()
             }
         }

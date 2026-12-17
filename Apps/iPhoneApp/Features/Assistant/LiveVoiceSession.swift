@@ -18,6 +18,7 @@ final class VoiceWindowShare {
     private(set) var computerGranted = false
     private(set) var review: VoiceWindowReply?
     private(set) var reviewImage: Data?
+    @ObservationIgnored private var resolvedReviewID: UUID?
     @ObservationIgnored private var expiry: Task<Void, Never>?
 
     init(client: AgentClient, call: UUID, proof: String) {
@@ -37,6 +38,10 @@ final class VoiceWindowShare {
                     navigationGranted = false
                     notice = String(localized: "电脑操作已停止")
                     return
+                }
+                if result.reviewID != nil && result.reviewID == resolvedReviewID {
+                    try await Task.sleep(for: .seconds(1))
+                    continue
                 }
                 if review?.reviewID != result.reviewID {
                     review = result.reviewID == nil ? nil : result
@@ -82,7 +87,11 @@ final class VoiceWindowShare {
                         self?.notice = String(localized: "本次共享已到期")
                     }
                 case "reviewed":
+                    resolvedReviewID = requestID
                     if review?.reviewID == requestID { review = nil; reviewImage = nil }
+                case "expired":
+                    if review?.reviewID == requestID { review = nil; reviewImage = nil }
+                    notice = String(localized: "任务已经变化，请核对最新请求")
                 case "paused":
                     disableComputer()
                     navigationGranted = false

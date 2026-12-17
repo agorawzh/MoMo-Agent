@@ -11,8 +11,13 @@ final class VoiceComputer {
     private var goal: String?
     private var admitted = Set<String>()
     private var decision: CheckedContinuation<String?, Never>?
-    private var approval: CheckedContinuation<Bool, Never>?
-    private var prompt: [String: Any]?
+    private struct TaskReview {
+        let id = UUID().uuidString.lowercased()
+        let goal: String
+        let text: String
+    }
+    private var prompt: TaskReview?
+    private var approvedGoal: String?
     private var output: [String: Any]?
     private var watchdog: Task<Void, Never>?
     private var lastContact = ContinuousClock.now
@@ -24,13 +29,13 @@ final class VoiceComputer {
     init(allowed: @escaping () -> Bool) {
         self.allowed = allowed
         agent.settings.model = "Qwen"
-        agent.isAuthorized = { [weak self] in self?.authorized == true }
+        agent.isAuthorized = { [weak self] in self?.taskAuthorized == true }
         agent.decision = { [weak self] frame, context in await self?.ask(frame, context) }
         agent.authorizeBatch = { [weak self] frame, lines in
             guard let self else { return false }
-            return await self.review(frame, lines)
+            return await self.validateBatch(frame, lines)
         }
-        agent.onConfirm = { [weak self] _, _, _ in self?.authorized == true }
+        agent.onConfirm = { [weak self] _, _, _ in self?.taskAuthorized == true }
         agent.onInk = { [weak self] event in self?.ink.handle(event) }
         agent.executor.input.onPointer = { [weak self] point in self?.companion.point(at: point) }
         agent.onTakeover = { [weak self] in self?.stop("你已接管电脑") }
@@ -40,6 +45,7 @@ final class VoiceComputer {
     }
 
     private var authorized: Bool { !ended && allowed() }
+    private var taskAuthorized: Bool { authorized && goal != nil && approvedGoal == goal }
     var stopped: Bool { ended }
 
     private func update(_ phase: DiveKit.Agent.Phase) {
@@ -56,6 +62,7 @@ final class VoiceComputer {
 
     private func complete(_ text: String, failed: Bool) {
         resumable = failed
+        approvedGoal = nil
         watchdog?.cancel()
         watchdog = nil
         output = ["status": failed ? "failed" : "finished", "answer": String(text.prefix(600))]
@@ -64,15 +71,14 @@ final class VoiceComputer {
     }
 
     func stop(_ reason: String) {
-        resumable = agent.running || resumable
+        resumable = prompt == nil && (agent.running || resumable)
+        approvedGoal = nil
         ended = true
         watchdog?.cancel()
         watchdog = nil
         agent.stop(nil)
         decision?.resume(returning: nil)
         decision = nil
-        approval?.resume(returning: false)
-        approval = nil
         prompt = nil
         output = ["status": "stopped", "answer": reason]
         companion.hide()
@@ -94,7 +100,7 @@ final class VoiceComputer {
     }
 
     private func ask(_ frame: Frame, _ context: String) async -> String? {
-        guard authorized, frame.jpeg.count < 1_500_000 else { return nil }
+        guard taskAuthorized, frame.jpeg.count < 1_500_000 else { return nil }
         activeDisplay = frame.displayID
         activePID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         return await withCheckedContinuation { continuation in
@@ -105,38 +111,26 @@ final class VoiceComputer {
         }
     }
 
-    private func review(_ frame: Frame, _ lines: [String]) async -> Bool {
-        var needsApproval = false
+    private func validateBatch(_ frame: Frame, _ lines: [String]) async -> Bool {
+        guard taskAuthorized, let approvedGoal else { return false }
         var actions = 0
         for line in lines {
             guard case .success(let command)? = CommandParser.parse(line) else { return false }
             if command.touchesDesktop { actions += 1 }
             switch command {
             case .ignored: return false
-            case .type, .press, .click, .drag, .hold, .confirm, .url:
-                needsApproval = true
             case .done:
                 guard lines.count == 1 else { return false }
             default: break
             }
         }
-        guard authorized, actions <= 8 else { return false }
-        if needsApproval {
-            companion.status("等待手机确认", working: true)
-            let approved = await withCheckedContinuation { continuation in
-                approval = continuation
-                prompt = ["status": "review", "reviewID": UUID().uuidString.lowercased(),
-                          "commands": lines.joined(separator: "\n"), "previewJPEG": frame.jpeg.base64EncodedString()]
-            }
-            guard approved else { return false }
-            companion.status("MoMo", working: true)
-        }
-        guard authorized, activeDisplay == ScreenCapture.displayUnderPointer(),
+        guard actions <= 8, activeDisplay == ScreenCapture.displayUnderPointer(),
               activePID == NSWorkspace.shared.frontmostApplication?.processIdentifier else { return false }
         if actions > 0 {
             guard let current = try? await ScreenCapture.capture(display: frame.displayID),
                   let change = FrameDiff.change(frame, current, region: CGRect(x: 0, y: 0, width: 1000, height: 1000)),
-                  change < 3, authorized, activePID == NSWorkspace.shared.frontmostApplication?.processIdentifier
+                  change < 3, taskAuthorized, approvedGoal == self.approvedGoal,
+                  activePID == NSWorkspace.shared.frontmostApplication?.processIdentifier
             else { return false }
         }
         return true
@@ -149,19 +143,32 @@ final class VoiceComputer {
                 do { try await Task.sleep(for: .milliseconds(150)) } catch { break }
             }
             guard authorized else { return ["status": "paused"] }
-            return prompt ?? ["status": "waiting"]
+            guard let prompt else { return ["status": "waiting"] }
+            // Older phones render the commands field. Give them the same task summary.
+            return ["status": "review", "reviewID": prompt.id, "task": prompt.text, "commands": prompt.text]
         }
-        guard authorized, let requestID, requestID == prompt?["reviewID"] as? String, let approval else {
+        guard authorized, let prompt, prompt.goal == goal, requestID == prompt.id,
+              action == "approve" || action == "decline" else {
             return ["status": "expired"]
         }
+        self.prompt = nil
         if action == "decline" {
-            stop("已取消这次操作")
-            return ["status": "paused"]
+            watchdog?.cancel()
+            watchdog = nil
+            resumable = false
+            output = ["status": "stopped", "answer": "已取消这个任务。"]
+            companion.hide()
+            return ["status": "reviewed"]
         }
-        self.approval = nil
-        prompt = nil
-        approval.resume(returning: true)
+        approvedGoal = prompt.goal
+        agent.start(prompt.text)
         return ["status": "reviewed"]
+    }
+
+    private func requestReview(_ text: String, id: String) {
+        approvedGoal = nil
+        prompt = TaskReview(goal: id, text: text)
+        companion.status("等待确认任务", working: true)
     }
 
     func exchange(_ request: [String: Any]) async -> [String: Any] {
@@ -177,31 +184,37 @@ final class VoiceComputer {
         guard authorized else { return output ?? ["status": "stopped"] }
         lastContact = .now
         if kind == "start" || kind == "resume" {
-            guard let text = request["text"] as? String, !text.isEmpty, !agent.running, decision == nil,
+            guard let text = request["text"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  !agent.running, decision == nil, prompt == nil,
                   admitted.insert(id).inserted else { return ["status": "busy"] }
             if kind == "resume" && (!resumable || !agent.canResume) { return ["status": "no_task"] }
             resumable = false
             goal = id
             output = nil
             watch()
-            if kind == "resume" { agent.resume() } else { agent.start(text) }
+            if kind == "resume" {
+                approvedGoal = id
+                agent.resume()
+            } else {
+                requestReview(text, id: id)
+            }
         } else {
             guard goal == id else { return ["status": "stale"] }
             switch kind {
             case "step":
-                guard let token = request["frame"] as? String, token == output?["frame"] as? String,
+                guard taskAuthorized, let token = request["frame"] as? String, token == output?["frame"] as? String,
                       let commands = request["text"] as? String, let decision else { return ["status": "stale"] }
                 output = nil
                 self.decision = nil
                 decision.resume(returning: commands)
             case "steer":
-                guard let text = request["text"] as? String, agent.running, prompt == nil else { return ["status": "busy"] }
-                agent.steer(text)
-                if let decision {
-                    self.decision = nil
-                    output = nil
-                    decision.resume(returning: "")
-                }
+                guard let text = request["text"] as? String, !text.isEmpty,
+                      let original = prompt?.text ?? (agent.running ? agent.lastTask : nil) else { return ["status": "busy"] }
+                agent.stop(nil)
+                decision?.resume(returning: nil)
+                decision = nil
+                output = nil
+                requestReview(original + "\n本次修正：" + text, id: id)
             case "poll": break
             default: return ["status": "invalid"]
             }
