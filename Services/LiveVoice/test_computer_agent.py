@@ -38,14 +38,26 @@ class ComputerAgentTests(unittest.TestCase):
     @patch("computer_agent.time.sleep")
     @patch("computer_agent.commands", return_value="click 510,510")
     def test_wait_for_phone_without_replaying(self, decide, sleep):
-        self.calls.mac.side_effect = [{"status": "decide", "frame": "f1"}, {"status": "review"},
-                                      {"status": "review"}, {"status": "finished", "answer": "已核实"}]
+        self.calls.mac.side_effect = [{"status": "review"}, {"status": "review"},
+                                      {"status": "decide", "frame": "f1"}, {"status": "decide", "frame": "f2"},
+                                      {"status": "finished", "answer": "已核实"}]
         spoken = list(computer_agent.run(self.calls, None, self.call, self.turn, {}, "start"))
-        self.assertEqual(spoken, ["好，我来操作。", "请在手机上确认这一步。", "已核实"])
+        self.assertEqual(spoken, ["请在手机上确认一下任务。", "好，我来操作。", "已核实"])
         payloads = [c.args[1] for c in self.calls.mac.call_args_list]
-        self.assertEqual([p["command"] for p in payloads], ["start", "step", "poll", "poll"])
-        self.assertEqual(payloads[1]["frame"], "f1")
+        self.assertEqual([p["command"] for p in payloads], ["start", "poll", "poll", "step", "step"])
+        self.assertEqual(payloads[0]["text"], "打开计算器")
+        self.assertEqual([p["frame"] for p in payloads[3:]], ["f1", "f2"])
         self.assertNotIn("click", str(self.calls.journal.return_value.mock_calls))
+
+    @patch("computer_agent.time.sleep")
+    @patch("computer_agent.commands")
+    def test_corrected_task_is_shown_before_decision_and_decline_stops_it(self, decide, sleep):
+        self.turn.goal = "只保存草稿"
+        self.calls.mac.side_effect = [{"status": "review"}, {"status": "stopped", "answer": "已取消这个任务。"}]
+        spoken = list(computer_agent.run(self.calls, None, self.call, self.turn, {}, "start", "在 Outlook 发送邮件"))
+        self.assertEqual(spoken, ["请在手机上确认一下任务。", "已取消这个任务。"])
+        self.assertEqual(self.calls.mac.call_args_list[0].args[1]["text"], "原任务：在 Outlook 发送邮件\n本次修正：只保存草稿")
+        decide.assert_not_called()
 
     @patch("computer_agent.model")
     def test_verification_cannot_replay_actions(self, model):

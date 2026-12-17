@@ -47,6 +47,7 @@ public struct VoiceWindowReply: Decodable, Sendable {
     public let title: String?
     public let scope: String?
     public let reviewID: UUID?
+    public let task: String?
     public let commands: String?
     public let previewJPEG: String?
 }

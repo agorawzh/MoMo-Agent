@@ -113,8 +113,9 @@ import AppKit
           where TEXT is the result in the user's language.
         - A command that ran may have missed its target. Verify the requested outcome on screen.
           If the result is unclear, report the uncertainty. Avoid repeating actions with side effects.
-        - Before an irreversible step the user asked for (send, delete, buy, submit), add confirm 3000 X,Y TEXT
-          just before it, with X,Y on the control. If the user cancels, the rest of the batch is skipped.
+        - The user approved the task before it started. Stay within that exact goal. Do not request
+          per-step confirmation. A draft is never permission to send. Stop if a destination or
+          irreversible action is ambiguous, or if you cannot verify the intended recipient.
         - Drawings (rect, circle, arrow, line, label) appear only to the user, never in your screenshots.
           Use them to point things out when the user asks where something is or to explain; clear them when done.
         - Held keys or buttons stay held across batches until release. Always release after hold.
