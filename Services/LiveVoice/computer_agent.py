@@ -20,22 +20,43 @@ TOOL = {
 }
 
 
+def mail_request(question):
+    """Explicit composition requests go to the existing task review, even without an app name."""
+    text = re.sub(r"[\s，,。！!]", "", question).lower()
+    if not re.search(r"邮件|电邮|email|e-mail", text):
+        return False
+    if re.search(r"不需要|不要|别发|不想|不用|停止|取消|如果|假如|假设|比如|举例|转述|他说|她说|怎么|如何|是否|了吗|过吗|是什么意思|[？?]", text):
+        return False
+    text = re.sub(r"^(?:嗯|呃|啊|好|那|现在|接下来|然后|默默|momo)*", "", text)
+    request = re.match(
+        r"^(?:我(?:需要|希望|想让|要)你|请你?|麻烦你?|你)?(?:帮我|替我|给我)?"
+        r"(?:(?:用|在|通过)?(?:outlook|邮箱|邮件客户端)(?:里|中)?)?"
+        r"(?:给|向|发|写|撰写|起草|拟|新建|创建|回复|转发|寄|把|将)",
+        text,
+    )
+    return bool(request and re.search(r"发(?:送)?|写|起草|拟|新建|创建|回复|转发|寄", text))
+
+
 def intent(http, question, previous=""):
+    if mail_request(question):
+        return "start"
     if re.fullmatch(r"(?:好[的吧]?，?)?(?:继续|恢复)(?:刚才的)?(?:操作|任务|执行)?[吧。！]?", question.strip()):
         return "resume"
     instruction = (
         "只输出JSON，字段 action 取值 start 或 chat。用户在本轮明确交办操作电脑、打开或切换应用、"
         "跨应用任务、查找资料并行动、按键、点击、拖拽、输入、标注、要求电脑执行，或纠正正在执行的目标时为 start。"
-        "仅询问当前画面、讨论操作方法、否定、假设、转述、聊天、不确定时为 chat。"
+        "打开某个应用后，用户继续要求在该应用中写邮件、发送邮件、查询网页或搜索内容时也为 start，"
+        "即使本轮没有重复应用名或还需要补充具体内容。仅询问当前画面、讨论操作方法、否定、假设、转述、聊天、不确定时为 chat。"
         "上一条任务只用于理解指代。"
     )
     try:
         result = model(http, [{"role": "system", "content": instruction},
                               {"role": "user", "content": json.dumps({"previous": previous, "user": question}, ensure_ascii=False)}],
                        response_format={"type": "json_object"}, max_tokens=32, timeout=3)
-        return "start" if json.loads(result["content"]).get("action") == "start" else "chat"
+        mode = json.loads(result["content"]).get("action")
+        return mode if mode in ("start", "chat") else "unavailable"
     except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
-        return "chat"
+        return "unavailable"
 
 
 def commands(http, event, task, timeout):
@@ -93,6 +114,7 @@ def run(calls, http, call, turn, context, mode, previous=""):
     base = {"id": call, "goal": turn.operation, "revision": turn.revision}
     request = dict(base, command=mode, text=goal)
     terminal = False
+    abort = "cancel"
     reviewing = False
     started = False
     try:
@@ -131,14 +153,16 @@ def run(calls, http, call, turn, context, mode, previous=""):
             request = dict(base, command="step", frame=event["frame"], text=text)
         if not turn.cancelled.is_set():
             yield "这次操作时间到了，我先停下了。"
-    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
-        journal.event("computer_unverified", command=request["command"])
+    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError) as error:
+        # A failed decision ends this task. A disconnected stream revokes the whole grant.
+        abort = "interrupt"
+        journal.event("computer_unverified", command=request["command"], reason=type(error).__name__)
         if not turn.cancelled.is_set():
             yield "这次操作没能核实，我先停下了。"
     finally:
         if not terminal and not turn.cancelled.is_set():
             try:
-                calls.mac("/desktop/computer", dict(base, command="cancel"))
+                calls.mac("/desktop/computer", dict(base, command=abort))
             except (ValueError, OSError):
                 journal.event("computer_cancel_unconfirmed")
         turn.revision = ""
