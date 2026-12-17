@@ -21,6 +21,9 @@ class Turn:
     history: list = field(default_factory=list)
     resume_goal: str = ""
     resume_revision: str = ""
+    delivery: dict = field(default_factory=dict)
+    resume_delivery: dict = field(default_factory=dict)
+    progress_text: str = ""
 
 
 class BrowseTurns:
@@ -40,9 +43,13 @@ class BrowseTurns:
             if turn.status == "reconnecting":
                 return "我正在重新连接 Mac，核实刚才的任务。"
             if turn.status == "working" and not turn.cancelled.is_set():
+                if turn.delivery.get("submitted"):
+                    return "已经做了发送操作，正在核实是否发出。"
+                if turn.delivery:
+                    return turn.progress_text or "还在查找联系人。"
                 return "还在操作，还没收到完成结果。"
             if turn.status == "interrupted":
-                return "刚才的操作中断了，还没确认结果。"
+                return turn.answer or "刚才的操作中断了，还没确认结果。"
             return turn.answer or None
 
     def recent_review(self, call):
@@ -71,9 +78,11 @@ class BrowseTurns:
                 if previous.computer and previous.status in ("working", "failed"):
                     turn.resume_goal = previous.goal
                     turn.resume_revision = previous.revision
+                    turn.resume_delivery = previous.delivery.copy()
                 elif not previous.goal:
                     turn.resume_goal = previous.resume_goal
                     turn.resume_revision = previous.resume_revision
+                    turn.resume_delivery = previous.resume_delivery
             self.current[call] = turn
             return turn, previous
 
