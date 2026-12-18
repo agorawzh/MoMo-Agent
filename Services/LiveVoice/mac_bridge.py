@@ -270,8 +270,14 @@ def computer_step(data, call, body):
         raise ValueError("Invalid computer input")
     frame = str(uuid.UUID(body["frame"])) if command == "step" else ""
     observation = body.get("observation", "") if command == "start" and scope.get("live_steering") else ""
+    reference = {}
+    if "element" in body:
+        if not (command == "step" and scope.get("live_steering") and type(body["element"]) is int
+                and 1 <= body["element"] <= 64):
+            return {"status": "stale"}
+        reference["element"] = body["element"]
     result = window_request(data, call, "computer", revision=revision, goal=goal,
-                            command=command, frame=frame, text=text, observation=observation)
+                            command=command, frame=frame, text=text, observation=observation, **reference)
     return frame_reply(data, call, body, result)
 
 

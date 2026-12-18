@@ -1,4 +1,5 @@
 import AppKit
+import FreefallCore
 import ImageIO
 import ScreenCaptureKit
 import UniformTypeIdentifiers
@@ -49,6 +50,17 @@ public struct Frame: Sendable {
         bitmap.draw(image, in: CGRect(x: 0, y: 0, width: 192, height: 120))
         guard let small = bitmap.makeImage() else { return nil }
         return Frame(image: small, bounds: bounds, displayID: displayID, capturedAt: capturedAt, frontPID: frontPID)
+    }
+
+    public func lumaGrid() -> [UInt8]? {
+        let w = FrameGate.cols, h = FrameGate.rows
+        guard let source = image ?? FrameDiff.image(jpeg),
+              let bitmap = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
+                                     space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue),
+              let data = bitmap.data else { return nil }
+        bitmap.interpolationQuality = .none
+        bitmap.draw(source, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return Array(UnsafeBufferPointer(start: data.assumingMemoryBound(to: UInt8.self), count: w * h))
     }
 
     public func point(_ x: Double, _ y: Double) -> CGPoint {
