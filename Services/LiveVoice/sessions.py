@@ -18,6 +18,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 from agora_agent.agentkit.token import generate_client_token, generate_convo_ai_token
 from diagnostics import CallJournal
 from desktop_loop import BrowseTurns
+from computer_agent import warm_image
 import review_tool
 
 HTTP = build_opener(ProxyHandler({}))
@@ -36,6 +37,7 @@ class Calls:
         self.browsing = BrowseTurns()
         self.frame_lock = threading.Lock()
         self.prepared = {}
+        self.warming = threading.BoundedSemaphore(2)
         self.invite_changed = threading.Condition()
         self.path = Path(state) / "calls.sqlite"
         with closing(self.db()) as db:
@@ -149,6 +151,25 @@ class Calls:
             if ticket is None or entry["ticket"] is ticket:
                 self.prepared.pop(call)
 
+    def _warm_frame(self, call, entry, system):
+        started = time.monotonic()
+        image_id = uuid.uuid4().hex
+        try:
+            with self.frame_lock:
+                if self.prepared.get(call) is not entry:
+                    return
+            warm_image(HTTP, system, entry["jpeg"], image_id)
+            with self.frame_lock:
+                if self.prepared.get(call) is not entry:
+                    return
+                entry["image_uuid"] = image_id
+        except (OSError, IncompleteRead, ValueError, KeyError, TypeError, IndexError):
+            image_id = None
+        finally:
+            self.warming.release()
+        self.journal(call).event("frame_warm", ready=bool(image_id),
+                                 milliseconds=round((time.monotonic() - started) * 1000))
+
     def prepare_frame(self, call, body):
         revision = str(uuid.UUID(body["revision"]))
         event = body["event"]
@@ -165,9 +186,12 @@ class Calls:
             if not db.execute("SELECT 1 FROM calls WHERE id=? AND state='active'", (call,)).fetchone():
                 raise CallError(410, "call_ended")
             old = self.prepared.get(call)
-            if old and old["revision"] == revision and "jpeg" not in old:
+            if old and old["revision"] == revision and ("jpeg" not in old or old.get("refreshing")):
                 return {"status": "busy"}
-            self.prepared[call] = {"revision": revision, "ticket": ticket}
+            # Keep the last complete frame available while the next VAD edge refreshes it.
+            entry = old.copy() if old and old["revision"] == revision else {"revision": revision}
+            entry.update(ticket=ticket, refreshing=True)
+            self.prepared[call] = entry
         try:
             request = {"id": call, "revision": revision}
             if old and old["revision"] == revision and "digest" in old:
@@ -187,7 +211,12 @@ class Calls:
             entry = self.prepared.get(call)
             if not entry or entry["ticket"] is not ticket:
                 return {"status": "discarded"}
-            entry.update(jpeg=jpeg, digest=digest, at=time.monotonic())
+            if entry.get("digest") != digest:
+                entry.pop("image_uuid", None)
+            entry.update(jpeg=jpeg, digest=digest, at=time.monotonic(), refreshing=False,
+                         observation=reply.get("observation"))
+        if entry["observation"] and reply.get("system") and not entry.get("image_uuid") and self.warming.acquire(False):
+            threading.Thread(target=self._warm_frame, args=(call, entry, reply["system"]), daemon=True).start()
         expiry = threading.Timer(8, self.clear_frame, args=(call, revision, ticket))
         expiry.daemon = True
         expiry.start()
@@ -212,7 +241,10 @@ class Calls:
         if entry is None:
             return self._mac_request(path, body)
         try:
-            result = self._mac_request(path, dict(body, known_jpeg=entry["digest"]))
+            request = dict(body, known_jpeg=entry["digest"])
+            if computer_frame and body["command"] == "start" and entry.get("observation"):
+                request["observation"] = entry["observation"]
+            result = self._mac_request(path, request)
             if result.get("status") in ("decide", "ok"):
                 hit = result.pop("known_jpeg", None) == entry["digest"]
                 with self.frame_lock:
@@ -220,7 +252,10 @@ class Calls:
                         return {"status": "private"}
                     if hit:
                         result["jpeg"] = entry["jpeg"]
-                self.journal(call).event("frame_handoff", hit=hit, age_ms=round((time.monotonic() - entry["at"]) * 1000))
+                        if computer_frame and entry.get("image_uuid"):
+                            result["image_uuid"] = entry["image_uuid"]
+                self.journal(call).event("frame_handoff", hit=hit, prepared=result.get("prepared") is True,
+                                         warmed="image_uuid" in result, age_ms=round((time.monotonic() - entry["at"]) * 1000))
             return result
         finally:
             self.clear_frame(call, claim["revision"], claim["ticket"])
