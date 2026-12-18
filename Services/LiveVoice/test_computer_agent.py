@@ -70,6 +70,36 @@ class ComputerAgentTests(unittest.TestCase):
         self.assertNotIn("请在手机上确认", spoken)
         self.calls.mac.assert_called_once()
 
+    def test_screen_sharing_skips_memory_until_share_ends(self):
+        handler = Mock(path="/context")
+        handler.server.authorization = b"Bearer fixture"
+        handler.server.archive.context.return_value = {"sources": [], "user_profile": "fixture"}
+
+        def request(question):
+            raw = json.dumps({"id": self.call, "queries": [question], "window_status": True}).encode()
+            handler.headers = {"Authorization": "Bearer fixture", "Content-Length": str(len(raw))}
+            handler.rfile = BytesIO(raw)
+            mac_bridge.Handler.do_POST(handler)
+            self.assertEqual(handler.send.call_args.args[0], 200)
+            return handler.send.call_args.args[1]
+
+        def sharing(data, call, scope):
+            scope.update(computer_control=True, live_steering=True)
+            return "shared", "revision"
+
+        with patch("mac_bridge.window_access", side_effect=sharing):
+            for question in ("打开浏览器", "我喜欢什么？"):
+                reply = request(question)
+                self.assertEqual(reply["window_revision"], "revision")
+                self.assertTrue(reply["computer_control"])
+                self.assertEqual(reply["sources"], [])
+        with patch("mac_bridge.window_access", return_value=("shared", "read-only")):
+            self.assertNotIn("user_profile", request("我喜欢什么？"))
+        handler.server.archive.context.assert_not_called()
+        with patch("mac_bridge.window_access", return_value=("private", None)):
+            self.assertEqual(request("我喜欢什么？")["user_profile"], "fixture")
+        handler.server.archive.context.assert_called_once_with(self.call, ["我喜欢什么？"])
+
     def test_context_timeout_retries_only_the_read(self):
         spoken = self.route_mail(False, [TimeoutError()])
         self.assertIn("允许跨应用操作", spoken)
