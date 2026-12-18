@@ -1,4 +1,5 @@
 import json
+import threading
 import unittest
 import uuid
 from unittest.mock import Mock, patch
@@ -41,6 +42,55 @@ class VoiceDecisionTests(unittest.TestCase):
         self.turns.close(self.call)
         self.route("你好", {"action": "chat"})
         self.assertEqual(self.turn.history, [])
+
+    def test_live_task_outlasts_reply_reader_and_accepts_native_steering(self):
+        self.calls.browsing = self.turns
+        deciding, release = threading.Event(), threading.Event()
+        requests = []
+
+        def mac(path, request):
+            requests.append(request)
+            if request["command"] == "start":
+                return {"status": "decide", "frame": "old"}
+            return {"status": "finished", "answer": "完成"}
+
+        def late(*args):
+            deciding.set()
+            release.wait(4)
+            return "type stale"
+
+        self.calls.mac.side_effect = mac
+        with patch("computer_agent.commands", side_effect=late):
+            result = self.route("查新闻", {"action": "computer", "goal": "查新闻"}, live_steering=True)
+            original = self.turn
+            self.assertTrue(deciding.wait(2))
+            self.assertIn("操作", next(result["chunks"]))
+            result["chunks"].close()
+            self.assertIsNone(self.route("你好", {"action": "chat"}, live_steering=True))
+            self.turns.finish_routing(self.call, self.turn)
+            self.assertFalse(original.cancelled.is_set())
+            self.assertIn("操作", self.route("怎么样", {"action": "progress"}, live_steering=True)["text"])
+            self.turns.finish_routing(self.call, self.turn)
+            updated = self.route("换个主题", {"action": "steer", "goal": "换个主题"}, live_steering=True)
+            release.set()
+            self.assertEqual(list(updated["chunks"]), ["完成"])
+            self.assertTrue(original.cancelled.is_set())
+            self.assertEqual([r["command"] for r in requests], ["start", "steer"])
+            self.assertEqual(requests[0]["goal"], requests[1]["goal"])
+            self.assertIsNone(self.turns.active(self.call))
+
+    def test_checkpoint_requires_current_grant_and_unqualified_resume(self):
+        self.calls.browsing = self.turns
+        self.calls.mac.return_value = {"status": "finished", "answer": "完成"}
+        for question, revision in [("继续", None), ("继续，发给小李", "scope")]:
+            result = self.route(question, {"action": "resume"}, revision=revision,
+                                live_steering=True, interrupted_goal="原目标")
+            self.assertIn("没有可继续", result["text"])
+        self.calls.mac.assert_not_called()
+        result = self.route("继续", {"action": "resume"}, live_steering=True, interrupted_goal="原目标")
+        self.assertEqual(list(result["chunks"]), ["完成"])
+        self.assertEqual(self.calls.mac.call_args.args[1]["command"], "resume")
+        self.assertEqual(self.calls.mac.call_args.args[1]["text"], "原目标")
 
     def test_resume_cannot_change_goal_or_cross_grants(self):
         previous, _ = self.turns.enter(self.call, "previous")

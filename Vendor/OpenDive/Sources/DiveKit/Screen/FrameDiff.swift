@@ -7,7 +7,7 @@ public enum FrameDiff {
     /// Mean absolute grayscale difference (0–255) of a region given in 0–1000 grid units.
     public static func change(_ a: Frame, _ b: Frame, region: CGRect) -> Double? {
         guard a.displayID == b.displayID, a.bounds == b.bounds else { return nil }
-        guard let ia = image(a.jpeg), let ib = image(b.jpeg) else { return nil }
+        guard let ia = a.image ?? image(a.jpeg), let ib = b.image ?? image(b.jpeg) else { return nil }
         guard let ta = thumbnail(ia, region: region), let tb = thumbnail(ib, region: region), ta.count == tb.count else { return nil }
         var sum = 0
         for i in 0..<ta.count { sum += abs(Int(ta[i]) - Int(tb[i])) }

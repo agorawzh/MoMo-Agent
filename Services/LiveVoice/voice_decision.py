@@ -24,7 +24,8 @@ computer 和 browse 必须给 goal，完整、简短、可直接执行。只在�
 口述邮箱中有同音中文或地址不完整时，用 clarify，missing 为 address。禁止猜测邮箱拼写，补充正确地址后再结合上文恢复任务。
 clarify 用户想交办但缺少关键对象、收件人、要说的内容或指代不清。missing 取 recipient、content、recipient_content、target、goal 之一。
 缺具体信息先追问，不猜测，不把交办当聊天。补充齐全后直接给完整任务。单纯打开应用、新建空白邮件无需补充。
-resume 仅原样继续被中断的任务。任何新要求、改动都要用 computer 给出完整的新目标。pause 立即停止操作。
+steer 当 tools.steer 为真且用户修正、补充正在运行的任务时，给出完整更新后的 goal，保留用户仍要求的限制和对象。
+独立的新目标用 computer。progress 查询执行进度。普通聊天用 chat。resume 仅原样继续被中断的任务。pause 立即停止操作。
 review 明确交办核对会议承诺并要求查完回电；select 正在等待选会且用户明确选择；两者 hint 为原话中的会议线索或序号，默认刚才。
 cancel_review 明确取消会议核对。只问会议内容或某段是什么用 chat。
 决策优先级：
@@ -112,13 +113,13 @@ def decide(http, messages, context, tasks, tools):
     action = choice.get("action")
     if "desktop_observation" in context and action not in ("chat", "observe", "clarify", "computer", "browse"):
         raise ValueError("Observation cannot authorize a new action")
-    if action in ("computer", "browse"):
+    if action in ("computer", "browse", "steer"):
         goal = choice.get("goal")
         if not isinstance(goal, str) or not goal.strip() or len(goal) > 800:
             raise ValueError("Invalid task goal")
         if uncertain_address(payload["current"], goal, messages):
             return {"action": "clarify", "missing": "address"}
-        if action == "computer" and "recipient" in choice:
+        if action in ("computer", "steer") and "recipient" in choice:
             utterances = [m["content"] for m in payload["history"] if m["role"] == "user"]
             utterances.append(payload["current"])
             for field, missing in (("recipient", "recipient"), ("message", "content")):
@@ -139,7 +140,7 @@ def decide(http, messages, context, tasks, tools):
             return {"action": "clarify", "missing": "address"}
         if choice.get("missing") not in QUESTIONS:
             raise ValueError("Unknown clarification")
-    elif action not in ("chat", "observe", "confirm", "inspect", "pause", "resume",
+    elif action not in ("chat", "observe", "confirm", "inspect", "pause", "resume", "progress",
                         "review", "select", "cancel_review"):
         raise ValueError("Unknown voice decision")
     return choice

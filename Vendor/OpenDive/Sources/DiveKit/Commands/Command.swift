@@ -29,9 +29,9 @@ public enum Command: Equatable, Sendable {
     /// Releases every held key, modifier and mouse button.
     case release
     case wait(ms: Int)
-    /// Moves the pointer to the center of another display; screenshots follow it.
+    /// Requests a new observation without moving the pointer.
     case display(UInt32)
-    /// Shows a review at X,Y; continues after MS unless the user cancels.
+    /// Shows a review at X,Y; requires approval within MS.
     case confirm(ms: Int, x: Double, y: Double, text: String)
     case ink(Ink)
     case inkClear(id: String?)
@@ -42,7 +42,7 @@ public enum Command: Equatable, Sendable {
 
     public var touchesDesktop: Bool {
         switch self {
-        case .say, .done, .ignored, .wait, .ink, .inkClear, .confirm: return false
+        case .say, .done, .ignored, .wait, .ink, .inkClear, .confirm, .display: return false
         default: return true
         }
     }
@@ -82,11 +82,11 @@ public enum CommandParser {
     release                  release everything held (takes no arguments)
     scroll X,Y DIR [N]       DIR is up, down, left or right; N notches (default 5)
     scroll DY[,DX]           scroll at the pointer by grid units; positive is down/right
-    type TEXT                type literal text into the focused field; \\n presses Return
+    type TEXT                type one line only; confirm then press return for a separate submission
     press KEYS [N]           a key or shortcut, N repeats: return tab escape space delete up down left right home end pageup pagedown f1-f12 a-z 0-9, combos like cmd+l
     wait MS                  wait up to 5000 milliseconds
-    display ID               switch to another display (IDs are listed in the context); screenshots follow the pointer
-    confirm MS X,Y TEXT      before a risky step: show TEXT at X,Y and wait MS (1000-30000) so the user can cancel
+    display ID               preview another display without moving the pointer; send alone, then click X,Y there and wait for a new frame before typing
+    confirm MS X,Y TEXT      before a risky step: require explicit approval within MS (1000-30000); timeout cancels
     rect X1,Y1 X2,Y2 [COLOR] [id NAME]     draw for the user only (also circle CX,CY,R · line · arrow X1,Y1 X2,Y2)
     label X,Y [COLOR] : TEXT               write a note for the user at X,Y
     clear [NAME]             remove drawings (all, or one id)
@@ -117,8 +117,11 @@ public enum CommandParser {
             let cut = rest.firstIndex(of: ":") ?? rest.endIndex
             var head = rest[..<cut].replacingOccurrences(of: coordinatePattern, with: "$1,$2", options: .regularExpression)
             // Models sometimes drop the comma: "click 500 500", "click left 500 500" → 500,500.
-            head = head.replacingOccurrences(of: #"(?<![\d.,+-])([+-]?\d+(?:\.\d+)?) +([+-]?\d+(?:\.\d+)?)(?![\d.,])"#,
-                                             with: "$1,$2", options: .regularExpression)
+            // Confirm starts with a duration. Parse its coordinates after removing that field.
+            if verb.lowercased() != "confirm" {
+                head = head.replacingOccurrences(of: #"(?<![\d.,+-])([+-]?\d+(?:\.\d+)?) +([+-]?\d+(?:\.\d+)?)(?![\d.,])"#,
+                                                 with: "$1,$2", options: .regularExpression)
+            }
             line = String(verb) + head + rest[cut...]
         }
 
@@ -203,7 +206,7 @@ public enum CommandParser {
             for key in keys where KeyMap.modifier(key) == nil && KeyMap.code(key) == nil {
                 return fail("Unknown key \(key). Use names like return, tab, escape, up, left, a, 1, cmd+l.")
             }
-            guard keys.contains(where: { KeyMap.modifier($0) == nil }) else { return fail("press needs a non-modifier key, e.g. cmd+l. To hold a modifier use hold.") }
+            guard keys.filter({ KeyMap.modifier($0) == nil }).count == 1 else { return fail("press needs exactly one non-modifier key, e.g. cmd+l. To hold a modifier use hold.") }
             let n = words.count == 2 ? Int(words[1].lowercased().replacingOccurrences(of: "x", with: "")) : 1
             guard let n, (1...30).contains(n) else { return fail("Press count must be 1-30.") }
             return .success(.press(keys: keys, count: n))
@@ -228,10 +231,13 @@ public enum CommandParser {
             return .success(.display(id))
 
         case "confirm":
-            guard words.count >= 2, let ms = Int(words[0]), (1000...30000).contains(ms), let p = point(words[1]) else {
+            // Live sometimes uses the same space-separated coordinates as click.
+            let split = words.count >= 3 && !words[1].contains(",")
+            guard words.count >= 2, let ms = Int(words[0]), (1000...30000).contains(ms),
+                  let p = point(split ? words[1] + "," + words[2] : words[1]) else {
                 return fail("Use confirm MS X,Y TEXT with MS from 1000 to 30000.")
             }
-            let text = words.dropFirst(2).joined(separator: " ").trimmingCharacters(in: CharacterSet(charactersIn: ": "))
+            let text = words.dropFirst(split ? 3 : 2).joined(separator: " ").trimmingCharacters(in: CharacterSet(charactersIn: ": "))
             return .success(.confirm(ms: ms, x: p.0, y: p.1, text: text.isEmpty ? "Continue?" : text))
 
         case "rect", "line", "arrow", "circle", "label":

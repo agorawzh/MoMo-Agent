@@ -127,6 +127,16 @@ def attach_observation(messages, observation):
     return evidence
 
 
+def start_computer(calls, call, turn, context, mode):
+    if turn.live:
+        previous = calls.browsing.active(call)
+        if not calls.browsing.claim(call, turn, mode == "steer"):
+            return {"text": "原任务状态已变化，请重新说一下目标。"}
+        if previous and mode != "steer":
+            desktop_loop.cancel(calls, call, previous)
+    return {"chunks": computer_agent.stream(calls, HTTP, call, turn, context, mode)}
+
+
 def route_turn(calls, call, messages, context, turn, offered):
     journal = calls.journal(call)
     question = messages[-1]["content"]
@@ -136,6 +146,11 @@ def route_turn(calls, call, messages, context, turn, offered):
     if access != "shared":
         revision = None
     parent = review_tool.last_scope(calls, call)
+    turn.live = context.pop("live_steering", False) is True and bool(revision)
+    saved = context.pop("interrupted_goal", None)
+    active = calls.browsing.active(call) if turn.live else None
+    if turn.live and saved and not active and voice_decision.unchanged_resume(question):
+        turn.resume_goal, turn.resume_revision = saved, revision
     tools = {
         "observe": bool(revision),
         "navigation": context.pop("window_navigation", False) is True and bool(revision),
@@ -145,7 +160,10 @@ def route_turn(calls, call, messages, context, turn, offered):
                        and voice_decision.unchanged_resume(question)),
         "review": offered,
         "select": bool(offered and parent),
+        "steer": bool(active and active.revision == revision and active.status == "working"),
     }
+    if tools["steer"]:
+        context["running_goal"] = active.goal
     candidate, turn.pending_contact = turn.pending_contact, None
     if candidate and voice_decision.confirms_contact(question):
         if not tools["computer"] or candidate.revision != revision or time.monotonic() >= candidate.expires:
@@ -156,7 +174,7 @@ def route_turn(calls, call, messages, context, turn, offered):
         turn.goal = candidate.goal
         turn.delivery = candidate.delivery.copy()
         journal.event("contact_correction")
-        return {"chunks": computer_agent.run(calls, HTTP, call, turn, context, "start")}
+        return start_computer(calls, call, turn, context, "start")
     # Only a request for visual grounding can trigger a second decision.
     while not turn.cancelled.is_set():
         start = time.monotonic()
@@ -184,12 +202,19 @@ def route_turn(calls, call, messages, context, turn, offered):
 
     if action == "chat":
         return None
+    if action == "progress" or (active and action == "resume"):
+        return {"text": calls.browsing.progress(call) or "目前没有正在执行的任务。"}
+    if action == "steer" and not tools["steer"]:
+        return {"text": "原任务已经结束，请重新说一下要做什么。"}
     if action == "clarify":
         turn.goal = question
         turn.status = "clarify"
         turn.answer = voice_decision.QUESTIONS[choice["missing"]]
         return {"text": turn.answer}
     if action == "pause":
+        if active:
+            active.cancelled.set()
+            active.ready.set()
         return {"text": navigate(calls, call, turn.operation, "pause")}
     if action == "cancel_review":
         try:
@@ -245,10 +270,10 @@ def route_turn(calls, call, messages, context, turn, offered):
     turn.computer = True
     turn.revision = revision
     turn.goal = goal
-    if action == "computer" and choice.get("recipient"):
+    if action in ("computer", "steer") and choice.get("recipient"):
         turn.delivery = choice["delivery"]
-    mode = "resume" if action == "resume" else "start"
-    return {"chunks": computer_agent.run(calls, HTTP, call, turn, context, mode)}
+    mode = action if action in ("resume", "steer") else "start"
+    return start_computer(calls, call, turn, context, mode)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -373,9 +398,13 @@ class Handler(BaseHTTPRequestHandler):
         if not turn:
             receipt = review_tool.receipt(calls, call_id, "call_" + uuid.UUID(operation).hex)
             return self.voice_delta(text=receipt["message"] if receipt else "这条请求已经收到。")
-        if previous and previous.revision and previous.status in ("pending", "review", "working", "interrupted", "reconnecting"):
+        if previous and not previous.live and previous.revision and previous.status in ("pending", "review", "working", "interrupted", "reconnecting"):
             desktop_loop.cancel(calls, call_id, previous)
         if voice_decision.emergency_stop(questions[-1]):
+            active = calls.browsing.active(call_id)
+            if active:
+                active.cancelled.set()
+                active.ready.set()
             return self.voice_delta(text=navigate(calls, call_id, operation, "pause"))
 
         messages = [m for m in messages if m["role"] != "tool" and not m.get("tool_calls")]
@@ -400,12 +429,16 @@ class Handler(BaseHTTPRequestHandler):
             if event:
                 context["incoming_call_event"] = event
         except (OSError, IncompleteRead, ValueError, KeyError) as error:
+            calls.browsing.finish_routing(call_id, turn)
             journal.event("context_unavailable", reason=type(error).__name__)
             if turn.cancelled.is_set():
                 return self.voice_delta(text="")
             return self.voice_delta(text="这次没能连接 Mac 读取上下文，请稍后再试。")
         context_ms = (time.monotonic() - start) * 1000
-        result = route_turn(calls, call_id, messages, context, turn, offered)
+        try:
+            result = route_turn(calls, call_id, messages, context, turn, offered)
+        finally:
+            calls.browsing.finish_routing(call_id, turn)
         if result is not None:
             return self.voice_delta(**result)
         if turn.cancelled.is_set():
