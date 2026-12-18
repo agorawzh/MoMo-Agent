@@ -490,7 +490,10 @@ class Calls:
                 engine = self.engine_for(row)
                 rtc = json.loads(row["rtc"]) if row["rtc"] else engine.binding(call_id)
             else:
-                experimental = invitation_id is None and allowlisted and "pipecat" in self.engines
+                pilot = self.path.parent / "pipecat-next"
+                eligible = invitation_id is None and "pipecat" in self.engines
+                trial = eligible and pilot.exists() and pilot.stat().st_mtime + 3600 > time.time()
+                experimental = eligible and (allowlisted or trial)
                 name = "pipecat" if experimental else "convai"
                 engine = self.engines[name]
                 binding = engine.binding(call_id)
@@ -519,11 +522,18 @@ class Calls:
                         )
                         if retain_audio:
                             db.execute("INSERT INTO audio_capture VALUES(?)", (call_id,))
+                        if trial:
+                            pilot.unlink()
                     self.journal(call_id).event("session_start", retain_audio=retain_audio)
                 existing = engine.discover(rtc["channel"]) if row else None
                 if not existing:
                     event = self.event_for_call(call_id) if invitation_id else None
-                    existing = engine.join(call_id, rtc, ready, event)
+                    try:
+                        existing = engine.join(call_id, rtc, ready, event)
+                    except (OSError, ValueError):
+                        if not row and trial and not engine.discover(rtc["channel"]):
+                            db.execute("UPDATE calls SET state='stopped' WHERE id=?", (call_id,))
+                        raise
                 db.execute(
                     "UPDATE calls SET agent=?,state='active' WHERE id=?",
                     (existing, call_id),

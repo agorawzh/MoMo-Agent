@@ -1,0 +1,267 @@
+"""One Pipecat worker per TEN call. Only committed external turns trigger replies."""
+import asyncio
+import base64
+from datetime import datetime
+import json
+import logging
+import re
+import struct
+import time
+import uuid
+
+import aiohttp
+from pipecat.frames.frames import (
+    LLMContextFrame, TranscriptionFrame, UserStartedSpeakingFrame, UserStoppedSpeakingFrame,
+)
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.worker import PipelineWorker
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_response_universal import LLMUserAggregator, LLMUserAggregatorParams
+from pipecat.processors.frame_processor import FrameProcessor
+from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
+from pipecat.workers.runner import WorkerRunner
+
+from .events import AudioClock, SpeechTurn
+
+
+class ExternalTurns(LLMUserAggregator):
+    async def process_frame(self, frame, direction):
+        await super().process_frame(frame, direction)
+        if isinstance(frame, TranscriptionFrame) and frame.finalized:
+            # A separately queued SystemFrame could overtake its transcription.
+            await super().process_frame(UserStoppedSpeakingFrame(), direction)
+
+
+class Reply(FrameProcessor):
+    def __init__(self, call):
+        super().__init__()
+        self.call = call
+
+    async def process_frame(self, frame, direction):
+        await super().process_frame(frame, direction)
+        if isinstance(frame, LLMContextFrame):
+            self.call.start_answer(frame.context)
+        else:
+            await self.push_frame(frame, direction)
+
+
+async def synthesize(http, config, text):
+    req = dict(user={"uid": "momo-voice"}, req_params=dict(
+        text=text, speaker=config["tts_voice"],
+        audio_params=dict(format="pcm", sample_rate=16000, speech_rate=0)))
+    headers = {"X-Api-Key": config["tts_key"], "X-Api-Resource-Id": config["tts_resource"],
+               "X-Api-Request-Id": str(uuid.uuid4())}
+    async with http.post("https://openspeech.bytedance.com/api/v3/tts/unidirectional",
+                         json=req, headers=headers) as response:
+        response.raise_for_status()
+        async for line in response.content:
+            if not line.strip():
+                continue
+            event = json.loads(line)
+            if str(event["code"]) == "20000000":
+                return
+            if str(event["code"]) != "0":
+                raise ValueError("TTS failed")
+            if event.get("data"):
+                yield base64.b64decode(event["data"], validate=True)
+    raise ValueError("incomplete TTS stream")
+
+
+async def packets(chunks):
+    pending = bytearray()
+    async for chunk in chunks:
+        pending.extend(chunk)
+        while len(pending) >= 640:
+            yield bytes(pending[:640])
+            del pending[:640]
+    if len(pending) % 2:
+        raise ValueError("partial PCM16 sample")
+    if pending:
+        yield bytes(pending)
+
+
+class VoicePipeline:
+    def __init__(self, http, ws, config, user, context):
+        self.http = http
+        self.ws = ws
+        self.config = config
+        self.user = str(user)
+        self.context = context
+        self.stopping = False
+        self.clock = self.turn = self.answer = None
+        self.epoch = self.last_seq = self.ack = 0
+        self.acked = asyncio.Event()
+        self.entries = []
+        self.joined = asyncio.Event()
+        self.flushed = asyncio.Event()
+        self.committed_epoch = None
+        self.audio_start = None
+        self.speech_end = None
+        self.worker = PipelineWorker(Pipeline([
+            ExternalTurns(LLMContext(), params=LLMUserAggregatorParams(
+                user_turn_strategies=ExternalUserTurnStrategies())),
+            Reply(self),
+        ]), idle_timeout_secs=None, enable_rtvi=False)
+
+    async def sentences(self, messages):
+        context = await self.context(messages[-1]["content"])
+        prompt = ("你是私人助手 MoMo。用自然简短的中文口语回答，承接上文。此通话仅支持对话。"
+                  "当前时间：" + datetime.now().astimezone().isoformat(timespec="minutes")
+                  + "。个人上下文：" + json.dumps(context, ensure_ascii=False))
+        req = dict(model="Qwen4-35B-A3B-FP8", messages=[dict(role="system", content=prompt), *messages[-16:]],
+                   reasoning_effort="none", temperature=0.3, max_tokens=300, stream=True)
+        async with self.http.post("http://127.0.0.1:17864/v1/chat/completions", json=req) as response:
+            response.raise_for_status()
+            text = ""
+            async for line in response.content:
+                if not line.startswith(b"data:"):
+                    continue
+                data = line[5:].strip()
+                if data == b"[DONE]":
+                    break
+                choices = json.loads(data).get("choices")
+                if choices:
+                    text += choices[0]["delta"].get("content") or ""
+                if len(text) >= 6 and re.search("[。？！!?]", text):
+                    yield text.strip()
+                    text = ""
+            if text.strip():
+                yield text.strip()
+
+    def start_answer(self, context):
+        if self.committed_epoch != self.epoch:
+            return
+        self.committed_epoch = None
+        self.answer = asyncio.create_task(self.respond(context, self.epoch))
+
+    async def respond(self, context, epoch):
+        try:
+            seq = 0
+            self.ack = 0
+            await asyncio.wait_for(self.flushed.wait(), 3)
+            if epoch != self.epoch:
+                return
+            await self.ws.send_json(dict(event="playout.start", epoch=epoch, response_id=uuid.uuid4().hex,
+                                         encoding="pcm_s16le", sample_rate=16000, channels=1))
+            async for text in self.sentences(context.get_messages()):
+                first = seq
+                async for chunk in packets(synthesize(self.http, self.config, text)):
+                    if self.epoch != epoch:
+                        return
+                    if seq == first:
+                        start = self.offset()
+                    await self.ws.send_bytes(struct.pack("!IIH", epoch, seq, len(chunk) // 2) + chunk)
+                    seq += 1
+                    await asyncio.sleep(len(chunk) / 32000)
+                if seq == first:
+                    raise ValueError("empty speech")
+                while self.ack < seq:
+                    self.acked.clear()
+                    await asyncio.wait_for(self.acked.wait(), 3)
+                if self.epoch != epoch:
+                    return
+                self.record("assistant", text, start, self.offset())
+                context.add_message({"role": "assistant", "content": text})
+        except (OSError, ValueError, KeyError, aiohttp.ClientError, asyncio.TimeoutError) as error:
+            logging.warning("Voice reply failed: %s", type(error).__name__)
+
+    def offset(self):
+        return round((time.monotonic() - self.audio_start) * 1000)
+
+    def record(self, role, text, start, end):
+        self.entries.append(dict(id=str(len(self.entries)), role=role, content=text,
+                                 start_ms=start, end_ms=max(start + 1, end), confirmed=True))
+
+    def history(self):
+        if not self.entries:
+            return []
+        return self.clock.history(self.entries, max(item["end_ms"] for item in self.entries))
+
+    async def interrupt(self):
+        self.epoch += 1
+        self.flushed.clear()
+        self.committed_epoch = None
+        if self.answer:
+            self.answer.cancel()
+            await asyncio.gather(self.answer, return_exceptions=True)
+            self.answer = None
+        await self.ws.send_json(dict(event="playout.flush", epoch=self.epoch))
+
+    async def handle(self, event):
+        if event["seq"] <= self.last_seq:
+            return
+        if self.last_seq and event["seq"] != self.last_seq + 1:
+            raise ValueError("TEN sequence gap")
+        self.last_seq = event["seq"]
+        kind = event["event"]
+        if kind == "on_user_joined":
+            self.joined.set()
+        if kind == "playout.flushed" and event["epoch"] == self.epoch:
+            self.flushed.set()
+        if kind == "audio.start":
+            if (event["sample_rate"], event["channels"], event["samples"]) != (16000, 1, 160):
+                raise ValueError("unexpected RTC format")
+            self.clock = AudioClock(event["unix_ms"], event["timestamp"])
+            self.audio_start = time.monotonic()
+        if kind == "playout.sent" and event["epoch"] == self.epoch:
+            if self.ack != event["packet"]:
+                raise ValueError("playout gap")
+            self.ack += 1
+            self.acked.set()
+        if kind == "speech.start":
+            await self.interrupt()
+            self.turn = SpeechTurn(event["turn_id"])
+            self.turn.accept(event)
+            await self.worker.queue_frame(UserStartedSpeakingFrame())
+            return
+        if not self.turn or not self.clock:
+            return
+        if kind == "aligned_periodic_asr_result":
+            snapshot = self.clock.snapshot(event["result"])
+            if not self.turn.accept(snapshot):
+                return
+            if not snapshot["asr_final"]:
+                await self.worker.queue_frame(self.clock.frame(snapshot, self.user))
+                return
+        elif kind == "speech.end_confirmed":
+            if not self.turn.accept(event):
+                return
+            self.speech_end = event["timestamp"] - self.clock.first_frame_ms
+        else:
+            return
+        if self.turn.committed:
+            final = self.turn.segments[max(self.turn.segments)]
+            if final["sentence_text"].strip():
+                self.record("user", final["sentence_text"], final["speech_epoch_start_ms"], self.speech_end)
+                self.committed_epoch = self.epoch
+                await self.worker.queue_frame(self.clock.frame(final, self.user))
+            else:
+                await self.worker.queue_frame(UserStoppedSpeakingFrame())
+
+    async def wait_for_phone(self):
+        try:
+            await asyncio.wait_for(self.joined.wait(), 35)
+        except asyncio.TimeoutError:
+            await self.ws.close()
+
+    async def run(self):
+        runner = WorkerRunner(handle_sigint=False)
+        await runner.add_workers(self.worker)
+        task = asyncio.create_task(runner.run())
+        joining = asyncio.create_task(self.wait_for_phone())
+        try:
+            async for message in self.ws:
+                if message.type != aiohttp.WSMsgType.TEXT or task.done():
+                    break
+                event = message.json()
+                if event["event"] == "on_user_left":
+                    break
+                await self.handle(event)
+        finally:
+            joining.cancel()
+            await asyncio.gather(joining, return_exceptions=True)
+            if self.answer:
+                self.answer.cancel()
+                await asyncio.gather(self.answer, return_exceptions=True)
+            await self.worker.cancel()
+            await task

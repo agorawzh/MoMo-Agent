@@ -1,0 +1,108 @@
+"""Synchronous Calls adapter for the single-user TEN pilot."""
+import asyncio
+import concurrent.futures
+import logging
+import threading
+
+import aiohttp
+from agora_agent.agentkit.token import generate_client_token
+
+from .pipeline import VoicePipeline
+
+
+class TenEngine:
+    def __init__(self, calls, config):
+        self.calls = calls
+        self.config = config
+        self.loop = asyncio.new_event_loop()
+        self.sessions = {}
+        threading.Thread(target=self.loop.run_forever, name="pipecat", daemon=True).start()
+
+    def _submit(self, coroutine, timeout=5):
+        future = asyncio.run_coroutine_threadsafe(coroutine, self.loop)
+        try:
+            return future.result(timeout)
+        except concurrent.futures.TimeoutError:
+            future.cancel()
+            raise
+        except (aiohttp.ClientError, TypeError) as error:
+            raise OSError("TEN connection failed") from error
+
+    def binding(self, call_id):
+        return self.calls.engines["convai"].binding(call_id)
+
+    def credentials(self, rtc):
+        return self.calls.engines["convai"].credentials(rtc)
+
+    def discover(self, room):
+        return room if room in self.sessions else None
+
+    def join(self, call_id, rtc, ready, event):
+        if event is not None:
+            raise ValueError("invitations require ConvAI")
+        return self._submit(self._open(call_id, rtc), timeout=16)
+
+    async def _open(self, call_id, rtc):
+        room = rtc["channel"]
+        if room in self.sessions:
+            return room
+        token = generate_client_token(rtc["appID"], self.calls.env["AGORA_APP_CERTIFICATE"],
+                                      room, rtc["agentUID"], token_expire=86400)
+        http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30, sock_connect=5, sock_read=12))
+        try:
+            ws = await http.ws_connect(self.calls.env["MOMO_TEN_URL"], heartbeat=8,
+                                       headers={"Authorization": "Bearer " + self.calls.env["MOMO_TEN_KEY"]})
+            await ws.send_json(dict(rtc, token=token))
+            hello = await ws.receive(timeout=12)
+            if hello.type != aiohttp.WSMsgType.TEXT or hello.json().get("event") != "ready":
+                raise ValueError("TEN startup failed")
+
+            async def context(question):
+                query = dict(id=call_id, queries=[question], window_status=True)
+                try:
+                    return await asyncio.to_thread(self.calls.mac, "/context", query)
+                except (OSError, ValueError):
+                    return {"context_unavailable": True}
+
+            pipeline = VoicePipeline(http, ws, self.config, rtc["uid"], context)
+            self.sessions[room] = pipeline
+            pipeline.background = asyncio.create_task(self._run(pipeline, call_id, http))
+            return room
+        except BaseException:
+            await http.close()
+            raise
+
+    async def _run(self, pipeline, call_id, http):
+        try:
+            await pipeline.run()
+        except (ValueError, OSError, KeyError, aiohttp.ClientError, asyncio.TimeoutError) as error:
+            logging.warning("TEN disconnected: %s", type(error).__name__)
+        finally:
+            await http.close()
+            if not pipeline.stopping:
+                # Leave runs on this loop. Never block it acquiring the gateway lock.
+                await asyncio.to_thread(self.calls.stop, call_id)
+
+    async def _history(self, room, heartbeat=False):
+        pipeline = self.sessions.get(room)
+        if pipeline is None:
+            return None if heartbeat else []
+        return pipeline.history()
+
+    def history(self, agent):
+        return self._submit(self._history(agent))
+
+    def heartbeat(self, agent):
+        return self._submit(self._history(agent, heartbeat=True))
+
+    def leave(self, agent):
+        self._submit(self._close(agent), timeout=8)
+
+    async def _close(self, agent):
+        pipeline = self.sessions.pop(agent, None)
+        if pipeline:
+            pipeline.stopping = True
+            await pipeline.ws.close()
+            if not pipeline.background.done():
+                pipeline.background.cancel()
+                await asyncio.gather(pipeline.background, return_exceptions=True)

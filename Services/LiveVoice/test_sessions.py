@@ -388,6 +388,28 @@ class VoiceCallTests(unittest.TestCase):
         self.assertEqual(joins[-1]["properties"]["llm"]["greeting_message"], "会议结束了吗？")
         engine.join.assert_not_called()
 
+    def test_pilot_reservation_is_consumed_by_one_outgoing_call(self):
+        engine = Mock()
+        engine.binding.return_value = dict(appID="pilot", uid=11, agentUID=22, channel="trial")
+        engine.credentials.side_effect = lambda rtc: rtc
+        engine.join.return_value = "trial"
+        engine.history.return_value = []
+        self.calls.engines["pipecat"] = engine
+        pilot = self.calls.path.parent / "pipecat-next"
+        pilot.touch()
+        invite = str(uuid.uuid4())
+        incoming = str(uuid.uuid4())
+        self.calls.invite(dict(id=invite, reason="会议", opening="开会吗？", context="会议"))
+        self.calls.start(incoming, invitation_id=invite)
+        self.calls.stop(incoming)
+        self.assertTrue(pilot.exists())
+        self.assertEqual(self.calls.start(self.call)["appID"], "pilot")
+        self.assertFalse(pilot.exists())
+        self.assertEqual(self.calls.start(self.call)["channel"], "trial")
+        self.calls.stop(self.call)
+        self.assertEqual(self.calls.start(str(uuid.uuid4()))["uid"], 1000)
+        engine.join.assert_called_once()
+
     def test_existing_calls_migrate_as_convai_and_retain_their_outbox(self):
         with TemporaryDirectory() as directory:
             with closing(sqlite3.connect(directory + "/calls.sqlite")) as db:

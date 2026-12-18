@@ -1,6 +1,7 @@
 """Offline TEN / Pipecat contract checks. Install requirements-replay.txt."""
 
 import json
+import asyncio
 from importlib.util import find_spec
 import sqlite3
 import sys
@@ -18,9 +19,53 @@ if find_spec("pipecat") is None:
 from pipecat.frames.frames import InterimTranscriptionFrame, TranscriptionFrame
 from realtime.events import AudioClock
 from realtime.replay import Replay, replay
+from realtime.pipeline import VoicePipeline, packets
+from ten.server import graph
 
 
 FIXTURE = Path(__file__).parent / "realtime/bilibili.json"
+
+
+class PipelineTests(unittest.IsolatedAsyncioTestCase):
+    async def test_packetizer_handles_split_samples_without_padding(self):
+        async def chunks():
+            for size in (13, 3, 1266):
+                yield bytes(size)
+
+        self.assertEqual([len(p) async for p in packets(chunks())], [640, 640, 2])
+
+    async def test_interrupt_revokes_playout_and_ignores_late_ack(self):
+        from unittest.mock import AsyncMock
+        ws = AsyncMock()
+        call = VoicePipeline(None, ws, {}, 123, None)
+        call.answer = asyncio.create_task(asyncio.sleep(10))
+        old = call.answer
+        await call.interrupt()
+        self.assertTrue(old.cancelled())
+        ws.send_json.assert_awaited_once_with(dict(event="playout.flush", epoch=1))
+        await call.handle(dict(event="playout.flushed", seq=1, epoch=0))
+        self.assertFalse(call.flushed.is_set())
+        await call.handle(dict(event="playout.flushed", seq=2, epoch=1))
+        self.assertTrue(call.flushed.is_set())
+        await call.handle(dict(event="playout.sent", seq=3, epoch=0, packet=0))
+        self.assertEqual(call.ack, 0)
+
+    async def test_graph_excludes_previous_decision_path_and_forwards_semantic_boundaries(self):
+        names = ("agora_rtc", "aligned_periodic_asr", "agora_semantic_interruption", "mmeos",
+                 "agora_sos_eos", "streamid_adapter", "chunk_context", "llm", "tts")
+        nodes = [dict(name=name, property={}) for name in names]
+        nodes[1]["property"].update(dump=True, asr_url="asr", aligner_url="aligner")
+        nodes[4]["property"].update(start_of_speech={}, end_of_speech={}, mmeos={})
+        config = dict(ten=dict(predefined_graphs=[dict(name="voice_assistant_intent", graph=dict(nodes=nodes))]))
+        rtc = dict(appID="test", channel="isolated", uid=123, agentUID=234, token="test")
+        value = graph(config, rtc)["ten"]["predefined_graphs"][0]["graph"]
+        props = {n["name"]: n.get("property") for n in value["nodes"]}
+        self.assertEqual(set(props), {*names[:6], "momo_bridge"})
+        self.assertEqual(props["agora_sos_eos"]["end_of_speech"]["mode"], "semantic")
+        self.assertFalse(props["aligned_periodic_asr"]["dump"])
+        self.assertEqual(props["agora_rtc"]["subscribe_remote_stream_ids"], [123])
+        routes = {r["extension"]: r for r in value["connections"]}
+        self.assertEqual({x["name"] for x in routes["agora_sos_eos"]["cmd"]}, {"mmeos_eval", "llm_sos"})
 
 
 class ReplayTests(unittest.TestCase):
