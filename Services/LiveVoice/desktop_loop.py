@@ -43,6 +43,7 @@ class Turn:
     progress_text: str = ""
     verified_chat: dict | None = None
     pending_send: PendingSend | None = None
+    pending_body: str = ""
     scroll_direction: str = ""
     scroll_count: int = 0
     pending_contact: ContactCandidate | None = None
@@ -101,6 +102,9 @@ class BrowseTurns:
                 previous.pending_contact = None
                 turn.pending_send = previous.pending_send
                 previous.pending_send = None
+                if previous.status == "clarify":
+                    turn.pending_body, previous.pending_body = previous.pending_body, ""
+                    turn.revision = previous.revision
                 turn.history = previous.history
                 if previous.goal:
                     status = previous.status

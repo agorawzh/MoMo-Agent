@@ -21,6 +21,8 @@ computer 和 browse 必须给 goal，完整、简短、可直接执行。只在�
 例如打开 Outlook 后说给某人发邮件，应沿用 Outlook。没有明确要求发送只能起草；改口只存草稿就去掉发送。
 在即时通讯应用给指定联系人发消息时，仍用 computer。额外返回 recipient 和 message，分别逐字摘录用户说的姓名和完整正文。deliver 仅在用户明确要求发送时为 true，草稿为 false。
 用户说“给他/她发”且最近任务含 verified_chat 时，recipient 填 @previous。明确说发给当前打开聊天框的人时填 @current。指定真实姓名时优先用用户本轮明确说出的姓名。
+用户补充“现在打开的聊天框”是在回答上轮收件人追问。沿用上轮明确要求发送的正文，recipient 填 @current，不再追问正文。连续追问中出现改口，以最新明确原话为准。不得根据近音猜测姓名。
+国际象棋移动兵时，goal 保留用户说出的编号、左右方向、步数和格位，不推测缺失的棋子编号。
 “一条来自某某的测试消息”可直接以“来自某某的测试消息”为正文。用户补充收件人时沿用最近明确交代且尚未发送的原文。只能根据用户的发送指令设置 deliver。
 追问正文后，去掉“嗯，就说”等引导词，保留后面全部原话（包括数量词），不得概括或改写。收件人和正文也写进 goal。
 口述邮箱中有同音中文或地址不完整时，用 clarify，missing 为 address。禁止猜测邮箱拼写，补充正确地址后再结合上文恢复任务。
@@ -122,6 +124,7 @@ def decide(http, messages, context, tasks, tools):
         raise ValueError("Expected a voice decision")
     # Only the validated fields below may create an executable or resumable message.
     choice.pop("delivery", None)
+    choice.pop("pending_body", None)
     action = choice.get("action")
     if "desktop_observation" in context and action not in ("chat", "observe", "clarify", "computer", "browse"):
         raise ValueError("Observation cannot authorize a new action")
@@ -141,7 +144,10 @@ def decide(http, messages, context, tasks, tools):
             if recipient in ("@previous", "他", "她", "对方"):
                 peer = tasks[-1].get("verified_chat") if tasks else None
                 if not peer:
-                    return {"action": "clarify", "missing": "recipient"}
+                    result = {"action": "clarify", "missing": "recipient"}
+                    if delivery["deliver"] and body in payload["current"] and re.search("发给|发送|发一?条|发消息", payload["current"]):
+                        result["pending_body"] = body
+                    return result
                 delivery.update(recipient=peer["title"], chat_app=peer["app"], current_only=True)
             elif recipient == "@current":
                 if not re.search(r"(当前|现在|这个|正在|打开的).{0,12}(聊天|会话|单聊|对话)", payload["current"]):
@@ -164,6 +170,13 @@ def decide(http, messages, context, tasks, tools):
             return {"action": "clarify", "missing": "address"}
         if choice.get("missing") not in QUESTIONS:
             raise ValueError("Unknown clarification")
+        if choice["missing"] == "recipient":
+            explicit = re.fullmatch(
+                r"(?:嗯|啊|好|请|帮我|[，。\s])*给(?:他|她|对方)发(?:送)?(?:一条)?(?:测试)?消息[，。\s]*"
+                r"(?:(?:测试)?消息的)?(?:文本是|内容是|正文是|就说|说)[，,：:\s]*(.+)",
+                payload["current"])
+            if explicit:
+                choice["pending_body"] = explicit[1]
     elif action not in ("chat", "observe", "confirm", "inspect", "pause", "resume", "progress",
                         "review", "select", "cancel_review"):
         raise ValueError("Unknown voice decision")

@@ -70,7 +70,7 @@ def matches_contact(title, recipient):
     return bool(alias and alias[1] == expected)
 
 
-def message_screen(http, image, task, timeout, frontmost=""):
+def message_screen(http, image, task, timeout, frontmost="", composer=None):
     target = {"recipient": task["recipient"], "message": task["message"]}
     if task.get("current_only"):
         if frontmost.casefold() not in CHAT_APPS or task.get("chat_app", frontmost) != frontmost:
@@ -111,10 +111,14 @@ def message_screen(http, image, task, timeout, frontmost=""):
         task["bound_title"] = title
         if not isinstance(screen.get("draft"), str) or type(screen.get("sent")) is not bool:
             raise TaskBlocked("还没看清输入框和聊天记录，我先停下了。")
+        if composer and composer.get("empty") == "true":
+            screen["draft"] = ""
+        elif composer and composer.get("empty") == "false" and not screen["draft"]:
+            raise TaskBlocked("输入框里已有文字，未能确认内容，我先停下了。")
         if screen["sent"] and not task.get("submitted"):
             raise TaskBlocked("窗口里已有相同的消息，我没有重复发送。")
         if screen.get("draft") and screen["draft"].rstrip("。") != task["message"].rstrip("。"):
-            raise TaskBlocked("输入框里有其他内容，我先停下了。")
+            raise TaskBlocked("输入框里有其他内容。要清空它，可以说“清空当前输入框”。")
     return screen
 
 
@@ -301,7 +305,32 @@ def decision_image(frame):
     return image
 
 
+def clear_composer_command(editor, focus, task):
+    if not editor:
+        raise TaskBlocked("没有确认当前聊天的输入框。")
+    if editor["empty"] == "true":
+        task["verified"] = True
+        return "done 当前输入框已清空。"
+    if task.get("clearing"):
+        raise TaskBlocked("输入框尚未清空，我先停下了。")
+    if editor["focused"] != "true" or focus != "text_area":
+        return "click " + editor["point"]
+    task["clearing"] = True
+    return "press cmd+a\npress delete"
+
+
 def commands(http, event, task, timeout, *, before_scroll=None):
+    targets = event.get("targets") or {}
+    if task.get("pawn_move") or ("board" in targets and not task.get("recipient")):
+        move = pawn_command(targets, task)
+        if move:
+            return move
+    if not task.get("recipient") and (task.get("clearing") or targets.get("composer")):
+        spoken = task["goal"].split("\n本轮原话：")[-1].strip()
+        spoken = re.sub(r"[，。\s]", "", spoken)
+        field = r"(?:当前|这个)?(?:聊天|消息)?输入框[里中的]*(?:内容|文字)?"
+        if re.fullmatch(rf"(?:请|帮我)*(?:(?:删除|清空|清除){field}|把{field}(?:删掉|删除|清空|清除))", spoken):
+            return clear_composer_command(targets.get("composer"), event.get("focus"), task)
     deadline = time.monotonic() + timeout
     previous = event.get("previous")
     if event.get("image_uuid") or (previous and previous.get("image_uuid")):
@@ -387,7 +416,8 @@ def decide_commands(http, event, task, timeout, before_scroll):
             "DIR 使用 scroll_direction 的值，N 是一次动作的滚轮刻度。次数由执行器控制。"
         )
     if task.get("recipient"):
-        screen = message_screen(http, request[1]["content"][0], task, timeout, frontmost)
+        composer = (event.get("targets") or {}).get("composer")
+        screen = message_screen(http, request[1]["content"][0], task, timeout, frontmost, composer)
         task["screen"] = screen
         task["search_shortcut"] = frontmost.casefold() in ("企业微信", "wecom", "wework")
         if task.get("submitted"):
@@ -402,7 +432,19 @@ def decide_commands(http, event, task, timeout, before_scroll):
                 raise TaskBlocked("没有看到匹配的搜索结果，请检查搜索栏里的姓名。")
             task["results_waited"] = True
             return "wait 500"
+        if (composer and composer["focused"] == "true" and event.get("focus") == "text_area"
+                and screen["view"] == "chat" and task.get("composed") and screen["draft"]
+                and task["deliver"] and not screen["sent"]):
+            return "press return"
         if screen["view"] == "chat" and not screen["draft"]:
+            if composer and composer.get("empty") == "true":
+                if task.get("composed"):
+                    raise TaskBlocked("还没确认刚才的输入结果，暂时停止。")
+                if composer.get("focused") == "true" and event.get("focus") == "text_area":
+                    return "type " + task["message"]
+                x, y = map(int, composer["point"].split(","))
+                screen["bbox_2d"] = [x - 1, y - 1, x + 1, y + 1]
+                return f"click {x},{y}"
             box = screen.get("bbox_2d")
             if not box_center(box) or box[2] - box[0] < 110:
                 remaining = deadline - time.monotonic()
@@ -509,6 +551,60 @@ def stream(calls, http, call, turn, context, mode):
             yield text
 
     return read()
+
+
+def pawn_command(targets, task):
+    """Map an explicit pawn request to hit-tested Chess squares. Never replay a drag."""
+    pieces = targets.get("pieces", {})
+    if task.get("pawn_move"):
+        source, destination, piece = task["pawn_move"]
+        if pieces.get(source) == "" and pieces.get(destination) == piece:
+            task["verified"] = True
+            return f"done 已从 {source} 走到 {destination}。"
+        if not task.get("checked_move"):
+            task["checked_move"] = True
+            return "wait 500"
+        raise TaskBlocked("没有核实兵的落点，我先停下了。")
+    goal = task["goal"].split("\n本轮原话：")[0]
+    if not re.search(r"兵|卒|pawn", goal, re.I) or not re.search(r"前|走|移|进|推", goal):
+        return None
+    step = re.search(r"(?:前|进|走|移|推)[移动走进了向前，,\s]*([一二两12])(?:个|格|步|[。，！]|$)", goal)
+    ordinal = re.search(r"第\s*([一二三四五六七八1-8])\s*(?:个|颗|枚|只|列)?\s*(?:的)?(?:小?兵|卒)", goal)
+    square = re.search(r"(?<![a-z])([a-h][2-7])", goal.lower())
+    if not step or not (ordinal or square):
+        raise TaskBlocked("请说清哪一个兵和步数，比如“最左边第一个兵向前走两格”。")
+    side = targets["board"].get("turn")
+    if side not in ("white", "black"):
+        raise TaskBlocked("还没有确认轮到哪一方走棋。")
+    white = side == "white"
+    if ("黑兵" in goal and white) or ("白兵" in goal and not white):
+        raise TaskBlocked("还没有轮到指定的一方走棋。")
+    home, direction = (2, 1) if white else (7, -1)
+    points = targets["points"]
+    if square:
+        source = square[1]
+    else:
+        digit = ordinal[1]
+        index = int(digit) - 1 if digit.isdigit() else "一二三四五六七八".index(digit)
+        rank = [file + str(home) for file in "abcdefgh"]
+        if not all(cell in points for cell in rank):
+            raise TaskBlocked("没看清完整的一排兵，请把棋盘移到屏幕中间。")
+        rank.sort(key=lambda cell: int(points[cell].split(",")[0]), reverse="右" in goal)
+        source = rank[index]
+    piece = pieces.get(source, "")
+    if piece.casefold() not in (("白兵", "white pawn") if white else ("黑兵", "black pawn")):
+        raise TaskBlocked("指定格没有当前一方的兵，请重新指定。")
+    count = 1 if step[1] in ("1", "一") else 2
+    if count == 2 and int(source[1]) != home:
+        raise TaskBlocked("这枚兵已经离开起始位置，只能向前走一格。")
+    for distance in range(1, count + 1):
+        destination = source[0] + str(int(source[1]) + direction * distance)
+        if pieces.get(destination) != "":
+            raise TaskBlocked("前方棋格不可用，请换一步。")
+    if source not in points or destination not in points:
+        raise TaskBlocked("没有核实棋格位置，请把棋盘完整显示出来。")
+    task["pawn_move"] = (source, destination, piece)
+    return f"drag {points[source]} {points[destination]}"
 
 
 def correct_contact_focus(text, goal, event, recent):

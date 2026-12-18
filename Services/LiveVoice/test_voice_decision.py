@@ -137,6 +137,22 @@ class VoiceDecisionTests(unittest.TestCase):
         self.assertFalse(voice_decision.continue_send("不要继续发送"))
         self.assertFalse(voice_decision.continue_send("继续发送给别人"))
 
+    def test_current_chat_reply_keeps_body_for_one_question_only(self):
+        reply = self.route("给他发送一条测试消息，消息的文本是，明天见。",
+                           {"action": "clarify", "missing": "recipient", "pending_body": "untrusted"})
+        self.assertIn("发给谁", reply["text"])
+        self.model.reset_mock()
+        reply = self.route("OK, 你现在打开的聊天框。", {})
+        self.assertIn("chunks", reply)
+        self.assertEqual(self.turn.delivery, {"recipient": "@current", "current_only": True,
+                                             "deliver": True, "message": "明天见。"})
+        self.model.assert_not_called()
+
+    def test_new_share_cannot_use_old_recipient_reply(self):
+        self.route("给他发消息说周五见", {"action": "clarify", "missing": "recipient"})
+        self.assertIsNone(self.route("当前聊天框", {"action": "chat"}, revision="new"))
+        self.assertFalse(self.turn.delivery)
+
     def test_private_clarification_explains_grant_and_does_not_queue_an_unknown_recipient(self):
         result = self.route("发给当前聊天框的人", {"action": "clarify", "missing": "recipient"}, revision=None)
         self.assertIn("跨应用操作", result["text"])

@@ -164,6 +164,13 @@ def route_turn(calls, call, messages, context, turn, offered):
     }
     if tools["steer"]:
         context["running_goal"] = active.goal
+    body, turn.pending_body = turn.pending_body, ""
+    if (body and tools["computer"] and revision == turn.revision
+            and re.fullmatch(r"(?:OK|好的?|嗯|啊)?[，,\s]*(?:发给)?(?:你)?(?:现在|当前|正在|这个)(?:打开)?的?(?:聊天框|对话框|会话)[。！!\s]*", question, re.I)):
+        turn.goal = "将已交代的消息发送到当前打开的单聊"
+        turn.delivery = {"recipient": "@current", "current_only": True, "message": body, "deliver": True}
+        turn.computer = True
+        return start_computer(calls, call, turn, context, "start")
     pending, turn.pending_send = turn.pending_send, None
     if pending and voice_decision.continue_send(question):
         if time.monotonic() >= pending.expires:
@@ -222,6 +229,9 @@ def route_turn(calls, call, messages, context, turn, offered):
     if action == "clarify":
         turn.goal = question
         turn.status = "clarify"
+        turn.pending_body = choice.get("pending_body", "") if tools["computer"] else ""
+        if turn.pending_body:
+            turn.revision = revision
         turn.answer = voice_decision.QUESTIONS[choice["missing"]]
         if not tools["computer"] and choice["missing"] in ("recipient", "content", "recipient_content", "address"):
             turn.answer = "还没有发送。请先在通话页共享 Mac 整屏，允许跨应用操作，再告诉我要发给谁、发什么。"
