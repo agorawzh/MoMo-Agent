@@ -734,5 +734,8 @@ if __name__ == "__main__":
             "tts_voice": os.environ["BYTEDANCE_TTS_VOICE_TYPE"],
         }
         server.calls = Calls(os.environ, os.environ["STATE_DIRECTORY"])
+        if os.environ.get("MOMO_TEN_URL") and os.environ.get("MOMO_TEN_KEY"):
+            from realtime.ten import TenEngine
+            server.calls.engines["pipecat"] = TenEngine(server.calls, server.config)
         threading.Thread(target=server.calls.maintain, daemon=True).start()
         server.serve_forever()
