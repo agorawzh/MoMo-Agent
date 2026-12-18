@@ -391,9 +391,13 @@ class Handler(BaseHTTPRequestHandler):
                     or not all(isinstance(s, str) and s.strip() for s in q)
                 ):
                     raise ValueError
-                result = self.server.archive.context(call, q)
+                result = {}
                 if body.get("window_status"):
                     result["window_access"], result["window_revision"] = window_access(data, call, result)
+                    if result["window_access"] == "shared":
+                        # Sharing applies to every turn, including chat. Keep the gateway's sources contract.
+                        return self.send(200, dict(result, sources=[]))
+                result.update(self.server.archive.context(call, q))
             elif self.path == "/history":
                 entries = body["contents"]
                 if not isinstance(entries, list) or not all(
