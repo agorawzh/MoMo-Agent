@@ -1,5 +1,27 @@
 import AppKit
 
+/// Count tool batches since the last observed effect, independently of the log's step number.
+struct StepBudget {
+    private(set) var used = 0
+
+    mutating func admit(limit: Int) -> Bool {
+        guard used < limit else { return false }
+        used += 1
+        return true
+    }
+
+    mutating func observe(_ batch: BatchResult, before: Frame, after: Frame, focus: (x: Double, y: Double)?) {
+        guard batch.touchedDesktop, !batch.failed,
+              before.displayID == after.displayID, before.bounds == after.bounds,
+              after.capturedAt > before.capturedAt else { return }
+        let appChanged = before.frontPID != nil && after.frontPID != nil && before.frontPID != after.frontPID
+        let region = focus.map { FrameDiff.region(around: $0.x, $0.y) } ?? CGRect(x: 0, y: 0, width: 1000, height: 1000)
+        if appChanged || (FrameDiff.change(before, after, region: region) ?? 0) >= 1.5 {
+            used = 0
+        }
+    }
+}
+
 /// The OpenDive agent loop over the host LiveTransport:
 /// screenshot → model calls computer(commands) → lines run in order → new screenshot
 /// and per-line results go back as the tool response → … → `done`.
@@ -11,6 +33,7 @@ import AppKit
         public var shareStartingDisplayOnly = UserDefaults.standard.bool(forKey: "shareStartingDisplayOnly")
         public var shareStartingAppOnly = UserDefaults.standard.bool(forKey: "shareStartingAppOnly")
         public var maxSteps = 60
+        public var renewStepsOnProgress = false
         /// Pause after desktop actions before the next screenshot (menus, page loads, animations).
         /// Play the model's voice. Off by default: replies appear as captions only.
         public var voiceReplies = UserDefaults.standard.bool(forKey: "voiceReplies")
@@ -440,6 +463,7 @@ import AppKit
         var refreshes = 0
         rejectedBeforeExecution = false
         var step = 0, nudges = 0, connected = false, invalidFrames = 0
+        var budget = StepBudget()
         var speech = ""
         var calledThisTurn = false
         var lastFrameSent = Date.distantPast
@@ -586,7 +610,11 @@ import AppKit
                 step += 1
                 log.event("reply", ["step": step, "commands": commands, "speech": speech])
                 speech = ""
-                guard step <= settings.maxSteps else { return fail(gen, "Stopped after \(settings.maxSteps) steps.") }
+                guard budget.admit(limit: settings.maxSteps) else {
+                    return fail(gen, settings.renewStepsOnProgress
+                                ? "连续 \(settings.maxSteps) 步未检测到进展，已停止操作。"
+                                : "Stopped after \(settings.maxSteps) steps.")
+                }
                 guard let current = frame else { return }
                 var batch = BatchResult()
                 let validObservation = state.accepts(issued, observationID: observationID, frame: current)
@@ -695,6 +723,7 @@ import AppKit
                         live.respond(id: id, output: "Task finished: \(finished). Tell the user the result in one short sentence, then wait for their next request.", frame: nil)
                         state.interrupt() // A new voice request needs a fresh observation.
                         step = 0
+                        budget = StepBudget()
                         emit(gen, .said(finished))
                         emit(gen, .listening)
                         continue
@@ -706,6 +735,9 @@ import AppKit
                 let settleStart = Date()
                 guard let next = await settled(after: batch, around: executor.focus, capture: { await capture(prepare: false) }) else { return }
                 if state.cancelled.contains(id) { continue }
+                if settings.renewStepsOnProgress, validObservation, state.accepts(issued) {
+                    budget.observe(batch, before: current, after: next, focus: executor.focus)
+                }
                 log.event("settled", ["step": step, "ms": Int(Date().timeIntervalSince(settleStart) * 1000), "bytes": next.jpeg.count])
                 frame = next
                 var effect = ""

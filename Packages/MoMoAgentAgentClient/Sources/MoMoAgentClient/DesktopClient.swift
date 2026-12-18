@@ -43,6 +43,7 @@ public struct DesktopInput: Encodable, Sendable {
 
 public struct VoiceWindowReply: Decodable, Sendable {
     public let status: String
+    public let leaseSeconds: Int?
     public let app: String?
     public let title: String?
     public let scope: String?

@@ -15,6 +15,7 @@ final class VoiceWindow {
     private var wholeDisplay = false
     private var epoch = -1
     private var expires = ContinuousClock.now
+    private static let leaseSeconds = 120
     private var confirmed = false
     private var canNavigate = false
     private var canBrowse = false
@@ -291,6 +292,16 @@ final class VoiceWindow {
             _ = await pending?.value
             return ["status": "paused"]
         }
+        if action == "share_heartbeat" {
+            guard token == revision, confirmed else { return ["status": "private"] }
+            guard current["epoch"] as? Int == epoch, WindowText.unlocked,
+                  !wholeDisplay || CGPreflightScreenCaptureAccess() else {
+                clear()
+                return ["status": "private"]
+            }
+            expires = .now.advanced(by: .seconds(Self.leaseSeconds))
+            return ["status": computer?.direct == true ? "active" : canNavigate ? "shared_navigation" : "paused"]
+        }
         if action == "computer_status" {
             guard token == revision, confirmed else { return ["status": "private"] }
             return ["status": computer?.direct == true ? "active" : "paused"]
@@ -350,13 +361,14 @@ final class VoiceWindow {
                 }
             }
             if canNavigate || !wholeDisplay { prepareWebContent() }
-            expires = .now.advanced(by: .seconds(120))
+            expires = .now.advanced(by: .seconds(Self.leaseSeconds))
         }
         if let computer {
-            return ["status": computer.direct ? "shared_direct" : "shared_computer", "app": "Mac · 跨应用", "scope": "display"]
+            return ["status": computer.direct ? "shared_direct" : "shared_computer", "app": "Mac · 跨应用",
+                    "scope": "display", "leaseSeconds": Self.leaseSeconds]
         }
         return ["status": canNavigate ? "shared_navigation" : "shared", "app": window?.app ?? "Mac 整屏",
-                "scope": wholeDisplay ? "display" : "window"]
+                "scope": wholeDisplay ? "display" : "window", "leaseSeconds": Self.leaseSeconds]
     }
 }
 

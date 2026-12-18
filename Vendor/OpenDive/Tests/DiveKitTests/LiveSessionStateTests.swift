@@ -2,6 +2,30 @@ import XCTest
 @testable import DiveKit
 
 final class LiveSessionStateTests: XCTestCase {
+    func testStepBudgetExtendsOnlyForSuccessfulActionsWithNewEvidence() {
+        let bounds = CGRect(x: 0, y: 0, width: 100, height: 100)
+        func frame(_ n: Int) -> Frame {
+            Frame(jpeg: Data(), pixelSize: bounds.size, bounds: bounds, displayID: 1,
+                  capturedAt: Double(n), frontPID: Int32(n + 1))
+        }
+        var budget = StepBudget()
+        var action = BatchResult()
+        action.touchedDesktop = true
+        for n in 0..<120 {
+            XCTAssertTrue(budget.admit(limit: 60))
+            budget.observe(action, before: frame(n), after: frame(n + 1), focus: nil)
+        }
+        var failed = action
+        failed.results.append(LineResult(line: "click 100,100", ok: false, note: nil))
+        for _ in 0..<60 {
+            XCTAssertTrue(budget.admit(limit: 60))
+            budget.observe(BatchResult(), before: frame(1), after: frame(2), focus: nil)
+            budget.observe(action, before: frame(1), after: frame(1), focus: nil)
+            budget.observe(failed, before: frame(1), after: frame(2), focus: nil)
+        }
+        XCTAssertFalse(budget.admit(limit: 60))
+    }
+
     @MainActor func testCallsAreBoundToObservationAndIntent() async {
         let state = LiveSessionState()
         state.observed()
