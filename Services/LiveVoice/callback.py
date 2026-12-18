@@ -164,6 +164,19 @@ def route_turn(calls, call, messages, context, turn, offered):
     }
     if tools["steer"]:
         context["running_goal"] = active.goal
+    pending, turn.pending_send = turn.pending_send, None
+    if pending and voice_decision.continue_send(question):
+        if time.monotonic() >= pending.expires:
+            return {"text": "刚才的发送请求已过期，请重新说收件人和内容。"}
+        if not tools["computer"]:
+            turn.pending_send = pending
+            return {"text": voice_decision.SHARE_TO_SEND}
+        turn.computer = True
+        turn.revision = revision
+        turn.goal = pending.goal
+        turn.delivery = pending.delivery.copy()
+        journal.event("message_regrant")
+        return start_computer(calls, call, turn, context, "start")
     candidate, turn.pending_contact = turn.pending_contact, None
     if candidate and voice_decision.confirms_contact(question):
         if not tools["computer"] or candidate.revision != revision or time.monotonic() >= candidate.expires:
@@ -210,6 +223,8 @@ def route_turn(calls, call, messages, context, turn, offered):
         turn.goal = question
         turn.status = "clarify"
         turn.answer = voice_decision.QUESTIONS[choice["missing"]]
+        if not tools["computer"] and choice["missing"] in ("recipient", "content", "recipient_content", "address"):
+            turn.answer = "还没有发送。请先在通话页共享 Mac 整屏，允许跨应用操作，再告诉我要发给谁、发什么。"
         return {"text": turn.answer}
     if action == "pause":
         if active:
@@ -262,6 +277,10 @@ def route_turn(calls, call, messages, context, turn, offered):
     if not tools["computer"]:
         if action == "browse":
             return {"text": "请先在通话页共享 Mac 整屏，选择允许连续浏览。"}
+        delivery = choice.get("delivery")
+        if delivery and delivery["deliver"] and delivery["recipient"] != "@current":
+            turn.pending_send = desktop_loop.PendingSend(goal, delivery.copy(), time.monotonic() + 120)
+            return {"text": voice_decision.SHARE_TO_SEND}
         return {"text": "请先在通话页共享 Mac 整屏，选择允许跨应用操作。"}
     if action != "resume" and goal != question:
         goal = f"任务：{goal}\n本轮原话：{question}"

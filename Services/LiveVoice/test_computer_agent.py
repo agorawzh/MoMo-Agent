@@ -257,6 +257,29 @@ class ComputerAgentTests(unittest.TestCase):
             with self.assertRaises(computer_agent.TaskBlocked):
                 computer_agent.grounded_command("click 128,99", screen, dict(task, **change))
 
+    def test_account_suffix_may_be_displayed_but_never_substitutes_for_a_name(self):
+        self.assertTrue(computer_agent.matches_contact("林舟 (LinZhou)", "林舟"))
+        self.assertTrue(computer_agent.matches_contact("林舟（LinZhou）", "林舟 (LinZhou)"))
+        for title in ("林洲 (LinZhou)", "林舟 (8)", "林舟（群聊）", "林舟工作群", "林舟 (Another)"):
+            self.assertFalse(computer_agent.matches_contact(title, "林舟 (LinZhou)"))
+        self.assertFalse(computer_agent.matches_contact("林舟 (8)", "林舟"))
+        self.assertFalse(computer_agent.matches_contact("林洲 (LinZhou)", "林舟"))
+
+    @patch("computer_agent.model")
+    def test_current_chat_requires_single_recipient_and_stays_bound(self, model):
+        task = dict(recipient="@current", current_only=True, message="周五见", deliver=True)
+        chat = dict(view="chat", title="林舟 (LinZhou)", matches=1, draft="", sent=False, single_chat=True)
+        model.return_value = {"content": json.dumps(chat)}
+        computer_agent.message_screen(None, {}, task, 2, "企业微信")
+        self.assertEqual(task["recipient"], chat["title"])
+        for change in (dict(single_chat=False), dict(view="search"), dict(title="林舟 (Another)"),
+                       dict(title="林洲 (LinZhou)")):
+            model.return_value = {"content": json.dumps(dict(chat, **change))}
+            with self.assertRaises(computer_agent.TaskBlocked):
+                computer_agent.message_screen(None, {}, task, 2, "企业微信")
+        with self.assertRaises(computer_agent.TaskBlocked):
+            computer_agent.message_screen(None, {}, task, 2, "微信")
+
     @patch("computer_agent.model")
     def test_contact_row_verifier_reads_the_actual_click_without_name_hint(self, model):
         image = BytesIO()

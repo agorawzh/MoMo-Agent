@@ -7,6 +7,7 @@ import queue
 import re
 import threading
 import time
+import unicodedata
 from http.client import IncompleteRead
 from urllib.error import HTTPError
 
@@ -43,11 +44,37 @@ bbox_2d 为当前应定位的目标区域 [左,上,右,下]，相对整幅截图
 结果页只统计“联系人/同事/成员”分组中的精确姓名。排除文档、文件、群聊、聊天记录和搜索建议，即使标题包含姓名。
 results 的框只框联系人姓名文字，不要包含下一行或整个分组。只有文档命中时返回 missing。
 联系人的聊天窗口已经打开时，以右侧单聊顶部姓名为准。刚点过联系人时请检查会话是否打开，不能从搜索栏推断会话标题。
-frontmost_app 是 Mac 识别的前台应用。当前聊天对象不匹配时请找左侧联系人搜索框，选择 search。窗口可能只占屏幕一部分，坐标仍以整个截图为准。"""
+frontmost_app 是 Mac 识别的前台应用。当前聊天对象不匹配时请找左侧联系人搜索框，选择 search。窗口可能只占屏幕一部分，坐标仍以整个截图为准。
+title 必须照录右侧聊天顶部完整标题，保留括号内账号。只有明确的个人单聊才返回 single_chat=true。群聊、搜索结果、联系人卡片或不确定时返回 false。
+current_only 为 true 时只读取当前单聊，禁止切换或搜索。当 recipient 为 @current 时，根据当前单聊标题识别收件人。"""
+
+
+CHAT_APPS = {"企业微信", "wecom", "wework", "微信", "wechat"}
+
+
+def matches_contact(title, recipient):
+    """Compare the full name, allowing a displayed Latin account suffix."""
+    if not isinstance(title, str) or not title.strip():
+        return False
+
+    def normalize(value):
+        value = unicodedata.normalize("NFC", value.strip())
+        return re.sub(r"\s*[（(]", "(", value).replace("）", ")")
+
+    displayed = normalize(title)
+    expected = normalize(recipient)
+    if displayed == expected:
+        return True
+    alias = re.fullmatch(r"(.+?)\s*\(([A-Za-z][A-Za-z0-9_.-]*)\)", displayed)
+    return bool(alias and alias[1] == expected)
 
 
 def message_screen(http, image, task, timeout, frontmost=""):
     target = {"recipient": task["recipient"], "message": task["message"]}
+    if task.get("current_only"):
+        if frontmost.casefold() not in CHAT_APPS or task.get("chat_app", frontmost) != frontmost:
+            raise TaskBlocked("当前应用已变化，请把目标单聊放到前台。")
+        target["current_only"] = True
     if frontmost:
         target["frontmost_app"] = frontmost
     reply = model(http, [
@@ -58,6 +85,8 @@ def message_screen(http, image, task, timeout, frontmost=""):
     if isinstance(screen, dict) and isinstance(screen.get("json"), dict) and "view" not in screen:
         screen = screen["json"]
     view = screen["view"]
+    if task.get("current_only") and (view != "chat" or screen.get("single_chat") is not True):
+        raise TaskBlocked("没有看清当前单聊，请打开要发送的聊天窗口。")
     if view not in ("search", "results", "chat", "ambiguous", "missing", "other"):
         raise TaskBlocked("没能看清联系人或会话，请把聊天窗口放到前台。")
     if type(screen.get("matches")) is not int:
@@ -69,8 +98,16 @@ def message_screen(http, image, task, timeout, frontmost=""):
     if view == "results" and screen.get("matches") != 1:
         raise TaskBlocked("我还没找到唯一匹配的联系人，请补充一下信息。")
     if view == "chat":
-        if screen.get("title") != task["recipient"]:
+        title = screen.get("title")
+        if screen.get("single_chat") is False or not isinstance(title, str) or not title.strip():
+            raise TaskBlocked("没有核实单聊标题，我先停下了。")
+        if task.get("current_only") and task["recipient"] == "@current":
+            task.update(recipient=title, chat_app=frontmost)
+        if not matches_contact(title, task["recipient"]):
             raise TaskBlocked("当前聊天窗口的姓名和收件人不一致，我先停下了。")
+        if not matches_contact(title, task.get("bound_title", title)):
+            raise TaskBlocked("聊天窗口已经切换，我先停下了。")
+        task["bound_title"] = title
         if not isinstance(screen.get("draft"), str) or type(screen.get("sent")) is not bool:
             raise TaskBlocked("还没看清输入框和聊天记录，我先停下了。")
         if screen["sent"] and not task.get("submitted"):
@@ -126,7 +163,7 @@ def verify_contact_row(http, jpeg, command, recipient, timeout, turn=None):
     if row.get("kind") in ("document", "group", "history") or re.search(
             r"文档|文件|群聊|记录|邮件|document|file|group|history", section, re.I):
         raise TaskBlocked("这一行看起来不是单人联系人，请切到联系人列表。")
-    if row.get("name") != recipient:
+    if not matches_contact(row.get("name"), recipient):
         raise TaskBlocked("这一行的姓名没有核对上，请确认联系人姓名。")
     contact_section = re.fullmatch(
         r"(?:联系人|同事|成员|通讯录|企业联系人|外部联系人|最近联系人|常用联系人|Contacts|Colleagues)(?:\s*[（(]\d+[）)])?",
@@ -174,6 +211,8 @@ def locate_navigation(http, event, goal, timeout):
 def grounded_command(text, screen, task):
     """Use the target's box on this frame, never a previous click or a pixel estimate."""
     view = screen["view"]
+    if task.get("current_only") and (view != "chat" or text.startswith("open ")):
+        raise TaskBlocked("当前单聊已经变化，我先停下了。")
     lines = text.replace("\\n", "\n").splitlines()
     if len(lines) != 1:
         # Only focus a search or empty composer. Discard queued typing and reobserve first.
@@ -222,6 +261,8 @@ def grounded_command(text, screen, task):
 
 def commands(http, event, task, timeout, *, before_scroll=None):
     deadline = time.monotonic() + timeout
+    apps = re.findall(r"^Frontmost app: (.+)\.$", event["context"], re.M)
+    frontmost = apps[-1] if apps else ""
     system = event["system"] + (
         "\n你是 MoMo，使用中文。只调用 computer。每批只做一项会改变焦点或状态的操作，然后观察结果。"
         "即使目标已经完成也要调用 computer，commands 写 done 加一句中文结果。"
@@ -261,6 +302,11 @@ def commands(http, event, task, timeout, *, before_scroll=None):
             "消息发送成功必须同时看到目标会话标题和新发出的匹配正文，没有失败或发送中标志。"
             "收件人重名、没有找到或无法确认发送结果时，state 分别为 ambiguous、missing、unconfirmed。"
         )
+        if frontmost.casefold() in CHAT_APPS:
+            request[0]["content"] += (
+                "若已明确打开个人单聊，额外返回 single_chat=true 和 chat_title，完整抄录当前单聊顶部标题，"
+                "保留括号内账号。群聊、搜索结果、联系人卡片或不确定时 single_chat=false。"
+            )
         if before_scroll:
             if before_scroll == event["jpeg"]:
                 return "done 没有看到页面移动，我先停下了。"
@@ -283,6 +329,9 @@ def commands(http, event, task, timeout, *, before_scroll=None):
         answer = check.get("answer")
         if not isinstance(answer, str) or not answer.strip():
             return "done 我没有足够依据确认这一步已完成。"
+        title = check.get("chat_title")
+        if frontmost.casefold() in CHAT_APPS and check.get("single_chat") is True and isinstance(title, str) and title.strip():
+            task["verified_chat"] = {"title": title.strip(), "app": frontmost}
         task["verified"] = True
         return "done " + " ".join(answer.replace("\\n", " ").split())[:300]
     if task.get("scroll_direction"):
@@ -293,8 +342,6 @@ def commands(http, event, task, timeout, *, before_scroll=None):
             "DIR 使用 scroll_direction 的值，N 是一次动作的滚轮刻度。次数由执行器控制。"
         )
     if task.get("recipient"):
-        apps = re.findall(r"^Frontmost app: (.+)\.$", event["context"], re.M)
-        frontmost = apps[-1] if apps else ""
         screen = message_screen(http, request[1]["content"][0], task, timeout, frontmost)
         task["screen"] = screen
         task["search_shortcut"] = frontmost.casefold() in ("企业微信", "wecom", "wework")
@@ -465,6 +512,8 @@ def run(calls, http, call, turn, context, mode):
             if status in ("finished", "failed", "stopped", "no_task", "busy", "private", "stale"):
                 terminal = True
                 turn.status = "unverified" if status == "finished" and task.get("verified") is False else status
+                if turn.status == "finished":
+                    turn.verified_chat = task.get("verified_chat")
                 if task.get("recipient"):
                     journal.event("message_outcome", status=turn.status, steps=steps)
                 turn.answer = event.get("answer") or {
@@ -524,6 +573,9 @@ def run(calls, http, call, turn, context, mode):
                         journal.event("navigation_relocated")
             if task.get("recipient"):
                 view = task["screen"]["view"]
+                if task.get("current_only") and view == "chat":
+                    turn.delivery.update(recipient=task["recipient"], chat_app=task["chat_app"],
+                                         bound_title=task["bound_title"])
                 if turn.confirmed_contact and not task.get("selected") and view != "results":
                     raise TaskBlocked("刚才的联系人列表已经变化，请重新指定联系人。")
                 verb = text.split()[0].lower()

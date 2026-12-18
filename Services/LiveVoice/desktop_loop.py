@@ -18,6 +18,13 @@ class ContactCandidate:
     expires: float
 
 
+@dataclass(frozen=True)
+class PendingSend:
+    goal: str
+    delivery: dict
+    expires: float
+
+
 @dataclass
 class Turn:
     operation: str
@@ -34,6 +41,8 @@ class Turn:
     delivery: dict = field(default_factory=dict)
     resume_delivery: dict = field(default_factory=dict)
     progress_text: str = ""
+    verified_chat: dict | None = None
+    pending_send: PendingSend | None = None
     scroll_direction: str = ""
     scroll_count: int = 0
     pending_contact: ContactCandidate | None = None
@@ -90,6 +99,8 @@ class BrowseTurns:
                     previous.cancelled.set()
                 turn.pending_contact = previous.pending_contact
                 previous.pending_contact = None
+                turn.pending_send = previous.pending_send
+                previous.pending_send = None
                 turn.history = previous.history
                 if previous.goal:
                     status = previous.status
@@ -98,6 +109,8 @@ class BrowseTurns:
                     turn.history = previous.history[-2:] + [{
                         "goal": previous.goal, "status": status, "answer": previous.answer[:400],
                     }]
+                    if status == "finished" and previous.verified_chat:
+                        turn.history[-1]["verified_chat"] = previous.verified_chat
                 if previous.computer and previous.status in ("working", "failed"):
                     turn.resume_goal = previous.goal
                     turn.resume_revision = previous.revision
@@ -143,6 +156,8 @@ class BrowseTurns:
                 if latest and latest is not turn and not latest.goal:
                     latest.history = [row for row in latest.history if row["goal"] != turn.goal][-2:]
                     latest.history.append({"goal": turn.goal, "status": turn.status, "answer": turn.answer[:400]})
+                    if turn.status == "finished" and turn.verified_chat:
+                        latest.history[-1]["verified_chat"] = turn.verified_chat
                     latest.answer = turn.answer
 
     def close(self, call):

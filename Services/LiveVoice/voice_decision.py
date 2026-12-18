@@ -20,6 +20,8 @@ computer 明确让你操作电脑、打开应用、点击、输入、写邮件�
 computer 和 browse 必须给 goal，完整、简短、可直接执行。只在用户明确要求操作时交办，沿用上文明确的应用、对象和内容，保留限制。
 例如打开 Outlook 后说给某人发邮件，应沿用 Outlook。没有明确要求发送只能起草；改口只存草稿就去掉发送。
 在即时通讯应用给指定联系人发消息时，仍用 computer。额外返回 recipient 和 message，分别逐字摘录用户说的姓名和完整正文。deliver 仅在用户明确要求发送时为 true，草稿为 false。
+用户说“给他/她发”且最近任务含 verified_chat 时，recipient 填 @previous。明确说发给当前打开聊天框的人时填 @current。指定真实姓名时优先用用户本轮明确说出的姓名。
+“一条来自某某的测试消息”可直接以“来自某某的测试消息”为正文。用户补充收件人时沿用最近明确交代且尚未发送的原文。只能根据用户的发送指令设置 deliver。
 追问正文后，去掉“嗯，就说”等引导词，保留后面全部原话（包括数量词），不得概括或改写。收件人和正文也写进 goal。
 口述邮箱中有同音中文或地址不完整时，用 clarify，missing 为 address。禁止猜测邮箱拼写，补充正确地址后再结合上文恢复任务。
 clarify 用户想交办但缺少关键对象、收件人、要说的内容或指代不清。missing 取 recipient、content、recipient_content、target、goal 之一。
@@ -67,6 +69,14 @@ def unchanged_resume(question):
         question.strip()))
 
 
+SHARE_TO_SEND = "跨应用授权已结束，消息还没发。请重新共享 Mac 整屏，允许跨应用操作，再说「继续发送」。"
+
+
+def continue_send(question):
+    text = re.sub(r"[\s，。！,.!]", "", question)
+    return bool(re.fullmatch(r"(?:好|好的|那|请|你|帮我)*(?:继续|现在|重新)发(?:送)?(?:刚才的?|那条|这条|消息|吧)*", text))
+
+
 QUESTIONS = {
     "address": "邮箱地址没听清。请逐个拼读邮箱和域名，或者说出 Outlook 里的联系人全名。",
     "recipient": "要发给谁？",
@@ -110,6 +120,8 @@ def decide(http, messages, context, tasks, tools):
         choice = choice["json"]
     if not isinstance(choice, dict):
         raise ValueError("Expected a voice decision")
+    # Only the validated fields below may create an executable or resumable message.
+    choice.pop("delivery", None)
     action = choice.get("action")
     if "desktop_observation" in context and action not in ("chat", "observe", "clarify", "computer", "browse"):
         raise ValueError("Observation cannot authorize a new action")
@@ -122,12 +134,24 @@ def decide(http, messages, context, tasks, tools):
         if action in ("computer", "steer") and "recipient" in choice:
             utterances = [m["content"] for m in payload["history"] if m["role"] == "user"]
             utterances.append(payload["current"])
-            for field, missing in (("recipient", "recipient"), ("message", "content")):
-                value = choice.get(field)
-                if not isinstance(value, str) or not value.strip() or not any(value in u for u in utterances):
-                    return {"action": "clarify", "missing": missing}
-            choice["delivery"] = {"recipient": choice["recipient"], "message": choice["message"],
-                                  "deliver": choice.get("deliver") is True}
+            recipient, body = choice["recipient"], choice.get("message")
+            if not isinstance(body, str) or not body.strip() or not any(body in u for u in utterances):
+                return {"action": "clarify", "missing": "content"}
+            delivery = {"message": body, "deliver": choice.get("deliver") is True}
+            if recipient in ("@previous", "他", "她", "对方"):
+                peer = tasks[-1].get("verified_chat") if tasks else None
+                if not peer:
+                    return {"action": "clarify", "missing": "recipient"}
+                delivery.update(recipient=peer["title"], chat_app=peer["app"], current_only=True)
+            elif recipient == "@current":
+                if not re.search(r"(当前|现在|这个|正在|打开的).{0,12}(聊天|会话|单聊|对话)", payload["current"]):
+                    return {"action": "clarify", "missing": "recipient"}
+                delivery.update(recipient=recipient, current_only=True)
+            elif isinstance(recipient, str) and recipient.strip() and any(recipient in u for u in utterances):
+                delivery["recipient"] = recipient
+            else:
+                return {"action": "clarify", "missing": "recipient"}
+            choice["delivery"] = delivery
     elif action in ("up", "down"):
         if type(choice.get("count", 1)) is not int:
             raise ValueError("Invalid count")
