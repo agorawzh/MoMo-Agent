@@ -93,8 +93,11 @@ final class VoiceWindow {
         if .now >= expires { clear() }
         if computer?.stopped == true { pause() }
         if bridge, action == "status" {
-            return ["status": confirmed ? "shared" : "private", "viewer": viewer ?? "", "revision": revision ?? "",
-                    "navigation": canNavigate, "browse": canBrowse, "computer": computer?.stopped == false]
+            var reply: [String: Any] = ["status": confirmed ? "shared" : "private", "viewer": viewer ?? "", "revision": revision ?? "",
+                                        "navigation": canNavigate, "browse": canBrowse, "computer": computer?.stopped == false,
+                                        "steering": computer?.direct == true]
+            if let goal = computer?.interruptedGoal { reply["interrupted_goal"] = goal }
+            return reply
         }
         let current = try lease()
         let available = current["owner"] as? String == "agent" && current["agent_work"] == nil
@@ -325,7 +328,7 @@ final class VoiceWindow {
             canNavigate = action == "allow_navigation" || canBrowse
             if computerAccess {
                 canNavigate = true
-                computer = VoiceComputer(direct: action == "allow_computer_direct") { [weak self] in
+                computer = VoiceComputer(direct: action == "allow_computer_direct", viewer: device) { [weak self] in
                     guard let self, self.confirmed, self.revision == token, self.call == id, self.canNavigate,
                           .now < self.expires, WindowText.unlocked, AXIsProcessTrusted(),
                           CGPreflightScreenCaptureAccess() else { return false }
@@ -523,10 +526,13 @@ private final class WindowText: @unchecked Sendable {
     @MainActor private func sendWheel(_ command: String, at point: CGPoint, directory: URL, epoch: Int,
                                       expires: ContinuousClock.Instant) async -> String? {
         let driver = DiveKit.InputDriver()
+        driver.separatePointer = false
         driver.defaultSpeed = .fast
         guard !Task.isCancelled, .now < expires else { return "paused" }
         if let error = commit({ .success }, directory: directory, epoch: epoch, expires: expires) { return error }
-        await driver.scroll(at: point, direction: command == "down" ? .down : .up, notches: 1)
+        do {
+            try await driver.scroll(at: point, direction: command == "down" ? .down : .up, notches: 1)
+        } catch { return "unverified" }
         return nil
     }
 

@@ -1,6 +1,37 @@
 import AppKit
 import DiveKit
 
+/// OpenDive owns the session and observation tickets. The voice gateway supplies Qwen tool results.
+@MainActor
+private final class CallTransport: LiveTransport {
+    let events: AsyncStream<GeminiLive.Event>
+    private let sink: AsyncStream<GeminiLive.Event>.Continuation
+    private weak var host: VoiceComputer?
+
+    init(host: VoiceComputer) {
+        self.host = host
+        (events, sink) = AsyncStream.makeStream(of: GeminiLive.Event.self)
+    }
+
+    func connect() { sink.yield(.ready) }
+    func close(_ reason: String?) {
+        if let reason { sink.yield(.closed(reason)) }
+        sink.finish()
+        host = nil
+    }
+    func sendFrame(_ jpeg: Data, text: String?, turnComplete: Bool) {
+        host?.observe(jpeg, context: text ?? "")
+    }
+    func respond(id: String, output: String, frame: Data?) {
+        if let frame { host?.observe(frame, context: output) }
+    }
+    func submit(_ commands: String, token: String, observation: String) {
+        sink.yield(.toolCall(id: token, commands: commands, observationID: observation))
+    }
+    func sendText(_ text: String) { close("Unexpected text request") }
+    func sendAudio(_ pcm: Data) {} // iPhone and ConvAI own call audio.
+}
+
 /// One paired, explicitly authorized call. The Mac owns OpenDive and every pending input.
 @MainActor
 final class VoiceComputer {
@@ -11,7 +42,10 @@ final class VoiceComputer {
     let direct: Bool
     private var goal: String?
     private var admitted = Set<String>()
-    private var decision: CheckedContinuation<String?, Never>?
+    private var transport: CallTransport?
+    private var observationID: String?
+    private var verifying = false
+    private let checkpoint: TaskCheckpoint
     private struct TaskReview {
         let id = UUID().uuidString.lowercased()
         let goal: String
@@ -27,13 +61,23 @@ final class VoiceComputer {
     private var activePID: pid_t?
     private var resumable = false
 
-    init(direct: Bool, allowed: @escaping () -> Bool) {
+    init(direct: Bool, viewer: String, allowed: @escaping () -> Bool) {
         self.direct = direct
+        checkpoint = TaskCheckpoint(viewer: viewer)
         self.allowed = allowed
         agent.settings.model = "Qwen"
         agent.isAuthorized = { [weak self] in self?.taskAuthorized == true }
-        agent.decision = { [weak self] frame, context, refreshed in
-            await self?.ask(frame, context, refreshed: refreshed)
+        agent.settings.shareStartingAppOnly = false
+        agent.settings.shareStartingDisplayOnly = true
+        agent.executor.input.separatePointer = false
+        companion.separatePointer = agent.executor.input.separatePointer
+        agent.executor.input.onPress = { [weak self] down in self?.companion.press(down) }
+        agent.executor.taskAuthorization = agent.isAuthorized
+        agent.transportFactory = { [weak self] _, _ in
+            guard let self else { throw CancellationError() }
+            let transport = CallTransport(host: self)
+            self.transport = transport
+            return transport
         }
         agent.authorizeBatch = { [weak self] frame, lines in
             guard let self else { return .deny }
@@ -65,6 +109,7 @@ final class VoiceComputer {
     }
 
     private func complete(_ text: String, failed: Bool) {
+        if !failed { checkpoint.clear() }
         resumable = failed
         approvedGoal = nil
         watchdog?.cancel()
@@ -81,8 +126,8 @@ final class VoiceComputer {
         watchdog?.cancel()
         watchdog = nil
         agent.stop(nil)
-        decision?.resume(returning: nil)
-        decision = nil
+        transport = nil
+        observationID = nil
         prompt = nil
         output = ["status": "stopped", "answer": reason]
         companion.hide()
@@ -103,20 +148,35 @@ final class VoiceComputer {
         }
     }
 
-    private func ask(_ frame: Frame, _ context: String, refreshed: Bool) async -> String? {
-        guard taskAuthorized, frame.jpeg.count < 1_500_000 else { return nil }
+    var interruptedGoal: String? {
+        guard direct, approvedGoal == nil, prompt == nil else { return nil }
+        return checkpoint.request
+    }
+
+    fileprivate func observe(_ jpeg: Data, context: String) {
+        guard taskAuthorized, let frame = agent.currentFrame,
+              !jpeg.isEmpty, jpeg.count < 1_500_000 else {
+            stop("无法读取本次授权的画面")
+            return
+        }
         activeDisplay = frame.displayID
         activePID = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        return await withCheckedContinuation { continuation in
-            decision = continuation
-            output = ["status": "decide", "frame": UUID().uuidString.lowercased(),
-                      "jpeg": frame.jpeg.base64EncodedString(), "context": context, "rejected_before_execution": refreshed,
-                      "system": DiveKit.Agent.systemPrompt()]
+        observationID = frame.observationID
+        verifying = context.contains("Before finishing, look carefully at this new screenshot")
+        if !agent.rejectedBeforeExecution {
+            checkpoint.observed(pending: agent.executor.pendingOutcome, actions: agent.executor.confirmed)
         }
+        output = ["status": "decide", "frame": UUID().uuidString.lowercased(),
+                  "jpeg": jpeg.base64EncodedString(), "context": context,
+                  "rejected_before_execution": agent.rejectedBeforeExecution,
+                  "system": DiveKit.Agent.systemPrompt()]
     }
 
     private func validateBatch(_ frame: Frame, _ lines: [String]) async -> DiveKit.Agent.BatchCheck {
         guard taskAuthorized, let approvedGoal else { return .deny }
+        if verifying {
+            guard lines.count == 1, case .success(.done)? = CommandParser.parse(lines[0]) else { return .deny }
+        }
         var actions = 0
         for line in lines {
             guard case .success(let command)? = CommandParser.parse(line) else { return .deny }
@@ -139,6 +199,7 @@ final class VoiceComputer {
             else { return .deny }
             if change >= 3 { return .refresh(current) }
         }
+        if actions > 0 { checkpoint.dispatched() }
         return .allow
     }
 
@@ -167,6 +228,7 @@ final class VoiceComputer {
             return ["status": "reviewed"]
         }
         approvedGoal = prompt.goal
+        checkpoint.begin(prompt.text)
         agent.start(prompt.text)
         return ["status": "reviewed"]
     }
@@ -174,6 +236,7 @@ final class VoiceComputer {
     private func startTask(_ text: String, id: String) {
         if direct {
             approvedGoal = id
+            checkpoint.begin(text)
             agent.start(text)
             return
         }
@@ -197,16 +260,22 @@ final class VoiceComputer {
         lastContact = .now
         if kind == "start" || kind == "resume" {
             guard let text = request["text"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  !agent.running, decision == nil, prompt == nil, approvedGoal == nil,
+                  !agent.running, observationID == nil, prompt == nil, approvedGoal == nil,
                   admitted.insert(id).inserted else { return ["status": "busy"] }
-            if kind == "resume" && (!resumable || !agent.canResume) { return ["status": "no_task"] }
+            let sameSession = resumable && agent.canResume && checkpoint.request != nil
+            let saved = interruptedGoal
+            if kind == "resume" && !sameSession && saved == nil { return ["status": "no_task"] }
             resumable = false
             goal = id
             output = nil
             watch()
             if kind == "resume" {
                 approvedGoal = id
-                agent.resume()
+                if sameSession {
+                    agent.resume()
+                } else if let saved {
+                    agent.start(saved + "\n" + checkpoint.summary)
+                }
             } else {
                 startTask(text, id: id)
             }
@@ -215,18 +284,19 @@ final class VoiceComputer {
             switch kind {
             case "step":
                 guard taskAuthorized, let token = request["frame"] as? String, token == output?["frame"] as? String,
-                      let commands = request["text"] as? String, let decision else { return ["status": "stale"] }
+                      let commands = request["text"] as? String, let observationID, let transport else {
+                    return ["status": "stale"]
+                }
                 output = nil
-                self.decision = nil
-                decision.resume(returning: commands)
+                self.observationID = nil
+                transport.submit(commands, token: token, observation: observationID)
             case "steer":
-                guard let text = request["text"] as? String, !text.isEmpty,
-                      let original = prompt?.text ?? (agent.running ? agent.lastTask : nil) else { return ["status": "busy"] }
-                agent.stop(nil)
-                decision?.resume(returning: nil)
-                decision = nil
+                guard direct, taskAuthorized, agent.running, !agent.executor.pendingOutcome,
+                      let text = request["text"] as? String, !text.isEmpty else { return ["status": "busy"] }
+                observationID = nil
                 output = nil
-                startTask(original + "\n本次修正：" + text, id: id)
+                checkpoint.correct(text)
+                agent.steer(text)
             case "poll": break
             default: return ["status": "invalid"]
             }

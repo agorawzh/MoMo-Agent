@@ -38,6 +38,8 @@ class Turn:
     scroll_count: int = 0
     pending_contact: ContactCandidate | None = None
     confirmed_contact: ContactCandidate | None = None
+    live: bool = False
+    ready: threading.Event = field(default_factory=threading.Event)
 
 
 class BrowseTurns:
@@ -45,11 +47,12 @@ class BrowseTurns:
     def __init__(self):
         self.lock = threading.Lock()
         self.current = {}
+        self.executions = {}
         self.seen = {}
 
     def progress(self, call):
         with self.lock:
-            turn = self.current.get(call)
+            turn = self.executions.get(call) or self.current.get(call)
             if not turn or not turn.goal:
                 return None
             if turn.status == "review":
@@ -77,16 +80,20 @@ class BrowseTurns:
             if operation in history:
                 return None, None
             history.add(operation)
+            active = self.executions.get(call)
+            if active:
+                active.ready.clear()
             previous = self.current.get(call)
             turn = Turn(operation)
             if previous:
-                previous.cancelled.set()
+                if previous is not self.executions.get(call):
+                    previous.cancelled.set()
                 turn.pending_contact = previous.pending_contact
                 previous.pending_contact = None
                 turn.history = previous.history
                 if previous.goal:
                     status = previous.status
-                    if status in ("working", "review", "pending", "reconnecting"):
+                    if previous.cancelled.is_set() and status in ("working", "review", "pending", "reconnecting"):
                         status = "interrupted"
                     turn.history = previous.history[-2:] + [{
                         "goal": previous.goal, "status": status, "answer": previous.answer[:400],
@@ -102,8 +109,48 @@ class BrowseTurns:
             self.current[call] = turn
             return turn, previous
 
+    def active(self, call):
+        with self.lock:
+            return self.executions.get(call)
+
+    def finish_routing(self, call, turn):
+        with self.lock:
+            active = self.executions.get(call)
+            if self.current.get(call) is turn and active:
+                active.ready.set()
+
+    def claim(self, call, turn, steer):
+        with self.lock:
+            if self.current.get(call) is not turn or turn.cancelled.is_set():
+                return False
+            active = self.executions.get(call)
+            if steer:
+                if not active or active.revision != turn.revision or active.delivery.get("submitted"):
+                    return False
+                turn.operation = active.operation
+            if active:
+                active.cancelled.set()
+                active.ready.set()
+            turn.ready.set()
+            self.executions[call] = turn
+            return True
+
+    def release(self, call, turn):
+        with self.lock:
+            if self.executions.get(call) is turn:
+                self.executions.pop(call)
+                latest = self.current.get(call)
+                if latest and latest is not turn and not latest.goal:
+                    latest.history = [row for row in latest.history if row["goal"] != turn.goal][-2:]
+                    latest.history.append({"goal": turn.goal, "status": turn.status, "answer": turn.answer[:400]})
+                    latest.answer = turn.answer
+
     def close(self, call):
         with self.lock:
+            active = self.executions.pop(call, None)
+            if active:
+                active.cancelled.set()
+                active.ready.set()
             previous = self.current.pop(call, None)
             if previous:
                 previous.cancelled.set()
@@ -154,6 +201,7 @@ def cancel(calls, call, turn):
     if not turn or not turn.revision:
         return
     turn.cancelled.set()
+    turn.ready.set()
     try:
         if turn.computer:
             calls.mac("/desktop/computer", {"id": call, "goal": turn.operation, "revision": turn.revision,

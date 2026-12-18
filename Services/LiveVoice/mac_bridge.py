@@ -223,6 +223,10 @@ def window_access(data, call, context=None):
         context["continuous_browse"] = True
     if paired and context is not None and grant.get("computer") is True:
         context["computer_control"] = True
+        if grant.get("steering") is True:
+            context["live_steering"] = True
+            if isinstance(grant.get("interrupted_goal"), str):
+                context["interrupted_goal"] = grant["interrupted_goal"]
     return ("shared", grant["revision"]) if paired else ("revoked", None)
 
 

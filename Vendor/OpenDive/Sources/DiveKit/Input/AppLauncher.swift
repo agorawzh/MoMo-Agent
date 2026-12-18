@@ -19,7 +19,7 @@ public enum AppLauncher {
         if q.contains("."), let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: query) { return url }
         let roots = ["/Applications", "/System/Applications", "/System/Applications/Utilities",
                      "/Applications/Utilities", NSHomeDirectory() + "/Applications"]
-        var candidates: [(url: URL, names: [String])] = []
+        var prefixMatch: URL?, partialMatch: URL?
         for root in roots {
             let items = (try? FileManager.default.contentsOfDirectory(at: URL(fileURLWithPath: root), includingPropertiesForKeys: nil)) ?? []
             for url in items where url.pathExtension == "app" {
@@ -29,12 +29,13 @@ public enum AppLauncher {
                     if let n = bundle?.object(forInfoDictionaryKey: key) as? String { names.append(n) }
                     if let n = bundle?.localizedInfoDictionary?[key] as? String { names.append(n) }
                 }
-                candidates.append((url, names.map(normalize)))
+                let normalized = names.map(normalize)
+                if normalized.contains(q) { return url }
+                if prefixMatch == nil, normalized.contains(where: { $0.hasPrefix(q) }) { prefixMatch = url }
+                if partialMatch == nil, normalized.contains(where: { $0.contains(q) }) { partialMatch = url }
             }
         }
-        return candidates.first { $0.names.contains(q) }?.url
-            ?? candidates.first { $0.names.contains { $0.hasPrefix(q) } }?.url
-            ?? candidates.first { $0.names.contains { $0.contains(q) } }?.url
+        return prefixMatch ?? partialMatch
     }
 
     /// Opens or activates the app and waits up to 6 s for it to be frontmost.
@@ -46,9 +47,10 @@ public enum AppLauncher {
         config.activates = true
         _ = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
         for _ in 0..<60 {
+            try Task.checkCancellation()
             if let id, NSWorkspace.shared.frontmostApplication?.bundleIdentifier == id {
                 // A just-launched app may still be opening its first window.
-                try? await Task.sleep(nanoseconds: 300_000_000)
+                try await Task.sleep(nanoseconds: 300_000_000)
                 return "\(name) is frontmost"
             }
             if let id { NSRunningApplication.runningApplications(withBundleIdentifier: id).first?.activate() }

@@ -3,7 +3,9 @@ import base64
 import hashlib
 from io import BytesIO
 import json
+import queue
 import re
+import threading
 import time
 from http.client import IncompleteRead
 from urllib.error import HTTPError
@@ -379,6 +381,32 @@ def parse_commands(response, context=""):
     return re.sub(r"(?im)^open\s+-a\s+([^\n]+)$", lambda m: "open " + m[1].strip().strip('"'), text.strip())
 
 
+def stream(calls, http, call, turn, context, mode):
+    """The call owns the worker. ConvAI may disconnect its reply reader during barge-in."""
+    if not turn.live:
+        return run(calls, http, call, turn, context, mode)
+    replies = queue.SimpleQueue()
+
+    def execute():
+        try:
+            for text in run(calls, http, call, turn, context, mode):
+                replies.put(text)
+        finally:
+            calls.browsing.release(call, turn)
+            replies.put(None)
+
+    threading.Thread(target=execute, name="voice-desktop", daemon=True).start()
+
+    def read():
+        while not turn.cancelled.is_set():
+            text = replies.get()
+            if text is None or turn.cancelled.is_set():
+                return
+            yield text
+
+    return read()
+
+
 def run(calls, http, call, turn, context, mode):
     deadline = time.monotonic() + 90
     journal = calls.journal(call)
@@ -405,6 +433,9 @@ def run(calls, http, call, turn, context, mode):
     relocated = False
     try:
         while not turn.cancelled.is_set() and time.monotonic() < deadline:
+            if turn.live and not turn.ready.is_set():
+                if not turn.ready.wait(12) or turn.cancelled.is_set():
+                    break
             phase = request["command"]
             sent = time.monotonic()
             try:

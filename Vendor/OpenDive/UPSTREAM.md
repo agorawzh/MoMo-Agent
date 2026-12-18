@@ -1,26 +1,23 @@
 # OpenDive 源码来源
 
-MoMo Agent 的 Mac 通话标注与窗口画面比对使用 [OpenDive 18806c62e3e2bf9dbae8869189cd298ebe2b3678](https://github.com/zicojiao/opendive/tree/18806c62e3e2bf9dbae8869189cd298ebe2b3678)。本目录保留上游相对路径。下列 9 个 Swift 文件共 1,381 行，导入时均与该提交逐字节一致。
+MoMo Agent 的 Mac 桌面操作基于 [OpenDive 31e39f9f](https://github.com/zicojiao/opendive/tree/31e39f9ffcf3a6494817081a2a9825ef432614ae)，本次从 18806c62 更新。保留 [MIT 许可证](LICENSE) 和[第三方声明](THIRD_PARTY_NOTICES.md)，随 Mac 应用分发至 `Contents/Resources/OpenDiveLicenses/`。
 
-| 上游路径 | 用途 |
-| --- | --- |
-| [Sources/OpenDive/InkOverlay.swift](Sources/OpenDive/InkOverlay.swift) | 跨屏标注面板、形状绘制与清除，由 Mac 应用目标直接编译 |
-| [Sources/DiveKit/Agent/Executor.swift](Sources/DiveKit/Agent/Executor.swift) | 解析后的绘图命令执行、坐标映射、标注事件 |
-| [Sources/DiveKit/Commands/Command.swift](Sources/DiveKit/Commands/Command.swift) | 绘图命令解析 |
-| [Sources/DiveKit/Screen/FrameDiff.swift](Sources/DiveKit/Screen/FrameDiff.swift) | 区域灰度差异 |
-| [Sources/DiveKit/Screen/ScreenCapture.swift](Sources/DiveKit/Screen/ScreenCapture.swift) | Frame、坐标转换、JPEG 编码 |
-| [TaskLog.swift](Sources/DiveKit/Agent/TaskLog.swift)、[AppLauncher.swift](Sources/DiveKit/Input/AppLauncher.swift)、[InputDriver.swift](Sources/DiveKit/Input/InputDriver.swift)、[KeyMap.swift](Sources/DiveKit/Input/KeyMap.swift) | 上游执行器的编译依赖 |
+## 来源核对
 
-本地 [Package.swift](Package.swift) 将所需模块编译为 DiveKit。MoMo Agent 在 [VoiceWindow.swift](../../Apps/MacApp/Desktop/VoiceWindow.swift) 中处理授权、取帧、标注和模式选择。原有窗口导航使用受限动作，独立的跨应用授权使用完整的命令解析和执行器。
+按 `Sources/` 下同路径 Swift 文件逐一比对，`InterruptedTask.swift` 对应上游的 `Sources/OpenDive/InterruptedTask.swift`。22 个 Swift 文件中 14 个与上游逐字节相同。使用 Python `difflib.SequenceMatcher(autojunk=False)` 对各文件分别按行匹配，合计 3,886 / 4,135 行，包含注释与空行。统计范围为本目录的 `Sources/`，另有五个直接引入的上游测试文件。
 
-网页滚动直接调用上游 [InputDriver.scroll(at:direction:notches:)](Sources/DiveKit/Input/InputDriver.swift#L133)，每次发送一个刻度，授权和方向核验通过后再继续。MoMo 新增的 [ScrollVerification.swift](Sources/DiveKit/Screen/ScrollVerification.swift) 通过 FrameDiff 的灰度缩略图核验垂直移动，单独计入适配代码。
+原样复用的文件包括以下模块。
 
-## 跨应用模式的上游适配
+- **任务与安全** · `LiveSessionState`、`InterruptedTask`、`ActionRisk`、`ReviewTarget`、`ButtonLocations`、`TaskLog`。
+- **命令与输入** · `Command`、`AppLauncher`、`InputDriver`、`KeyMap`、`PointerDestination`。
+- **画面与标注** · `FrameDiff`、`ScreenCapture`、`InkOverlay`。
 
-- [Agent.swift](Sources/DiveKit/Agent/Agent.swift) 移植自[上游任务循环](https://github.com/zicojiao/opendive/blob/18806c62e3e2bf9dbae8869189cd298ebe2b3678/Sources/DiveKit/Agent/Agent.swift)。保留任务启动、截图、稳定检测、命令批次、回读、接管监控、改口、恢复和停止。上游的 Gemini Live 和本机麦克风路径由异步决策接口替换，声网负责通话，[computer_agent.py](../../Services/LiveVoice/computer_agent.py) 负责 Qwen 工具调用。完成复核阶段只接受单行 done。
-- [Companion.swift](Sources/OpenDive/Companion.swift) 保留伴随光标、状态、字幕、位置布局和停止交互，使用 MoMo 头像，移除上游隐藏系统光标的私有 API。[Overlays.swift](Sources/OpenDive/Overlays.swift) 提取关闭按钮等配套视图。MoMo 自有应用入口和通话界面负责发起任务。
-- [VoiceComputer.swift](../../Apps/MacApp/Desktop/VoiceComputer.swift) 在 Mac 上绑定本次通话的授权与目标，管理画面凭据、共享期间的直接执行、旧客户端任务确认、超时和回执。上述适配文件与前述 9 个原样文件分开统计。
+## 适配边界
 
-原有「允许连续浏览」的 [BrowseAgent.swift](Sources/DiveKit/Agent/BrowseAgent.swift) 与 [desktop_loop.py](../../Services/LiveVoice/desktop_loop.py) 继续限制在单窗口浏览权限内。
+- [Agent.swift](Sources/DiveKit/Agent/Agent.swift) 沿用上游事件流、意图版本与画面票据、工具回执去重、改口、稳定检测、二次复核和停止。Mac 宿主在输入前复核共享范围和画面，按轮关闭原始调试日志。上游 886 行中保留 825 行。
+- [Executor.swift](Sources/DiveKit/Agent/Executor.swift) 沿用目标检查、输入控制和待核实结果机制。MoMo 宿主通过本次任务授权回调接入现有共享模式。上游 573 行中保留 570 行。
+- [GeminiLive.swift](Sources/DiveKit/Model/GeminiLive.swift) 只保留上游 LiveTransport 接口和事件类型。由 [VoiceComputer.swift](../../Apps/MacApp/Desktop/VoiceComputer.swift) 的 CallTransport 在本地注入 Qwen 工具结果。iPhone 与声网负责音频。上游桌面应用入口、Gemini 网络客户端、凭据和本地麦克风路径由 MoMo 的组件承担。
+- [Companion.swift](Sources/OpenDive/Companion.swift) 更新伴随窗、停止、位置与淡出逻辑，保留 MoMo 头像和系统光标。`Overlays.swift` 提取配套视图。
+- [TaskCheckpoint.swift](Sources/DiveKit/Agent/TaskCheckpoint.swift) 为 MoMo 的配对设备隔离最近一次任务目标和简要进度，使用上游 InterruptedTask 查找可恢复目标。原有 `BrowseAgent.swift` 和 `ScrollVerification.swift` 继续负责受限浏览与滚动核验。
 
-[MIT 许可证](LICENSE) 和 [第三方声明](THIRD_PARTY_NOTICES.md) 随 Mac 应用一起分发，位于 `Contents/Resources/OpenDiveLicenses/`。更新时逐一对照上游提交中的同名文件和许可声明，并重新运行窗口定位、标注清除、画面比对与暂停测试。
+上游事件状态、命令解析、执行守卫与授权回归测试保留在 [Tests/DiveKitTests](Tests/DiveKitTests)。在仓库根目录执行 `swift test --package-path Vendor/OpenDive`。更新时同步核验 [通话链路](../../docs/implementation/iphone-live-voice.md) 和实际 Mac 的旧帧拒绝、改口、恢复、接管行为。

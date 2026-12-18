@@ -110,41 +110,53 @@ private final class InkView: NSView {
     }
 }
 
-/// `confirm MS X,Y TEXT`: a countdown pill at the target with Cancel and Now.
-/// Returns true to continue (timeout or Now), false when cancelled (Cancel or Esc).
+/// `confirm MS X,Y TEXT`: a countdown pill at the target with Cancel and Approve.
+/// Timeout, task cancellation, and Esc all deny the request.
 @MainActor final class ConfirmPill {
     private var panel: NSPanel?
     private var continuation: CheckedContinuation<Bool, Never>?
     private var timer: Timer?
     private var keyMonitor: Any?
+    private var requestID: UUID?
+    private var deadline: ContinuousClock.Instant?
 
     func ask(_ text: String, at point: CGPoint, ms: Int) async -> Bool {
         finish(false)
-        return await withCheckedContinuation { c in
-            continuation = c
-            show(text, at: point, ms: ms)
+        let id = UUID()
+        return await withTaskCancellationHandler {
+            guard !Task.isCancelled else { return false }
+            return await withCheckedContinuation { c in
+                requestID = id
+                continuation = c
+                show(text, at: point, ms: ms, id: id)
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                if self?.requestID == id { self?.finish(false) }
+            }
         }
     }
 
-    private func show(_ text: String, at point: CGPoint, ms: Int) {
+    private func show(_ text: String, at point: CGPoint, ms: Int, id: UUID) {
         let label = NSTextField(labelWithString: text)
         label.font = .systemFont(ofSize: 13, weight: .medium)
         label.textColor = .white
-        label.lineBreakMode = .byTruncatingTail
-        label.maximumNumberOfLines = 2
+        label.lineBreakMode = .byWordWrapping
+        label.maximumNumberOfLines = 0
+        label.toolTip = text
         let count = NSTextField(labelWithString: "\(Int(ceil(Double(ms) / 1000)))s")
         count.font = .monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
         count.textColor = NSColor.white.withAlphaComponent(0.7)
         let cancel = NSButton(title: "Cancel", target: self, action: #selector(cancelTapped))
-        let now = NSButton(title: "Now", target: self, action: #selector(nowTapped))
+        let now = NSButton(title: "Approve", target: self, action: #selector(nowTapped))
         for b in [cancel, now] { b.bezelStyle = .rounded; b.controlSize = .small }
-        now.keyEquivalent = "\r"
+        cancel.keyEquivalent = "\u{1b}"
 
         let stack = NSStackView(views: [label, count, cancel, now])
         stack.spacing = 10; stack.edgeInsets = NSEdgeInsets(top: 8, left: 14, bottom: 8, right: 10)
         stack.alignment = .centerY
-        let width = min(460, max(260, label.intrinsicContentSize.width + 190))
-        label.preferredMaxLayoutWidth = width - 190
+        let width = min(460, max(260, label.intrinsicContentSize.width + 230))
+        label.preferredMaxLayoutWidth = width - 230
 
         let bg = NSVisualEffectView()
         bg.material = .hudWindow; bg.appearance = NSAppearance(named: .darkAqua)
@@ -156,9 +168,15 @@ private final class InkView: NSView {
 
         // Below the target, clamped to its screen; above it when there is no room.
         let target = appKit(point)
-        let screen = NSScreen.screens.first { $0.frame.contains(target) } ?? NSScreen.main!
-        var frame = CGRect(x: target.x - width / 2, y: target.y - 36 - 44, width: width, height: 44)
+        let screens = NSScreen.screens
+        guard let screen = screens.first(where: { $0.frame.contains(target) }) ?? NSScreen.main ?? screens.first else {
+            finish(false)
+            return
+        }
+        let height = max(58, stack.fittingSize.height)
+        var frame = CGRect(x: target.x - width / 2, y: target.y - 36 - height, width: width, height: height)
         if frame.minY < screen.visibleFrame.minY { frame.origin.y = target.y + 36 }
+        frame.origin.y = max(screen.visibleFrame.minY, min(frame.minY, screen.visibleFrame.maxY - height))
         frame.origin.x = min(max(frame.minX, screen.visibleFrame.minX + 8), screen.visibleFrame.maxX - width - 8)
 
         let p = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -169,16 +187,19 @@ private final class InkView: NSView {
         p.orderFrontRegardless()
         panel = p
 
-        let deadline = Date().addingTimeInterval(Double(ms) / 1000)
+        let end = ContinuousClock.now.advanced(by: .milliseconds(ms))
+        deadline = end
         timer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
-                let left = deadline.timeIntervalSinceNow
-                if left <= 0 { self?.finish(true) } else { count.stringValue = "\(Int(ceil(left)))s" }
+                guard self?.requestID == id else { return }
+                let left = ContinuousClock.now.duration(to: end)
+                if left <= .zero { self?.finish(false) }
+                else { count.stringValue = "\(left.components.seconds + (left.components.attoseconds > 0 ? 1 : 0))s" }
             }
         }
         // Esc cancels even though the target app keeps keyboard focus.
         keyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] e in
-            if e.keyCode == 53 { Task { @MainActor in self?.finish(false) } }
+            if e.keyCode == 53 { Task { @MainActor in if self?.requestID == id { self?.finish(false) } } }
         }
     }
 
@@ -190,6 +211,8 @@ private final class InkView: NSView {
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
         keyMonitor = nil
         panel?.orderOut(nil); panel = nil
-        continuation?.resume(returning: go); continuation = nil
+        let accepted = go && deadline.map { ContinuousClock.now < $0 } == true
+        requestID = nil; deadline = nil
+        continuation?.resume(returning: accepted); continuation = nil
     }
 }
