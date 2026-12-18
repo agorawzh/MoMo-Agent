@@ -44,6 +44,72 @@ class ComputerAgentTests(unittest.TestCase):
         self.assertEqual([call.args[1]["frame"] for call in self.calls.mac.call_args_list[1:]],
                          ["f0", "f1", "f2", "f3"])
 
+    def test_pawn_uses_verified_squares_and_never_repeats_uncertain_drag(self):
+        points = {f"{file}2": f"{100+i*100},700" for i, file in enumerate("abcdefgh")}
+        points.update(a3="100,600", a4="100,500")
+        pieces = {"a2": "白兵", "a3": "", "a4": ""}
+        targets = {"pieces": pieces, "board": {"turn": "white"}, "points": points}
+        task = {"goal": "把第一排第一个小兵往前走两个。"}
+        self.assertEqual(computer_agent.pawn_command(targets, task), "drag 100,700 100,500")
+        self.assertEqual(computer_agent.pawn_command(targets, task), "wait 500")
+        with self.assertRaises(computer_agent.TaskBlocked):
+            computer_agent.pawn_command(targets, task)
+        pieces.update(a2="", a4="白兵")
+        self.assertTrue(computer_agent.pawn_command(targets, task).startswith("done "))
+        self.assertTrue(task["verified"])
+        with self.assertRaises(computer_agent.TaskBlocked):
+            computer_agent.pawn_command(targets, {"goal": "把第一排小兵往前移一步。"})
+
+    @patch("computer_agent.model")
+    def test_current_composer_one_submission_then_verify(self, model):
+        self.turn.goal = "发送到当前打开的单聊"
+        self.turn.delivery = dict(recipient="@current", current_only=True, message="明天见", deliver=True)
+        chat = dict(view="chat", title="林舟", single_chat=True, matches=1, draft="", sent=False)
+        replies = [chat, chat, dict(chat, draft="明天见"), dict(chat, sent=True),
+                   dict(verified=True, single_chat=True, chat_title="林舟", answer="已发送")]
+        model.side_effect = [{"content": json.dumps(r)} for r in replies]
+        frames = []
+        for i in range(5):
+            composer = {"point": "605,920", "focused": str(i > 0).lower(), "empty": str(i != 2).lower()}
+            context = "Frontmost app: 企业微信."
+            if i == 4:
+                context += "\nBefore finishing, look carefully at this new screenshot"
+            frames.append(dict(status="decide", frame=f"f{i}", system="test", jpeg="image",
+                               context=context, targets={"composer": composer}, focus="text_area" if i else "other"))
+        self.calls.mac.side_effect = frames + [dict(status="finished", answer="已发送")]
+        list(computer_agent.run(self.calls, None, self.call, self.turn, {}, "start"))
+        steps = [c.args[1]["text"] for c in self.calls.mac.call_args_list if c.args[1]["command"] == "step"]
+        self.assertEqual(steps[:3], ["click 605,920", "type 明天见", "press return"])
+        self.assertEqual(steps.count("press return"), 1)
+        self.assertEqual(self.turn.status, "finished")
+
+    @patch("computer_agent.model")
+    def test_native_empty_composer_corrects_vision_but_preserves_real_drafts(self, model):
+        chat = dict(view="chat", title="林舟", single_chat=True, matches=1, draft="输入消息", sent=False)
+        model.return_value = {"content": json.dumps(chat)}
+        composer = {"point": "630,900", "empty": "true", "focused": "false"}
+        event = dict(jpeg="image", system="test", context="Frontmost app: 企业微信.",
+                     targets={"composer": composer}, focus="other")
+        task = dict(goal="发给当前单聊", recipient="@current", current_only=True, message="明天见", deliver=True)
+        self.assertEqual(computer_agent.commands(None, event, task, 3), "click 630,900")
+        composer["focused"] = "true"
+        event["focus"] = "text_area"
+        self.assertEqual(computer_agent.commands(None, event, task, 3), "type 明天见")
+        composer["empty"] = "false"
+        with self.assertRaises(computer_agent.TaskBlocked):
+            computer_agent.commands(None, event, task, 3)
+
+    def test_clear_only_focused_composer_then_read_back(self):
+        editor = dict(point="620,910", empty="false", focused="false")
+        event = dict(targets={"composer": editor}, focus="other")
+        task = {"goal": "把输入框的内容删掉。"}
+        self.assertEqual(computer_agent.commands(None, event, task, 3), "click 620,910")
+        event["focus"] = "text_area"
+        editor["focused"] = "true"
+        self.assertEqual(computer_agent.commands(None, event, task, 3), "press cmd+a\npress delete")
+        editor["empty"] = "true"
+        self.assertTrue(computer_agent.commands(None, event, task, 3).startswith("done "))
+
     def test_contact_search_rechecks_focus_before_typing(self):
         event = dict(context="Frontmost app: 企业微信.", focus="text_area")
         goal = "在企业微信中搜索联系人小陈"

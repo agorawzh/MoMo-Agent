@@ -525,6 +525,14 @@ final class VoiceComputer {
         guard goal == id else { return ["status": "stale"] }
         if direct, let token = output?["frame"] as? String, output?["focus"] == nil {
             let snapshot = await VoiceFocus.read(pid: activePID)
+            if let pid = activePID, let frame = agent.currentFrame,
+               let bundle = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier,
+               bundle == "com.apple.Chess" || bundle == "com.tencent.WeWorkMac" {
+                let targets = await VoiceTargets.read(pid: pid, frame: frame, bundle: bundle)
+                guard token == output?["frame"] as? String, pid == NSWorkspace.shared.frontmostApplication?.processIdentifier
+                else { return ["status": "stale"] }
+                output?["targets"] = targets
+            }
             guard taskAuthorized, goal == id, token == output?["frame"] as? String else { return ["status": "stale"] }
             focus = snapshot
             output?["focus"] = snapshot?.kind ?? "unknown"

@@ -478,6 +478,68 @@ struct VoiceFocus: @unchecked Sendable {
     }
 }
 
+/// App-specific evidence from the frontmost window. Never expose text from the composer.
+enum VoiceTargets {
+    static func read(pid: pid_t, frame: Frame, bundle: String) async -> [String: [String: String]]? {
+        await Task.detached(priority: .userInitiated) {
+            let app = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(app, 0.06)
+            guard let raw = WindowText.attribute(app, kAXFocusedWindowAttribute),
+                  CFGetTypeID(raw) == AXUIElementGetTypeID() else { return nil }
+            let window = raw as! AXUIElement
+            guard let bounds = WindowText.bounds(window) else { return nil }
+            if bundle == "com.apple.Chess" {
+                return chess(app, window: window, frame: frame)
+            }
+            guard bundle == "com.tencent.WeWorkMac" else { return nil }
+            let point = CGPoint(x: bounds.midX + bounds.width * 0.1, y: bounds.maxY - bounds.height * 0.07)
+            guard let node = hit(app, point), WindowText.attribute(node, kAXRoleAttribute) as? String == kAXTextAreaRole,
+                  let owner = WindowText.attribute(node, kAXWindowAttribute), CFEqual(owner, window),
+                  let box = WindowText.bounds(node), box.minY > bounds.midY, box.width > bounds.width * 0.3,
+                  let grid = frame.grid(CGPoint(x: box.midX, y: box.midY)),
+                  let count = WindowText.attribute(node, kAXNumberOfCharactersAttribute) as? Int else { return nil }
+            let focused = WindowText.attribute(node, kAXFocusedAttribute) as? Bool == true
+            return ["composer": ["point": "\(grid.x),\(grid.y)", "empty": String(count == 0), "focused": String(focused)]]
+        }.value
+    }
+
+    private static func hit(_ app: AXUIElement, _ p: CGPoint) -> AXUIElement? {
+        var result: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(app, Float(p.x), Float(p.y), &result) == .success else { return nil }
+        return result
+    }
+
+    private static func chess(_ app: AXUIElement, window: AXUIElement, frame: Frame) -> [String: [String: String]]? {
+        guard let children = WindowText.attribute(window, kAXChildrenAttribute) as? [AXUIElement],
+              let board = children.first(where: { (WindowText.attribute($0, kAXChildrenAttribute) as? [AXUIElement])?.count == 64 }),
+              let cells = WindowText.attribute(board, kAXChildrenAttribute) as? [AXUIElement],
+              let rect = WindowText.bounds(board) else { return nil }
+        let title = WindowText.attribute(window, kAXTitleAttribute) as? String ?? ""
+        var turn = ""
+        if title.contains("白方走棋") || title.localizedCaseInsensitiveContains("white to move") { turn = "white" }
+        if title.contains("黑方走棋") || title.localizedCaseInsensitiveContains("black to move") { turn = "black" }
+        var pieces = [String: String]()
+        var points = [String: String]()
+        for cell in cells {
+            guard let label = WindowText.attribute(cell, kAXDescriptionAttribute) as? String,
+                  let square = label.components(separatedBy: ", ").last,
+                  square.range(of: "^[a-h][1-8]$", options: .regularExpression) != nil,
+                  let box = WindowText.bounds(cell) else { return nil }
+            pieces[square] = label == square ? "" : String(label.dropLast(square.count + 2))
+            // Some Chess builds report unflipped Cocoa Y. Verify the rounded point in Quartz space.
+            for y in [2 * rect.midY - box.midY, box.midY] {
+                guard let p = frame.grid(CGPoint(x: box.midX, y: y)),
+                      let actual = hit(app, frame.point(Double(p.x), Double(p.y))),
+                      WindowText.attribute(actual, kAXDescriptionAttribute) as? String == label else { continue }
+                points[square] = "\(p.x),\(p.y)"
+                break
+            }
+        }
+        guard pieces.count == 64 else { return nil }
+        return ["pieces": pieces, "points": points, "board": ["turn": turn]]
+    }
+}
+
 /// Immutable AX reference. All cross-process accessibility calls run off the UI thread.
 private final class WindowText: @unchecked Sendable {
     let element: AXUIElement
