@@ -5,6 +5,7 @@ import unittest
 import uuid
 from unittest.mock import Mock, patch
 from io import BytesIO
+from urllib.error import HTTPError
 
 import callback
 import computer_agent
@@ -18,6 +19,26 @@ class ComputerAgentTests(unittest.TestCase):
         self.call = str(uuid.uuid4())
         self.turn = desktop_loop.Turn(str(uuid.uuid4()), revision=str(uuid.uuid4()), goal="打开计算器", computer=True)
         self.calls = Mock()
+
+    @patch("computer_agent.model")
+    def test_warm_and_first_decision_share_the_tool_prefix_and_retry_evicted_image(self, model):
+        event = dict(system="OpenDive", jpeg="fixture", context="screen", image_uuid="image-1")
+        miss = HTTPError("http://fixture", 400, "Bad Request", {}, BytesIO(b"Cache miss for image at index 0"))
+        model.side_effect = [{}, miss, {"tool_calls": [{"function": {
+            "name": "computer", "arguments": '{"commands":"click 100,200"}'}}]}]
+        computer_agent.warm_image(None, event["system"], event["jpeg"], event["image_uuid"])
+        decision = computer_agent.commands(None, event, {"goal": "选择按钮"}, 10)
+        self.assertEqual(decision, "click 100,200")
+        warm, first, retry = model.call_args_list
+        self.assertEqual(warm.kwargs["max_tokens"], 1)
+        self.assertEqual(warm.kwargs["tools"], first.kwargs["tools"])
+        self.assertEqual(warm.args[1][0], first.args[1][0])
+        images = [call.args[1][1]["content"][0] for call in (warm, first, retry)]
+        self.assertEqual(images[0]["uuid"], images[1]["uuid"])
+        self.assertEqual(images[1]["image_url"]["url"], "")
+        self.assertEqual(images[2]["image_url"], images[0]["image_url"])
+        self.assertNotIn("uuid", images[2])
+        self.assertNotIn("image_uuid", event)
 
     def route_mail(self, granted, initial_errors=()):
         calls = self.calls

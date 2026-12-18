@@ -66,6 +66,7 @@ final class VoiceComputer {
     private var activePID: pid_t?
     private var resumable = false
     private var observing = false
+    private var initialObservation: String?
     private var observationSequence = 0
     private var observationExpiry: Task<Void, Never>?
 
@@ -204,6 +205,7 @@ final class VoiceComputer {
               frame.frontPID == NSWorkspace.shared.frontmostApplication?.processIdentifier,
               !frame.jpeg.isEmpty, frame.jpeg.count < 1_500_000 else { return ["status": "unavailable"] }
         return ["status": "ok", "jpeg": frame.jpeg.base64EncodedString(),
+                "observation": frame.observationID, "system": DiveKit.Agent.systemPrompt(),
                 "reused": previous == frame.observationID]
     }
 
@@ -222,6 +224,7 @@ final class VoiceComputer {
             checkpoint.observed(pending: agent.executor.pendingOutcome, actions: agent.executor.confirmed)
         }
         output = ["status": "decide", "frame": UUID().uuidString.lowercased(),
+                  "prepared": initialObservation == frame.observationID,
                   "jpeg": jpeg.base64EncodedString(), "context": context,
                   "rejected_before_execution": agent.rejectedBeforeExecution,
                   "system": DiveKit.Agent.systemPrompt()]
@@ -245,7 +248,8 @@ final class VoiceComputer {
         }
         guard actions <= 8, activeDisplay == ScreenCapture.displayUnderPointer(),
               activePID == NSWorkspace.shared.frontmostApplication?.processIdentifier else { return .deny }
-        if actions > 0 {
+        let prepared = initialObservation == frame.observationID
+        if actions > 0 || prepared {
             guard let current = try? await ScreenCapture.capture(display: frame.displayID),
                   let change = FrameDiff.change(frame, current, region: CGRect(x: 0, y: 0, width: 1000, height: 1000)),
                   taskAuthorized, approvedGoal == self.approvedGoal,
@@ -253,6 +257,22 @@ final class VoiceComputer {
                   activePID == NSWorkspace.shared.frontmostApplication?.processIdentifier
             else { return .deny }
             if change >= 3 { return .refresh(current) }
+            if prepared {
+                // A small control can move without changing the whole-screen average.
+                for line in lines {
+                    guard case .success(let command) = CommandParser.parse(line) else { return .deny }
+                    switch command {
+                    case let .click(x?, y?, _, _), let .scroll(x, y, _, _), let .move(x, y, _):
+                        let target = FrameDiff.region(around: x, y, radius: 55)
+                        guard let local = FrameDiff.change(frame, current, region: target) else { return .deny }
+                        if local >= 3 { return .refresh(current) }
+                    case .open, .wait: break
+                    default:
+                        // Text, keyboard, and completion depend on focus or small details anywhere.
+                        if frame.jpeg != current.jpeg { return .refresh(current) }
+                    }
+                }
+            }
         }
         if actions > 0 { checkpoint.dispatched() }
         return .allow
@@ -288,11 +308,11 @@ final class VoiceComputer {
         return ["status": "reviewed"]
     }
 
-    private func startTask(_ text: String, id: String) {
+    private func startTask(_ text: String, id: String, initialFrame: Frame?) {
         if direct {
             approvedGoal = id
             checkpoint.begin(text)
-            agent.start(text)
+            agent.start(text, initialFrame: initialFrame)
             return
         }
         // A legacy phone granted control on the understanding it would review each goal.
@@ -314,6 +334,10 @@ final class VoiceComputer {
         guard authorized else { return output ?? ["status": "stopped"] }
         lastContact = .now
         if kind == "start" || kind == "resume" {
+            let candidate = direct && observing && kind == "start" ? agent.currentFrame : nil
+            let initialFrame = candidate.flatMap { frame in
+                frame.observationID == request["observation"] as? String ? frame : nil
+            }
             endObservation()
             guard let text = request["text"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   !agent.running, observationID == nil, prompt == nil, approvedGoal == nil,
@@ -323,6 +347,7 @@ final class VoiceComputer {
             if kind == "resume" && !sameSession && saved == nil { return ["status": "no_task"] }
             resumable = false
             goal = id
+            initialObservation = initialFrame?.observationID
             output = nil
             watch()
             if kind == "resume" {
@@ -333,7 +358,7 @@ final class VoiceComputer {
                     agent.start(saved + "\n" + checkpoint.summary)
                 }
             } else {
-                startTask(text, id: id)
+                startTask(text, id: id, initialFrame: initialFrame)
             }
         } else {
             guard goal == id else { return ["status": "stale"] }

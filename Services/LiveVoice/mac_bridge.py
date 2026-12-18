@@ -269,8 +269,9 @@ def computer_step(data, call, body):
     if not isinstance(text, str) or len(text.encode()) > 4096:
         raise ValueError("Invalid computer input")
     frame = str(uuid.UUID(body["frame"])) if command == "step" else ""
+    observation = body.get("observation", "") if command == "start" and scope.get("live_steering") else ""
     result = window_request(data, call, "computer", revision=revision, goal=goal,
-                            command=command, frame=frame, text=text)
+                            command=command, frame=frame, text=text, observation=observation)
     return frame_reply(data, call, body, result)
 
 

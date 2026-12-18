@@ -62,6 +62,25 @@ class VoiceCallTests(unittest.TestCase):
         self.assertNotIn("fixture-image", (self.calls.journal(self.call).directory / "gateway.jsonl").read_text())
 
     @patch("sessions.HTTP.open")
+    def test_inflight_refresh_preserves_completed_observation_for_start(self, opened):
+        body = self.prime()
+        frame = self.calls.prepared[self.call]
+        frame.update(image_uuid="warm", observation="ABCD1234")
+        receipt = {"status": "decide", "frame": "fresh", "known_jpeg": frame["digest"], "prepared": True}
+        opened.return_value.__enter__.return_value = BytesIO(json.dumps(receipt).encode())
+
+        def start_during_refresh(*args):
+            request = {"command": "start", "id": self.call, "revision": body["revision"]}
+            result = Calls.mac(self.calls, "/desktop/computer", request)
+            self.assertEqual(json.loads(opened.call_args.args[0].data)["observation"], "ABCD1234")
+            self.assertEqual((result["frame"], result["image_uuid"]), ("fresh", "warm"))
+            return {"status": "ok", "jpeg": "new"}
+
+        self.calls.mac.side_effect = start_during_refresh
+        self.assertEqual(self.calls.prepare_frame(self.call, dict(body, event="end")), {"status": "discarded"})
+        self.assertNotIn(self.call, self.calls.prepared)
+
+    @patch("sessions.HTTP.open")
     def test_late_speech_hint_cannot_cancel_an_authorized_handoff(self, opened):
         body = self.prime()
         digest = self.calls.prepared[self.call]["digest"]

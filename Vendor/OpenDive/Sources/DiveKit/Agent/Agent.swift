@@ -208,19 +208,19 @@ import AppKit
 
     // MARK: control
 
-    public func start(_ text: String) {
+    public func start(_ text: String, initialFrame: Frame? = nil) {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         lastTask = text; lastWasVoice = false
-        begin(text)
+        begin(text, initialFrame: initialFrame)
     }
 
-    private func begin(_ prompt: String) {
+    private func begin(_ prompt: String, initialFrame: Frame? = nil) {
         stop(nil)
         executor.reset()
         if settings.shareStartingDisplayOnly { executor.sharedDisplay = ScreenCapture.displayUnderPointer() }
         let gen = generation
-        task = Task { [weak self] in await self?.run(prompt, gen: gen) }
+        task = Task { [weak self] in await self?.run(prompt, gen: gen, initialFrame: initialFrame) }
     }
 
     /// The last thing started, so a stopped or failed run can be continued.
@@ -346,7 +346,7 @@ import AppKit
 
     // MARK: loop
 
-    private func run(_ text: String?, gen: Int) async {
+    private func run(_ text: String?, gen: Int, initialFrame: Frame? = nil) async {
         guard isCurrent(gen), !Task.isCancelled else { return }
         running = true
         let voiceMode = text == nil
@@ -494,8 +494,20 @@ import AppKit
             }
             switch event {
             case .ready:
+                let firstConnection = !connected
                 connected = true
-                guard let f = await capture() else { return }
+                let f: Frame
+                if firstConnection, let initialFrame, authorizeBatch != nil, isAuthorized(),
+                   pinned == nil, initialFrame.displayID == sharedDisplay,
+                   initialFrame.displayID == ScreenCapture.displayUnderPointer(),
+                   initialFrame.bounds == CGDisplayBounds(initialFrame.displayID),
+                   initialFrame.frontPID == NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                   ProcessInfo.processInfo.systemUptime - initialFrame.capturedAt < 8 {
+                    f = initialFrame
+                } else {
+                    guard let fresh = await capture() else { return }
+                    f = fresh
+                }
                 frame = f
                 if let text {
                     let updates = steering.map { "\nUpdated user request: " + $0 }.joined()
