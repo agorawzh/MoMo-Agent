@@ -44,6 +44,7 @@ class Turn:
     verified_chat: dict | None = None
     pending_send: PendingSend | None = None
     pending_body: str = ""
+    text_source: tuple[str, str, str] | None = None
     scroll_direction: str = ""
     scroll_count: int = 0
     pending_contact: ContactCandidate | None = None
@@ -99,6 +100,7 @@ class BrowseTurns:
                 if previous is not self.executions.get(call):
                     previous.cancelled.set()
                 turn.pending_contact = previous.pending_contact
+                turn.text_source = previous.text_source
                 previous.pending_contact = None
                 turn.pending_send = previous.pending_send
                 previous.pending_send = None

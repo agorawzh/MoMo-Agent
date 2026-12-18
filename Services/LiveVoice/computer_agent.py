@@ -112,7 +112,11 @@ def message_screen(http, image, task, timeout, frontmost="", composer=None):
         task["bound_title"] = title
         if not isinstance(screen.get("draft"), str) or type(screen.get("sent")) is not bool:
             raise TaskBlocked("还没看清输入框和聊天记录，我先停下了。")
-        if composer and composer.get("empty") == "true":
+        if composer and composer.get("digest") and task.get("composed"):
+            if composer["digest"] != hashlib.sha256(task["message"].encode()).hexdigest():
+                raise TaskBlocked("输入框里的文字与要发送的正文不一致，我先停下了。")
+            screen["draft"] = task["message"]
+        elif composer and composer.get("empty") == "true":
             screen["draft"] = ""
         elif composer and composer.get("empty") == "false" and not screen["draft"]:
             raise TaskBlocked("输入框里已有文字，未能确认内容，我先停下了。")
@@ -217,6 +221,9 @@ def locate_navigation(http, event, goal, timeout):
 def grounded_command(text, screen, task):
     """Use the target's box on this frame, never a previous click or a pixel estimate."""
     view = screen["view"]
+    if (text == "press cmd+v" and view == "chat" and task.get("paste_result")
+            and not screen.get("draft") and not task.get("composed")):
+        return text
     if task.get("current_only") and (view != "chat" or text.startswith("open ")):
         raise TaskBlocked("当前单聊已经变化，我先停下了。")
     lines = text.replace("\\n", "\n").splitlines()
@@ -429,6 +436,13 @@ def decide_commands(http, event, task, timeout, before_scroll):
         )
     if task.get("recipient"):
         composer = (event.get("targets") or {}).get("composer")
+        if (not task.get("current_only") and not task.get("submitted") and not task.get("selected")
+                and "企业微信" in task["goal"] and not task.get("opened_wecom")
+                and (frontmost.casefold() not in ("企业微信", "wecom", "wework")
+                     or ("focus" in event and not event.get("ax") and not composer))):
+            task["opened_wecom"] = True
+            task["screen"] = {"view": "other"}
+            return "open 企业微信"
         screen = message_screen(http, request[1]["content"][0], task, timeout, frontmost, composer)
         task["screen"] = screen
         task["search_shortcut"] = frontmost.casefold() in ("企业微信", "wecom", "wework")
@@ -444,6 +458,28 @@ def decide_commands(http, event, task, timeout, before_scroll):
                 raise TaskBlocked("没有看到匹配的搜索结果，请检查搜索栏里的姓名。")
             task["results_waited"] = True
             return "wait 500"
+        if screen["view"] == "search" and task["search_shortcut"]:
+            field = freefall.search_field(event)
+            if field:
+                if field != event["ax"].get("focused"):
+                    if task.get("search_clicked"):
+                        if task.get("refocused"):
+                            raise TaskBlocked("搜索框还没有获得焦点，请点一下搜索框。")
+                        return "press cmd+f"
+                    box = freefall.current_table(event).get(field)
+                    x, y = box["x"] + box["w"] // 2, box["y"] + box["h"] // 2
+                    screen["bbox_2d"] = [x - 1, y - 1, x + 1, y + 1]
+                    event["delivery_element"] = field
+                    return f"click {x},{y}"
+                if not task.get("selected_search"):
+                    task["selected_search"] = True
+                    return "press cmd+a"
+                event["delivery_element"] = field
+                return "type " + task["recipient"]
+            if "focus" in event and event["focus"] not in ("search", "text_field"):
+                if task.get("refocused"):
+                    raise TaskBlocked("没有核实联系人搜索框，已停止输入。")
+                return "press cmd+f"
         if (composer and composer["focused"] == "true" and event.get("focus") == "text_area"
                 and screen["view"] == "chat" and task.get("composed") and screen["draft"]
                 and task["deliver"] and not screen["sent"]):
@@ -453,6 +489,8 @@ def decide_commands(http, event, task, timeout, before_scroll):
                 if task.get("composed"):
                     raise TaskBlocked("还没确认刚才的输入结果，暂时停止。")
                 if composer.get("focused") == "true" and event.get("focus") == "text_area":
+                    if task.get("paste_result"):
+                        return "press cmd+v"
                     return "type " + task["message"]
                 x, y = map(int, composer["point"].split(","))
                 screen["bbox_2d"] = [x - 1, y - 1, x + 1, y + 1]
@@ -716,6 +754,8 @@ def run(calls, http, call, turn, context, mode):
                 turn.status = "unverified" if status == "finished" and task.get("verified") is False else status
                 if turn.status == "finished":
                     turn.verified_chat = task.get("verified_chat")
+                    if turn.live and not turn.delivery and re.search(r"复制|拷贝|生成|写.*故事", goal):
+                        turn.text_source = (turn.operation, turn.revision, goal)
                 if task.get("recipient"):
                     journal.event("message_outcome", status=turn.status, steps=steps)
                 turn.answer = event.get("answer") or {
@@ -789,7 +829,7 @@ def run(calls, http, call, turn, context, mode):
             if turn.live and "focus" in event:
                 previous = {"frame": event["frame"], "jpeg": event["jpeg"],
                             "image_uuid": event.get("image_uuid") or event.get("upload_uuid")}
-            element = None
+            element = event.get("delivery_element")
             if not turn.delivery and not turn.scroll_count:
                 def choose(target, table):
                     return choose_element(http, target, table, max(0.1, min(4, decision_end - time.monotonic())))
@@ -856,7 +896,7 @@ def run(calls, http, call, turn, context, mode):
                             text = "press cmd+f"
                             task["refocused"] = True
                         task["search_clicked"] = True
-                if text.startswith("type ") and task["screen"]["view"] == "chat":
+                if (text.startswith("type ") or text == "press cmd+v") and task["screen"]["view"] == "chat":
                     task["composed"] = True
                 if task.get("submitted"):
                     turn.delivery["submitted"] = True
@@ -877,6 +917,8 @@ def run(calls, http, call, turn, context, mode):
                     raise TaskBlocked("我正在重复同一个操作，先停下了。请帮我确认当前页面。")
             submitted_frame = event["frame"]
             request = dict(base, command="step", frame=submitted_frame, text=text)
+            if text == "press cmd+v" and task.get("paste_result"):
+                request["paste_result"] = task["paste_result"]
             if element is not None and text == bound_text:
                 request["element"] = element
                 journal.event("element_action", action=text.split()[0])

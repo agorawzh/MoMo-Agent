@@ -225,6 +225,8 @@ def window_access(data, call, context=None):
         context["computer_control"] = True
         if grant.get("steering") is True:
             context["live_steering"] = True
+            if isinstance(grant.get("text_result"), dict):
+                context["text_result"] = grant["text_result"]
             if isinstance(grant.get("interrupted_goal"), str):
                 context["interrupted_goal"] = grant["interrupted_goal"]
     return ("shared", grant["revision"]) if paired else ("revoked", None)
@@ -263,14 +265,21 @@ def computer_step(data, call, body):
         return {"status": "private"}
     goal = str(uuid.UUID(body["goal"]))
     command = body["command"]
-    if command not in ("start", "step", "poll", "interrupt", "cancel", "steer", "resume"):
+    if command not in ("start", "step", "poll", "interrupt", "cancel", "steer", "resume", "result_text"):
         raise ValueError("Unknown computer command")
+    if command == "result_text" and (scope.get("text_result") or {}).get("id") != goal:
+        return {"status": "stale"}
     text = body.get("text", "")
     if not isinstance(text, str) or len(text.encode()) > 4096:
         raise ValueError("Invalid computer input")
     frame = str(uuid.UUID(body["frame"])) if command == "step" else ""
     observation = body.get("observation", "") if command == "start" and scope.get("live_steering") else ""
     reference = {}
+    if "paste_result" in body:
+        if (command != "step" or text != "press cmd+v"
+                or (scope.get("text_result") or {}).get("id") != body["paste_result"]):
+            return {"status": "stale"}
+        reference["paste_result"] = str(uuid.UUID(body["paste_result"]))
     if "element" in body:
         if not (command == "step" and scope.get("live_steering") and type(body["element"]) is int
                 and 1 <= body["element"] <= 64):

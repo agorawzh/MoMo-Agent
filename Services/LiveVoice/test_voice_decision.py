@@ -148,6 +148,32 @@ class VoiceDecisionTests(unittest.TestCase):
                                              "deliver": True, "message": "明天见。"})
         self.model.assert_not_called()
 
+    @patch("computer_agent.stream", return_value=[])
+    def test_only_verified_same_share_text_can_be_forwarded(self, stream):
+        self.calls.browsing = self.turns
+        prior, _ = self.turns.enter(self.call, "copied")
+        prior.text_source = ("copied", "scope", "复制这里的故事")
+        self.calls.mac.return_value = {"status": "ok", "value": "测试第一行\n第二行", "can_paste": True}
+        result = self.route("把这个故事发送给小林。", {}, live_steering=True,
+                            text_result={"id": "copied", "kind": "copied"})
+        self.assertIn("chunks", result)
+        self.assertEqual(self.turn.delivery, dict(message="测试第一行\n第二行", deliver=True,
+                                                recipient="小林", paste_result="copied"))
+        self.assertIsNone(self.turn.text_source)
+        self.assertNotIn("第一行", self.turn.goal)
+        self.assertIn("text", self.route("把这个故事发送给小林。", {}, live_steering=True,
+                                         text_result={"id": "copied"}))
+        stream.assert_called_once()
+        self.calls.mac.assert_called_once()
+
+    def test_text_result_cannot_cross_grants_or_change_topic(self):
+        prior, _ = self.turns.enter(self.call, "first")
+        prior.text_source = ("copied", "scope", "复制新闻")
+        for speech, revision in [("把这个故事发送给小林。", "scope"), ("给小林发送刚才的新闻。", "new")]:
+            result = self.route(speech, {}, revision=revision, live_steering=True, text_result={"id": "copied"})
+            self.assertIn("text", result)
+        self.calls.mac.assert_not_called()
+
     def test_new_share_cannot_use_old_recipient_reply(self):
         self.route("给他发消息说周五见", {"action": "clarify", "missing": "recipient"})
         self.assertIsNone(self.route("当前聊天框", {"action": "chat"}, revision="new"))

@@ -166,6 +166,44 @@ final class VoiceComputer {
     private var frameGate = FrameGate()
     private var controls: FreefallCore.Observation?
     private var target: Int?
+    private var copyStart: (count: Int, pid: pid_t)?
+    private var copiedText: (value: String, count: Int)?
+    private var textResult: (id: String, value: String, count: Int?)?
+    private var sourceRequest = ""
+    private var pasteResult: String?
+    private var collectingText = false
+
+    var availableText: [String: String]? {
+        guard direct, let textResult else { return nil }
+        return ["id": textResult.id, "kind": textResult.count == nil ? "generated" : "copied"]
+    }
+
+    private func beginSource(_ text: String) {
+        sourceRequest = text.components(separatedBy: "本轮原话：").last ?? text
+        copyStart = nil
+        copiedText = nil
+        collectingText = sourceRequest.range(of: "复制|拷贝|生成|写.*故事|剪切", options: .regularExpression) != nil &&
+            sourceRequest.range(of: "发给|发送|转发", options: .regularExpression) == nil
+        if collectingText {
+            textResult = nil
+        }
+    }
+
+    private func publishText() {
+        guard collectingText, direct, taskAuthorized, let goal else { return }
+        if let copiedText {
+            textResult = (goal, copiedText.value, copiedText.count)
+        } else if let pid = activePID, NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "com.apple.Notes",
+                  sourceRequest.range(of: "生成|写", options: .regularExpression) != nil {
+            let typed = agent.executor.confirmed.compactMap { line -> String? in
+                if case .success(.type(let value)) = CommandParser.parse(line) { return value }
+                return nil
+            }
+            if typed.count == 1, let value = typed.first, !value.isEmpty, value.utf8.count <= 4000 {
+                textResult = (goal, value, nil)
+            }
+        }
+    }
 
     init(direct: Bool, viewer: String, allowed: @escaping () -> Bool) {
         self.direct = direct
@@ -233,6 +271,9 @@ final class VoiceComputer {
     }
 
     private func complete(_ text: String, failed: Bool) {
+        if !failed { publishText() }
+        copiedText = nil
+        copyStart = nil
         controls = nil
         target = nil
         prior = nil
@@ -248,6 +289,9 @@ final class VoiceComputer {
     }
 
     func stop(_ reason: String, interrupt: Bool = false) {
+        copiedText = nil
+        copyStart = nil
+        if !interrupt { textResult = nil }
         controls = nil
         target = nil
         frameGate.reset()
@@ -336,6 +380,16 @@ final class VoiceComputer {
         }
         activeDisplay = frame.displayID
         activePID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        if let copy = copyStart {
+            copyStart = nil
+            let pasteboard = NSPasteboard.general
+            let count = pasteboard.changeCount
+            if copy.pid == activePID, count != copy.count, !agent.rejectedBeforeExecution,
+               !agent.executor.pendingOutcome, let value = pasteboard.string(forType: .string),
+               count == pasteboard.changeCount, !value.isEmpty, value.utf8.count <= 4000 {
+                copiedText = (value, count)
+            }
+        }
         observationID = frame.observationID
         verifying = context.contains("Before finishing, look carefully at this new screenshot")
         if !agent.rejectedBeforeExecution {
@@ -427,6 +481,18 @@ final class VoiceComputer {
                 }
             }
         }
+        if let pasteResult {
+            guard lines == ["press cmd+v"], let textResult, pasteResult == textResult.id,
+                  let count = textResult.count, count == NSPasteboard.general.changeCount,
+                  focus?.kind == "text_area", let now = await VoiceFocus.read(pid: activePID),
+                  focus?.element == now.element, taskAuthorized, approvedGoal == self.approvedGoal,
+                  count == NSPasteboard.general.changeCount else { return .deny }
+        }
+        if collectingText, direct, let pid = activePID, sourceRequest.contains("复制") || sourceRequest.contains("拷贝"),
+           let last = lines.last, case .success(.press(let keys, 1)) = CommandParser.parse(last),
+           Set(keys) == ["cmd", "c"] {
+            copyStart = (NSPasteboard.general.changeCount, pid)
+        }
         if actions > 0 {
             captureAfter = ProcessInfo.processInfo.systemUptime
             checkpoint.dispatched()
@@ -487,6 +553,10 @@ final class VoiceComputer {
             return ["status": "cancelled"]
         }
         guard authorized else { return output ?? ["status": "stopped"] }
+        if kind == "result_text" {
+            guard direct, let textResult, textResult.id == id else { return ["status": "stale"] }
+            return ["status": "ok", "value": textResult.value, "can_paste": textResult.count == NSPasteboard.general.changeCount]
+        }
         lastContact = .now
         if kind == "start" || kind == "resume" {
             let candidate = direct && observing && kind == "start" ? agent.currentFrame : nil
@@ -502,6 +572,8 @@ final class VoiceComputer {
             if kind == "resume" && !sameSession && saved == nil { return ["status": "no_task"] }
             resumable = false
             goal = id
+            beginSource(text)
+            pasteResult = nil
             prior = nil
             verifying = false
             initialObservation = initialFrame?.observationID
@@ -525,6 +597,7 @@ final class VoiceComputer {
                       let commands = request["text"] as? String, let observationID, let transport else {
                     return ["status": "stale"]
                 }
+                pasteResult = request["paste_result"] as? String
                 if let reference = request["element"] {
                     guard direct, let number = reference as? Int, number > 0, controls?.token == token else {
                         return ["status": "stale"]
@@ -540,6 +613,8 @@ final class VoiceComputer {
             case "steer":
                 guard direct, taskAuthorized, agent.running, !agent.executor.pendingOutcome,
                       let text = request["text"] as? String, !text.isEmpty else { return ["status": "busy"] }
+                beginSource(text)
+                pasteResult = nil
                 prior = nil
                 controls = nil
                 target = nil
