@@ -1,0 +1,295 @@
+{
+  "session": {
+    "call_id": "4a8b3e12-f033-4ef1-9bf8-0a40f5a52458",
+    "generation": 1,
+    "origin_unix_ms": 1800000000000,
+    "first_frame_ms": 500,
+    "turn_id": 7
+  },
+  "events": [
+    {
+      "at_ms": 0,
+      "seq": 1,
+      "event": "speech.start",
+      "turn_id": 7,
+      "speech_epoch": 3
+    },
+    {
+      "at_ms": 600,
+      "seq": 2,
+      "event": "aligned_periodic_asr_result",
+      "result": {
+        "turn_id": 7,
+        "speech_epoch": 3,
+        "window_id": 1,
+        "audio_timestamp_basis": "audio_frame_timestamp",
+        "speech_start_ms": 13000,
+        "window_start_ms": 8600,
+        "window_end_ms": 13600,
+        "sentence_text": "帮我打开",
+        "asr_final": false,
+        "trigger": "periodic",
+        "alignment_valid": true
+      }
+    },
+    {
+      "at_ms": 900,
+      "seq": 3,
+      "event": "aligned_periodic_asr_result",
+      "result": {
+        "turn_id": 7,
+        "speech_epoch": 3,
+        "window_id": 2,
+        "audio_timestamp_basis": "audio_frame_timestamp",
+        "speech_start_ms": 13000,
+        "window_start_ms": 8900,
+        "window_end_ms": 13900,
+        "sentence_text": "帮我打开B站",
+        "asr_final": false,
+        "trigger": "periodic",
+        "alignment_valid": true
+      }
+    },
+    {
+      "at_ms": 1150,
+      "seq": 4,
+      "event": "aligned_periodic_asr_result",
+      "result": {
+        "turn_id": 7,
+        "speech_epoch": 3,
+        "window_id": 3,
+        "audio_timestamp_basis": "audio_frame_timestamp",
+        "speech_start_ms": 13000,
+        "window_start_ms": 9150,
+        "window_end_ms": 14150,
+        "sentence_text": "帮我打开B站我想看",
+        "asr_final": false,
+        "trigger": "periodic",
+        "alignment_valid": true
+      }
+    },
+    {
+      "at_ms": 1150,
+      "seq": 5,
+      "event": "model.decision",
+      "based_on_window": 3,
+      "base_plan_revision": 0,
+      "steps": [
+        {
+          "id": "A",
+          "action": "open_bilibili"
+        }
+      ],
+      "speech_epoch": 3,
+      "based_on_seq": 4
+    },
+    {
+      "at_ms": 1800,
+      "seq": 6,
+      "event": "aligned_periodic_asr_result",
+      "result": {
+        "turn_id": 7,
+        "speech_epoch": 3,
+        "window_id": 4,
+        "audio_timestamp_basis": "audio_frame_timestamp",
+        "speech_start_ms": 13000,
+        "window_start_ms": 9800,
+        "window_end_ms": 14800,
+        "sentence_text": "帮我打开B站搜英伟达",
+        "asr_final": false,
+        "trigger": "periodic",
+        "alignment_valid": true
+      }
+    },
+    {
+      "at_ms": 1800,
+      "seq": 7,
+      "event": "model.decision",
+      "based_on_window": 4,
+      "base_plan_revision": 1,
+      "steps": [
+        {
+          "id": "B",
+          "action": "search",
+          "query": "英伟达"
+        }
+      ],
+      "speech_epoch": 3,
+      "based_on_seq": 6
+    },
+    {
+      "at_ms": 2050,
+      "seq": 8,
+      "event": "mac.receipt",
+      "step_id": "A",
+      "status": "finished",
+      "verified": true
+    },
+    {
+      "at_ms": 2100,
+      "seq": 9,
+      "event": "aligned_periodic_asr_result",
+      "result": {
+        "turn_id": 7,
+        "speech_epoch": 3,
+        "window_id": 6,
+        "audio_timestamp_basis": "audio_frame_timestamp",
+        "speech_start_ms": 13000,
+        "window_start_ms": 10100,
+        "window_end_ms": 15100,
+        "sentence_text": "帮我打开B站搜英伟达改成搜AMD",
+        "asr_final": false,
+        "trigger": "periodic",
+        "alignment_valid": true
+      }
+    },
+    {
+      "at_ms": 2100,
+      "seq": 10,
+      "event": "model.decision",
+      "based_on_window": 6,
+      "base_plan_revision": 2,
+      "steps": [
+        {
+          "id": "C",
+          "action": "search",
+          "query": "AMD"
+        }
+      ],
+      "speech_epoch": 3,
+      "based_on_seq": 9
+    },
+    {
+      "at_ms": 2200,
+      "seq": 11,
+      "event": "aligned_periodic_asr_result",
+      "result": {
+        "turn_id": 7,
+        "speech_epoch": 3,
+        "window_id": 5,
+        "audio_timestamp_basis": "audio_frame_timestamp",
+        "speech_start_ms": 13000,
+        "window_start_ms": 10200,
+        "window_end_ms": 15200,
+        "sentence_text": "帮我打开B站搜英伟达改成",
+        "asr_final": false,
+        "trigger": "periodic",
+        "alignment_valid": true
+      }
+    },
+    {
+      "at_ms": 2200,
+      "seq": 12,
+      "event": "aligned_periodic_asr_result",
+      "result": {
+        "turn_id": 7,
+        "speech_epoch": 3,
+        "window_id": 6,
+        "audio_timestamp_basis": "audio_frame_timestamp",
+        "speech_start_ms": 13000,
+        "window_start_ms": 10200,
+        "window_end_ms": 15200,
+        "sentence_text": "帮我打开B站搜英伟达改成搜AMD",
+        "asr_final": false,
+        "trigger": "periodic",
+        "alignment_valid": true
+      }
+    },
+    {
+      "at_ms": 2200,
+      "seq": 13,
+      "event": "model.decision",
+      "based_on_window": 4,
+      "base_plan_revision": 1,
+      "steps": [
+        {
+          "id": "B",
+          "action": "search",
+          "query": "英伟达"
+        }
+      ],
+      "speech_epoch": 3,
+      "based_on_seq": 6
+    },
+    {
+      "at_ms": 2800,
+      "seq": 14,
+      "event": "aligned_periodic_asr_result",
+      "result": {
+        "turn_id": 7,
+        "speech_epoch": 3,
+        "window_id": 7,
+        "audio_timestamp_basis": "audio_frame_timestamp",
+        "speech_start_ms": 13000,
+        "window_start_ms": 10800,
+        "window_end_ms": 15800,
+        "sentence_text": "帮我打开B站搜英伟达改成搜AMD按播放量排序",
+        "asr_final": false,
+        "trigger": "periodic",
+        "alignment_valid": true
+      }
+    },
+    {
+      "at_ms": 2800,
+      "seq": 15,
+      "event": "model.decision",
+      "based_on_window": 7,
+      "base_plan_revision": 3,
+      "steps": [
+        {
+          "id": "C",
+          "action": "search",
+          "query": "AMD"
+        },
+        {
+          "id": "D",
+          "action": "sort_results",
+          "order": "play_count_desc"
+        }
+      ],
+      "speech_epoch": 3,
+      "based_on_seq": 14
+    },
+    {
+      "at_ms": 3050,
+      "seq": 16,
+      "event": "speech.end_confirmed",
+      "turn_id": 7,
+      "speech_epoch": 3
+    },
+    {
+      "at_ms": 3100,
+      "seq": 17,
+      "event": "aligned_periodic_asr_result",
+      "result": {
+        "turn_id": 7,
+        "speech_epoch": 3,
+        "window_id": 7,
+        "audio_timestamp_basis": "audio_frame_timestamp",
+        "speech_start_ms": 13000,
+        "window_start_ms": 11100,
+        "window_end_ms": 16100,
+        "sentence_text": "帮我打开B站搜英伟达改成搜AMD按播放量排序",
+        "asr_final": true,
+        "trigger": "eos_reuse",
+        "alignment_valid": true
+      }
+    },
+    {
+      "at_ms": 3600,
+      "seq": 18,
+      "event": "mac.receipt",
+      "step_id": "C",
+      "status": "finished",
+      "verified": true
+    },
+    {
+      "at_ms": 4100,
+      "seq": 19,
+      "event": "mac.receipt",
+      "step_id": "D",
+      "status": "finished",
+      "verified": true
+    }
+  ]
+}

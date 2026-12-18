@@ -1,0 +1,184 @@
+"""Offline TEN / Pipecat contract checks. Install requirements-replay.txt."""
+
+import json
+from importlib.util import find_spec
+import sqlite3
+import sys
+import unittest
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from mac_bridge import Archive
+
+if find_spec("pipecat") is None:
+    raise unittest.SkipTest("Install requirements-replay.txt to run Pipecat replay")
+
+from pipecat.frames.frames import InterimTranscriptionFrame, TranscriptionFrame
+from realtime.events import AudioClock
+from realtime.replay import Replay, replay
+
+
+FIXTURE = Path(__file__).parent / "realtime/bilibili.json"
+
+
+class ReplayTests(unittest.TestCase):
+    def setUp(self):
+        data = json.loads(FIXTURE.read_text())
+        self.events = data["events"]
+        self.session = Replay(data["session"])
+        self.seq = 100
+
+    def send(self, at, kind, **fields):
+        self.seq += 1
+        return self.session.advance(dict(at_ms=at, event=kind, seq=self.seq, **fields))
+
+    def play(self, events):
+        return [self.session.advance(event) for event in events]
+
+    def test_reordered_correction_and_final_promotion(self):
+        rows = list(replay(FIXTURE))
+        self.assertEqual(rows[1]["dispatched"], [])
+        self.assertEqual(rows[4]["dispatched"], ["A"])
+        self.assertEqual(rows[6]["candidate"], ["B"])
+        self.assertEqual(rows[9]["candidate"], ["C"])
+        self.assertEqual([r["outcome"] for r in rows[10:13]], ["ignored", "ignored", "stale_decision"])
+        self.assertFalse(rows[15]["committed"])
+        self.assertEqual(rows[16]["dispatched"], ["A", "C"])
+        self.assertEqual(rows[-1]["verified"], ["A", "C", "D"])
+        self.assertEqual(rows[-1]["revision"], 4)
+
+    def test_final_before_eos_and_duplicate_callbacks(self):
+        self.play(self.events[:15])
+        self.assertIsInstance(self.session.frame, InterimTranscriptionFrame)
+        final = self.events[16]
+        self.assertFalse(self.session.advance(final)["committed"])
+        self.assertIsInstance(self.session.frame, TranscriptionFrame)
+        self.assertTrue(self.session.frame.finalized)
+        self.assertEqual(self.session.advance(final)["outcome"], "duplicate")
+        row = self.send(3110, "speech.end_confirmed", speech_epoch=3, turn_id=7)
+        self.assertTrue(row["committed"])
+        self.assertEqual(row["dispatched"], ["A", "C"])
+
+    def test_stale_session_cancel_and_late_final(self):
+        self.play(self.events[:7])
+        self.assertEqual(self.send(1810, "cancel", generation=0)["outcome"], "stale_session")
+        self.send(1820, "cancel")
+        row = self.play(self.events[7:])[-1]
+        self.assertEqual((row["candidate"], row["dispatched"]), ([], ["A"]))
+        self.assertEqual(row["status"], "cancelled")
+
+    def test_final_rewrites_search_and_invalidates_the_pending_decision(self):
+        self.play(self.events[:16])
+        final = self.events[16]
+        final["result"]["sentence_text"] = "帮我打开B站，算了，明天天气怎么样"
+        row = self.session.advance(final)
+        self.assertTrue(row["committed"])
+        self.assertEqual((row["dispatched"], row["candidate"]), (["A"], []))
+        decision = dict(self.events[14], at_ms=3101, seq=101, base_plan_revision=4)
+        self.assertEqual(self.session.advance(decision)["outcome"], "stale_decision")
+        conflict = dict(final, at_ms=3102, seq=102, result=dict(final["result"], sentence_text="重新搜"))
+        self.assertEqual(self.session.advance(conflict)["status"], "conflicting_final")
+
+    def test_failed_reconnect_and_join_timeout_close_the_session(self):
+        for reason in ("rtc.join_timeout", "bridge.restored"):
+            with self.subTest(reason=reason):
+                session = Replay(json.loads(FIXTURE.read_text())["session"])
+                session.advance(dict(at_ms=1, seq=1, event="bridge.down"))
+                row = session.advance(dict(at_ms=35000, seq=2, event=reason, continuity_verified=False))
+                self.assertEqual(row["status"], "closed")
+
+    def test_recheck_loading_and_missing_verification_without_replaying_navigation(self):
+        self.play(self.events[:7])
+        self.send(2000, "mac.receipt", step_id="A", status="finished")
+        self.assertEqual(self.session.state, "unverified")
+        self.send(2010, "mac.receipt", step_id="A", status="finished", state="loading", verified=False)
+        row = self.play(self.events[8:17])[-1]
+        self.assertEqual(row["status"], "loading")
+        self.assertEqual(row["dispatched"], ["A"])
+        row = self.send(3300, "mac.receipt", step_id="A", status="finished", verified=True)
+        self.assertEqual(row["dispatched"], ["A", "C"])
+
+    def test_blocked_cannot_resume_on_late_success(self):
+        self.play(self.events[:7])
+        self.send(1850, "mac.receipt", step_id="A", status="finished", state="blocked")
+        row = self.play(self.events[7:])[-1]
+        self.assertEqual((row["status"], row["dispatched"]), ("blocked", ["A"]))
+
+    def test_connection_freeze_and_terminal_offline(self):
+        self.play(self.events[:7])
+        self.send(1900, "bridge.down")
+        self.send(1910, "rtc.reconnecting")
+        self.send(1920, "bridge.restored", continuity_verified=True)
+        self.assertTrue(self.session.disconnected)
+        self.send(1930, "rtc.restored", continuity_verified=True)
+        self.assertFalse(self.session.disconnected)
+        self.send(1940, "rtc.agent_offline")
+        row = self.play(self.events[7:])[-1]
+        self.assertEqual((row["status"], row["dispatched"]), ("closed", ["A"]))
+
+    def test_phone_heartbeat_does_not_extend_mac_contact(self):
+        self.play(self.events[:5])
+        for at in (6000, 11000, 16000, 21000):
+            self.send(at, "mac.poll", step_id="A")
+        self.assertEqual(self.send(36000, "share.heartbeat")["status"], "dispatched")
+        self.assertEqual(self.send(36001, "tick")["status"], "lost_contact")
+
+    def test_shared_deadline_and_stalled_batches_across_steps(self):
+        self.play(self.events[:5])
+        for i in range(59):
+            self.send(1200 + i, "mac.batch", step_id="A", progress=False)
+        self.play(self.events[5:17])
+        for at in range(10000, 87000, 10000):
+            self.send(at, "mac.poll", step_id="C")
+        row = self.send(86150, "mac.batch", step_id="C", progress=True)
+        self.assertEqual((row["remaining_ms"], row["stalled"]), (5000, 0))
+        self.assertEqual(self.send(91150, "tick")["status"], "deadline")
+
+    def test_sixty_stalled_batches_stop_parent_task(self):
+        self.play(self.events[:5])
+        for i in range(59):
+            self.send(1200 + i, "mac.batch", step_id="A", progress=False)
+        self.play(self.events[5:17])
+        row = self.send(3200, "mac.batch", step_id="C", progress=False)
+        self.assertEqual(row["status"], "no_progress")
+
+    def test_history_round_trip_through_mac_store(self):
+        runtime = Path(__file__).resolve().parents[2] / "Apps/MacApp/Runtime"
+        clock = self.session.clock
+        snap = clock.snapshot(self.events[5]["result"])
+        offset = snap["speech_epoch_start_ms"]
+        self.assertEqual((offset, snap["window_start_ms"], snap["window_end_ms"]), (12500, 0, 1800))
+        segments = [
+            dict(id="a", role="user", start_ms=offset, end_ms=14300, content="打开", confirmed=True),
+            dict(id="b", role="user", start_ms=offset, end_ms=14300, content="B站", confirmed=True),
+            dict(id="c", role="assistant", start_ms=14400, end_ms=15000, content="好", confirmed=True),
+            dict(id="d", role="assistant", start_ms=15000, end_ms=15600, content="未播", confirmed=False),
+            dict(id="e", role="user", start_ms=16000, end_ms=17800, content="继续", confirmed=True),
+        ]
+        entries = clock.history([*segments, segments[0]], 18000)
+        self.assertEqual(entries[0]["speech_start_ms"], 1800000012500)
+        self.assertEqual(entries[0]["speech_end_ms"], 1800000014300)
+        with TemporaryDirectory() as directory, patch.object(sys, "path", [str(runtime), *sys.path]):
+            from conversation_store import ProductStore
+            archive = Archive.__new__(Archive)
+            archive.conversation = Path(directory) / "conversation.sqlite"
+            archive.refs = Path(directory) / "refs.sqlite"
+            with closing(sqlite3.connect(archive.refs)) as db:
+                db.execute("CREATE TABLE refs(call,question,urls)")
+            with closing(ProductStore(archive.conversation, {"assistant_id": "test"}).db) as db:
+                for _ in range(2):
+                    archive.history(self.session.call, 1800000000, entries)
+                rows = db.execute("SELECT content,created_at FROM messages ORDER BY seq")
+                self.assertEqual([tuple(row) for row in rows], [
+                    ("打开B站", 1800000012.5), ("好", 1800000014.4), ("继续", 1800000016.0),
+                ])
+
+    def test_missing_anchor_invalid_window_and_conflicting_ids(self):
+        with self.assertRaises(ValueError):
+            AudioClock(1800, 0)
+        with self.assertRaises(ValueError):
+            self.session.clock.snapshot(dict(self.events[1]["result"], window_end_ms=1))
+        with self.assertRaises(ValueError):
+            self.session.clock.history([{"id": "x"}, {"id": "x", "content": "changed"}], 1500)

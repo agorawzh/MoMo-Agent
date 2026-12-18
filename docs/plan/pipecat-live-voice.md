@@ -335,14 +335,14 @@ PR E 依次验证搜索结果、时间范围和排序。优先用当前帧的 Fr
 将合成用例纳入语音测试目录。复用已有会话、桌面、联系人和验证测试。按当前项目约定执行以下检查，并在真实 iPhone、RTC、Mac、H800 上复测。
 
 ```sh
-uv run --no-project --with-requirements Services/LiveVoice/requirements.txt python -B -m unittest discover -s Services/LiveVoice -p 'test_*.py'
+uv run --no-project --python 3.13 --with-requirements Services/LiveVoice/requirements-replay.txt python -B -m unittest discover -s Services/LiveVoice -p 'test_*.py'
 uv run --no-project python -B Tests/Support/run-agent-runtime-tests.py
 uv run --no-project python -B Tests/Support/check-architecture-invariants.py
 swift test --package-path Vendor/OpenDive
 uv run --no-project python -B Tests/Support/momo-doctor.py
 ```
 
-第一条命令在 PR A 纳入 Pipecat 测试依赖后同步更新。部署前需要独立跑官方的预测工具调用、打断、轮次控制测试，并验收自定义适配器的事件顺序。
+[PR A 的离线回放与验证记录](../implementation/pipecat-offline-replay.md) 包含合成输入、结果和测试依赖。部署前需要独立跑官方的预测工具调用、打断、轮次控制测试，并验收自定义适配器的事件顺序。
 
 ### 7.2 测量与发布门槛
 

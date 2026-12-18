@@ -1,6 +1,7 @@
 from contextlib import closing
 from io import BytesIO
 import json
+import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 import uuid
@@ -333,6 +334,76 @@ class VoiceCallTests(unittest.TestCase):
         self.assertIsNone(
             self.calls.authorize_callback(self.calls.callback_key(self.call))
         )
+
+    def test_experimental_engine_is_bound_once_and_owns_the_whole_call(self):
+        engine = Mock()
+        engine.binding.return_value = dict(appID="test", uid=11, agentUID=22, channel="experiment")
+        engine.credentials.side_effect = lambda rtc: dict(rtc, token="short-lived")
+        engine.join.side_effect = TimeoutError("lost join receipt")
+        engine.discover.return_value = "test-instance"
+        engine.heartbeat.return_value = [{"role": "user", "content": "fixture"}]
+        engine.history.return_value = []
+        self.calls.engines["pipecat"] = engine
+        with self.assertRaises(TimeoutError):
+            self.calls.start(self.call, allowlisted=True)
+        with self.assertRaises(CallError) as conflict:
+            self.calls.start(self.call, invitation_id=str(uuid.uuid4()))
+        self.assertEqual(conflict.exception.status, 409)
+        restarted = Calls(self.calls.env, self.calls.path.parent, pipecat=engine)
+        restarted.mac = self.calls.mac
+        restarted.api = self.calls.api
+        self.assertEqual(restarted.start(self.call)["channel"], "experiment")
+        self.assertEqual(restarted.start(self.call)["agentUID"], 22)
+        self.assertIsNone(restarted.authorize_callback(restarted.callback_key(self.call)))
+        engine.join.assert_called_once()
+        engine.binding.assert_called_once()
+        engine.discover.assert_called_once_with("experiment")
+        with closing(restarted.db()) as db:
+            row = db.execute("SELECT * FROM calls").fetchone()
+            self.assertNotIn("short-lived", row["rtc"])
+            restarted.collect(db, row, heartbeat=True)
+        restarted.stop(self.call)
+        restarted.stop(self.call)
+        engine.heartbeat.assert_called_once_with("test-instance")
+        engine.history.assert_called_once_with("test-instance")
+        engine.leave.assert_called_once_with("test-instance")
+        self.assertEqual(sum(c.args[0] == "/history" for c in restarted.mac.call_args_list), 1)
+        self.calls.api.assert_not_called()
+
+    def test_invitation_precedes_allowlist_and_disabled_engine_defaults_to_convai(self):
+        self.calls.start(self.call, allowlisted=True)
+        self.calls.stop(self.call)
+        engine = Mock()
+        self.calls.engines["pipecat"] = engine
+        ordinary = str(uuid.uuid4())
+        self.calls.start(ordinary)
+        self.calls.stop(ordinary)
+        invitation = str(uuid.uuid4())
+        self.calls.invite(dict(id=invitation, reason="核对", opening="会议结束了吗？", context="会议"))
+        incoming = str(uuid.uuid4())
+        self.calls.start(incoming, invitation_id=invitation, allowlisted=True)
+        self.calls.start(incoming, invitation_id=invitation)
+        joins = [c.args[1] for c in self.calls.api.call_args_list if c.args[0] == "/join"]
+        self.assertEqual(len(joins), 3)
+        self.assertEqual(joins[-1]["properties"]["llm"]["greeting_message"], "会议结束了吗？")
+        engine.join.assert_not_called()
+
+    def test_existing_calls_migrate_as_convai_and_retain_their_outbox(self):
+        with TemporaryDirectory() as directory:
+            with closing(sqlite3.connect(directory + "/calls.sqlite")) as db:
+                db.execute("""CREATE TABLE calls(id TEXT PRIMARY KEY,agent TEXT,state TEXT,
+                            created REAL,pending_history TEXT,history_hash TEXT)""")
+                db.execute("INSERT INTO calls VALUES(?,'agent','active',1,'[]','hash')", (self.call,))
+                db.commit()
+            engine = Mock()
+            calls = Calls(self.calls.env, directory, pipecat=engine)
+            calls.mac = self.calls.mac
+            calls.api = self.calls.api
+            self.assertEqual(calls.start(self.call, allowlisted=True)["uid"], 1000)
+            with closing(calls.db()) as db:
+                self.assertEqual(db.execute("SELECT engine FROM calls").fetchone()[0], "convai")
+                self.assertEqual(db.execute("SELECT payload FROM history_outbox").fetchone()[0], "[]")
+            engine.join.assert_not_called()
 
     def test_iphone_playback_uses_16khz_pcm_at_both_ends(self):
         self.calls.start(self.call)
