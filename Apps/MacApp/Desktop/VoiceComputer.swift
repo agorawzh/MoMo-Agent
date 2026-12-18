@@ -210,6 +210,7 @@ final class VoiceComputer {
         checkpoint = TaskCheckpoint(viewer: viewer)
         self.allowed = allowed
         agent.settings.model = "Qwen"
+        agent.settings.renewStepsOnProgress = direct
         agent.isAuthorized = { [weak self] in
             guard let self else { return false }
             return observing ? authorized : taskAuthorized

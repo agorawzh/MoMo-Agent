@@ -52,12 +52,11 @@ private struct WindowShareButton: View {
             Button("取消", role: .cancel) {}
         } message: { target in
             if target.scope == "display" {
-                Text("共享 2 分钟。整屏截图可能包含其他应用和通知。允许跨应用操作后，共享开始和你说话时会提前把画面送到语音网关，供自部署的 Qwen 按需使用。MoMo 会直接执行指令，包括明确要求的发送和提交。可随时暂停。通话会保存到聊天。")
+                Text("共享持续到停止共享或挂断。整屏截图可能包含其他应用和通知。允许跨应用操作后，共享开始和你说话时会提前把画面送到语音网关，供自部署的 Qwen 使用。MoMo 会直接执行指令，包括明确要求的发送和提交。可随时暂停操作。通话会保存到聊天。")
             } else {
-                Text("\(target.app ?? "Mac") · \(target.title ?? "")\n共享 2 分钟，包含同窗口切换后的标签页。提问时会将标题和部分文字发送给语音模型，通话会保存到聊天。允许操作后，可说「往下翻一点」「找到路线图」或「停」。")
+                Text("\(target.app ?? "Mac") · \(target.title ?? "")\n共享持续到停止共享或挂断，包含同窗口切换后的标签页。提问时会将标题和部分文字发送给语音模型，通话会保存到聊天。允许操作后，可说「往下翻一点」「找到路线图」或「停」。")
             }
         }
-        .task(id: share.computerGranted) { await share.watchComputerAccess() }
     }
 }
 

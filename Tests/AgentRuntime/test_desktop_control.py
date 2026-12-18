@@ -129,7 +129,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
             payload = native.await_args.args[1]
             self.assertEqual((payload['op'], payload['actor'], payload['action']), ('voice-window', 'human', 'preview_display'))
             self.assertNotIn('display', payload)
-            for action in ('allow_computer_direct', 'computer_status'):
+            for action in ('allow_computer_direct', 'computer_status', 'share_heartbeat'):
                 code, _ = await self.bridge.handle('POST', path, json.dumps(dict(body, action=action)), self.token)
                 self.assertEqual(code, 200)
                 payload = native.await_args.args[1]

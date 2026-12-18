@@ -17,7 +17,7 @@ final class VoiceWindowShare {
     private(set) var notice: String?
     var preview: VoiceWindowReply?
     private(set) var computerGranted = false
-    @ObservationIgnored private var expiry: Task<Void, Never>?
+    @ObservationIgnored private var keepAlive: Task<Void, Never>?
     @ObservationIgnored private var preparing: Task<Void, Never>?
     @ObservationIgnored private var lastSpeech: ContinuousClock.Instant?
     @ObservationIgnored private var speaking = false
@@ -67,34 +67,61 @@ final class VoiceWindowShare {
         signal("clear")
     }
 
-    func watchComputerAccess() async {
+    private func maintainShare(leaseSeconds: Int?) {
+        keepAlive?.cancel()
         let token = revision
-        while computerGranted, token == revision, !Task.isCancelled {
-            do {
-                try await Task.sleep(for: .seconds(5))
-                guard computerGranted, token == revision else { return }
-                let reply = try await client.voiceWindow(call: call, proof: proof, revision: token, action: "computer_status")
-                guard computerGranted, token == revision, !Task.isCancelled else { return }
-                if reply.status == "private" || reply.status == "paused" {
-                    clearObservation()
-                    computerGranted = false
-                    navigationGranted = false
-                    if reply.status == "private" {
-                        expiry?.cancel()
-                        sharedApp = nil
-                    }
-                    notice = String(localized: "电脑操作已停止")
+        let lifetime = Duration.seconds(leaseSeconds ?? 120)
+        keepAlive = Task { [weak self, client, call, proof] in
+            var deadline = ContinuousClock.now.advanced(by: lifetime)
+            while !Task.isCancelled, self?.revision == token, self?.sharedApp != nil {
+                let checkingComputer = self?.computerGranted == true
+                let next = ContinuousClock.now.advanced(by: .seconds(checkingComputer ? 5 : 30))
+                do { try await Task.sleep(until: min(next, deadline), clock: .continuous) } catch { return }
+                guard let self, token == revision, !Task.isCancelled else { return }
+                if .now >= deadline {
+                    endShare(String(localized: "本次共享已到期"))
+                    return
                 }
-            } catch {
-                if Task.isCancelled { return }
-                // A transient loss of reachability does not revoke the Mac's grant.
+                // Older Macs only support the original fixed grant.
+                guard leaseSeconds != nil || computerGranted else { continue }
+                let sent = ContinuousClock.now
+                do {
+                    let action = leaseSeconds == nil ? "computer_status" : "share_heartbeat"
+                    let reply = try await client.voiceWindow(call: call, proof: proof, revision: token, action: action)
+                    guard token == revision, !Task.isCancelled else { return }
+                    if reply.status == "private" {
+                        endShare(String(localized: "本次共享已结束"))
+                        return
+                    }
+                    guard ["active", "paused", "shared_navigation"].contains(reply.status) else { continue }
+                    if leaseSeconds != nil { deadline = sent.advanced(by: lifetime) }
+                    if reply.status == "paused", navigationGranted {
+                        clearObservation()
+                        computerGranted = false
+                        navigationGranted = false
+                        notice = String(localized: "电脑操作已停止")
+                    }
+                } catch {
+                    if Task.isCancelled { return }
+                }
             }
         }
+    }
+
+    private func endShare(_ message: String? = nil) {
+        keepAlive?.cancel()
+        keepAlive = nil
+        clearObservation()
+        sharedApp = nil
+        computerGranted = false
+        navigationGranted = false
+        notice = message
     }
 
     func request(_ action: String) {
         guard !busy else { return }
         if action == "pause" || action == "revoke" { clearObservation() }
+        if action == "revoke" { keepAlive?.cancel() }
         if action == "preview" || action == "preview_display" { revision = UUID() }
         let token = revision
         busy = true
@@ -111,23 +138,13 @@ final class VoiceWindowShare {
                     computerGranted = reply.status == "shared_direct"
                     if computerGranted { signal("ready") }
                     sharedApp = reply.app ?? "Mac"
-                    expiry = Task { [weak self] in
-                        do { try await Task.sleep(for: .seconds(120)) } catch { return }
-                        self?.clearObservation()
-                        self?.sharedApp = nil
-                        self?.navigationGranted = false
-                        self?.computerGranted = false
-                        self?.notice = String(localized: "本次共享已到期")
-                    }
+                    maintainShare(leaseSeconds: reply.leaseSeconds)
                 case "paused":
                     computerGranted = false
                     navigationGranted = false
                     notice = String(localized: "已暂停操作。重新共享可再次授权。")
                 case "private":
-                    computerGranted = false
-                    expiry?.cancel()
-                    sharedApp = nil
-                    navigationGranted = false
+                    endShare()
                 case "permission": notice = String(localized: "请在 Mac 上为 MoMo Agent 开启辅助功能权限")
                 case "busy": notice = String(localized: "电脑正在被操作，请稍后重试")
                 case "screen_permission": notice = String(localized: "请在 Mac 上为 MoMo Agent 开启屏幕录制权限")
@@ -149,12 +166,11 @@ final class VoiceWindowShare {
     }
 
     func close() {
-        clearObservation()
-        computerGranted = false
-        expiry?.cancel()
+        let shouldRevoke = sharedApp != nil || busy
+        endShare()
         let token = revision
         revision = UUID()
-        guard sharedApp != nil || busy else { return }
+        guard shouldRevoke else { return }
         Task { _ = try? await client.voiceWindow(call: call, proof: proof, revision: token, action: "revoke") }
     }
 }
