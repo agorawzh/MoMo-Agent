@@ -436,6 +436,48 @@ private struct WindowMark: @unchecked Sendable {
     }
 }
 
+/// Keep the AX object local. Only the control category travels with the observation.
+struct VoiceFocus: @unchecked Sendable {
+    let element: AXUIElement
+    let kind: String
+
+    static func read(pid: pid_t?) async -> VoiceFocus? {
+        await Task.detached(priority: .userInitiated) { inspect(pid) }.value
+    }
+
+    private static func inspect(_ pid: pid_t?) -> VoiceFocus? {
+        guard let pid, AXIsProcessTrusted() else { return nil }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.04)
+        guard let raw = WindowText.attribute(app, kAXFocusedUIElementAttribute),
+              CFGetTypeID(raw) == AXUIElementGetTypeID() else { return nil }
+        let node = raw as! AXUIElement
+        AXUIElementSetMessagingTimeout(node, 0.04)
+        var attributes: CFArray?
+        let keys = [kAXRoleAttribute, kAXSubroleAttribute, kAXPlaceholderValueAttribute]
+        guard AXUIElementCopyMultipleAttributeValues(node, keys as CFArray, [], &attributes) == .success,
+              let values = attributes as? [Any], values.count == keys.count,
+              let role = values[0] as? String else { return nil }
+        let subrole = values[1] as? String
+        let placeholder = values[2] as? String ?? ""
+        let kind: String
+        if subrole == kAXSecureTextFieldSubrole {
+            kind = "secure"
+        } else if subrole == "AXSearchField" || role == "AXSearchField" {
+            kind = "search"
+        } else if [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole].contains(role) {
+            if placeholder.localizedCaseInsensitiveContains("search") || placeholder.contains("搜索") {
+                kind = "search"
+            } else {
+                kind = role == kAXTextAreaRole ? "text_area" : "text_field"
+            }
+        } else {
+            kind = "other"
+        }
+        return VoiceFocus(element: node, kind: kind)
+    }
+}
+
 /// Immutable AX reference. All cross-process accessibility calls run off the UI thread.
 private final class WindowText: @unchecked Sendable {
     let element: AXUIElement

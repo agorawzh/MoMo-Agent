@@ -21,6 +21,39 @@ class ComputerAgentTests(unittest.TestCase):
         self.calls = Mock()
 
     @patch("computer_agent.model")
+    def test_live_frame_pairs_follow_receipts_and_recover_missing_previous_uuid(self, model):
+        self.turn.live = True
+        self.turn.ready.set()
+        frames = [dict(status="decide", frame=f"f{i}", jpeg=f"image{i}", system="test",
+                       context="screen", focus="search", previous_frame=f"f{i-1}") for i in range(4)]
+        frames[2]["previous_frame"] = "another-task"
+        frames[3]["jpeg"] = frames[2]["jpeg"]
+        self.calls.mac.side_effect = frames + [dict(status="finished", answer="完成")]
+        def command(line):
+            return {"tool_calls": [{"function": {"name": "computer", "arguments": {"commands": line}}}]}
+        miss = HTTPError("http://fixture", 400, "Bad Request", {}, BytesIO(b"Cache miss for image at index 0"))
+        model.side_effect = [command("click 100,200"), miss, command("type 示例"), command("wait 100"), command("done 完成")]
+        list(computer_agent.run(self.calls, None, self.call, self.turn, {}, "start"))
+        contents = [call.args[1][1]["content"] for call in model.call_args_list]
+        images = [[part for part in content if part["type"] == "image_url"] for content in contents]
+        self.assertEqual([len(group) for group in images], [1, 2, 2, 1, 1])
+        self.assertEqual(images[0][0]["uuid"], images[1][0]["uuid"])
+        self.assertEqual(images[1][0]["image_url"]["url"], "")
+        self.assertEqual([p["image_url"]["url"].split(",")[-1] for p in images[2]], ["image0", "image1"])
+        self.assertIn("Focused control: search", contents[2][-1]["text"])
+        self.assertEqual([call.args[1]["frame"] for call in self.calls.mac.call_args_list[1:]],
+                         ["f0", "f1", "f2", "f3"])
+
+    def test_contact_search_rechecks_focus_before_typing(self):
+        event = dict(context="Frontmost app: 企业微信.", focus="text_area")
+        goal = "在企业微信中搜索联系人小陈"
+        self.assertEqual(computer_agent.correct_contact_focus("type 小陈", goal, event, []), "press cmd+f")
+        with self.assertRaises(computer_agent.TaskBlocked):
+            computer_agent.correct_contact_focus("type 小陈", goal, event, ["press cmd+f"])
+        event["focus"] = "search"
+        self.assertEqual(computer_agent.correct_contact_focus("type 小陈", goal, event, ["press cmd+f"]), "type 小陈")
+
+    @patch("computer_agent.model")
     def test_warm_and_first_decision_share_the_tool_prefix_and_retry_evicted_image(self, model):
         event = dict(system="OpenDive", jpeg="fixture", context="screen", image_uuid="image-1")
         miss = HTTPError("http://fixture", 400, "Bad Request", {}, BytesIO(b"Cache miss for image at index 0"))

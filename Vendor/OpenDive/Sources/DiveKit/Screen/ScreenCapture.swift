@@ -40,6 +40,17 @@ public struct Frame: Sendable {
         self.pixelSize = CGSize(width: image.width, height: image.height); self.bounds = bounds; self.displayID = displayID
     }
 
+    /// Detach a small luminance sample from the ScreenCaptureKit surface pool.
+    public func thumbnail() -> Frame? {
+        guard let image,
+              let bitmap = CGContext(data: nil, width: 192, height: 120, bitsPerComponent: 8, bytesPerRow: 0,
+                                     space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)
+        else { return nil }
+        bitmap.draw(image, in: CGRect(x: 0, y: 0, width: 192, height: 120))
+        guard let small = bitmap.makeImage() else { return nil }
+        return Frame(image: small, bounds: bounds, displayID: displayID, capturedAt: capturedAt, frontPID: frontPID)
+    }
+
     public func point(_ x: Double, _ y: Double) -> CGPoint {
         CGPoint(x: bounds.minX + min(bounds.width - 1, bounds.width * x / 1000),
                 y: bounds.minY + min(bounds.height - 1, bounds.height * y / 1000))
