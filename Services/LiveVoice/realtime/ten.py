@@ -8,6 +8,7 @@ import aiohttp
 from agora_agent.agentkit.token import generate_client_token
 
 from .pipeline import VoicePipeline
+from .intent import IntentShadow
 
 
 class TenEngine:
@@ -64,7 +65,9 @@ class TenEngine:
                 except (OSError, ValueError):
                     return {"context_unavailable": True}
 
-            pipeline = VoicePipeline(http, ws, self.config, rtc["uid"], context)
+            url = self.calls.env.get("MOMO_JEV_URL")
+            intent = IntentShadow(http, url, self.calls.journal(call_id)) if url else None
+            pipeline = VoicePipeline(http, ws, self.config, rtc["uid"], context, intent=intent)
             self.sessions[room] = pipeline
             pipeline.background = asyncio.create_task(self._run(pipeline, call_id, http))
             return room
