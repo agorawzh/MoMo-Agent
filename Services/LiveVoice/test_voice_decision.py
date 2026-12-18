@@ -115,6 +115,34 @@ class VoiceDecisionTests(unittest.TestCase):
                             {"action": "computer", "goal": "在 Outlook 给 user@example.invalid 发邮件说周五见"})
         self.assertIn("chunks", result)
 
+    def test_message_pronoun_requires_verified_chat_then_fresh_grant_and_explicit_continue(self):
+        decision = {"action": "computer", "goal": "发送周五见", "recipient": "@previous",
+                    "message": "周五见", "deliver": True}
+        question = "给他发消息说周五见"
+        self.assertIn("发给谁", self.route(question, decision)["text"])
+        self.turn.status = "finished"
+        self.turn.verified_chat = {"title": "林舟 (LinZhou)", "app": "企业微信"}
+        blocked = self.route(question, decision, revision=None)
+        self.assertIn("重新共享", blocked["text"])
+        self.calls.mac.assert_not_called()
+        self.assertIn("重新共享", self.route("继续发送", {}, revision=None)["text"])
+        self.model.reset_mock()
+        resumed = self.route("继续发送", {}, revision="new")
+        self.assertIn("chunks", resumed)
+        self.assertEqual(self.turn.delivery["recipient"], "林舟 (LinZhou)")
+        self.assertTrue(self.turn.delivery["current_only"])
+        self.assertEqual(self.turn.revision, "new")
+        self.model.assert_not_called()
+        self.assertIsNone(self.turn.pending_send)
+        self.assertFalse(voice_decision.continue_send("不要继续发送"))
+        self.assertFalse(voice_decision.continue_send("继续发送给别人"))
+
+    def test_private_clarification_explains_grant_and_does_not_queue_an_unknown_recipient(self):
+        result = self.route("发给当前聊天框的人", {"action": "clarify", "missing": "recipient"}, revision=None)
+        self.assertIn("跨应用操作", result["text"])
+        self.assertIsNone(self.turn.pending_send)
+        self.calls.mac.assert_not_called()
+
     def test_progress_is_read_only_and_corrections_still_interrupt(self):
         turn, _ = self.turns.enter(self.call, "active")
         turn.goal, turn.status = "打开 Outlook", "working"
