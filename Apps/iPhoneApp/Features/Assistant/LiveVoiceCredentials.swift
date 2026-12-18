@@ -105,7 +105,7 @@ struct LiveVoiceAccess: Codable, Sendable {
     private func request(_ action: String, body: [String: Any], id: UUID? = nil) async throws -> Data {
         var req = URLRequest(url: sessionURL.appendingPathComponent(action))
         req.httpMethod = "POST"
-        req.timeoutInterval = action == "incoming" ? 30 : 22
+        req.timeoutInterval = action == "incoming" ? 30 : (action == "observation" ? 3 : 22)
         req.cachePolicy = .reloadIgnoringLocalCacheData
         req.setValue("Bearer " + deviceToken, forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -144,5 +144,12 @@ struct LiveVoiceAccess: Codable, Sendable {
 
     func stop(_ id: UUID) async throws {
         _ = try await request("stop", body: ["call_id": id.uuidString.lowercased()], id: id)
+    }
+
+    func observation(_ id: UUID, revision: UUID, proof: String, event: String) async throws {
+        _ = try await request("observation", body: [
+            "call_id": id.uuidString.lowercased(), "revision": revision.uuidString.lowercased(),
+            "proof": proof, "event": event
+        ])
     }
 }

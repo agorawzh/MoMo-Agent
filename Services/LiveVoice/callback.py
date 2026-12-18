@@ -310,7 +310,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         config = self.server.config
         producer = self.path in ("/v1/invitations", "/v1/reviews/analyze")
-        control = self.path in ("/v1/session/start", "/v1/session/stop", "/v1/session/incoming")
+        control = self.path in ("/v1/session/start", "/v1/session/stop", "/v1/session/incoming",
+                                "/v1/session/observation")
         if not (control or producer) and self.path not in (
             "/v1/chat/completions",
             "/v1/audio/speech", review_tool.PATH,
@@ -349,6 +350,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, result)
             if producer:
                 return self.reply(200, calls.invite(body))
+            if self.path == "/v1/session/observation":
+                call_id = str(uuid.UUID(body["call_id"]))
+                return self.reply(200, calls.prepare_frame(call_id, body))
             if self.path == "/v1/session/incoming":
                 if body.get("action") == "wait":
                     return self.reply(200, calls.incoming())

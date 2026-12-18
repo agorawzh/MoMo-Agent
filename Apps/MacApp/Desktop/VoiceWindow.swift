@@ -117,6 +117,15 @@ final class VoiceWindow {
                 }
                 return ["status": "cancelled"]
             }
+            if action == "preobserve", let computer, computer.direct, wholeDisplay, canNavigate {
+                guard available, current["epoch"] as? Int == epoch, pending == nil, WindowText.unlocked else {
+                    return denied
+                }
+                let response = await computer.prepareObservation()
+                guard call == id, revision == token, self.computer === computer, .now < expires,
+                      WindowText.unlocked else { return denied }
+                return response
+            }
             if action == "computer", let computer, wholeDisplay, canNavigate {
                 guard available, current["epoch"] as? Int == epoch, pending == nil, WindowText.unlocked else {
                     pause()

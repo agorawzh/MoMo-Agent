@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 from callback import Handler, attach_observation, route_turn
 from desktop_loop import Turn
 from voice_decision import emergency_stop
-from mac_bridge import navigate_window, observe_window
+from mac_bridge import navigate_window, observe_window, preobserve
 from sessions import Calls, CallError
 
 
@@ -38,6 +38,96 @@ class VoiceCallTests(unittest.TestCase):
         self.calls.mac = Mock(return_value={"ready": True})
         self.calls.api = Mock(return_value={"agent_id": "test-agent"})
         self.call = str(uuid.uuid4())
+
+    def prime(self):
+        with closing(self.calls.db()) as db:
+            db.execute("INSERT INTO calls(id,state,created) VALUES(?,'active',?)", (self.call, time.time()))
+        self.calls.env.update(MOMO_MAC_CONTEXT_KEY="fixture", MOMO_MAC_CONTEXT_PORT="1234")
+        self.calls.mac.return_value = {"status": "ok", "jpeg": "fixture-image"}
+        body = dict(proof=self.calls.window_proof(self.call), event="ready", revision=str(uuid.uuid4()))
+        self.assertEqual(self.calls.prepare_frame(self.call, body), {"status": "ready"})
+        return body
+
+    @patch("sessions.HTTP.open")
+    def test_prepared_image_only_fills_a_new_authorized_receipt(self, opened):
+        body = self.prime()
+        digest = self.calls.prepared[self.call]["digest"]
+        req = {"command": "start", "id": self.call, "revision": body["revision"]}
+        opened.return_value.__enter__.return_value = BytesIO(json.dumps(
+            {"status": "decide", "frame": "fresh", "known_jpeg": digest}).encode())
+        result = Calls.mac(self.calls, "/desktop/computer", req)
+        self.assertEqual(json.loads(opened.call_args.args[0].data)["known_jpeg"], digest)
+        self.assertEqual(result, {"status": "decide", "frame": "fresh", "jpeg": "fixture-image"})
+        self.assertNotIn(self.call, self.calls.prepared)
+        self.assertNotIn("fixture-image", (self.calls.journal(self.call).directory / "gateway.jsonl").read_text())
+
+    @patch("sessions.HTTP.open")
+    def test_late_speech_hint_cannot_cancel_an_authorized_handoff(self, opened):
+        body = self.prime()
+        digest = self.calls.prepared[self.call]["digest"]
+        req = {"command": "start", "id": self.call, "revision": body["revision"]}
+
+        def late_hint(*args, **kwargs):
+            reply = self.calls.prepare_frame(self.call, dict(body, event="end"))
+            self.assertEqual(reply["status"], "busy")
+            return BytesIO(json.dumps({"status": "decide", "known_jpeg": digest}).encode())
+
+        opened.side_effect = late_hint
+        result = Calls.mac(self.calls, "/desktop/computer", req)
+        self.assertEqual(result["jpeg"], "fixture-image")
+        self.assertNotIn(self.call, self.calls.prepared)
+
+    @patch("sessions.HTTP.open")
+    def test_revoke_during_handoff_discards_image(self, opened):
+        body = self.prime()
+        digest = self.calls.prepared[self.call]["digest"]
+
+        def revoke(*args, **kwargs):
+            self.calls.prepare_frame(self.call, dict(body, event="clear"))
+            return BytesIO(json.dumps({"status": "ok", "known_jpeg": digest}).encode())
+
+        opened.side_effect = revoke
+        result = Calls.mac(self.calls, "/desktop/observe", {"id": self.call, "revision": body["revision"]})
+        self.assertEqual(result, {"status": "private"})
+
+    @patch("sessions.HTTP.open")
+    def test_new_revision_or_new_screen_cannot_use_previous_image(self, opened):
+        body = self.prime()
+        for revision in ("new-scope", body["revision"]):
+            opened.return_value.__enter__.return_value = BytesIO(b'{"status":"ok","jpeg":"new"}')
+            result = Calls.mac(self.calls, "/desktop/observe", {"id": self.call, "revision": revision})
+            self.assertEqual(result["jpeg"], "new")
+            self.assertEqual("known_jpeg" in json.loads(opened.call_args.args[0].data), revision == body["revision"])
+
+    def test_cleared_inflight_observation_cannot_resurrect_a_frame(self):
+        body = self.prime()
+        def revoke(*args):
+            self.calls.prepare_frame(self.call, dict(body, event="clear"))
+            return {"status": "ok", "jpeg": "late"}
+        self.calls.mac.side_effect = revoke
+        self.assertEqual(self.calls.prepare_frame(self.call, dict(body, event="heard")), {"status": "discarded"})
+        self.assertNotIn(self.call, self.calls.prepared)
+        with self.assertRaises(CallError):
+            self.calls.prepare_frame(self.call, dict(body, proof="wrong"))
+        with self.assertRaises(CallError):
+            other = str(uuid.uuid4())
+            self.calls.prepare_frame(other, dict(body, proof=self.calls.window_proof(other)))
+
+    @patch("mac_bridge.window_access")
+    @patch("mac_bridge.window_request")
+    def test_preobserve_needs_direct_share_and_rechecks_revision(self, request, access):
+        access.return_value = ("shared", "scope")
+        self.assertEqual(preobserve(None, self.call, {"revision": "scope"}), {"status": "private"})
+        request.assert_not_called()
+        def grant(data, call, context=None):
+            if context is None:
+                return "revoked", None
+            context["live_steering"] = True
+            return "shared", "scope"
+        access.side_effect = grant
+        request.return_value = {"status": "ok", "jpeg": "discard"}
+        self.assertEqual(preobserve(None, self.call, {"revision": "scope"}), {"status": "private"})
+        request.assert_called_once()
 
     def test_window_proof_is_scoped_and_only_advertised_after_mac_registration(self):
         import hashlib

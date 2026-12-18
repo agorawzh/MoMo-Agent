@@ -30,6 +30,11 @@ private final class CallTransport: LiveTransport {
     }
     func sendText(_ text: String) { close("Unexpected text request") }
     func sendAudio(_ pcm: Data) {} // iPhone and ConvAI own call audio.
+    func speechBoundary() {
+        // RTC reports a VAD edge without a transcript. A turn marker resets heardThisTurn.
+        sink.yield(.heard(""))
+        sink.yield(.turnComplete)
+    }
 }
 
 /// One paired, explicitly authorized call. The Mac owns OpenDive and every pending input.
@@ -60,19 +65,25 @@ final class VoiceComputer {
     private var activeDisplay: CGDirectDisplayID?
     private var activePID: pid_t?
     private var resumable = false
+    private var observing = false
+    private var observationSequence = 0
+    private var observationExpiry: Task<Void, Never>?
 
     init(direct: Bool, viewer: String, allowed: @escaping () -> Bool) {
         self.direct = direct
         checkpoint = TaskCheckpoint(viewer: viewer)
         self.allowed = allowed
         agent.settings.model = "Qwen"
-        agent.isAuthorized = { [weak self] in self?.taskAuthorized == true }
+        agent.isAuthorized = { [weak self] in
+            guard let self else { return false }
+            return observing ? authorized : taskAuthorized
+        }
         agent.settings.shareStartingAppOnly = false
         agent.settings.shareStartingDisplayOnly = true
         agent.executor.input.separatePointer = false
         companion.separatePointer = agent.executor.input.separatePointer
         agent.executor.input.onPress = { [weak self] down in self?.companion.press(down) }
-        agent.executor.taskAuthorization = agent.isAuthorized
+        agent.executor.taskAuthorization = { [weak self] in self?.taskAuthorized == true }
         agent.transportFactory = { [weak self] _, _ in
             guard let self else { throw CancellationError() }
             let transport = CallTransport(host: self)
@@ -97,6 +108,11 @@ final class VoiceComputer {
     var stopped: Bool { ended }
 
     private func update(_ phase: DiveKit.Agent.Phase) {
+        if observing {
+            if phase == .listening { observationSequence += 1 }
+            if case .failed = phase { endObservation() }
+            return
+        }
         switch phase {
         case .connecting: companion.status("MoMo", working: true)
         case .thinking: companion.thinking(true)
@@ -120,6 +136,7 @@ final class VoiceComputer {
     }
 
     func stop(_ reason: String) {
+        endObservation()
         resumable = prompt == nil && (agent.running || resumable)
         approvedGoal = nil
         ended = true
@@ -153,7 +170,45 @@ final class VoiceComputer {
         return checkpoint.request
     }
 
+    private func endObservation() {
+        guard observing else { return }
+        observing = false
+        observationExpiry?.cancel()
+        observationExpiry = nil
+        agent.stop(nil)
+        transport = nil
+    }
+
+    func prepareObservation() async -> [String: Any] {
+        guard direct, authorized, !resumable, approvedGoal == nil, prompt == nil,
+              observing || !agent.running else { return ["status": "busy"] }
+        let sequence = observationSequence
+        let previous = observing ? agent.currentFrame?.observationID : nil
+        if !observing {
+            observing = true
+            agent.startVoice()
+        } else if agent.voiceActive {
+            transport?.speechBoundary()
+        }
+        observationExpiry?.cancel()
+        observationExpiry = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(8)) } catch { return }
+            self?.endObservation()
+        }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(1))
+        while observing, observationSequence == sequence, .now < deadline {
+            do { try await Task.sleep(for: .milliseconds(10)) } catch { return ["status": "unavailable"] }
+        }
+        guard observing, authorized, observationSequence != sequence, let frame = agent.currentFrame,
+              frame.displayID == ScreenCapture.displayUnderPointer(),
+              frame.frontPID == NSWorkspace.shared.frontmostApplication?.processIdentifier,
+              !frame.jpeg.isEmpty, frame.jpeg.count < 1_500_000 else { return ["status": "unavailable"] }
+        return ["status": "ok", "jpeg": frame.jpeg.base64EncodedString(),
+                "reused": previous == frame.observationID]
+    }
+
     fileprivate func observe(_ jpeg: Data, context: String) {
+        if observing { return }
         guard taskAuthorized, let frame = agent.currentFrame,
               !jpeg.isEmpty, jpeg.count < 1_500_000 else {
             stop("无法读取本次授权的画面")
@@ -259,6 +314,7 @@ final class VoiceComputer {
         guard authorized else { return output ?? ["status": "stopped"] }
         lastContact = .now
         if kind == "start" || kind == "resume" {
+            endObservation()
             guard let text = request["text"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   !agent.running, observationID == nil, prompt == nil, approvedGoal == nil,
                   admitted.insert(id).inserted else { return ["status": "busy"] }

@@ -7,6 +7,7 @@ import OSLog
 @MainActor @Observable
 final class VoiceWindowShare {
     private let client: AgentClient
+    private let access: LiveVoiceAccess
     private let call: UUID
     private let proof: String
     private var revision = UUID()
@@ -17,11 +18,53 @@ final class VoiceWindowShare {
     var preview: VoiceWindowReply?
     private(set) var computerGranted = false
     @ObservationIgnored private var expiry: Task<Void, Never>?
+    @ObservationIgnored private var preparing: Task<Void, Never>?
+    @ObservationIgnored private var lastSpeech: ContinuousClock.Instant?
+    @ObservationIgnored private var speaking = false
 
-    init(client: AgentClient, call: UUID, proof: String) {
+    init(client: AgentClient, access: LiveVoiceAccess, call: UUID, proof: String) {
         self.client = client
+        self.access = access
         self.call = call
         self.proof = proof
+    }
+
+    private func signal(_ event: String) {
+        let token = revision
+        let previous = preparing
+        preparing = Task { [access, call, proof] in
+            await previous?.value
+            guard !Task.isCancelled else { return }
+            // Losing a hint leaves normal on-demand capture available.
+            _ = try? await access.observation(call, revision: token, proof: proof, event: event)
+        }
+    }
+
+    func localSpeech(_ voiced: Bool) {
+        guard computerGranted, !busy else { return }
+        if voiced {
+            lastSpeech = .now
+            if !speaking {
+                speaking = true
+                signal("heard")
+            }
+        } else if speaking, let lastSpeech, lastSpeech.duration(to: .now) >= .milliseconds(300) {
+            speaking = false
+            signal("end")
+        }
+    }
+
+    func resetSpeech() {
+        speaking = false
+        lastSpeech = nil
+    }
+
+    private func clearObservation() {
+        resetSpeech()
+        guard computerGranted else { return }
+        preparing?.cancel()
+        preparing = nil
+        signal("clear")
     }
 
     func watchComputerAccess() async {
@@ -33,6 +76,7 @@ final class VoiceWindowShare {
                 let reply = try await client.voiceWindow(call: call, proof: proof, revision: token, action: "computer_status")
                 guard computerGranted, token == revision, !Task.isCancelled else { return }
                 if reply.status == "private" || reply.status == "paused" {
+                    clearObservation()
                     computerGranted = false
                     navigationGranted = false
                     if reply.status == "private" {
@@ -50,6 +94,7 @@ final class VoiceWindowShare {
 
     func request(_ action: String) {
         guard !busy else { return }
+        if action == "pause" || action == "revoke" { clearObservation() }
         if action == "preview" || action == "preview_display" { revision = UUID() }
         let token = revision
         busy = true
@@ -64,9 +109,11 @@ final class VoiceWindowShare {
                 case "shared", "shared_navigation", "shared_direct":
                     navigationGranted = reply.status != "shared"
                     computerGranted = reply.status == "shared_direct"
+                    if computerGranted { signal("ready") }
                     sharedApp = reply.app ?? "Mac"
                     expiry = Task { [weak self] in
                         do { try await Task.sleep(for: .seconds(120)) } catch { return }
+                        self?.clearObservation()
                         self?.sharedApp = nil
                         self?.navigationGranted = false
                         self?.computerGranted = false
@@ -102,6 +149,7 @@ final class VoiceWindowShare {
     }
 
     func close() {
+        clearObservation()
         computerGranted = false
         expiry?.cancel()
         let token = revision
@@ -175,7 +223,7 @@ final class LiveVoiceSession {
                 do {
                     credentials = try await access.start(id, retainAudio: retainAudio, invitationID: invitationID)
                     if generation == id, let proof = credentials.windowProof, let client {
-                        windowShare = VoiceWindowShare(client: client, call: id, proof: proof)
+                        windowShare = VoiceWindowShare(client: client, access: access, call: id, proof: proof)
                     }
                     if generation == id {
                         journal?.wantsAudio = retainAudio && credentials.retainAudio == true
@@ -223,7 +271,7 @@ final class LiveVoiceSession {
                 fail(code: Int(subscribe))
                 return
             }
-            rtc.enableAudioVolumeIndication(300, smooth: 3, reportVad: false)
+            rtc.enableAudioVolumeIndication(150, smooth: 3, reportVad: true)
             let result = rtc.joinChannel(byToken: credentials.token, channelId: credentials.channel,
                                          uid: credentials.uid, mediaOptions: options)
             if result != 0 { fail(code: Int(result)); return }
@@ -239,7 +287,10 @@ final class LiveVoiceSession {
     func toggleMute() {
         guard let engine else { return }
         let result = engine.muteLocalAudioStream(!muted)
-        if result == 0 { muted.toggle() } else { fail(code: Int(result)) }
+        if result == 0 {
+            muted.toggle()
+            windowShare?.resetSpeech()
+        } else { fail(code: Int(result)) }
     }
 
     func waitUntilClosed() async {
@@ -320,7 +371,10 @@ final class LiveVoiceSession {
             if phase != .reconnecting { phase = present ? .connected : .waiting }
         case .speaking(let speaking):
             if phase == .connected, agentSpeaking != speaking { agentSpeaking = speaking }
+        case .localSpeech(let voiced):
+            if phase == .connected, !muted { windowShare?.localSpeech(voiced) }
         case .reconnecting:
+            windowShare?.resetSpeech()
             agentSpeaking = false
             phase = .reconnecting
         case .expired:
@@ -333,7 +387,7 @@ final class LiveVoiceSession {
 }
 
 private enum VoiceEvent: Sendable {
-    case joined, agent(Bool), speaking(Bool), reconnecting, expired, error(Int)
+    case joined, agent(Bool), speaking(Bool), localSpeech(Bool), reconnecting, expired, error(Int)
     case didJoinChannel, remoteAudio(UInt, UInt, Int)
 }
 
@@ -381,7 +435,10 @@ private final class VoiceDelegate: NSObject, AgoraRtcEngineDelegate {
     func rtcEngine(_ engine: AgoraRtcEngineKit, reportAudioVolumeIndicationOfSpeakers speakers: [AgoraRtcAudioVolumeInfo],
                    totalVolume: Int) {
         // The SDK reports local audio separately with uid 0.
-        guard !speakers.contains(where: { $0.uid == 0 }) else { return }
+        if let local = speakers.first(where: { $0.uid == 0 }) {
+            deliver(.localSpeech(local.vad == 1))
+            return
+        }
         deliver(.speaking(speakers.contains { $0.uid == agentUID && $0.volume > 5 }))
     }
 
