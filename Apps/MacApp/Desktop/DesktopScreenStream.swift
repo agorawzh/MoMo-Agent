@@ -11,6 +11,9 @@ import VideoToolbox
     private var displayPixels: CGSize?
     private var generation = UUID()
     private var idle: Task<Void, Never>?
+    private let voice: Bool
+
+    init(voice: Bool = false) { self.voice = voice }
 
     nonisolated static func size(width: Int, height: Int, edge: Int = 1440) -> (Int, Int) {
         let scale = min(1, Double(edge) / Double(max(1, max(width, height))))
@@ -18,7 +21,10 @@ import VideoToolbox
     }
 
     func frame() async throws -> CGImage {
-        let mainDisplay = CGMainDisplayID()
+        try await sample(on: CGMainDisplayID()).image
+    }
+
+    func sample(on mainDisplay: CGDirectDisplayID) async throws -> (image: CGImage, capturedAt: TimeInterval) {
         let pixels = CGSize(width: CGDisplayPixelsWide(mainDisplay), height: CGDisplayPixelsHigh(mainDisplay))
         if displayID != nil && (displayID != mainDisplay || displayPixels != pixels) { await stop() }
         idle?.cancel()
@@ -33,18 +39,27 @@ import VideoToolbox
             if starting == nil {
                 starting = Task {
                     let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-                    guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) else {
+                    guard let display = content.displays.first(where: { $0.displayID == mainDisplay }) else {
                         throw DesktopError.message("电脑显示器暂时不可用。")
                     }
                     let configuration = SCStreamConfiguration()
-                    let (width, height) = Self.size(width: display.width, height: display.height)
+                    let edge = voice ? max(display.width, display.height) * 1440 / max(1, display.width) : 1440
+                    let (width, height) = Self.size(width: display.width, height: display.height, edge: edge)
                     configuration.width = width; configuration.height = height
-                    configuration.minimumFrameInterval = CMTime(value: 1, timescale: 10)
-                    configuration.queueDepth = 3; configuration.showsCursor = true
+                    configuration.minimumFrameInterval = CMTime(value: 1, timescale: voice ? 5 : 10)
+                    configuration.queueDepth = 3; configuration.showsCursor = !voice
+                    let filter: SCContentFilter
+                    if voice {
+                        let own = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
+                        filter = SCContentFilter(display: display, excludingApplications: own, exceptingWindows: [])
+                        configuration.pixelFormat = kCVPixelFormatType_32BGRA
+                    } else {
+                        filter = SCContentFilter(display: display, excludingWindows: [])
+                    }
                     // A retired stream must never overwrite the new source's frame.
                     let output = DesktopScreenOutput()
                     self.output = output
-                    let next = SCStream(filter: SCContentFilter(display: display, excludingWindows: []), configuration: configuration, delegate: output)
+                    let next = SCStream(filter: filter, configuration: configuration, delegate: output)
                     try next.addStreamOutput(output, type: .screen, sampleHandlerQueue: DispatchQueue(label: "momo.desktop.capture", qos: .userInitiated))
                     try await next.startCapture()
                     guard !Task.isCancelled, generation == self.generation else {
@@ -62,7 +77,7 @@ import VideoToolbox
             try Task.checkCancellation()
             let state = output.snapshot()
             if state.failed { await stop(); throw DesktopError.message("屏幕采集已暂停，请重试。") }
-            if let image = state.image { return image }
+            if let image = state.image { return (image, state.capturedAt) }
             try await Task.sleep(for: .milliseconds(50))
         }
         throw DesktopError.message("尚未收到电脑画面，请确认显示器已唤醒。")
@@ -84,9 +99,12 @@ import VideoToolbox
 private final class DesktopScreenOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private let lock = NSLock()
     private var image: CGImage?
+    private var capturedAt: TimeInterval = 0
     private var failed = false
     func clear() { lock.withLock { image = nil; failed = false } }
-    func snapshot() -> (image: CGImage?, failed: Bool) { lock.withLock { (image, failed) } }
+    func snapshot() -> (image: CGImage?, capturedAt: TimeInterval, failed: Bool) {
+        lock.withLock { (image, capturedAt, failed) }
+    }
     func stream(_ stream: SCStream, didStopWithError error: Error) { lock.withLock { image = nil; failed = true } }
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen, sampleBuffer.isValid,
@@ -98,6 +116,8 @@ private final class DesktopScreenOutput: NSObject, SCStreamOutput, SCStreamDeleg
         }
         var next: CGImage?
         guard VTCreateCGImageFromCVPixelBuffer(pixels, options: nil, imageOut: &next) == noErr, let next else { return }
-        lock.withLock { image = next; failed = false }
+        let age = CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()) - sampleBuffer.presentationTimeStamp)
+        let time = ProcessInfo.processInfo.systemUptime - (age.isFinite ? max(0, age) : .infinity)
+        lock.withLock { image = next; capturedAt = time; failed = false }
     }
 }

@@ -77,7 +77,7 @@ import AppKit
     }
 
     private var live: (any LiveTransport)?
-    var captureFrame: (CGDirectDisplayID, pid_t?) async throws -> Frame = {
+    public var captureFrame: @MainActor (CGDirectDisplayID, pid_t?) async throws -> Frame = {
         try await ScreenCapture.capture(display: $0, application: $1)
     }
     public enum BatchCheck {

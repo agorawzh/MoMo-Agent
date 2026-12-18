@@ -1,6 +1,95 @@
 import AppKit
 import DiveKit
 
+/// A separate stream for one direct share. Only the latest sample retains full-resolution pixels.
+@MainActor
+private final class VoicePerception {
+    private let stream = DesktopScreenStream(voice: true)
+    private var sampling: Task<Void, Never>?
+    private var latest: Frame?
+    private var history: [Frame] = []
+    private var lastUsed: TimeInterval = 0
+
+    func start(allowed: @escaping @MainActor () -> Bool) {
+        sampling = Task { [weak self, stream] in
+            while !Task.isCancelled, self != nil, allowed() {
+                let display = ScreenCapture.displayUnderPointer()
+                let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+                let bounds = CGDisplayBounds(display)
+                do {
+                    let sample = try await stream.sample(on: display)
+                    guard !Task.isCancelled, allowed() else { break }
+                    if display == ScreenCapture.displayUnderPointer(), bounds == CGDisplayBounds(display),
+                       pid == NSWorkspace.shared.frontmostApplication?.processIdentifier {
+                        self?.record(Frame(image: sample.image, bounds: bounds, displayID: display,
+                                           capturedAt: sample.capturedAt, frontPID: pid))
+                    } else {
+                        self?.reset()
+                    }
+                    try await Task.sleep(for: .milliseconds(200))
+                } catch is CancellationError {
+                    break
+                } catch {
+                    self?.reset()
+                    await stream.stop()
+                    do { try await Task.sleep(for: .seconds(1)) } catch { break }
+                }
+            }
+            self?.reset()
+            await stream.stop()
+        }
+    }
+
+    func stop() {
+        sampling?.cancel()
+        sampling = nil
+        reset()
+    }
+
+    private func reset() {
+        latest = nil
+        history.removeAll()
+    }
+
+    private func record(_ frame: Frame) {
+        if latest?.frontPID != frame.frontPID || latest?.displayID != frame.displayID || latest?.bounds != frame.bounds {
+            reset()
+        }
+        let cutoff = ProcessInfo.processInfo.systemUptime - 2
+        history.removeAll { $0.capturedAt < cutoff }
+        guard frame.capturedAt >= cutoff else { latest = nil; return }
+        guard frame.capturedAt > (latest?.capturedAt ?? 0) else { return }
+        latest = frame
+        guard let small = frame.thumbnail() else { return }
+        history.append(small)
+        if history.count > 10 { history.removeFirst() }
+    }
+
+    func isSample(_ frame: Frame) -> Bool {
+        history.contains { $0.capturedAt == frame.capturedAt }
+    }
+
+    func current(_ display: CGDirectDisplayID, since: TimeInterval, maxAge: TimeInterval) -> Frame? {
+        guard let latest, latest.displayID == display, latest.bounds == CGDisplayBounds(display),
+              latest.frontPID == NSWorkspace.shared.frontmostApplication?.processIdentifier,
+              latest.capturedAt > max(since, lastUsed),
+              ProcessInfo.processInfo.systemUptime - latest.capturedAt <= maxAge else { return nil }
+        lastUsed = latest.capturedAt
+        return latest
+    }
+
+    func changes(since start: TimeInterval, until frame: Frame, at focus: (x: Double, y: Double)?) -> Int {
+        let samples = history.filter {
+            $0.displayID == frame.displayID && $0.frontPID == frame.frontPID && $0.bounds == frame.bounds &&
+            $0.capturedAt > start && $0.capturedAt <= frame.capturedAt
+        }
+        let region = focus.map { FrameDiff.region(around: $0.x, $0.y) } ?? CGRect(x: 0, y: 0, width: 1000, height: 1000)
+        return zip(samples, samples.dropFirst()).filter { pair in
+            (FrameDiff.change(pair.0, pair.1, region: region) ?? 0) >= 0.6
+        }.count
+    }
+}
+
 /// OpenDive owns the session and observation tickets. The voice gateway supplies Qwen tool results.
 @MainActor
 private final class CallTransport: LiveTransport {
@@ -69,6 +158,10 @@ final class VoiceComputer {
     private var initialObservation: String?
     private var observationSequence = 0
     private var observationExpiry: Task<Void, Never>?
+    private let vision = VoicePerception()
+    private var captureAfter: TimeInterval = 0
+    private var focus: VoiceFocus?
+    private var prior: (token: String, frame: Frame)?
 
     init(direct: Bool, viewer: String, allowed: @escaping () -> Bool) {
         self.direct = direct
@@ -81,6 +174,16 @@ final class VoiceComputer {
         }
         agent.settings.shareStartingAppOnly = false
         agent.settings.shareStartingDisplayOnly = true
+        if direct {
+            agent.captureFrame = { [weak self] display, application in
+                if let self, application == nil, !self.verifying,
+                   let sample = self.vision.current(display, since: self.captureAfter, maxAge: self.observing ? 0.25 : 0.08) {
+                    return sample
+                }
+                return try await ScreenCapture.capture(display: display, application: application)
+            }
+            vision.start { [weak self] in self?.authorized == true }
+        }
         agent.executor.input.separatePointer = false
         companion.separatePointer = agent.executor.input.separatePointer
         agent.executor.input.onPress = { [weak self] down in self?.companion.press(down) }
@@ -126,6 +229,8 @@ final class VoiceComputer {
     }
 
     private func complete(_ text: String, failed: Bool) {
+        prior = nil
+        focus = nil
         if !failed { checkpoint.clear() }
         resumable = failed
         approvedGoal = nil
@@ -136,7 +241,10 @@ final class VoiceComputer {
         ink.handle(.clear(id: nil))
     }
 
-    func stop(_ reason: String) {
+    func stop(_ reason: String, interrupt: Bool = false) {
+        if !interrupt { vision.stop() }
+        prior = nil
+        focus = nil
         endObservation()
         resumable = prompt == nil && (agent.running || resumable)
         approvedGoal = nil
@@ -150,6 +258,7 @@ final class VoiceComputer {
         output = ["status": "stopped", "answer": reason]
         companion.hide()
         ink.handle(.clear(id: nil))
+        if interrupt { ended = false; goal = nil }
     }
 
     private func watch() {
@@ -228,6 +337,16 @@ final class VoiceComputer {
                   "jpeg": jpeg.base64EncodedString(), "context": context,
                   "rejected_before_execution": agent.rejectedBeforeExecution,
                   "system": DiveKit.Agent.systemPrompt()]
+        if direct {
+            output?["stream"] = vision.isSample(frame)
+            if let prior, !verifying, !agent.rejectedBeforeExecution,
+               prior.frame.displayID == frame.displayID, prior.frame.bounds == frame.bounds,
+               prior.frame.frontPID == frame.frontPID, frame.capturedAt > prior.frame.capturedAt {
+                output?["previous_frame"] = prior.token
+                output?["changes"] = vision.changes(since: prior.frame.capturedAt, until: frame, at: agent.executor.focus)
+            }
+            prior = nil
+        }
     }
 
     private func validateBatch(_ frame: Frame, _ lines: [String]) async -> DiveKit.Agent.BatchCheck {
@@ -236,10 +355,12 @@ final class VoiceComputer {
             guard lines.count == 1, case .success(.done)? = CommandParser.parse(lines[0]) else { return .deny }
         }
         var actions = 0
+        var typing = false
         for line in lines {
             guard case .success(let command)? = CommandParser.parse(line) else { return .deny }
             if command.touchesDesktop { actions += 1 }
             switch command {
+            case .type: typing = true
             case .ignored: return .deny
             case .done:
                 guard lines.count == 1 else { return .deny }
@@ -257,6 +378,13 @@ final class VoiceComputer {
                   activePID == NSWorkspace.shared.frontmostApplication?.processIdentifier
             else { return .deny }
             if change >= 3 { return .refresh(current) }
+            if direct, typing {
+                let now = await VoiceFocus.read(pid: activePID)
+                guard taskAuthorized, approvedGoal == self.approvedGoal,
+                      activePID == NSWorkspace.shared.frontmostApplication?.processIdentifier else { return .deny }
+                if now?.kind == "secure" { return .deny }
+                if focus?.element != now?.element { return .refresh(current) }
+            }
             if prepared {
                 // A small control can move without changing the whole-screen average.
                 for line in lines {
@@ -274,7 +402,10 @@ final class VoiceComputer {
                 }
             }
         }
-        if actions > 0 { checkpoint.dispatched() }
+        if actions > 0 {
+            captureAfter = ProcessInfo.processInfo.systemUptime
+            checkpoint.dispatched()
+        }
         return .allow
     }
 
@@ -326,8 +457,7 @@ final class VoiceComputer {
               let kind = request["command"] as? String else { return ["status": "invalid"] }
         if kind == "cancel" || kind == "interrupt" {
             if goal == id {
-                stop("已停止操作")
-                if kind == "interrupt" { ended = false; goal = nil }
+                stop("已停止操作", interrupt: kind == "interrupt")
             }
             return ["status": "cancelled"]
         }
@@ -347,6 +477,8 @@ final class VoiceComputer {
             if kind == "resume" && !sameSession && saved == nil { return ["status": "no_task"] }
             resumable = false
             goal = id
+            prior = nil
+            verifying = false
             initialObservation = initialFrame?.observationID
             output = nil
             watch()
@@ -368,12 +500,16 @@ final class VoiceComputer {
                       let commands = request["text"] as? String, let observationID, let transport else {
                     return ["status": "stale"]
                 }
+                if direct, let frame = agent.currentFrame, frame.observationID == observationID {
+                    prior = (token, frame)
+                }
                 output = nil
                 self.observationID = nil
                 transport.submit(commands, token: token, observation: observationID)
             case "steer":
                 guard direct, taskAuthorized, agent.running, !agent.executor.pendingOutcome,
                       let text = request["text"] as? String, !text.isEmpty else { return ["status": "busy"] }
+                prior = nil
                 observationID = nil
                 output = nil
                 checkpoint.correct(text)
@@ -387,6 +523,12 @@ final class VoiceComputer {
             do { try await Task.sleep(for: .milliseconds(40)) } catch { break }
         }
         guard goal == id else { return ["status": "stale"] }
+        if direct, let token = output?["frame"] as? String, output?["focus"] == nil {
+            let snapshot = await VoiceFocus.read(pid: activePID)
+            guard taskAuthorized, goal == id, token == output?["frame"] as? String else { return ["status": "stale"] }
+            focus = snapshot
+            output?["focus"] = snapshot?.kind ?? "unknown"
+        }
         return output ?? ["status": prompt == nil ? "working" : "review"]
     }
 }

@@ -8,6 +8,7 @@ import re
 import threading
 import time
 import unicodedata
+import uuid
 from http.client import IncompleteRead
 from urllib.error import HTTPError
 
@@ -291,33 +292,47 @@ def warm_image(http, system, jpeg, image_id):
     model(http, request, tools=[TOOL], tool_choice="required", parallel_tool_calls=False, timeout=2, max_tokens=1)
 
 
+def decision_image(frame):
+    if frame.get("image_uuid"):
+        return {"type": "image_url", "image_url": {"url": ""}, "uuid": frame["image_uuid"]}
+    image = {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + frame["jpeg"]}}
+    if frame.get("upload_uuid"):
+        image["uuid"] = frame["upload_uuid"]
+    return image
+
+
 def commands(http, event, task, timeout, *, before_scroll=None):
     deadline = time.monotonic() + timeout
-    image_id = event.get("image_uuid")
-    if image_id:
-        image = {"type": "image_url", "image_url": {"url": ""}, "uuid": image_id}
+    previous = event.get("previous")
+    if event.get("image_uuid") or (previous and previous.get("image_uuid")):
         attempt = task.copy()
         try:
-            text = decide_commands(http, event, attempt, timeout, image, before_scroll)
+            text = decide_commands(http, event, attempt, timeout, before_scroll)
         except HTTPError as error:
             if error.code != 400 or b"Cache miss for image" not in error.read(4096):
                 raise
-            event.pop("image_uuid")
+            event.pop("image_uuid", None)
+            if previous:
+                previous.pop("image_uuid", None)
             timeout = deadline - time.monotonic()
             if timeout <= 0:
                 raise TimeoutError from error
         else:
             task.update(attempt)
             return text
-    image = {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + event["jpeg"]}}
-    return decide_commands(http, event, task, timeout, image, before_scroll)
+    return decide_commands(http, event, task, timeout, before_scroll)
 
 
-def decide_commands(http, event, task, timeout, image, before_scroll):
+def decide_commands(http, event, task, timeout, before_scroll):
     deadline = time.monotonic() + timeout
     apps = re.findall(r"^Frontmost app: (.+)\.$", event["context"], re.M)
     frontmost = apps[-1] if apps else ""
-    request = vision_request(event["system"], image, json.dumps(task, ensure_ascii=False) + "\n" + event["context"])
+    context = event["context"]
+    if "focus" in event:
+        context += f'\nFocused control: {event["focus"]}.'
+        if "changes" in event:
+            context += f' Local visual transitions during this step: {event["changes"]}.'
+    request = vision_request(event["system"], decision_image(event), json.dumps(task, ensure_ascii=False) + "\n" + context)
     verifying = "Before finishing, look carefully at this new screenshot" in event["context"]
     if verifying:
         task["verified"] = False
@@ -411,10 +426,22 @@ def decide_commands(http, event, task, timeout, image, before_scroll):
             "refocused 为 true 时已使用搜索快捷键。检查当前焦点，已在搜索框时用 type 输入姓名，不要重复点击。"
             "仅在目标单聊输入框聚焦时输入 message。仅在 deliver 为 true 且草稿内容正确时发送。"
         )
-        request[1]["content"][1]["text"] = json.dumps(task, ensure_ascii=False) + "\n" + event["context"]
+        request[1]["content"][1]["text"] = json.dumps(task, ensure_ascii=False) + "\n" + context
         timeout = deadline - time.monotonic()
         if timeout <= 0:
             raise TimeoutError
+    if "focus" in event:
+        request[1]["content"][-1]["text"] += (
+            "\n只根据最新截图行动。search 表示已聚焦搜索框，尚未输入时用 type 输入原词，"
+            "已出现目标结果时用 done 报告。text_area 可能是消息编辑框，不能用来搜索。"
+            "unknown 需按最新画面判断。点击无效时换定位方式。"
+        )
+    if event.get("previous"):
+        request[1]["content"][:0] = [
+            {"type": "text", "text": "操作前截图，仅对照变化："},
+            decision_image(event["previous"]),
+            {"type": "text", "text": "操作后最新截图，坐标和动作仅以此图为准："},
+        ]
     response = model(http, request, tools=[TOOL], tool_choice="required", parallel_tool_calls=False,
                      timeout=timeout, max_tokens=480)
     try:
@@ -484,6 +511,22 @@ def stream(calls, http, call, turn, context, mode):
     return read()
 
 
+def correct_contact_focus(text, goal, event, recent):
+    """A failed click must not turn a contact query into a chat draft."""
+    if event.get("focus") not in ("other", "text_area") or not re.search(r"(?:搜索|查找)\s*联系人", goal):
+        return text
+    apps = re.findall(r"^Frontmost app: (.+)\.$", event["context"], re.M)
+    if not apps or apps[-1].casefold() not in ("企业微信", "wecom", "wework"):
+        return text
+    typing = any(line.strip().startswith("type ") for line in text.splitlines())
+    repeated = text.startswith("click ") and recent and recent[-1].startswith("click ")
+    if (typing or repeated) and "press cmd+f" not in recent:
+        return "press cmd+f"
+    if typing:
+        raise TaskBlocked("搜索框还没有获得焦点，我先停下了。")
+    return text
+
+
 def run(calls, http, call, turn, context, mode):
     deadline = time.monotonic() + 90
     journal = calls.journal(call)
@@ -506,6 +549,7 @@ def run(calls, http, call, turn, context, mode):
     phase = "start"
     recovering = False
     submitted_frame = None
+    previous = None
     checkpoint = None
     relocated = False
     try:
@@ -570,6 +614,16 @@ def run(calls, http, call, turn, context, mode):
                 continue
             if status != "decide":
                 raise ValueError("Missing computer observation")
+            if turn.live and "focus" in event:
+                verifying = "Before finishing, look carefully at this new screenshot" in event["context"]
+                if not event.get("image_uuid") and not verifying:
+                    event["upload_uuid"] = uuid.uuid4().hex
+                if (previous and event.get("previous_frame") == previous["frame"]
+                        and not event.get("rejected_before_execution") and not verifying
+                        and previous["jpeg"] != event["jpeg"]):
+                    event["previous"] = previous
+                journal.event("visual_context", paired="previous" in event, focus=event["focus"],
+                              stream=event.get("stream", False), changes=event.get("changes", 0))
             cached_image = bool(event.get("image_uuid"))
             if event.get("rejected_before_execution") is True:
                 if checkpoint is None:
@@ -595,6 +649,11 @@ def run(calls, http, call, turn, context, mode):
                 text = commands(http, event, task, min(12, remaining))
             if cached_image:
                 journal.event("image_reference", hit=bool(event.get("image_uuid")))
+            if turn.live and "focus" in event:
+                previous = {"frame": event["frame"], "jpeg": event["jpeg"],
+                            "image_uuid": event.get("image_uuid") or event.get("upload_uuid")}
+            if not turn.delivery:
+                text = correct_contact_focus(text, goal, event, recent)
             if (not turn.delivery and not relocated and text.startswith("click ")
                     and text in recent[-3:] and "changed very little" in event.get("context", "")):
                 budget = decision_end - time.monotonic()
