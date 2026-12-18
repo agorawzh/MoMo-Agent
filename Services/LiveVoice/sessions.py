@@ -9,6 +9,7 @@ import threading
 import time
 import uuid
 from contextlib import closing
+from http.client import IncompleteRead
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlencode
@@ -33,6 +34,8 @@ class Calls:
         self.env = env
         self.lock = threading.RLock()
         self.browsing = BrowseTurns()
+        self.frame_lock = threading.Lock()
+        self.prepared = {}
         self.invite_changed = threading.Condition()
         self.path = Path(state) / "calls.sqlite"
         with closing(self.db()) as db:
@@ -84,9 +87,12 @@ class Calls:
     def journal(self, call_id):
         return CallJournal(self.path.parent, call_id)
 
+    def window_proof(self, call_id):
+        return hmac.new(self.callback_key(call_id).encode(), b"voice-window", hashlib.sha256).hexdigest()
+
     def window_credentials(self, call_id):
         # Retries of the same admission return the same proof. Only its digest goes to the Mac.
-        proof = hmac.new(self.callback_key(call_id).encode(), b"voice-window", hashlib.sha256).hexdigest()
+        proof = self.window_proof(call_id)
         try:
             result = self.mac("/desktop/open", {"id": call_id, "digest": hashlib.sha256(proof.encode()).hexdigest()})
         except (OSError, ValueError):
@@ -135,7 +141,91 @@ class Calls:
         with HTTP.open(req, timeout=10) as res:
             return json.loads(res.read() or b"{}")
 
+    def clear_frame(self, call, revision=None, ticket=None):
+        with self.frame_lock:
+            entry = self.prepared.get(call)
+            if not entry or (revision and entry["revision"] != revision):
+                return
+            if ticket is None or entry["ticket"] is ticket:
+                self.prepared.pop(call)
+
+    def prepare_frame(self, call, body):
+        revision = str(uuid.UUID(body["revision"]))
+        event = body["event"]
+        if event not in ("ready", "heard", "end", "clear"):
+            raise ValueError("Invalid observation signal")
+        if not hmac.compare_digest(self.window_proof(call).encode(), str(body.get("proof", "")).encode()):
+            raise CallError(403, "invalid_window_proof")
+        if event == "clear":
+            self.clear_frame(call, revision)
+            return {"status": "cleared"}
+        ticket = object()
+        started = time.monotonic()
+        with self.frame_lock, closing(self.db()) as db:
+            if not db.execute("SELECT 1 FROM calls WHERE id=? AND state='active'", (call,)).fetchone():
+                raise CallError(410, "call_ended")
+            old = self.prepared.get(call)
+            if old and old["revision"] == revision and "jpeg" not in old:
+                return {"status": "busy"}
+            self.prepared[call] = {"revision": revision, "ticket": ticket}
+        try:
+            request = {"id": call, "revision": revision}
+            if old and old["revision"] == revision and "digest" in old:
+                request["known_jpeg"] = old["digest"]
+            reply = self.mac("/desktop/preobserve", request)
+            jpeg = reply.get("jpeg")
+            if reply.get("known_jpeg") and reply["known_jpeg"] == request.get("known_jpeg"):
+                jpeg = old["jpeg"]
+            if reply.get("status") != "ok" or not isinstance(jpeg, str) or not 0 < len(jpeg) <= 2_000_000:
+                self.clear_frame(call, revision, ticket)
+                return {"status": "skipped"}
+            digest = hashlib.sha256(jpeg.encode()).hexdigest()
+        except (OSError, IncompleteRead, ValueError, KeyError):
+            self.clear_frame(call, revision, ticket)
+            return {"status": "unavailable"}
+        with self.frame_lock:
+            entry = self.prepared.get(call)
+            if not entry or entry["ticket"] is not ticket:
+                return {"status": "discarded"}
+            entry.update(jpeg=jpeg, digest=digest, at=time.monotonic())
+        expiry = threading.Timer(8, self.clear_frame, args=(call, revision, ticket))
+        expiry.daemon = True
+        expiry.start()
+        self.journal(call).event("frame_prepared", signal=event, reused=reply.get("reused") is True,
+                                 milliseconds=round((time.monotonic() - started) * 1000))
+        return {"status": "ready"}
+
     def mac(self, path, body):
+        computer_frame = path == "/desktop/computer" and body.get("command") in ("start", "poll", "resume")
+        if path != "/desktop/observe" and not computer_frame:
+            return self._mac_request(path, body)
+        call = body["id"]
+        with self.frame_lock:
+            entry = self.prepared.get(call)
+            if (entry and entry["revision"] == body.get("revision") and "jpeg" in entry
+                    and time.monotonic() - entry["at"] < 8):
+                # Claim this image once. Late VAD hints see a busy slot, while clear can still revoke it.
+                claim = {"revision": entry["revision"], "ticket": object()}
+                self.prepared[call] = claim
+            else:
+                entry = None
+        if entry is None:
+            return self._mac_request(path, body)
+        try:
+            result = self._mac_request(path, dict(body, known_jpeg=entry["digest"]))
+            if result.get("status") in ("decide", "ok"):
+                hit = result.pop("known_jpeg", None) == entry["digest"]
+                with self.frame_lock:
+                    if self.prepared.get(call) is not claim:
+                        return {"status": "private"}
+                    if hit:
+                        result["jpeg"] = entry["jpeg"]
+                self.journal(call).event("frame_handoff", hit=hit, age_ms=round((time.monotonic() - entry["at"]) * 1000))
+            return result
+        finally:
+            self.clear_frame(call, claim["revision"], claim["ticket"])
+
+    def _mac_request(self, path, body):
         req = Request(
             "http://127.0.0.1:" + self.env["MOMO_MAC_CONTEXT_PORT"] + path,
             data=json.dumps(body).encode(),
@@ -384,6 +474,7 @@ class Calls:
             row = db.execute("SELECT * FROM calls WHERE id=?", (call_id,)).fetchone()
             if row["state"] != "stopped":
                 db.execute("UPDATE calls SET state='stopping' WHERE id=?", (call_id,))
+                self.clear_frame(call_id)
                 try:
                     self.mac("/desktop/close", {"id": call_id})
                 except (OSError, ValueError):

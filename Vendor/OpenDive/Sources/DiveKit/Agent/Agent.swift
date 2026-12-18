@@ -369,13 +369,14 @@ import AppKit
         } else {
             return fail(gen, "未连接语音决策通道")
         }
-        await returnFocus()
+        // The voice session can be pre-observing before the user asks for an action.
+        if !voiceMode { await returnFocus() }
         guard isCurrent(gen), !Task.isCancelled else { return }
         do { try pinApplication() } catch { return fail(gen, String(describing: error)) }
         let pinned = executor.sharedApp
         let state = LiveSessionState()
         session = state
-        beginMonitoring()
+        if !voiceMode { beginMonitoring() }
         let sharedDisplay = executor.sharedDisplay
         var display = sharedDisplay ?? ScreenCapture.displayUnderPointer()
         self.live = live

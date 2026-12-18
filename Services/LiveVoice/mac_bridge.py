@@ -234,6 +234,28 @@ def window_status(data, call):
     return window_access(data, call)[1]
 
 
+def frame_reply(data, call, body, result):
+    """Return the fresh Mac receipt, eliding only byte-identical image data."""
+    revision = body.get("revision")
+    if not revision or window_status(data, call) != revision:
+        return {"status": "private"}
+    jpeg = result.get("jpeg")
+    digest = body.get("known_jpeg")
+    if jpeg and digest and hashlib.sha256(jpeg.encode()).hexdigest() == digest:
+        result = dict(result, known_jpeg=digest)
+        del result["jpeg"]
+    return result
+
+
+def preobserve(data, call, body):
+    scope = {}
+    access, revision = window_access(data, call, scope)
+    if access != "shared" or not scope.get("live_steering") or not revision or revision != body.get("revision"):
+        return {"status": "private"}
+    result = window_request(data, call, "preobserve", revision=revision)
+    return frame_reply(data, call, body, result)
+
+
 def computer_step(data, call, body):
     scope = {}
     access, revision = window_access(data, call, scope)
@@ -249,7 +271,7 @@ def computer_step(data, call, body):
     frame = str(uuid.UUID(body["frame"])) if command == "step" else ""
     result = window_request(data, call, "computer", revision=revision, goal=goal,
                             command=command, frame=frame, text=text)
-    return result if window_status(data, call) == revision else {"status": "private"}
+    return frame_reply(data, call, body, result)
 
 
 def browse_step(data, call, body):
@@ -343,7 +365,12 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/desktop/close":
                 return self.send(200, window_request(data, call, "close"))
             if self.path == "/desktop/observe":
-                return self.send(200, observe_window(data, call, body.get("revision")))
+                result = observe_window(data, call, body.get("revision"))
+                if body.get("known_jpeg"):
+                    result = frame_reply(data, call, body, result)
+                return self.send(200, result)
+            if self.path == "/desktop/preobserve":
+                return self.send(200, preobserve(data, call, body))
             if self.path == "/desktop/navigate":
                 return self.send(200, navigate_window(data, call, body))
             if self.path == "/desktop/browse":

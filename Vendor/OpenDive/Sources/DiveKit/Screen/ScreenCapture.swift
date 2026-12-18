@@ -22,7 +22,7 @@ public struct Frame: Sendable {
     public let bounds: CGRect
     public let displayID: CGDirectDisplayID
     public let capturedAt: TimeInterval
-    let frontPID: pid_t?
+    public let frontPID: pid_t?
 
     public init(jpeg: Data, pixelSize: CGSize, bounds: CGRect, displayID: CGDirectDisplayID,
                 capturedAt: TimeInterval = ProcessInfo.processInfo.systemUptime, frontPID: pid_t? = nil) {

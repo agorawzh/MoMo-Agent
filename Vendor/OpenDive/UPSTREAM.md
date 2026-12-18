@@ -4,17 +4,18 @@ MoMo Agent 的 Mac 桌面操作基于 [OpenDive 31e39f9f](https://github.com/zic
 
 ## 来源核对
 
-按 `Sources/` 下同路径 Swift 文件逐一比对，`InterruptedTask.swift` 对应上游的 `Sources/OpenDive/InterruptedTask.swift`。22 个 Swift 文件中 14 个与上游逐字节相同。使用 Python `difflib.SequenceMatcher(autojunk=False)` 对各文件分别按行匹配，合计 3,886 / 4,135 行，包含注释与空行。统计范围为本目录的 `Sources/`，另有五个直接引入的上游测试文件。
+按 `Sources/` 下同路径 Swift 文件逐一比对，`InterruptedTask.swift` 对应上游的 `Sources/OpenDive/InterruptedTask.swift`。22 个 Swift 文件中 13 个与上游逐字节相同。使用 Python `difflib.SequenceMatcher(autojunk=False)` 对各文件分别按行匹配，合计 3,883 / 4,136 行，包含注释与空行。统计范围为本目录的 `Sources/`，另有五个直接引入的上游测试文件。
 
 原样复用的文件包括以下模块。
 
 - **任务与安全** · `LiveSessionState`、`InterruptedTask`、`ActionRisk`、`ReviewTarget`、`ButtonLocations`、`TaskLog`。
 - **命令与输入** · `Command`、`AppLauncher`、`InputDriver`、`KeyMap`、`PointerDestination`。
-- **画面与标注** · `FrameDiff`、`ScreenCapture`、`InkOverlay`。
+- **画面与标注** · `FrameDiff`、`InkOverlay`。
 
 ## 适配边界
 
-- [Agent.swift](Sources/DiveKit/Agent/Agent.swift) 沿用上游事件流、意图版本与画面票据、工具回执去重、改口、稳定检测、二次复核和停止。Mac 宿主在输入前复核共享范围和画面，按轮关闭原始调试日志。上游 886 行中保留 825 行。
+- [Agent.swift](Sources/DiveKit/Agent/Agent.swift) 沿用上游事件流、意图版本与画面票据、工具回执去重、改口、稳定检测、二次复核和停止。提前观察复用上游的 `.ready`、`.heard` 和 750 毫秒刷新判断，保留用户当前的应用焦点。Mac 宿主在输入前复核共享范围和画面，按轮关闭原始调试日志。上游 886 行中保留 823 行。
+- [ScreenCapture.swift](Sources/DiveKit/Screen/ScreenCapture.swift) 向宿主公开帧对应的前台进程标识，用于发送前复核。
 - [Executor.swift](Sources/DiveKit/Agent/Executor.swift) 沿用目标检查、输入控制和待核实结果机制。MoMo 宿主通过本次任务授权回调接入现有共享模式。上游 573 行中保留 570 行。
 - [GeminiLive.swift](Sources/DiveKit/Model/GeminiLive.swift) 只保留上游 LiveTransport 接口和事件类型。由 [VoiceComputer.swift](../../Apps/MacApp/Desktop/VoiceComputer.swift) 的 CallTransport 在本地注入 Qwen 工具结果。iPhone 与声网负责音频。上游桌面应用入口、Gemini 网络客户端、凭据和本地麦克风路径由 MoMo 的组件承担。
 - [Companion.swift](Sources/OpenDive/Companion.swift) 更新伴随窗、停止、位置与淡出逻辑，保留 MoMo 头像和系统光标。`Overlays.swift` 提取配套视图。
