@@ -4,7 +4,15 @@ MoMo Agent 的 Mac 桌面操作基于 [OpenDive 31e39f9f](https://github.com/zic
 
 ## 来源核对
 
-按 `Sources/` 下同路径 Swift 文件逐一比对，`InterruptedTask.swift` 对应上游的 `Sources/OpenDive/InterruptedTask.swift`。22 个 Swift 文件中 13 个与上游逐字节相同。使用 Python `difflib.SequenceMatcher(autojunk=False)` 对各文件分别按行匹配，合计 3,876 / 4,159 行，包含注释与空行。统计范围为本目录的 `Sources/`，另有五个直接引入的上游测试文件。
+按 `Sources/DiveKit` 和 `Sources/OpenDive` 下同路径 Swift 文件逐一比对，`InterruptedTask.swift` 对应上游的 `Sources/OpenDive/InterruptedTask.swift`。22 个 Swift 文件中 13 个与上游逐字节相同。使用 Python `difflib.SequenceMatcher(autojunk=False)` 对各文件分别按行匹配，合计 3,876 / 4,171 行，包含注释与空行。另有五个直接引入的上游测试文件。
+
+## Freefall 来源
+
+[Freefall 67d37571](https://github.com/walidboulanouar/freefall/tree/67d375713405aab12cea4bc5eadab121d822af71) 使用 MIT 许可证，版权和全文收录于 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)，随 Mac 包分发。
+
+- `Sources/FreefallCore` 直接引入上游 ElementTable、Mapping、ElementContext、FrameGate。AXElementInfo 来自 Protocol.swift，AXNode 来自 AX.swift，AXSearch 来自 LiveSupport.swift，ElementReader 来自 Elements.swift。采集范围限定在当前应用的焦点窗口和临时控件，跳过密码控件、可编辑值和对话框正文。Observation.swift 将本地控件引用绑定到 MoMo 当前画面凭据。
+- `Tests/FreefallCoreTests` 取自上游的 ElementTableTests、ElementContextTests 和 FrameGateDriftTests，保留控件排序、身份检查、表淘汰、上下文和渐变检测用例。
+- `Services/LiveVoice/freefall.py` 移植 commands.py 的控件描述、elements.py 的表解析和 live/resolve.py 的匹配逻辑，适配中文名称、序数和无标签控件。computer_agent.py 对接 Qwen 候选选择、截图定位，并按 brain/loop.py 的变化反馈机制处理连续无效点击。
 
 原样复用的文件包括以下模块。
 

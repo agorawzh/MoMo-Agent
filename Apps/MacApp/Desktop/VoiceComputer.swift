@@ -1,5 +1,6 @@
 import AppKit
 import DiveKit
+import FreefallCore
 
 /// A separate stream for one direct share. Only the latest sample retains full-resolution pixels.
 @MainActor
@@ -162,6 +163,9 @@ final class VoiceComputer {
     private var captureAfter: TimeInterval = 0
     private var focus: VoiceFocus?
     private var prior: (token: String, frame: Frame)?
+    private var frameGate = FrameGate()
+    private var controls: FreefallCore.Observation?
+    private var target: Int?
 
     init(direct: Bool, viewer: String, allowed: @escaping () -> Bool) {
         self.direct = direct
@@ -229,6 +233,8 @@ final class VoiceComputer {
     }
 
     private func complete(_ text: String, failed: Bool) {
+        controls = nil
+        target = nil
         prior = nil
         focus = nil
         if !failed { checkpoint.clear() }
@@ -242,6 +248,9 @@ final class VoiceComputer {
     }
 
     func stop(_ reason: String, interrupt: Bool = false) {
+        controls = nil
+        target = nil
+        frameGate.reset()
         if !interrupt { vision.stop() }
         prior = nil
         focus = nil
@@ -339,13 +348,22 @@ final class VoiceComputer {
                   "system": DiveKit.Agent.systemPrompt()]
         if direct {
             output?["stream"] = vision.isSample(frame)
+            let grid = frame.lumaGrid()
             if let prior, !verifying, !agent.rejectedBeforeExecution,
                prior.frame.displayID == frame.displayID, prior.frame.bounds == frame.bounds,
                prior.frame.frontPID == frame.frontPID, frame.capturedAt > prior.frame.capturedAt {
                 output?["previous_frame"] = prior.token
                 output?["changes"] = vision.changes(since: prior.frame.capturedAt, until: frame, at: agent.executor.focus)
+                if let grid, frameGate.last != nil {
+                    output?["changed_rect"] = frameGate.feed(grid, width: 1000, height: 1000) ?? []
+                }
+            } else {
+                frameGate.reset()
+                if let grid { _ = frameGate.feed(grid, width: 1000, height: 1000) }
             }
             prior = nil
+            controls = nil
+            target = nil
         }
     }
 
@@ -378,6 +396,13 @@ final class VoiceComputer {
                   activePID == NSWorkspace.shared.frontmostApplication?.processIdentifier
             else { return .deny }
             if change >= 3 { return .refresh(current) }
+            if let target {
+                guard let controls, lines.count == 1 else { return .deny }
+                let valid = await controls.checked(target, command: lines[0], bounds: current.bounds)
+                guard taskAuthorized, approvedGoal == self.approvedGoal,
+                      activePID == NSWorkspace.shared.frontmostApplication?.processIdentifier else { return .deny }
+                if !valid { return .refresh(current) }
+            }
             if direct, typing {
                 let now = await VoiceFocus.read(pid: activePID)
                 guard taskAuthorized, approvedGoal == self.approvedGoal,
@@ -500,6 +525,12 @@ final class VoiceComputer {
                       let commands = request["text"] as? String, let observationID, let transport else {
                     return ["status": "stale"]
                 }
+                if let reference = request["element"] {
+                    guard direct, let number = reference as? Int, number > 0, controls?.token == token else {
+                        return ["status": "stale"]
+                    }
+                    target = number
+                }
                 if direct, let frame = agent.currentFrame, frame.observationID == observationID {
                     prior = (token, frame)
                 }
@@ -510,6 +541,8 @@ final class VoiceComputer {
                 guard direct, taskAuthorized, agent.running, !agent.executor.pendingOutcome,
                       let text = request["text"] as? String, !text.isEmpty else { return ["status": "busy"] }
                 prior = nil
+                controls = nil
+                target = nil
                 observationID = nil
                 output = nil
                 checkpoint.correct(text)
@@ -524,7 +557,20 @@ final class VoiceComputer {
         }
         guard goal == id else { return ["status": "stale"] }
         if direct, let token = output?["frame"] as? String, output?["focus"] == nil {
-            let snapshot = await VoiceFocus.read(pid: activePID)
+            let pidAtCapture = activePID
+            async let focusRead = VoiceFocus.read(pid: pidAtCapture)
+            if !verifying, let pid = pidAtCapture, let frame = agent.currentFrame,
+               NSRunningApplication(processIdentifier: pid)?.bundleIdentifier != "com.apple.Chess" {
+                let table = await FreefallCore.Observation.read(pid: pid, token: token, bounds: frame.bounds)
+                guard token == output?["frame"] as? String, pid == NSWorkspace.shared.frontmostApplication?.processIdentifier
+                else { return ["status": "stale"] }
+                controls = table
+                if let table, let entries = try? JSONSerialization.jsonObject(with: table.wire) {
+                    output?["ax"] = ["table": token, "frame_seq": 0, "frame": [1000, 1000],
+                                     "elements": entries, "truncated": table.truncated, "focused": table.focused ?? 0]
+                }
+            }
+            let snapshot = await focusRead
             if let pid = activePID, let frame = agent.currentFrame,
                let bundle = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier,
                bundle == "com.apple.Chess" || bundle == "com.tencent.WeWorkMac" {
