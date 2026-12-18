@@ -172,7 +172,11 @@ WebKit 初次访问可能只返回窗口控件。首读不足 120 字且用时�
 
 通过正式建会接口向麦克风轨道送入同一段中文提问，中间停顿 550 毫秒，再于 Qwen 自由回答时加入约 250 毫秒人声。修改前声网记为三轮；修改后完整提问进入同一轮，回答正常播完 10.61 秒。另一次测试在回答期间持续说话 1.20 秒，声网以 800 毫秒门限触发打断并回答新一轮。此处的接收音频来自独立 RTC 客户端，手机外放听感需在正式聊天中单独确认。
 
-## 2026-12-09 语义轮次
+## 语义轮次
+
+2026-12-18 起，新通话使用 `silence_duration_ms = 480`。语义 EOS 最早可在静音 480 毫秒后判定本轮结束，最长等待 3000 毫秒，开启 `pause_state_enabled`。
+
+### 2026-12-09 联调记录
 
 正式网关在建会时将 `turn_detection.config.start_of_speech.mode` 和 `end_of_speech.mode` 都设为 `semantic`。公开文档列出了语义 EOS；本项目对语义 SOS 的依据是在同一声网项目中实际建会成功，并用无效模式复核得到 HTTP 400。[声网建会 API](https://docs.shengwang.cn/api-reference/api-ref/conversational-ai/join)
 

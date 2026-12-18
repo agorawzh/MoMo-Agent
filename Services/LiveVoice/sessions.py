@@ -364,7 +364,7 @@ class Calls:
                                         "end_of_speech": {
                                             "mode": "semantic",
                                             "semantic_config": {
-                                                "silence_duration_ms": 1440,
+                                                "silence_duration_ms": 480,
                                                 "max_wait_ms": 3000,
                                                 "pause_state_enabled": True,
                                             },
