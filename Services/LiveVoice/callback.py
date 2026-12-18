@@ -137,6 +137,61 @@ def start_computer(calls, call, turn, context, mode):
     return {"chunks": computer_agent.stream(calls, HTTP, call, turn, context, mode)}
 
 
+def referenced_delivery(calls, call, turn, question, revision, source):
+    """Bind an explicit send to a verified result from this share only."""
+    phrase = re.sub(r"[，。！,\s]", "", question)
+    content = r"(?:这个|这条|这篇|刚刚|刚才|前面|上面|备忘录里|备忘录中|生成|写|复制|拷贝|简短|的|小)+(?:故事|新闻|文字|内容|文本|段落)"
+    peer = r"[\u4e00-\u9fffA-Za-z0-9·]{1,24}"
+    match = re.fullmatch(rf"(?:请|帮我|把|将)*(?P<ref>{content})(?:发送|转发|发)给(?P<name>{peer})", phrase)
+    if not match:
+        match = re.fullmatch(
+            rf"(?:请|帮我|打开企业微信|在企业微信里)*(?:找到|给)(?P<name>{peer}?)(?:的聊天框)?(?:发送|转发)(?P<ref>{content})", phrase)
+    if not match:
+        return None
+    name = match["name"]
+    if re.search("别|不要|不想|取消|怎么|如何|能否|如果|先不|[吗么呢]$", phrase):
+        return None
+    if not source or not turn.text_source or turn.text_source[:2] != (source.get("id"), revision):
+        return {"text": "这次共享里还没有核实可发送的正文，请先让我复制要发的内容。"}
+    operation, _, goal = turn.text_source
+    if any(word in match["ref"] and word not in goal for word in ("故事", "新闻")):
+        return {"text": "刚才那段文字和你说的内容没有对应上，请重新指定要复制的内容。"}
+    delivery = {"deliver": True}
+    recent_chat = next((row["verified_chat"] for row in reversed(turn.history) if row.get("verified_chat")), None)
+    if (recent_chat and len(name) >= 2 and name not in ("对方", "他", "她")
+            and not computer_agent.matches_contact(recent_chat["title"], name)
+            and recent_chat["title"].split("(")[0].strip().endswith(name[1:])):
+        return {"text": "这次听到的姓名和刚才打开的单聊不一致，请再说一次完整姓名。"}
+    if name in ("当前单聊", "当前聊天框", "现在打开的聊天框"):
+        name = "@current"
+        delivery.update(current_only=True)
+    elif name in ("他", "她", "对方"):
+        chat = turn.history[-1].get("verified_chat") if turn.history else None
+        if not chat:
+            return {"text": "要发给谁？"}
+        name = chat["title"]
+        delivery.update(current_only=True, chat_app=chat["app"])
+    try:
+        result = calls.mac("/desktop/computer", dict(id=call, revision=revision, goal=operation, command="result_text"))
+    except (OSError, IncompleteRead, ValueError):
+        return {"text": "这次没能取回原文，已停止发送。"}
+    text = result.get("value")
+    if result.get("status") != "ok" or not isinstance(text, str) or not text.strip() or len(text.encode()) > 4000:
+        return {"text": "刚才的正文不可用，请重新复制后再试。"}
+    if result.get("can_paste") is True:
+        delivery["paste_result"] = operation
+    elif len(text.splitlines()) != 1 or "\\" in text:
+        return {"text": "剪贴板已变化，请重新复制原文。"}
+    delivery.update(recipient=name, message=text)
+    turn.goal = f"在企业微信发送已核实的{match['ref']}给{name}"
+    turn.delivery = delivery
+    turn.text_source = None
+    turn.revision = revision
+    turn.computer = True
+    calls.journal(call).event("message_source", kind=source.get("kind"))
+    return start_computer(calls, call, turn, {}, "start")
+
+
 def route_turn(calls, call, messages, context, turn, offered):
     journal = calls.journal(call)
     question = messages[-1]["content"]
@@ -148,6 +203,7 @@ def route_turn(calls, call, messages, context, turn, offered):
     parent = review_tool.last_scope(calls, call)
     turn.live = context.pop("live_steering", False) is True and bool(revision)
     saved = context.pop("interrupted_goal", None)
+    source = context.pop("text_result", None)
     active = calls.browsing.active(call) if turn.live else None
     if turn.live and saved and not active and voice_decision.unchanged_resume(question):
         turn.resume_goal, turn.resume_revision = saved, revision
@@ -164,6 +220,10 @@ def route_turn(calls, call, messages, context, turn, offered):
     }
     if tools["steer"]:
         context["running_goal"] = active.goal
+    if turn.live and tools["computer"]:
+        linked = referenced_delivery(calls, call, turn, question, revision, source)
+        if linked is not None:
+            return linked
     body, turn.pending_body = turn.pending_body, ""
     if (body and tools["computer"] and revision == turn.revision
             and re.fullmatch(r"(?:OK|好的?|嗯|啊)?[，,\s]*(?:发给)?(?:你)?(?:现在|当前|正在|这个)(?:打开)?的?(?:聊天框|对话框|会话)[。！!\s]*", question, re.I)):

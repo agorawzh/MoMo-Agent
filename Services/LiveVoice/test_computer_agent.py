@@ -61,6 +61,40 @@ class ComputerAgentTests(unittest.TestCase):
             computer_agent.pawn_command(targets, {"goal": "把第一排小兵往前移一步。"})
 
     @patch("computer_agent.model")
+    def test_delivery_uses_freefall_field_then_types_only_after_focus(self, model):
+        search = dict(view="search", draft="", matches=0, bbox_2d=[500, 700, 820, 900])
+        model.return_value = {"content": json.dumps(search)}
+        task = dict(goal="发送测试消息", recipient="小林", message="明天见", deliver=True)
+        field = dict(n=2, role="AXTextField", x=90, y=40, w=250, h=30)
+        event = dict(system="test", jpeg="fixture", frame="abc", focus="text_area",
+                     ax=dict(table="abc", frame_seq=0, frame=[1000, 1000], elements=[field], focused=0),
+                     context="Frontmost app: 企业微信.", targets={"composer": {"point": "680,900"}})
+        self.assertEqual(computer_agent.commands(None, event, task, 3), "click 215,55")
+        self.assertEqual(event["delivery_element"], 2)
+        event.update(focus="text_field")
+        event["ax"]["focused"] = 2
+        self.assertEqual(computer_agent.commands(None, event, task, 3), "press cmd+a")
+        self.assertEqual(computer_agent.commands(None, event, task, 3), "type 小林")
+
+    @patch("computer_agent.model")
+    def test_copied_message_requires_exact_editor_digest_before_submit(self, model):
+        body = "第一行\n第二行"
+        chat = dict(view="chat", title="小林", matches=1, single_chat=True, draft="", sent=False)
+        model.return_value = {"content": json.dumps(chat)}
+        task = dict(goal="转发故事", recipient="小林", message=body, deliver=True, paste_result="copy")
+        composer = dict(point="650,880", empty="true", focused="true")
+        event = dict(system="test", jpeg="x", focus="text_area", targets={"composer": composer},
+                     context="Frontmost app: 企业微信.")
+        self.assertEqual(computer_agent.commands(None, event, task, 3), "press cmd+v")
+        self.assertEqual(computer_agent.grounded_command("press cmd+v", task["screen"], task), "press cmd+v")
+        task["composed"] = True
+        composer.update(empty="false", digest="different")
+        with self.assertRaises(computer_agent.TaskBlocked):
+            computer_agent.commands(None, event, task, 3)
+        composer["digest"] = computer_agent.hashlib.sha256(body.encode()).hexdigest()
+        self.assertEqual(computer_agent.commands(None, event, task, 3), "press return")
+
+    @patch("computer_agent.model")
     def test_current_composer_one_submission_then_verify(self, model):
         self.turn.goal = "发送到当前打开的单聊"
         self.turn.delivery = dict(recipient="@current", current_only=True, message="明天见", deliver=True)

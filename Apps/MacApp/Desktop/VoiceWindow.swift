@@ -97,6 +97,7 @@ final class VoiceWindow {
                                         "navigation": canNavigate, "browse": canBrowse, "computer": computer?.stopped == false,
                                         "steering": computer?.direct == true]
             if let goal = computer?.interruptedGoal { reply["interrupted_goal"] = goal }
+            if let source = computer?.availableText { reply["text_result"] = source }
             return reply
         }
         let current = try lease()
@@ -499,7 +500,11 @@ enum VoiceTargets {
                   let grid = frame.grid(CGPoint(x: box.midX, y: box.midY)),
                   let count = WindowText.attribute(node, kAXNumberOfCharactersAttribute) as? Int else { return nil }
             let focused = WindowText.attribute(node, kAXFocusedAttribute) as? Bool == true
-            return ["composer": ["point": "\(grid.x),\(grid.y)", "empty": String(count == 0), "focused": String(focused)]]
+            var editor = ["point": "\(grid.x),\(grid.y)", "empty": String(count == 0), "focused": String(focused)]
+            if count > 0, let value = WindowText.attribute(node, kAXValueAttribute) as? String, !value.isEmpty {
+                editor["digest"] = SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
+            }
+            return ["composer": editor]
         }.value
     }
 
