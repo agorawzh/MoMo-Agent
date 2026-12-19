@@ -15,6 +15,28 @@ from PIL import Image
 
 
 class ComputerAgentTests(unittest.TestCase):
+    def test_mac_failure_preserves_reason_without_leaking_answer_or_replaying(self):
+        self.turn.live = True
+        self.turn.ready.set()
+        self.calls.mac.side_effect = [self.editor("a"), dict(status="failed", reason="foreground_changed",
+            stage="preflight", dispatched=False, answer="private document title")]
+        with patch("computer_agent.commands", return_value="click 21,12"):
+            list(computer_agent.run(self.calls, None, self.call, self.turn, {}, "start"))
+        self.assertEqual(self.turn.stop_reason, "foreground_changed")
+        self.assertEqual(self.calls.mac.call_count, 2)
+        events = self.calls.journal.return_value.event.call_args_list
+        self.assertIn("foreground_changed", str(events))
+        self.assertNotIn("private document title", str(events))
+
+    def test_only_explicit_preflight_rejection_allows_replanning(self):
+        event = dict(status="decide", reason="target_changed", stage="preflight", dispatched=False,
+                     retryable=True, rejected_before_execution=True)
+        self.assertTrue(computer_agent.desktop_receipt(event)["retryable"])
+        for update in [dict(dispatched=True), dict(dispatched=None), dict(status="failed"),
+                       dict(rejected_before_execution=False), dict(stage="execution")]:
+            self.assertFalse(computer_agent.desktop_receipt({**event, **update})["retryable"])
+        self.assertEqual(computer_agent.desktop_receipt(dict(reason="private text")), {})
+
     @staticmethod
     def editor(frame, focus="other", *, number=14, **extra):
         controls = [dict(n=n, role="AXButton", x=20*n, y=10, w=14, h=10) for n in range(1, 14)]

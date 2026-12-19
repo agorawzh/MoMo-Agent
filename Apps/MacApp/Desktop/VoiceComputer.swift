@@ -245,7 +245,7 @@ final class VoiceComputer {
             return transport
         }
         agent.authorizeBatch = { [weak self] frame, lines in
-            guard let self else { return .deny }
+            guard let self else { return .deny(.authorization) }
             return await self.validateBatch(frame, lines)
         }
         agent.onConfirm = { [weak self] _, _, _ in self?.taskAuthorized == true }
@@ -278,6 +278,14 @@ final class VoiceComputer {
         }
     }
 
+    private func recordIssue(failed: Bool) {
+        guard let issue = agent.lastIssue ?? (failed ? .agent_failed : nil) else { return }
+        output?["reason"] = issue.rawValue
+        output?["stage"] = issue == .agent_failed ? "agent" : agent.reachedExecutor ? "execution" : "preflight"
+        if !agent.reachedExecutor && issue != .agent_failed { output?["dispatched"] = false }
+        output?["retryable"] = !failed && agent.rejectedBeforeExecution && !agent.reachedExecutor
+    }
+
     private func complete(_ text: String, failed: Bool) {
         requestedFocus = nil
         if !failed { publishText() }
@@ -295,6 +303,7 @@ final class VoiceComputer {
         output = ["status": failed ? "failed" : "finished", "answer": String(text.prefix(600))]
         output?["element_method"] = elementMethod
         elementMethod = nil
+        if failed { recordIssue(failed: true) }
         companion.finish(text, error: failed)
         ink.handle(.clear(id: nil))
     }
@@ -414,6 +423,7 @@ final class VoiceComputer {
                   "system": DiveKit.Agent.systemPrompt()]
         output?["element_method"] = elementMethod
         elementMethod = nil
+        recordIssue(failed: false)
         if direct {
             output?["stream"] = vision.isSample(frame)
             let grid = frame.lumaGrid()
@@ -436,87 +446,98 @@ final class VoiceComputer {
     }
 
     private func validateBatch(_ frame: Frame, _ lines: [String]) async -> DiveKit.Agent.BatchCheck {
-        guard taskAuthorized, let approvedGoal else { return .deny }
+        guard taskAuthorized, let approvedGoal else { return .deny(.authorization) }
         var binding: ElementBinding?
         if verifying {
-            guard lines.count == 1, case .success(.done)? = CommandParser.parse(lines[0]) else { return .deny }
+            guard lines.count == 1, case .success(.done)? = CommandParser.parse(lines[0]) else { return .deny(.verification_only) }
+        }
+        func correctCommand() async -> DiveKit.Agent.BatchCheck {
+            // Only an unexecuted, unbound command can be replanned. The agent
+            // limits refreshes and rechecks the observation ticket after await.
+            guard target == nil, pasteResult == nil, !submittingSearch else { return .deny(.invalid_command) }
+            guard let current = try? await ScreenCapture.capture(display: frame.displayID) else {
+                return .deny(.capture_failed)
+            }
+            if let reason = changed(current) { return .deny(reason) }
+            return .refresh(current, .invalid_command)
         }
         var actions = 0
         var typing = false
         for line in lines {
-            guard case .success(let command)? = CommandParser.parse(line) else { return .deny }
+            guard case .success(let command)? = CommandParser.parse(line) else { return await correctCommand() }
             if command.touchesDesktop { actions += 1 }
             switch command {
             case .type: typing = true
-            case .ignored: return .deny
+            case .ignored: return await correctCommand()
             case .done:
-                guard lines.count == 1 else { return .deny }
+                guard lines.count == 1 else { return .deny(.invalid_batch) }
             default: break
             }
         }
-        guard actions <= 8, target == nil || (actions == 1 && lines.count == 1),
-              frame.frontPID == activePID, activeDisplay == ScreenCapture.displayUnderPointer(),
-              activePID == NSWorkspace.shared.frontmostApplication?.processIdentifier else { return .deny }
+        guard actions <= 8, target == nil || (actions == 1 && lines.count == 1) else { return .deny(.invalid_batch) }
+        func changed(_ observation: Frame) -> DiveKit.Agent.Issue? {
+            guard taskAuthorized, approvedGoal == self.approvedGoal else { return .authorization }
+            guard activeDisplay == ScreenCapture.displayUnderPointer() else { return .display_changed }
+            guard observation.frontPID == activePID, activePID == NSWorkspace.shared.frontmostApplication?.processIdentifier
+            else { return .foreground_changed }
+            return nil
+        }
+        if let reason = changed(frame) { return .deny(reason) }
         let prepared = initialObservation == frame.observationID
         if actions > 0 || prepared {
             guard let current = try? await ScreenCapture.capture(display: frame.displayID),
-                  let change = FrameDiff.change(frame, current, region: CGRect(x: 0, y: 0, width: 1000, height: 1000)),
-                  taskAuthorized, approvedGoal == self.approvedGoal,
-                  current.frontPID == activePID, activeDisplay == ScreenCapture.displayUnderPointer(),
-                  activePID == NSWorkspace.shared.frontmostApplication?.processIdentifier
-            else { return .deny }
-            if change >= 3 { return .refresh(current) }
+                  let change = FrameDiff.change(frame, current, region: CGRect(x: 0, y: 0, width: 1000, height: 1000))
+            else { return .deny(.capture_failed) }
+            if let reason = changed(current) { return .deny(reason) }
+            if change >= 3 { return .refresh(current, .frame_changed) }
             if let target {
                 guard direct, let controls, case .success(let command)? = CommandParser.parse(lines[0])
-                else { return .deny }
+                else { return .deny(.binding_changed) }
                 let point: CGPoint?
                 switch command {
                 case .type: point = nil
                 case .click(let x?, let y?, .left, 1): point = frame.point(x, y)
-                default: return .deny
+                default: return .deny(.invalid_batch)
                 }
                 binding = await controls.binding(target, at: point)
-                guard taskAuthorized, approvedGoal == self.approvedGoal,
-                      self.controls === controls, self.target == target,
-                      activePID == NSWorkspace.shared.frontmostApplication?.processIdentifier else { return .deny }
-                if binding == nil { return .refresh(current) }
+                if let reason = changed(current) { return .deny(reason) }
+                guard self.controls === controls, self.target == target else { return .deny(.binding_changed) }
+                if binding == nil { return .refresh(current, .binding_changed) }
             } else if direct, lines.count == 1, let pid = activePID,
                       case .success(.click(let x?, let y?, .left, 1))? = CommandParser.parse(lines[0]) {
                 let hit = await ElementBinding.discover(at: frame.point(x, y), pid: pid)
-                guard taskAuthorized, approvedGoal == self.approvedGoal, self.target == nil,
-                      activePID == pid, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-                      activeDisplay == ScreenCapture.displayUnderPointer() else { return .deny }
+                if let reason = changed(current) { return .deny(reason) }
+                guard self.target == nil else { return .deny(.binding_changed) }
                 switch hit {
                 case .bound(let control): binding = control
-                case .refresh: return .refresh(current)
+                case .refresh: return .refresh(current, .target_changed)
                 case .pointer: break
                 }
             }
             if direct, typing || submittingSearch {
                 let now = await VoiceFocus.read(pid: activePID)
-                guard taskAuthorized, approvedGoal == self.approvedGoal,
-                      activePID == NSWorkspace.shared.frontmostApplication?.processIdentifier else { return .deny }
-                if now?.kind == "secure" { return .deny }
-                if focus?.element != now?.element { return .refresh(current) }
+                if let reason = changed(current) { return .deny(reason) }
+                if now?.kind == "secure" { return .deny(.secure_input) }
+                if focus?.element != now?.element { return .refresh(current, .focus_changed) }
                 if submittingSearch {
                     guard let streamedSearch, now?.kind == "search", now?.element == streamedSearch.field,
-                          AXNode(streamedSearch.field).value == streamedSearch.text else { return .deny }
+                          AXNode(streamedSearch.field).value == streamedSearch.text else { return .deny(.search_changed) }
                     self.streamedSearch = nil
                 }
             }
             if prepared {
                 // A small control can move without changing the whole-screen average.
                 for line in lines {
-                    guard case .success(let command) = CommandParser.parse(line) else { return .deny }
+                    guard case .success(let command) = CommandParser.parse(line) else { return .deny(.invalid_command) }
                     switch command {
                     case let .click(x?, y?, _, _), let .scroll(x, y, _, _), let .move(x, y, _):
                         let target = FrameDiff.region(around: x, y, radius: 55)
-                        guard let local = FrameDiff.change(frame, current, region: target) else { return .deny }
-                        if local >= 3 { return .refresh(current) }
+                        guard let local = FrameDiff.change(frame, current, region: target) else { return .deny(.capture_failed) }
+                        if local >= 3 { return .refresh(current, .target_changed) }
                     case .open, .wait: break
                     default:
                         // Text, keyboard, and completion depend on focus or small details anywhere.
-                        if frame.jpeg != current.jpeg { return .refresh(current) }
+                        if frame.jpeg != current.jpeg { return .refresh(current, .frame_changed) }
                     }
                 }
             }
@@ -526,7 +547,7 @@ final class VoiceComputer {
                   let count = textResult.count, count == NSPasteboard.general.changeCount,
                   focus?.kind == "text_area", let now = await VoiceFocus.read(pid: activePID),
                   focus?.element == now.element, taskAuthorized, approvedGoal == self.approvedGoal,
-                  count == NSPasteboard.general.changeCount else { return .deny }
+                  count == NSPasteboard.general.changeCount else { return .deny(.paste_changed) }
         }
         if collectingText, direct, let pid = activePID, sourceRequest.contains("复制") || sourceRequest.contains("拷贝"),
            let last = lines.last, case .success(.press(let keys, 1)) = CommandParser.parse(last),
