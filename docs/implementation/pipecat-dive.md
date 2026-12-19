@@ -2,6 +2,8 @@
 
 2026-12-19 · [Pipecat 通话状态](pipecat-call-tasks.md) · [网关入口](../../Services/LiveVoice/realtime/ten.py)
 
+后续 [Dive 通用控件操作](dive-native-elements.md) 在 Mac 增加原生控件聚焦、按下、选区输入及本机读回。下文保留纯操作首版的试验记录。
+
 ## 纯操作试用 · 2026-12-19
 
 本轮代码 `aaf24aa8`，对应[实机复盘与修复方案](../plan/dive-intent-lifecycle-repair.md)。下方旧版的问答和澄清逻辑仅供追溯。

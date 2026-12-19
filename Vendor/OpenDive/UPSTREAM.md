@@ -13,6 +13,7 @@ MoMo Agent 的 Mac 桌面操作基于 [OpenDive 31e39f9f](https://github.com/zic
 - `Sources/FreefallCore` 直接引入上游 ElementTable、Mapping、ElementContext、FrameGate。AXElementInfo 来自 Protocol.swift，AXNode 来自 AX.swift，AXSearch 来自 LiveSupport.swift，ElementReader 来自 Elements.swift。采集范围限定在当前应用的焦点窗口和临时控件，跳过密码控件、可编辑值和对话框正文。Observation.swift 将本地控件引用绑定到 MoMo 当前画面凭据。
 - `Tests/FreefallCoreTests` 取自上游的 ElementTableTests、ElementContextTests 和 FrameGateDriftTests，保留控件排序、身份检查、表淘汰、上下文和渐变检测用例。
 - `Services/LiveVoice/freefall.py` 移植 commands.py 的控件描述、elements.py 的表解析和 live/resolve.py 的匹配逻辑，适配中文名称、序数和无标签控件。computer_agent.py 对接 Qwen 候选选择、截图定位，并按 brain/loop.py 的变化反馈机制处理连续无效点击。
+- 2026-12-19 参照同一版本 [FreefallClient/Executor.swift 的 executeElement](https://github.com/walidboulanouar/freefall/blob/67d375713405aab12cea4bc5eadab121d822af71/app/Sources/FreefallClient/Executor.swift#L893-L1014)，在 [ElementBinding.swift](Sources/FreefallCore/ElementBinding.swift) 接入 AX 聚焦、按下及选区写入。AXSearch 报告未完成遍历。Agent 与 Executor 保留原有授权和接管检查，按批次传递经过核对的控件。原生动作结果不明时禁止改用事件重试。范围及验证见 [Dive 通用控件操作](../../docs/implementation/dive-native-elements.md)。
 
 原样复用的文件包括以下模块。
 
@@ -24,7 +25,7 @@ MoMo Agent 的 Mac 桌面操作基于 [OpenDive 31e39f9f](https://github.com/zic
 
 - [Agent.swift](Sources/DiveKit/Agent/Agent.swift) 沿用上游事件流、意图版本与画面票据、工具回执去重、改口、稳定检测、二次复核和停止。提前观察复用上游的 `.ready`、`.heard` 和 750 毫秒刷新判断，保留用户当前的应用焦点。正式任务可在首次就绪时接收同一显示器和前台进程的预截图。宿主通过 `captureFrame` 提供实时采样，在输入前复核共享范围和画面，按轮关闭原始调试日志。直接操作模式中，成功操作带来可见变化时重置连续无进展步数。上游 886 行中保留 815 行。
 - [ScreenCapture.swift](Sources/DiveKit/Screen/ScreenCapture.swift) 向宿主公开帧对应的前台进程标识和灰度缩略图，供发送前复核和近期画面变化检测使用。
-- [Executor.swift](Sources/DiveKit/Agent/Executor.swift) 沿用目标检查、输入控制和待核实结果机制。MoMo 宿主通过本次任务授权回调接入现有共享模式。上游 573 行中保留 570 行。
+- [Executor.swift](Sources/DiveKit/Agent/Executor.swift) 沿用目标检查、输入控制和待核实结果机制。MoMo 宿主通过本次任务授权回调接入现有共享模式。原始引入时上游 573 行中保留 570 行，后续控件操作改动见上方记录。
 - [GeminiLive.swift](Sources/DiveKit/Model/GeminiLive.swift) 只保留上游 LiveTransport 接口和事件类型。由 [VoiceComputer.swift](../../Apps/MacApp/Desktop/VoiceComputer.swift) 的 CallTransport 在本地注入 Qwen 工具结果。iPhone 与声网负责音频。上游桌面应用入口、Gemini 网络客户端、凭据和本地麦克风路径由 MoMo 的组件承担。
 - [Companion.swift](Sources/OpenDive/Companion.swift) 更新伴随窗、停止、位置与淡出逻辑，保留 MoMo 头像和系统光标。`Overlays.swift` 提取配套视图。
 - [TaskCheckpoint.swift](Sources/DiveKit/Agent/TaskCheckpoint.swift) 为 MoMo 的配对设备隔离最近一次任务目标和简要进度，使用上游 InterruptedTask 查找可恢复目标。原有 `BrowseAgent.swift` 和 `ScrollVerification.swift` 继续负责受限浏览与滚动核验。

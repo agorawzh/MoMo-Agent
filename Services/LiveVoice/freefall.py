@@ -209,6 +209,7 @@ BUTTON_ROLES = {
     "AXMenuButton",
     "AXPopUpButton",
     "AXLink",
+    "AXDisclosureTriangle",
     "AXCheckBox",
     "AXRadioButton",
     "AXTab",
@@ -387,6 +388,55 @@ def current_table(event):
     if table.table != event.get("frame") or not table.fits(1000, 1000):
         raise ValueError("Element table does not match current observation")
     return table
+
+
+def unique_editor(event):
+    """A focus candidate, never evidence of the user's intended document."""
+    table = current_table(event)
+    if not table or table.truncated or any(el.get("layer") for el in table.elements.values()):
+        return None
+    editors = [n for n, el in table.elements.items()
+               if el["role"] == "AXTextArea" and el.get("enabled") is not False]
+    return editors[0] if len(editors) == 1 else None
+
+
+def bind_action(text, event, element=None):
+    """Bind only a final, single command. Never retarget a stale explicit reference."""
+    point = re.fullmatch(r"click (\d{1,4}), *(\d{1,4})", text)
+    typing = text.startswith("type ") and bool(text[5:].strip()) and text.splitlines() == [text]
+    if not (point or typing) and element is None:
+        return None
+    table = current_table(event)
+    if element is not None:
+        el = table.get(element) if table and type(element) is int else None
+        if not el or el.get("enabled") is False:
+            raise ValueError("Invalid control")
+    elif not table or table.truncated:
+        return None
+    if typing:
+        focused = event["ax"].get("focused")
+        field = table.get(focused) if type(focused) is int else None
+        if (field and field["role"] in TEXT_ROLES and field.get("enabled") is not False
+                and event.get("focus") != "secure" and element in (None, focused)):
+            return focused
+    if point:
+        x, y = map(int, point.groups())
+        hits = [n for n, el in table.elements.items()
+                if el["x"] <= x < el["x"] + el["w"] and el["y"] <= y < el["y"] + el["h"]]
+        if element in hits:
+            return element
+        # Preserve the exact point of a caret click, row selection or custom canvas action.
+        if element is None and len(hits) == 1:
+            el = table.get(hits[0])
+            if el["role"] in BUTTON_ROLES and el.get("enabled") is not False:
+                return hits[0]
+            composer = (event.get("targets") or {}).get("composer") or {}
+            if (el["role"] == "AXTextArea" and el.get("enabled") is not False
+                    and composer.get("empty") == "true" and composer.get("point") == f"{x},{y}"):
+                return hits[0]
+    if element is not None:
+        raise ValueError("Command does not match control")
+    return None
 
 
 def search_field(event):

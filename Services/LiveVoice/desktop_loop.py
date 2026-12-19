@@ -53,6 +53,7 @@ class Turn:
     ready: threading.Event = field(default_factory=threading.Event)
     verified: bool = False
     dictation: str | None = None
+    requested_editor_focus: bool = False
     wrote_body: bool = False
     editor_before: str = ""
     operations_only: bool = False

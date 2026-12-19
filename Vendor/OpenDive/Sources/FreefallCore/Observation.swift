@@ -7,6 +7,7 @@ public final class Observation: @unchecked Sendable {
     private let entries: [Int: ElementEntry<AXNode>]
     private let owner: NSRunningApplication
     public let focused: Int?
+    public let selection: NSRange?
     public let truncated: Bool
 
     private init(token: String, wire: Data, entries: [Int: ElementEntry<AXNode>],
@@ -16,6 +17,7 @@ public final class Observation: @unchecked Sendable {
         self.entries = entries
         self.owner = owner
         self.focused = focused
+        self.selection = focused.flatMap { entries[$0]?.ref.selectedRange }
         self.truncated = truncated
     }
 
@@ -51,26 +53,11 @@ public final class Observation: @unchecked Sendable {
         }.value
     }
 
-    public func checked(_ number: Int, command: String, bounds: CGRect) async -> Bool {
-        await Task.detached(priority: .userInitiated) { [self] in
-            guard let item = entries[number], item.snapshot.enabled, !owner.isTerminated, owner.isActive,
-                  !item.ref.isSecure, let now = ElementReader.snapshot(item.ref), now.enabled,
-                  ElementCheck.changed(item.snapshot, now) == nil else { return false }
-            if command.hasPrefix("type ") {
-                guard item.ref.isText, let field = AXNode.application(pid: now.pid).focused else { return false }
-                return CFEqual(field.element, item.ref.element)
-            }
-            let x = item.info.x + item.info.w / 2, y = item.info.y + item.info.h / 2
-            guard command == "click \(x),\(y)" else { return false }
-            let point = CGPoint(x: bounds.minX + bounds.width * Double(x) / 1000,
-                                y: bounds.minY + bounds.height * Double(y) / 1000)
-            var hit = AXNode.systemWide.element(at: point)
-            for _ in 0..<8 {
-                guard let node = hit, node.pid == now.pid else { return false }
-                if CFEqual(node.element, item.ref.element) { return true }
-                hit = node.parent
-            }
-            return false
-        }.value
+    /// A nil point denotes typing into the field already focused in this observation.
+    public func binding(_ number: Int, at point: CGPoint?) async -> ElementBinding? {
+        guard let item = entries[number], item.snapshot.enabled,
+              point != nil || focused == number else { return nil }
+        let binding = ElementBinding(item: item, owner: owner, point: point, selection: selection)
+        return await binding.isCurrent() ? binding : nil
     }
 }
