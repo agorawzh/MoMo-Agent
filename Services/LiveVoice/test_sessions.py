@@ -388,6 +388,48 @@ class VoiceCallTests(unittest.TestCase):
         self.assertEqual(joins[-1]["properties"]["llm"]["greeting_message"], "会议结束了吗？")
         engine.join.assert_not_called()
 
+    def test_ten_dive_default_survives_hangup_and_keeps_invitations_on_convai(self):
+        engine = Mock()
+        engine.binding.side_effect = lambda call: dict(appID="ten", uid=11, agentUID=22, channel=call)
+        engine.credentials.side_effect = lambda rtc: rtc
+        engine.join.side_effect = lambda call, *_: call
+        engine.history.return_value = []
+        self.calls.engines["pipecat"] = engine
+        self.calls.env.update(MOMO_TEN_DIVE_DEFAULT="1", MOMO_PIPECAT_DIVE="1", MOMO_JEV_URL="fixture")
+        for call in (self.call, str(uuid.uuid4())):
+            self.assertEqual(self.calls.start(call)["appID"], "ten")
+            self.calls.stop(call)
+        self.assertEqual(engine.join.call_count, 2)
+        self.calls.api.assert_not_called()
+        invite, incoming = str(uuid.uuid4()), str(uuid.uuid4())
+        self.calls.invite(dict(id=invite, reason="会议", opening="开会吗？", context="会议"))
+        self.assertEqual(self.calls.start(incoming, invitation_id=invite)["uid"], 1000)
+        self.calls.stop(incoming)
+        self.assertEqual(engine.join.call_count, 2)
+
+    def test_ten_dive_default_fails_closed_if_unavailable_and_releases_failed_join(self):
+        self.calls.env["MOMO_TEN_DIVE_DEFAULT"] = "1"
+        engine = Mock()
+        for missing in ("engine", "dive", "jev"):
+            with self.subTest(missing=missing):
+                if missing != "engine":
+                    self.calls.engines["pipecat"] = engine
+                self.calls.env.update(MOMO_PIPECAT_DIVE="0" if missing == "dive" else "1",
+                                      MOMO_JEV_URL="" if missing == "jev" else "fixture")
+                with self.assertRaises(CallError) as problem:
+                    self.calls.start(self.call)
+                self.assertEqual(problem.exception.status, 503)
+        engine.binding.assert_not_called()
+        self.calls.env["MOMO_JEV_URL"] = "fixture"
+        engine.binding.return_value = dict(appID="ten", uid=11, agentUID=22, channel="outbound")
+        engine.join.side_effect = OSError("TEN unavailable")
+        engine.discover.return_value = None
+        with self.assertRaises(OSError):
+            self.calls.start(self.call)
+        with closing(self.calls.db()) as db:
+            self.assertEqual(db.execute("SELECT state FROM calls WHERE id=?", (self.call,)).fetchone()[0], "stopped")
+        self.calls.api.assert_not_called()
+
     def test_pilot_reservation_is_consumed_by_one_outgoing_call(self):
         engine = Mock()
         engine.binding.return_value = dict(appID="pilot", uid=11, agentUID=22, channel="trial")
