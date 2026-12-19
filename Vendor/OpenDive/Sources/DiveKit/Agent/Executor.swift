@@ -477,9 +477,7 @@ public enum InkEvent: Sendable {
         case .url(let address):
             guard let owner = input.frontPID(),
                   let bundle = NSRunningApplication(processIdentifier: owner)?.bundleIdentifier,
-                  ["com.apple.Safari", "com.apple.SafariTechnologyPreview", "com.google.Chrome", "org.mozilla.firefox",
-                   "com.microsoft.edgemac", "com.brave.Browser", "company.thebrowser.Browser", "com.vivaldi.Vivaldi",
-                   "com.openai.atlas"].contains(bundle), !input.holdsAnything,
+                  StreamAction.browsers.contains(bundle), !input.holdsAnything,
                   Self.webAddress(address) else {
                 throw InputError("Use an explicit https or http web address in a recognized browser with no keys held.")
             }

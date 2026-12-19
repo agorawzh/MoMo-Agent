@@ -4,6 +4,14 @@ import XCTest
 @testable import DiveKit
 
 final class StreamActionTests: XCTestCase {
+    func testNewTabIsOnlyEarlyInAnObservedBrowser() throws {
+        let command = try XCTUnwrap(CommandParser.parse("press cmd+t")).get()
+        for (app, expected) in [("com.google.Chrome", true), ("com.apple.Safari", true), ("com.apple.Terminal", false)] {
+            XCTAssertEqual(StreamAction.permits("navigate", command: command, control: nil, focus: "other",
+                                               selection: nil, searchMatches: false, frontBundle: app), expected)
+        }
+        XCTAssertFalse(try permits("navigate", "press cmd+t"))
+    }
     func permits(_ method: String, _ text: String, role: String? = nil, title: String? = nil,
                  focus: String? = nil, selected: Int = 0, matched: Bool = false) throws -> Bool {
         let parsed = try XCTUnwrap(CommandParser.parse(text)).get()

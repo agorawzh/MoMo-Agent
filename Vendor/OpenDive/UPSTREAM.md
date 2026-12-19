@@ -24,6 +24,8 @@ MoMo Agent 的 Mac 桌面操作基于 [OpenDive 31e39f9f](https://github.com/zic
 
 ## 适配边界
 
+- 2026-12-20 [语音边界与内容处理](../../docs/implementation/dive-speech-semantics.md) 复用 Executor 的浏览器清单。StreamAction 只在 Mac 确认前台浏览器、非安全输入且单次按键时允许提前 Cmd+T。
+
 - 2026-12-20 修复系统级 AX 坐标查询同步回调 MoMo Agent 自身悬浮条时的线程隔离崩溃。FreefallCore 的系统命中测试、DiveKit 的窗口归属检查和宿主的网页滚动命中测试在 MainActor 运行。查询返回后重新核对前台进程、控件身份和授权。见 [悬浮条重叠验收](../../docs/implementation/dive-native-elements.md#悬浮条重叠验收)。
 
 - 2026-12-19 [Pipecat 调度迁移](../../docs/implementation/dive-pipecat-runtime.md) 在 Agent.BatchCheck 保留预检原因、记录是否进入执行器。动态画面复核和失败原因透传由宿主实现。FreefallCore 在网页文本控件写入前根据 AXWebArea 祖先选择经焦点和选区核验的键盘输入，避免 AX 写入后无法确认 DOM 事件又重复派发。

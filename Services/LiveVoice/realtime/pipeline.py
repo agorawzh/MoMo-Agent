@@ -325,6 +325,7 @@ class VoicePipeline:
                     self.tasks.stop("conflict")
                 return
             if not snapshot["asr_final"]:
+                snapshot["semantic_eos"] = self.turn.ended
                 await self.worker.queue_frame(self.clock.frame(snapshot, self.user))
                 return
             if self.tasks:
@@ -338,6 +339,8 @@ class VoicePipeline:
         elif kind == "speech.end_confirmed":
             if not self.turn.accept(event):
                 return
+            if self.operations_only:
+                self.tasks.journal.event("speech_eos", turn=event["turn_id"], speech_epoch=event["speech_epoch"])
             self.speech_end = event["timestamp"] - self.clock.first_frame_ms
             if self.operations_only and not self.turn.committed and not self.final_timeout:
                 self.final_timeout = asyncio.get_running_loop().call_later(1.5, self.missing_final)

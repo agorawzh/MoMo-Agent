@@ -140,7 +140,7 @@ class DiveScenario:
         self.context = AsyncMock(side_effect=AssertionError("Dive must not request personal context"))
         self.pipe = VoicePipeline(None, AsyncMock(), {}, 100, self.context, tasks=self.tasks)
 
-        async def inference(context):
+        async def inference(context, **options):
             reply = await asyncio.to_thread(self.model, None, context.get_messages())
             return reply["content"]
 

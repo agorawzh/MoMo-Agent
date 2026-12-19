@@ -8,6 +8,7 @@ import uuid
 from pipecat.frames.frames import CancelFrame, EndFrame, InterimTranscriptionFrame, TranscriptionFrame
 from pipecat.processors.frame_processor import FrameProcessor
 from voice_decision import emergency_stop
+from .intent import has_content
 
 
 @dataclass(frozen=True)
@@ -89,6 +90,7 @@ class CallTasks(FrameProcessor):
         self.retiring = set()
         # Local to this call and grant. Pipecat call IDs change across turns.
         self.uncertain = set()
+        self.early_actions = set()
         self.waiting = None
         self.waiting_timer = None
         self.consuming = None
@@ -149,7 +151,7 @@ class CallTasks(FrameProcessor):
                     if not ack.done() and self.scope == (frame.result["turn_id"], frame.result["speech_epoch"]):
                         self.intent.observe(frame.result)
                         ack.set_result(None)
-                        if not self.sealed and not self.dive.draft and self.latest and self.latest.valid:
+                        if not self.sealed and not self.dive.collecting and self.latest and self.latest.valid:
                             await self.push_frame(frame, direction)
                 return
             elif not self.final_seen or frame.result["asr_final"] or (
@@ -177,6 +179,9 @@ class CallTasks(FrameProcessor):
                     previous.state == "interrupted" and previous.receipt and previous.receipt.reason == "repeat"):
                 self.goal = None
         self.scope = (turn, epoch)
+        # Each speech epoch shares one receipt set across ASR revisions,
+        # desktop steers and a completed prefix followed by a new tool call.
+        self.early_actions = set()
         self.final_seen = False
         self.latest = self.proposal = None
         self.reported = self.sealed = self.related = False
@@ -197,7 +202,13 @@ class CallTasks(FrameProcessor):
         text = event["sentence_text"].strip()
         if emergency_stop(text) or (self.dive and self.dive.veto(text)):
             self.stop()
-        elif not text or not event["alignment_valid"]:
+        elif self.dive and text and not has_content(text) and event["alignment_valid"]:
+            # A stand-alone punctuation window is not an edit, a cancel
+            # or permission to finish a provisional desktop command.
+            if self.goal and (self.goal.origin == self.scope or self.goal.provisional):
+                self.stop("invalid_final")
+            self.sealed = True
+        elif not has_content(text) or not event["alignment_valid"]:
             self.finish_waiting("invalid_final")
             if self.dive and self.dive.draft:
                 self.dive.draft.frozen = True
@@ -295,7 +306,8 @@ class CallTasks(FrameProcessor):
                 if self.dive.veto(snapshot.text):
                     self.stop()
                     return False
-                self.dive.capture(snapshot, self.goal)
+                if not snapshot.valid and snapshot.final and self.dive.draft:
+                    self.dive.draft.frozen = True
             goal = self.goal
             replaced = proposed and goal and proposed.key != goal.key
             if goal and (goal.origin == self.scope or goal.provisional) and (not snapshot.valid or replaced):
@@ -311,8 +323,6 @@ class CallTasks(FrameProcessor):
         if choice == "CANCEL" or (self.dive and (snapshot.plan or {}).get("action") == "pause"):
             self.stop()
             return False
-        if choice == "CHAT" and self.goal and (self.goal.origin == self.scope or self.goal.provisional):
-            self.stop("superseded")
         if self.sealed:
             return False
         goal, proposal = self.goal, self.proposal
@@ -327,6 +337,32 @@ class CallTasks(FrameProcessor):
                 elif goal and goal.provisional and snapshot.final:
                     self.stop("unconfirmed")
                 return False
+            if snapshot.prior_revision is not None:
+                prior = self.waiting
+                if not prior or snapshot.prior_revision != prior.revision:
+                    snapshot.outcome = "expired"
+                    return False
+                if not snapshot.final and prior.command:
+                    snapshot.outcome = "awaiting_confirmation"
+                    return False
+                if prior.grant_revision != (snapshot.plan or {}).get("_grant") or prior.grant_error:
+                    self.stop("revoked")
+                    snapshot.outcome = "grant_changed"
+                    return False
+            content = self.dive.content_action(snapshot, goal)
+            if content:
+                if snapshot.final and snapshot.prior_revision is not None:
+                    self.finish_waiting("merged")
+                    snapshot.prior_revision = None
+                snapshot.outcome = content
+                if content != "body_ready":
+                    if snapshot.final and goal and goal.provisional:
+                        self.stop("unconfirmed")
+                    return False
+                choice = "START"
+            if choice == "CHAT" and goal and (goal.origin == self.scope or goal.provisional):
+                self.stop("superseded")
+                return False
             plan = self.dive.plan(snapshot, choice)
             if not plan:
                 decision = snapshot.plan or {}
@@ -336,14 +372,15 @@ class CallTasks(FrameProcessor):
                     snapshot.outcome = "grant_missing"
                 else:
                     snapshot.outcome = "intent_conflict"
-                if (snapshot.final and not self.waiting and not self.dive.draft and snapshot.valid and decision.get("_grant")
+                if (snapshot.final and not self.waiting and not self.dive.collecting and snapshot.valid and decision.get("_grant")
                         and (choice == "WAIT" or decision.get("action") == "clarify")):
                     self.dive.pending_revision = decision["_grant"]
-                    self.dive.pending = (self.dive.pending + snapshot.text)[-512:]
+                    self.dive.pending = " ".join(filter(None, (self.dive.pending, snapshot.text.rstrip("。"))))[-512:]
                     self.dive.pending_since = time.monotonic()
                 if snapshot.final and goal and goal.provisional:
                     self.stop("unconfirmed")
                 return False
+            plan["early_actions"] = self.early_actions
             if self.operation_keys(plan, snapshot.text) & self.uncertain:
                 snapshot.outcome = "outcome_unknown"
                 if goal and goal.provisional:
@@ -384,16 +421,6 @@ class CallTasks(FrameProcessor):
                     choice = "START"
             if snapshot.prior_revision is not None:
                 prior = self.waiting
-                if not snapshot.final and prior and prior.command:
-                    snapshot.outcome = "awaiting_confirmation"
-                    return False
-                if not prior or snapshot.prior_revision != prior.revision:
-                    snapshot.outcome = "expired"
-                    return False
-                if prior.grant_revision != plan["revision"] or prior.grant_error:
-                    self.stop("revoked")
-                    snapshot.outcome = "grant_changed"
-                    return False
                 if choice in ("APPEND", "STEER") and not snapshot.command:
                     if prior.command or plan["delivery"] or (goal and goal.state == "running"):
                         snapshot.outcome = "ambiguous_follow_up"
@@ -404,8 +431,13 @@ class CallTasks(FrameProcessor):
                     self.finish_waiting("replaced")
             # Completing a fragment or replacing a finished navigation is
             # a fresh operation. Never replay a write as a continuation.
-            if self.dive.pending and choice == "APPEND" and not plan["delivery"]:
+            if (self.dive.pending and choice in ("APPEND", "STEER") and not plan["delivery"]
+                    and snapshot.prior == self.dive.pending[-160:]
+                    and plan["revision"] == self.dive.pending_revision
+                    and (not goal or goal.state != "running")):
                 choice = "START"
+                if plan["action"] == "steer":
+                    plan["action"] = "computer"
             if choice == "STEER" and (not goal or goal.state != "running"):
                 # Only a self-contained navigation may replace an abandoned prefix.
                 if (snapshot.plan.get("stream") != "navigate" or plan["delivery"] or
@@ -487,8 +519,10 @@ class CallTasks(FrameProcessor):
         if self.dive:
             self.dive.pending = ""
             self.dive.pending_revision = None
-            if plan["action"] == "dictation" or (self.dive.draft and self.dive.draft.sealed):
-                self.dive.clear()
+            if plan["action"] == "dictation":
+                self.dive.draft = None
+            elif self.dive.draft:
+                self.dive.draft.frozen = True
         deadline = goal.deadline if follow_up else time.monotonic() + self.budget
         self.goal = Goal(proposal.key, self.scope, snapshot.text, deadline, plan=plan)
         if follow_up:

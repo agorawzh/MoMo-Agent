@@ -32,6 +32,7 @@ class StreamWindow:
     mode: str
     literal: str | None
     transcript: str
+    received: float = field(default_factory=time.monotonic)
     current: threading.Event = field(default_factory=threading.Event)
     confirmed: threading.Event = field(default_factory=threading.Event)
 
@@ -76,6 +77,10 @@ class Turn:
     editor_before: str = ""
     operations_only: bool = False
     stream: StreamWindow | None = None
+    early_actions: set[tuple[str, str]] = field(default_factory=set)
+    pending_action: tuple[str, str] | None = None
+    content_source: str | None = None
+    literal: str | None = None
     activated: str | None = None
     stalled_batches: int = 0
     stop_reason: str = ""

@@ -677,7 +677,8 @@ final class VoiceComputer {
                     let control = (request["element"] as? Int).flatMap { controls?.control($0) }
                     guard StreamAction.permits(method, command: command, control: control, focus: focus?.kind,
                                                selection: controls?.selection,
-                                               searchMatches: streamedSearch != nil && streamedSearch?.field == focus?.element)
+                                               searchMatches: streamedSearch != nil && streamedSearch?.field == focus?.element,
+                                               frontBundle: activePID.flatMap { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier })
                     else { return ["status": "requires_final"] }
                     submittingSearch = method == "search"
                     if case .type(let text) = command, let focus, focus.kind == "search" {
