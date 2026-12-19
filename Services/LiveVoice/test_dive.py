@@ -27,7 +27,7 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
         self.direct = True
         self.revision = "grant-A"
         self.dive = Dive(self.calls, None, "call")
-        self.intent = IntentShadow(None, "", Mock())
+        self.intent = IntentShadow(None, "mock://jev", Mock())
         self.tasks = CallTasks(self.intent, self.dive.resolve, self.dive.execute, dive=self.dive)
         self.addAsyncCleanup(self.tasks.close)
         self.intent.decide = AsyncMock(return_value=("START", .98))
@@ -105,22 +105,22 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((self.model.call_count, self.intent.decide.await_count), (2, 1))
         self.tasks.execute.assert_awaited_once()
 
-    async def test_final_retries_only_failed_jev(self):
+    async def test_final_does_not_retry_shadow_jev(self):
         self.intent.decide.side_effect = [TimeoutError(), ("START", .99)]
         await self.promote()
-        self.assertEqual((self.model.call_count, self.intent.decide.await_count), (1, 2))
+        self.assertEqual((self.model.call_count, self.intent.decide.await_count), (1, 1))
         self.tasks.execute.assert_awaited_once()
 
-    async def test_final_retry_is_bounded_and_unavailable_is_not_wait(self):
+    async def test_jev_unavailable_does_not_veto_qwen(self):
         self.intent.decide.side_effect = TimeoutError()
         await self.promote()
-        self.assertEqual(self.intent.decide.await_count, 2)
-        self.assertEqual(self.intent.latest.outcome, "jev_unavailable")
+        self.assertEqual(self.intent.decide.await_count, 1)
+        self.assertEqual(self.intent.latest.outcome, "dispatch")
         self.assertFalse(self.dive.pending)
-        self.tasks.execute.assert_not_called()
+        self.tasks.execute.assert_awaited_once()
 
     async def test_jev_permanent_http_failures_do_not_retry_on_final(self):
-        self.tasks.execute = AsyncMock()
+        self.tasks.execute = AsyncMock(return_value=Receipt("verified", ""))
         self.model.return_value = dict(content='{"action":"computer","goal":"打开日历"}')
         for turn, status in enumerate((400, 401, 403, 429, 200), 1):
             error = aiohttp.ContentTypeError if status == 200 else aiohttp.ClientResponseError
@@ -130,8 +130,9 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
             self.feed("打开日历", turn, window=2)
             await self.intent.worker
             self.assertEqual(self.intent.decide.await_count, turn)
-            self.assertEqual(self.intent.latest.outcome, "jev_invalid")
-        self.tasks.execute.assert_not_called()
+            self.assertEqual(self.intent.latest.outcome, "dispatch")
+            await self.tasks.goal.worker
+        self.assertEqual(self.tasks.execute.await_count, 5)
 
     async def test_busy_seals_body_until_explicit_reconfirmation(self):
         release = asyncio.Event()
@@ -157,8 +158,8 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.tasks.goal.plan["body"], "今天完成联调")
 
     async def test_final_does_not_retry_explicit_wait(self):
-        self.intent.decide.return_value = ("WAIT", .99)
-        self.model.side_effect = TimeoutError()
+        self.intent.decide.return_value = ("START", .99)
+        self.model.side_effect = [dict(content='{"action":"clarify","missing":"goal"}')]
         await self.promote()
         self.assertEqual(self.model.call_count, 1)
         self.tasks.execute.assert_not_called()
@@ -175,13 +176,13 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.intent.latest.outcome, "grant_changed")
         self.tasks.execute.assert_not_called()
 
-    async def test_grant_rotation_while_retrying_jev_never_dispatches(self):
-        async def classify(snapshot):
-            if self.intent.decide.await_count == 1:
+    async def test_grant_rotation_while_retrying_qwen_never_dispatches(self):
+        def infer(*args, **kwargs):
+            if self.model.call_count == 1:
                 raise TimeoutError()
             self.revision = "grant-B"
-            return "START", .99
-        self.intent.decide.side_effect = classify
+            return dict(content='{"goal":"打开日历","relation":"new"}')
+        self.model.side_effect = infer
         await self.promote()
         self.assertEqual(self.intent.latest.outcome, "grant_changed")
         self.tasks.execute.assert_not_called()
@@ -260,7 +261,7 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_next_append_combines_once_without_waiting_for_old_model(self):
         previous, release = await self.pending_final()
-        await asyncio.wait_for(self.say("切到周视图", "APPEND", "computer", 2, goal="打开日历并切到周视图"), 1)
+        await asyncio.wait_for(self.say("切到周视图", "APPEND", "computer", 2, relation="continue", goal="打开日历并切到周视图"), 1)
         await self.tasks.goal.worker
         release.set()
         await self.intent.draining
@@ -311,7 +312,7 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
         self.tasks.finish_waiting("expired")
         release.set()
         await self.intent.worker
-        await self.say("下周的呢", "APPEND", "computer", 2, goal="打开下周的日历")
+        await self.say("下周的呢", "APPEND", "computer", 2, relation="continue", goal="打开下周的日历")
         self.assertEqual(self.intent.latest.prior, "")
         self.assertNotIn("打开日历", str(self.model.call_args))
         self.assertEqual(previous.disposition, "expired")
@@ -342,7 +343,7 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
     async def test_new_authorization_cannot_commit_pending_final(self):
         previous, release = await self.pending_final()
         self.revision = "grant-B"
-        await self.say("切到周视图", "APPEND", "computer", 2, goal="打开日历并切到周视图")
+        await self.say("切到周视图", "APPEND", "computer", 2, relation="continue", goal="打开日历并切到周视图")
         release.set()
         await self.intent.draining
         self.assertEqual(previous.disposition, "revoked")
@@ -505,7 +506,7 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
         old.invalidate()
         await old.worker
         old.state = "verified"
-        await self.say("切到月视图", "APPEND", "computer", 2, goal="在日历切到月视图")
+        await self.say("切到月视图", "APPEND", "computer", 2, relation="continue", goal="在日历切到月视图")
         await self.wait_for(["start", "start"])
         self.assertNotEqual(old.id, self.tasks.goal.id)
         self.assertEqual(old.task_id, self.tasks.goal.task_id)
@@ -528,7 +529,7 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(old.stalled_batches, 2)
         with patch("computer_agent.model", return_value=dict(content='{"ready":true}')), \
              patch("computer_agent.commands", return_value="open Browser"):
-            await self.say("在这个页面找纪录片", "APPEND", "computer", 2, goal="在当前页面找纪录片")
+            await self.say("在这个页面找纪录片", "APPEND", "computer", 2, relation="continue", goal="在当前页面找纪录片")
             await self.tasks.goal.worker
         self.assertNotEqual(old.id, self.tasks.goal.id)
         self.assertEqual(old.task_id, self.tasks.goal.task_id)
@@ -543,10 +544,12 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
         old.invalidate()
         await old.worker
         old.state = "interrupted"
-        await self.say("切到周视图", "APPEND", "computer", 2, goal="日历中切到周视图")
+        await self.say("切到周视图", "APPEND", "computer", 2, relation="continue", goal="日历中切到周视图")
+        self.assertIsNone(self.tasks.goal)
+        self.tasks.goal = old
         old.state = "verified"
         old.deadline = 0
-        await self.say("改成月视图", "APPEND", "computer", 3, goal="日历中切到月视图")
+        await self.say("改成月视图", "APPEND", "computer", 3, relation="continue", goal="日历中切到月视图")
         self.assertIs(self.tasks.goal, old)
         self.assertEqual(self.commands(), ["start"])
 
@@ -672,7 +675,7 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_wait_can_supply_target_in_next_turn(self):
         await self.say("帮我打开", "WAIT", "clarify", 1, missing="target")
-        await self.say("日历", "APPEND", "computer", 2, goal="打开日历")
+        await self.say("日历", "APPEND", "computer", 2, relation="continue", goal="打开日历")
         await self.wait_for(["start"])
         self.assertEqual(self.intent.latest.prior, "帮我打开")
         self.assertEqual(self.dive.pending, "")
@@ -680,7 +683,7 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
     async def test_wait_cannot_be_completed_under_a_new_grant(self):
         await self.say("帮我打开", "WAIT", "clarify", 1, missing="target")
         self.revision = "grant-B"
-        await self.say("日历", "APPEND", "computer", 2, goal="打开日历")
+        await self.say("日历", "APPEND", "computer", 2, relation="continue", goal="打开日历")
         self.assertFalse(self.requests)
         self.assertEqual(self.dive.pending, "")
 

@@ -52,8 +52,6 @@ class TenEngine:
             return room
         url = self.calls.env.get("MOMO_JEV_URL")
         dive_enabled = self.calls.env.get("MOMO_PIPECAT_DIVE") == "1"
-        if dive_enabled and not url:
-            raise ValueError("Dive requires MOMO_JEV_URL")
         token = generate_client_token(rtc["appID"], self.calls.env["AGORA_APP_CERTIFICATE"],
                                       room, rtc["agentUID"], token_expire=86400)
         http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30, sock_connect=5, sock_read=12))
@@ -73,7 +71,7 @@ class TenEngine:
                     return {"context_unavailable": True}
 
             tasks = None
-            if url:
+            if dive_enabled or url:
                 intent = IntentShadow(http, url, self.calls.journal(call_id))
                 dive = Dive(self.calls, HTTP, call_id) if dive_enabled else None
                 tasks = CallTasks(intent, Dive.resolve, dive.execute if dive else None, dive=dive)

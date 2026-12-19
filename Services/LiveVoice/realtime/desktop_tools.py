@@ -3,12 +3,14 @@ import asyncio
 import json
 import time
 
-from openai import APIConnectionError, APIStatusError
+import httpx
+from openai import APIConnectionError, APIStatusError, AsyncOpenAI
 from pipecat.frames.frames import FunctionCallFromLLM, FunctionCallResultProperties
 from pipecat.observers.function_call_observer import FunctionCallObserver
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.services.openai.llm import OpenAILLMService
 
+from voice_decision import DIVE_POLICY
 from .tasks import Receipt
 
 
@@ -19,6 +21,7 @@ class DesktopTools(OpenAILLMService):
         super().__init__(
             api_key="local", base_url="http://127.0.0.1:17864/v1", run_in_parallel=False,
             settings=self.Settings(model="Qwen4-35B-A3B-FP8", temperature=0, max_tokens=320,
+                                   system_instruction=DIVE_POLICY,
                                    extra={"reasoning_effort": "none", "response_format": {"type": "json_object"}}))
         self.owner = tasks
         self.observer = FunctionCallObserver(include_arguments=False, include_results=False)
@@ -26,14 +29,16 @@ class DesktopTools(OpenAILLMService):
         self.register_function("desktop_task", self._desktop, timeout_secs=tasks.budget,
                                cancel_on_interruption=False)
 
-    def create_client(self, **kwargs):
+    def create_client(self, *, api_key, base_url, **kwargs):
         # One bounded retry at final promotion owns the retry budget.
-        return super().create_client(**kwargs).with_options(max_retries=0)
+        # The loopback model bridge must never inherit a machine-wide HTTP proxy.
+        return AsyncOpenAI(api_key=api_key, base_url=base_url, max_retries=0,
+                           http_client=httpx.AsyncClient(trust_env=False))
 
     async def predict(self, messages):
         try:
             async with asyncio.timeout(5):
-                value = await self.run_inference(LLMContext(messages=messages))
+                value = await self.run_inference(LLMContext(messages=[m for m in messages if m["role"] != "system"]))
         except APIStatusError as error:
             if error.status_code < 500:
                 raise ValueError("Qwen request rejected") from error

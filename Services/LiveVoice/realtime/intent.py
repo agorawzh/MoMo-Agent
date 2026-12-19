@@ -84,6 +84,7 @@ class IntentShadow:
         self.draining = None
         self.processing = None
         self.streaming = False
+        self.shadow = None
 
     def begin(self, turn, epoch, *, prior=None):
         if self.scope == (turn, epoch):
@@ -173,22 +174,41 @@ class IntentShadow:
         except (aiohttp.ClientError, ValueError, KeyError, TypeError):
             snapshot.jev_error = "jev_invalid"
 
+    async def observe_jev(self, snapshot):
+        """One bounded diagnostic probe. No window can change a desktop decision."""
+        started = time.monotonic()
+        try:
+            choice, confidence = await self.decide(snapshot)
+        except (aiohttp.ClientError, OSError, KeyError, TypeError, ValueError, IndexError):
+            choice, confidence = "unavailable", None
+        self.journal.event("jev_shadow", turn=snapshot.turn, revision=snapshot.revision,
+                           choice=choice, confidence=confidence,
+                           milliseconds=round((time.monotonic() - started) * 1000))
+
+    @staticmethod
+    def relation(plan):
+        action = (plan or {}).get("action")
+        if action == "pause":
+            return "CANCEL"
+        if action == "clarify":
+            return "WAIT"
+        if action not in ("computer", "steer", "up", "down", "find"):
+            return "CHAT"
+        if action == "steer":
+            return "STEER"
+        return "APPEND" if plan.get("relation") == "continue" else "START"
+
     async def promote(self, snapshot):
         if not await self.revalidate(snapshot) or self.latest is not snapshot:
             return "cached"
-        source = "cached"
-        if not snapshot.dispatched and snapshot.jev_error == "jev_unavailable":
-            await self.classify(snapshot)
-            source = "final_retry"
         if (not snapshot.dispatched and snapshot.model_error == "qwen_unavailable"
-                and snapshot.choice in ("START", "STEER", "APPEND") and self.latest is snapshot
                 and not snapshot.local_reason and time.monotonic() < snapshot.deadline):
             snapshot.plan = await self.interpret(snapshot)
-            source = "final_retry"
-        if source == "final_retry" and self.latest is snapshot and not (snapshot.jev_error or snapshot.model_error):
-            # The lease may have rotated while the failed dependency was retried.
-            await self.revalidate(snapshot)
-        return source
+            snapshot.choice = self.relation(snapshot.plan)
+            if self.latest is snapshot and not snapshot.model_error:
+                await self.revalidate(snapshot)
+            return "final_retry"
+        return "cached"
 
     async def run(self):
         while self.pending and self.worker is asyncio.current_task():
@@ -208,18 +228,17 @@ class IntentShadow:
                 self.log(snapshot, revision, snapshot.choice or "WAIT", source, confidence=snapshot.confidence)
                 continue
             snapshot.partial_started = not snapshot.final
-            plan = asyncio.create_task(self.interpret(snapshot)) if self.interpret else None
-            try:
+            if self.interpret:
+                if self.url and (self.shadow is None or self.shadow.done()):
+                    self.shadow = asyncio.create_task(self.observe_jev(snapshot))
+                snapshot.plan = await self.interpret(snapshot)
+                snapshot.choice = choice = self.relation(snapshot.plan)
+                source = "qwen"
+            else:
                 await self.classify(snapshot)
                 choice = snapshot.choice or "WAIT"
                 source = "unavailable" if snapshot.jev_error else "jev"
-                model_ms = round((time.monotonic() - started) * 1000)
-                if plan and choice != "CANCEL" and snapshot is self.latest:
-                    snapshot.plan = await plan
-            finally:
-                if plan:
-                    plan.cancel()
-                    await asyncio.gather(plan, return_exceptions=True)
+            model_ms = round((time.monotonic() - started) * 1000)
             if self.pending is snapshot:
                 continue
             self.log(snapshot, revision, choice, source, confidence=snapshot.confidence,
@@ -255,7 +274,7 @@ class IntentShadow:
         self.revalidate = None
         self.pending = self.latest = None
         self.previous = ""
-        workers = [task for task in (self.worker, self.draining) if task]
+        workers = [task for task in (self.worker, self.draining, self.shadow) if task]
         for task in workers:
             task.cancel()
         await asyncio.gather(*workers, return_exceptions=True)

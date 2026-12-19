@@ -72,13 +72,19 @@ class Dive:
             return None
         return {}
 
+    def remember_result(self, goal):
+        # Only machine outcomes enter the model context, never Mac answers or command bodies.
+        self.context.add_message({"role": "assistant", "content": json.dumps(
+            {"desktop_result": goal.state, "reason": goal.receipt.reason}, ensure_ascii=False)})
+        self.context.set_messages(self.context.get_messages()[-10:])
+
     def prior(self, goal):
         if self.pending:
             if time.monotonic() - self.pending_since < 30:
-                return self.pending[:160]
+                return self.pending[-160:]
             self.pending = ""
             self.context.set_messages([])
-        if goal and goal.state in ("running", "verified", "interrupted"):
+        if goal and goal.state == "running":
             return goal.summary()
         return ""
 
@@ -158,7 +164,7 @@ class Dive:
         tools["operations_only"] = True
         if snapshot.prior_revision is not None and not snapshot.command:
             context["pending_instruction"] = snapshot.prior
-        elif self.pending and not snapshot.command and snapshot.prior == self.pending[:160]:
+        elif self.pending and not snapshot.command and snapshot.prior == self.pending[-160:]:
             context["pending_instruction"] = self.pending
         check = self.grant_check if snapshot.command else None
         try:

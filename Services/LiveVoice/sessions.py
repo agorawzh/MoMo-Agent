@@ -477,8 +477,7 @@ class Calls:
         return engine
 
     def dive_available(self):
-        return ("pipecat" in self.engines and self.env.get("MOMO_PIPECAT_DIVE") == "1"
-                and bool(self.env.get("MOMO_JEV_URL")))
+        return "pipecat" in self.engines and self.env.get("MOMO_PIPECAT_DIVE") == "1"
 
     def start(self, call_id, retain_audio=False, invitation_id=None, *, mode=None, allowlisted=False):
         if mode not in (None, "convai", "dive") or (invitation_id is not None and mode == "dive"):

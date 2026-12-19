@@ -415,19 +415,21 @@ class VoiceCallTests(unittest.TestCase):
         self.assertEqual(sum(c.args[0] == "/join" for c in self.calls.api.call_args_list), 2)
 
     def test_explicit_dive_requires_complete_configuration_and_incoming_cannot_choose_it(self):
-        for missing in ("engine", "dive", "jev"):
+        for missing in ("engine", "dive"):
             with self.subTest(missing=missing):
                 if missing != "engine":
                     self.dive_engine()
                 self.calls.env.update(
                     MOMO_PIPECAT_DIVE="0" if missing == "dive" else "1",
-                    MOMO_JEV_URL="" if missing == "jev" else "fixture",
+                    MOMO_JEV_URL="",
                 )
                 with self.assertRaises(CallError) as problem:
                     self.calls.start(str(uuid.uuid4()), mode="dive")
                 self.assertEqual(problem.exception.status, 503)
 
         engine = self.dive_engine()
+        self.calls.env.pop("MOMO_JEV_URL")
+        self.assertTrue(self.calls.dive_available())
         invite = str(uuid.uuid4())
         self.calls.invite(dict(id=invite, reason="会议", opening="开会吗？", context="会议"))
         with self.assertRaises(CallError) as problem:
