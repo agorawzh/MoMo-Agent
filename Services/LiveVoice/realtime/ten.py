@@ -6,9 +6,12 @@ import threading
 
 import aiohttp
 from agora_agent.agentkit.token import generate_client_token
+from sessions import HTTP
 
 from .pipeline import VoicePipeline
 from .intent import IntentShadow
+from .tasks import CallTasks
+from .navigation import Navigation, propose_site
 
 
 class TenEngine:
@@ -66,8 +69,17 @@ class TenEngine:
                     return {"context_unavailable": True}
 
             url = self.calls.env.get("MOMO_JEV_URL")
-            intent = IntentShadow(http, url, self.calls.journal(call_id)) if url else None
-            pipeline = VoicePipeline(http, ws, self.config, rtc["uid"], context, intent=intent)
+            tasks = None
+            if url:
+                async def navigate(goal):
+                    if goal.key != "open:bilibili":
+                        raise ValueError("unsupported pilot action")
+                    return await Navigation(self.calls, HTTP, call_id, goal).run()
+
+                intent = IntentShadow(http, url, self.calls.journal(call_id))
+                enabled = self.calls.env.get("MOMO_PIPECAT_NAVIGATION") == "bilibili"
+                tasks = CallTasks(intent, propose_site, navigate if enabled else None)
+            pipeline = VoicePipeline(http, ws, self.config, rtc["uid"], context, tasks=tasks)
             self.sessions[room] = pipeline
             pipeline.background = asyncio.create_task(self._run(pipeline, call_id, http))
             return room

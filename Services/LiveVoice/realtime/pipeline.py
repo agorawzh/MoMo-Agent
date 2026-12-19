@@ -81,13 +81,13 @@ async def packets(chunks):
 
 
 class VoicePipeline:
-    def __init__(self, http, ws, config, user, context, *, intent=None):
+    def __init__(self, http, ws, config, user, context, *, tasks=None):
         self.http = http
         self.ws = ws
         self.config = config
         self.user = str(user)
         self.context = context
-        self.intent = intent
+        self.tasks = tasks
         self.stopping = False
         self.clock = self.turn = self.answer = None
         self.epoch = self.last_seq = self.ack = 0
@@ -99,18 +99,26 @@ class VoicePipeline:
         self.audio_start = None
         self.speech_end = None
         self.worker = PipelineWorker(Pipeline([
+            *([tasks] if tasks else []),
             ExternalTurns(LLMContext(), params=LLMUserAggregatorParams(
                 user_turn_strategies=ExternalUserTurnStrategies())),
             Reply(self),
         ]), idle_timeout_secs=None, enable_rtvi=False)
 
     async def sentences(self, messages):
+        if self.tasks:
+            result = await self.tasks.reply()
+            if result:
+                yield result
+                return
         context = await self.context(messages[-1]["content"])
+        capability = ("本轮没有新的操作回执，不能推测任务进度。"
+                      if self.tasks and self.tasks.execute else "本通电话只能聊天，电脑控制未启用。")
         prompt = ("你是私人助手 MoMo。用自然简短的中文口语回答，承接上文。"
                   "当前时间：" + datetime.now().astimezone().isoformat(timespec="minutes")
                   + "。个人上下文：" + json.dumps(context, ensure_ascii=False)
-                  + "\n本轮执行状态：仅语音对话，电脑控制未启用，已派发和已完成的动作均为零。"
-                    "遇到打开应用、搜索、发消息等操作请求，明确告诉用户本通电话只能聊天，尚未执行。"
+                  + "\n本轮执行状态：" + capability +
+                    "遇到操作请求，明确告诉用户本轮尚未执行。"
                     "禁止承诺执行、模拟操作进度或声称操作成功。")
         req = dict(model="Qwen4-35B-A3B-FP8", messages=[dict(role="system", content=prompt), *messages[-16:]],
                    reasoning_effort="none", temperature=0.3, max_tokens=300, stream=True)
@@ -213,11 +221,11 @@ class VoicePipeline:
             self.ack += 1
             self.acked.set()
         if kind == "speech.start":
+            if self.tasks:
+                self.tasks.begin(event["turn_id"], event["speech_epoch"])
             await self.interrupt()
             self.turn = SpeechTurn(event["turn_id"])
             self.turn.accept(event)
-            if self.intent:
-                self.intent.begin(event["turn_id"], event["speech_epoch"])
             await self.worker.queue_frame(UserStartedSpeakingFrame())
             return
         if not self.turn or not self.clock:
@@ -225,12 +233,14 @@ class VoicePipeline:
         if kind == "aligned_periodic_asr_result":
             snapshot = self.clock.snapshot(event["result"])
             if not self.turn.accept(snapshot):
+                if self.turn.conflict and self.tasks:
+                    self.tasks.stop("conflict")
                 return
-            if self.intent:
-                self.intent.observe(snapshot)
             if not snapshot["asr_final"]:
                 await self.worker.queue_frame(self.clock.frame(snapshot, self.user))
                 return
+            if self.tasks:
+                self.tasks.check_final(snapshot)
         elif kind == "speech.end_confirmed":
             if not self.turn.accept(event):
                 return
@@ -267,8 +277,8 @@ class VoicePipeline:
                 await self.handle(event)
         finally:
             joining.cancel()
-            if self.intent:
-                await self.intent.close()
+            if self.tasks:
+                await self.tasks.close()
             await asyncio.gather(joining, return_exceptions=True)
             if self.answer:
                 self.answer.cancel()

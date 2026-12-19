@@ -1,9 +1,8 @@
-"""Observe incremental desktop intent without granting or dispatching actions."""
+"""Bounded JEV inference. No task or execution state lives here."""
 
 import asyncio
 from dataclasses import dataclass
 import math
-import re
 import time
 
 import aiohttp
@@ -36,24 +35,8 @@ class Snapshot:
     received: float
     final: bool
     valid: bool
-    navigation_since: float | None = None
-    stable: bool = False
-    start_confidence: float | None = None
-
-
-def bilibili_request(text):
-    """Recognize only a direct site request, optionally followed by a viewing/search clause."""
-    compact = re.sub(r"\s+", "", text.lower())
-    match = re.fullmatch(
-        r"(?:请|帮我|麻烦|你|一下|给我){0,5}打开(?:一下)?(?:b站|哔哩哔哩)"
-        r"[，,、。！!]*(?P<rest>.*)", compact)
-    if not match:
-        return False
-    rest = match["rest"]
-    return not rest or (
-        rest.startswith(("我想看", "我要看", "搜", "帮我搜"))
-        and not re.search(r"不|别|取消|算了|改|停|换|关闭|关掉|撤|等下|等一下|[吗呢么?？]", rest)
-    )
+    choice: str | None = None
+    confidence: float | None = None
 
 
 def parse_choice(response):
@@ -70,7 +53,7 @@ def parse_choice(response):
 class IntentShadow:
     """One running request and one replaceable pending snapshot per call."""
 
-    def __init__(self, http, url, journal):
+    def __init__(self, http, url, journal, *, on_update=None):
         self.http = http
         self.url = url
         self.journal = journal
@@ -79,14 +62,15 @@ class IntentShadow:
         self.scope = None
         self.revision = 0
         self.closed = False
-        self.navigation_reported = False
+        self.on_update = on_update
 
-    def begin(self, turn, epoch):
+    def begin(self, turn, epoch, *, prior=None):
         if self.scope == (turn, epoch):
             return
         self.scope = (turn, epoch)
+        if prior is not None:
+            self.previous = prior
         self.latest = self.pending = None
-        self.navigation_reported = False
 
     def observe(self, event):
         if self.closed or self.scope != (event["turn_id"], event["speech_epoch"]):
@@ -106,27 +90,24 @@ class IntentShadow:
         valid = bool(text) and not stop and len(text) <= 512 and event.get("alignment_valid") is not False
         if valid and previous and text == previous.text and previous.valid:
             # Same partial promoted to final: retain the in-flight decision.
-            previous.stable = previous.navigation_since is not None and now - previous.navigation_since >= 0.2
             previous.window = event["window_id"]
             previous.final = final
             if final:
                 self.journal.event("intent_final", turn=previous.turn, revision=self.revision)
-            if (previous.start_confidence is not None and previous.navigation_since is not None
-                    and not self.navigation_reported and (previous.stable or final)):
-                self.log(previous, self.revision, "START", "cached", confidence=previous.start_confidence)
+            if self.on_update:
+                self.on_update(previous, None)
+            if previous.choice == "START":
+                self.log(previous, self.revision, previous.choice, "cached", confidence=previous.confidence)
             return
         self.revision += 1
         snapshot = Snapshot(*self.scope, event["window_id"], text, prior, now, final, valid)
         self.latest = snapshot
         self.pending = None
+        if self.on_update:
+            self.on_update(snapshot, None)
         if not valid:
             self.log(snapshot, self.revision, "CANCEL" if stop else "WAIT", "local")
             return
-        if bilibili_request(text):
-            # A continuation can retain the target, never a superseded model decision.
-            since = previous.navigation_since if previous else None
-            snapshot.navigation_since = now if since is None else since
-            snapshot.stable = now - snapshot.navigation_since >= 0.2
         self.pending = snapshot
         if not self.worker or self.worker.done():
             self.worker = asyncio.create_task(self.run())
@@ -158,22 +139,22 @@ class IntentShadow:
 
     def log(self, snapshot, revision, choice, source, **fields):
         stale = self.closed or self.latest is not snapshot
-        # Only record whether navigation would be a candidate. The probe has no executor.
-        if not stale and source == "jev" and choice == "START":
-            snapshot.start_confidence = fields["confidence"]
-        candidate = (not stale and not self.navigation_reported and snapshot.start_confidence is not None
-                     and snapshot.navigation_since is not None and (snapshot.final or snapshot.stable))
-        if candidate:
-            self.navigation_reported = True
-        effective = "WAIT" if stale or (source == "jev" and choice == "CANCEL" and not snapshot.prior) else choice
+        if not stale and source == "jev":
+            snapshot.choice = choice
+            snapshot.confidence = fields["confidence"]
+        effective = "WAIT" if stale else choice
+        candidate = False
+        if not stale and self.on_update:
+            candidate = self.on_update(snapshot, effective)
         self.journal.event("intent_shadow", turn=snapshot.turn, speech_epoch=snapshot.epoch,
                            window=snapshot.window, revision=revision, final=snapshot.final,
                            choice=choice, effective=effective, source=source, stale=stale,
-                           navigation_candidate=candidate,
+                           action_candidate=candidate,
                            elapsed_ms=round((time.monotonic() - snapshot.received) * 1000), **fields)
 
     async def close(self):
         self.closed = True
+        self.on_update = None
         self.pending = self.latest = None
         self.previous = ""
         if self.worker:
