@@ -3,6 +3,29 @@ import FreefallCore
 @testable import DiveKit
 
 final class ElementExecutionTests: XCTestCase {
+    @MainActor func testRevocationDuringMainActorHitTestPreventsPress() async {
+        let executor = Executor()
+        executor.taskAuthorization = { true }
+        var batch = BatchResult()
+        let action = AXAction(method: "ax_press", recheck: {
+            await MainActor.run {
+                // A synchronous AppKit hit test can re-enter the host before returning.
+                executor.taskAuthorization = { false }
+            }
+            return true
+        }, dispatch: {
+            XCTFail("Revoked while resolving the target")
+            return false
+        })
+        do {
+            try await executor.runElement(action, batch: &batch) {}
+            XCTFail("Expected refusal after the hit test")
+        } catch is InputError {
+            XCTAssertFalse(batch.uncertainElementAction)
+            XCTAssertFalse(executor.pendingOutcome)
+        } catch { XCTFail("\(error)") }
+    }
+
     @MainActor func testSlowButtonAcknowledgementDoesNotBlockOrReplay() async throws {
         var presses = 0
         let action = AXAction(method: "ax_press", recheck: { true }, dispatch: {

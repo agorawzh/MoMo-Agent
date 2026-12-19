@@ -56,9 +56,7 @@ public struct ElementBinding: @unchecked Sendable {
         await Task.detached(priority: .userInitiated) { () -> Hit in
             guard pid != ProcessInfo.processInfo.processIdentifier,
                   let app = NSRunningApplication(processIdentifier: pid), app.isActive else { return .refresh }
-            let system = AXNode.systemWide
-            AXUIElementSetMessagingTimeout(system.element, 0.06)
-            guard var node = system.element(at: point) else { return .pointer }
+            guard var node = await AXNode.systemHit(at: point) else { return .pointer }
             for _ in 0..<8 {
                 guard node.pid == pid else { return .refresh }
                 AXUIElementSetMessagingTimeout(node.element, 0.04)
@@ -75,7 +73,7 @@ public struct ElementBinding: @unchecked Sendable {
                           snap.role == role, snap.enabled, snap.pid == pid else { return .refresh }
                     let binding = ElementBinding(ref: node, snapshot: snap, owner: app, point: point,
                                                  selection: nil, visual: true)
-                    return binding.valid() ? .bound(binding) : .refresh
+                    return await binding.valid() ? .bound(binding) : .refresh
                 }
             }
             return .pointer
@@ -93,7 +91,7 @@ public struct ElementBinding: @unchecked Sendable {
         return CFEqual(current.element, ref.element)
     }
 
-    private func valid() -> Bool {
+    private func valid() async -> Bool {
         let node = ref
         AXUIElementSetMessagingTimeout(node.element, 0.06)
         guard owner.isActive, !owner.isTerminated, owner.processIdentifier == snapshot.pid,
@@ -103,9 +101,8 @@ public struct ElementBinding: @unchecked Sendable {
             guard let selection else { return false }
             return node.isText && focused && selection == node.selectedRange
         }
-        let system = AXNode.systemWide
-        AXUIElementSetMessagingTimeout(system.element, 0.06)
-        var hit = system.element(at: point)
+        var hit = await AXNode.systemHit(at: point)
+        guard owner.isActive, !owner.isTerminated else { return false }
         for _ in 0..<8 {
             guard let current = hit, current.pid == now.pid, !current.isSecure else { return false }
             if CFEqual(current.element, node.element) { return true }
@@ -120,7 +117,7 @@ public struct ElementBinding: @unchecked Sendable {
     }
 
     package func isCurrent() async -> Bool {
-        await Task.detached(priority: .userInitiated) { valid() }.value
+        await Task.detached(priority: .userInitiated) { await valid() }.value
     }
 
     package enum Preparation {
@@ -130,7 +127,7 @@ public struct ElementBinding: @unchecked Sendable {
 
     package func prepare(text: String?) async -> Preparation {
         await Task.detached(priority: .userInitiated) { () -> Preparation in
-            guard valid() else { return .stale }
+            guard await valid() else { return .stale }
             let node = ref
             if let text {
                 guard point == nil, focused else { return .stale }
@@ -140,7 +137,7 @@ public struct ElementBinding: @unchecked Sendable {
                       let value = node.attr(kAXValueAttribute) as? String, value.utf16.count == count,
                       let edit = AXEdit(value: value, selection: selection, inserting: text) else { return .stale }
                 return .ready(AXAction(method: "ax_insert", recheck: {
-                    valid() && node.value?.utf16.elementsEqual(value.utf16) == true
+                    await valid() && node.value?.utf16.elementsEqual(value.utf16) == true
                 }, dispatch: {
                     node.set(kAXSelectedTextAttribute, text as CFString)
                 }, verify: {
@@ -155,7 +152,7 @@ public struct ElementBinding: @unchecked Sendable {
                     !visual || (node.attr(kAXNumberOfCharactersAttribute) as? Int) == 0
                 }
                 guard canFocus(), node.isSettable(kAXFocusedAttribute) else { return .unsupported }
-                return .ready(AXAction(method: "ax_focus", recheck: { valid() && canFocus() }, dispatch: {
+                return .ready(AXAction(method: "ax_focus", recheck: { await valid() && canFocus() }, dispatch: {
                     node.set(kAXFocusedAttribute, kCFBooleanTrue)
                 }, verify: { focused }))
             }
@@ -164,7 +161,7 @@ public struct ElementBinding: @unchecked Sendable {
             }
             // Press only acknowledges dispatch. The next observation verifies the task.
             return .ready(AXAction(method: "ax_press", recheck: {
-                valid() && node.actions.contains(kAXPressAction)
+                await valid() && node.actions.contains(kAXPressAction)
             }, dispatch: {
                 // AppKit can wait for the button highlight animation before
                 // acknowledging AXPress. The 60 ms inspection limit is too short.
@@ -181,11 +178,11 @@ public struct ElementBinding: @unchecked Sendable {
 /// Never follow an attempted dispatch with an event-based retry.
 package struct AXAction: @unchecked Sendable {
     package let method: String
-    private let recheck: () -> Bool
+    private let recheck: () async -> Bool
     private let dispatch: () -> Bool
     private let verify: (() -> Bool)?
 
-    package init(method: String, recheck: @escaping () -> Bool, dispatch: @escaping () -> Bool,
+    package init(method: String, recheck: @escaping () async -> Bool, dispatch: @escaping () -> Bool,
                  verify: (() -> Bool)? = nil) {
         self.method = method
         self.recheck = recheck
@@ -194,7 +191,7 @@ package struct AXAction: @unchecked Sendable {
     }
 
     package func isCurrent() async -> Bool {
-        await Task.detached(priority: .userInitiated) { recheck() }.value
+        await Task.detached(priority: .userInitiated) { await recheck() }.value
     }
 
     @MainActor package func run() async -> Bool {

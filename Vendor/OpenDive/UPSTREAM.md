@@ -24,6 +24,8 @@ MoMo Agent 的 Mac 桌面操作基于 [OpenDive 31e39f9f](https://github.com/zic
 
 ## 适配边界
 
+- 2026-12-20 修复系统级 AX 坐标查询同步回调 MoMo Agent 自身悬浮条时的线程隔离崩溃。FreefallCore 的系统命中测试、DiveKit 的窗口归属检查和宿主的网页滚动命中测试在 MainActor 运行。查询返回后重新核对前台进程、控件身份和授权。见 [悬浮条重叠验收](../../docs/implementation/dive-native-elements.md#悬浮条重叠验收)。
+
 - 2026-12-19 [Pipecat 调度迁移](../../docs/implementation/dive-pipecat-runtime.md) 在 Agent.BatchCheck 保留预检原因、记录是否进入执行器。动态画面复核和失败原因透传由宿主实现。FreefallCore 在网页文本控件写入前根据 AXWebArea 祖先选择经焦点和选区核验的键盘输入，避免 AX 写入后无法确认 DOM 事件又重复派发。
 
 - 2026-12-19 的[流式动作](../../docs/implementation/dive-stream-actions.md)在 ActionRisk.swift 中增加临时转录阶段的动作检查，Observation.swift 提供当前观察的控件描述，宿主仍检查授权、画面与控件身份。对应文件以当前本地修改为准。

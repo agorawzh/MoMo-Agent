@@ -9,7 +9,15 @@ public struct AXNode: CustomStringConvertible {
     public init(_ element: AXUIElement) { self.element = element }
 
     public static func application(pid: pid_t) -> AXNode { AXNode(AXUIElementCreateApplication(pid)) }
-    public static var systemWide: AXNode { AXNode(AXUIElementCreateSystemWide()) }
+    @MainActor private static var systemWide: AXNode { AXNode(AXUIElementCreateSystemWide()) }
+
+    /// A system-wide hit can synchronously re-enter this process's NSView.hitTest.
+    /// Keep the global lookup on AppKit's executor even for a foreign target PID.
+    @MainActor static func systemHit(at point: CGPoint) -> sending AXNode? {
+        let system = AXNode.systemWide
+        AXUIElementSetMessagingTimeout(system.element, 0.06)
+        return system.element(at: point)
+    }
 
     public func attr(_ name: String) -> CFTypeRef? {
         var value: CFTypeRef?
@@ -108,7 +116,7 @@ public struct AXNode: CustomStringConvertible {
 
     /// Hit test. On an application element the app itself answers, so this
     /// works even when other windows cover the point.
-    public func element(at point: CGPoint) -> AXNode? {
+    @MainActor public func element(at point: CGPoint) -> AXNode? {
         var out: AXUIElement?
         guard AXUIElementCopyElementAtPosition(element, Float(point.x), Float(point.y), &out) == .success, let e = out else {
             return nil
@@ -119,7 +127,7 @@ public struct AXNode: CustomStringConvertible {
     /// Hit test with a fallback: when the app does not answer the hit test
     /// (seen right after launch), walk its windows for the smallest element
     /// whose frame holds the point.
-    public func elementOrDeepest(at p: CGPoint) -> AXNode? {
+    @MainActor public func elementOrDeepest(at p: CGPoint) -> AXNode? {
         // Inactive apps can answer with an element that does not hold the point
         // (often their menu bar); ignore such hits.
         let hit = element(at: p).flatMap { h -> AXNode? in

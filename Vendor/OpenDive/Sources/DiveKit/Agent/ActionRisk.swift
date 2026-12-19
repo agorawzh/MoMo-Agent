@@ -116,7 +116,7 @@ enum ActionRisk {
         }
     }
 
-    static func requiresApproval(at point: CGPoint) -> Bool {
+    @MainActor static func requiresApproval(at point: CGPoint) -> Bool {
         guard let owner = ReviewTarget.windowAt(point)?.pid else { return true }
         return hit(point, pid: owner)?.needsReview ?? true
     }
