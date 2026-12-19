@@ -1,0 +1,282 @@
+"""Per-call task state. All transitions run on the Pipecat event loop."""
+import asyncio
+from collections.abc import Callable
+from dataclasses import dataclass, field
+import time
+import uuid
+
+from pipecat.frames.frames import CancelFrame, EndFrame, InterimTranscriptionFrame, TranscriptionFrame
+from pipecat.processors.frame_processor import FrameProcessor
+from voice_decision import emergency_stop
+
+
+@dataclass(frozen=True)
+class Proposal:
+    key: str
+    admissible: bool = True
+    evidence: str | None = None
+
+
+@dataclass(frozen=True)
+class Receipt:
+    state: str
+    message: str
+
+
+@dataclass
+class Goal:
+    key: str
+    origin: tuple
+    request: str
+    deadline: float
+    id: str = field(default_factory=lambda: str(uuid.uuid4()))
+    revision: int = 1
+    state: str = "running"
+    receipt: Receipt | None = None
+    updates: dict = field(default_factory=dict)
+    worker: asyncio.Task | None = None
+    plan: dict | None = None
+    invalidate: Callable | None = None
+
+    def revise(self, scope, text):
+        prior = self.request if scope == self.origin else None
+        if self.updates.get(scope, prior) == text:
+            return False
+        self.updates[scope] = text
+        self.revision += 1
+        return True
+
+    def summary(self):
+        # Only the task, not intervening chat, should ground a follow-up.
+        if self.plan:
+            return self.plan["text"].split("\n本轮原话：", 1)[0].removeprefix("任务：")[:160]
+        latest = next(reversed(self.updates.values()), "")
+        return (self.request[:80] + (" / " + latest[-76:] if latest else ""))[:160]
+
+
+class CallTasks(FrameProcessor):
+    """Speech interrupts playout. Only task events can retire an accepted goal."""
+
+    def __init__(self, intent, resolve, execute=None, *, budget=90, dive=None):
+        super().__init__()
+        self.intent = intent
+        self.journal = intent.journal
+        self.intent.on_update = self.update
+        self.resolve = resolve
+        self.execute = execute
+        self.dive = dive
+        if dive:
+            self.intent.interpret = lambda snapshot: dive.interpret(snapshot, self.goal)
+        self.budget = budget
+        self.goal = self.scope = self.proposal = self.latest = None
+        self.final_seen = False
+        self.since = 0
+        self.stable = False
+        self.reported = self.sealed = self.closed = False
+        self.related = False
+        self.retiring = set()
+
+    async def process_frame(self, frame, direction):
+        await super().process_frame(frame, direction)
+        if isinstance(frame, (CancelFrame, EndFrame)):
+            await self.close()
+        elif isinstance(frame, (InterimTranscriptionFrame, TranscriptionFrame)) and frame.result:
+            if not self.final_seen or frame.result["asr_final"]:
+                self.intent.observe(frame.result)
+        await self.push_frame(frame, direction)
+
+    def begin(self, turn, epoch):
+        if self.closed or self.scope == (turn, epoch):
+            return
+        if self.dive and self.goal and self.goal.plan["app"] and self.goal.state == "running":
+            self.stop("unconfirmed")
+        self.scope = (turn, epoch)
+        self.final_seen = False
+        self.latest = self.proposal = None
+        self.reported = self.sealed = self.related = False
+        # The recognizer's window is per utterance. The goal and deadline are per call.
+        active = self.goal and self.goal.state in ("running", "verified")
+        self.intent.begin(turn, epoch, prior=self.goal.summary() if active else None)
+
+    def check_final(self, event):
+        """An early final may precede semantic EOS. Invalidate pending input immediately."""
+        if self.scope != (event["turn_id"], event["speech_epoch"]):
+            return
+        self.final_seen = True
+        text = event["sentence_text"].strip()
+        if emergency_stop(text) or (self.dive and self.dive.veto(text)):
+            self.stop()
+        elif not text or not event["alignment_valid"]:
+            if self.goal and self.goal.origin == self.scope:
+                self.stop("invalid_final")
+            self.sealed = True
+        elif self.latest and self.latest.text != text:
+            # Until the committed frame arrives even a delayed START for the
+            # previous partial must not acquire execution rights.
+            self.latest = None
+
+    def record(self, goal):
+        self.journal.event("call_task", goal=goal.id, revision=goal.revision,
+                           turn=goal.origin[0], speech_epoch=goal.origin[1], state=goal.state)
+
+    def stop(self, reason="cancelled"):
+        self.sealed = True
+        goal = self.goal
+        if goal and goal.state == "running":
+            self.related = True
+            goal.state = reason
+            self.record(goal)
+            if goal.invalidate:
+                goal.invalidate()
+            goal.worker.cancel()
+            self.retiring.add(goal.worker)
+            goal.worker.add_done_callback(self.retiring.discard)
+
+    def update(self, snapshot, choice):
+        """Apply recognition and semantic events synchronously, before scheduling I/O."""
+        if self.closed or (snapshot.turn, snapshot.epoch) != self.scope:
+            return False
+        if choice is None:
+            proposed = self.resolve(snapshot.text) if snapshot.valid else None
+            repeated = proposed and proposed == self.proposal
+            if not repeated:
+                self.since = time.monotonic()
+            self.stable = bool(repeated and time.monotonic() - self.since >= .2)
+            self.proposal = proposed
+            self.latest = snapshot
+            if self.dive and self.dive.veto(snapshot.text):
+                self.stop()
+                return False
+            goal = self.goal
+            replaced = proposed and goal and proposed.key != goal.key
+            if goal and goal.origin == self.scope and (not snapshot.valid or replaced):
+                self.stop("superseded")
+            return False
+        if self.latest is not snapshot:
+            return False
+        if choice == "CANCEL" or (self.dive and (snapshot.plan or {}).get("action") == "pause"):
+            self.stop()
+            return False
+        if choice == "CHAT" and self.goal and self.goal.origin == self.scope:
+            self.stop("superseded")
+        if self.sealed:
+            return False
+        goal, proposal = self.goal, self.proposal
+        plan = None
+        if self.dive:
+            plan = self.dive.plan(snapshot, choice)
+            if not plan:
+                if (snapshot.final and goal and goal.origin == self.scope and goal.plan["app"]):
+                    self.stop("unconfirmed")
+                return False
+            if goal and goal.state == "running":
+                if goal.plan["revision"] != plan["revision"]:
+                    self.stop("revoked")
+                    return False
+                if not snapshot.final:
+                    return False
+                choice = "STEER" if plan["action"] == "steer" or goal.origin == self.scope else choice
+            elif choice in ("APPEND", "STEER"):
+                # A completed Mac goal no longer accepts steer. Only a newly
+                # confirmed, distinct request may follow a verified step.
+                if not (goal and goal.state == "verified" and snapshot.final
+                        and goal.origin != self.scope and plan["revision"] == goal.plan["revision"]
+                        and plan["text"] != goal.plan["text"] and not plan["delivery"]
+                        and not goal.plan["delivery"] and plan["action"] != "steer"):
+                    return False
+                choice = "START"
+        if choice in ("WAIT", "CHAT"):
+            return False
+        same = goal and proposal and goal.key == proposal.key
+        if self.dive and choice == "START" and goal and goal.origin != self.scope:
+            same = False
+        continuation = goal and (goal.state == "running" or goal.origin == self.scope)
+        if continuation and (choice in ("APPEND", "STEER") or same):
+            self.related = True
+            if choice == "STEER" and proposal and not same:
+                self.stop("superseded")
+                return False
+            # A revision changes the pending request, not the identity of an
+            # unchanged step. Only the latest text per utterance is retained.
+            changed = goal.revise(self.scope, snapshot.text)
+            if plan and goal.plan != plan and goal.state == "running":
+                if not changed:
+                    goal.revision += 1
+                changed = True
+                goal.plan = plan
+                if goal.invalidate:
+                    goal.invalidate()
+            if changed:
+                self.record(goal)
+            return False
+        if choice != "START" or not proposal or not proposal.admissible or self.reported:
+            return False
+        if not snapshot.final and not self.stable:
+            return False
+        self.reported = True
+        if not self.execute:
+            return True
+        if goal and goal.state == "running":
+            self.stop("superseded")
+            if not self.dive or not snapshot.final:
+                return False
+        if self.retiring and not self.dive:
+            return False
+        self.related = True
+        self.goal = Goal(proposal.key, self.scope, snapshot.text, time.monotonic() + self.budget, plan=plan)
+        self.record(self.goal)
+        self.goal.worker = asyncio.create_task(self.run_step(self.goal))
+        return True
+
+    async def run_step(self, goal):
+        try:
+            async with asyncio.timeout(max(0, goal.deadline - time.monotonic())):
+                if self.retiring:
+                    await asyncio.gather(*self.retiring, return_exceptions=True)
+                receipt = await self.execute(goal)
+        except TimeoutError:
+            receipt = Receipt("expired", "任务已超时，结果尚未核实。")
+        except (OSError, ValueError, KeyError, TypeError):
+            receipt = Receipt("unverified", "暂时无法核实这次操作的结果。")
+        if not self.closed and self.goal is goal and goal.state == "running":
+            goal.receipt = receipt
+            goal.state = receipt.state
+            self.record(goal)
+        else:
+            self.journal.event("late_receipt", goal=goal.id, state=receipt.state)
+
+    async def reply(self):
+        """Bound the speech wait, never the lifetime of the underlying task."""
+        if not self.execute or self.closed:
+            return None
+        scope = self.scope
+        if (self.proposal or self.goal) and self.intent.worker and not self.intent.worker.done():
+            await asyncio.wait({self.intent.worker}, timeout=5 if self.dive else 1)
+        if scope != self.scope or self.closed:
+            return None
+        self.sealed = True
+        goal = self.goal
+        if self.dive:
+            if goal and goal.origin == scope and goal.plan["app"]:
+                self.stop("unconfirmed")
+            return self.dive.reply(self.latest, goal)
+        if not goal or not self.related:
+            return None
+        if goal.state == "running":
+            await asyncio.wait({goal.worker}, timeout=2)
+        if self.closed or scope != self.scope or goal is not self.goal:
+            return None
+        if goal.receipt:
+            suffix = "这条回执只确认原步骤，追加或修改的要求尚未执行。" if scope != goal.origin else ""
+            return goal.receipt.message + suffix
+        if goal.state == "running":
+            return "任务仍在处理中，还没有核实结果。"
+        return "已停止后续操作，之前发出的动作可能已经生效。"
+
+    async def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        self.stop("closed")
+        await self.intent.close()
+        await asyncio.gather(*self.retiring, return_exceptions=True)

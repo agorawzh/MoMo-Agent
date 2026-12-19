@@ -22,6 +22,8 @@ from realtime.events import AudioClock
 from realtime.replay import Replay, replay
 from realtime.pipeline import VoicePipeline, packets
 from realtime.intent import IntentShadow, parse_choice
+from realtime.navigation import propose_site
+from realtime.tasks import CallTasks
 from ten.server import graph
 
 
@@ -32,8 +34,9 @@ class IntentTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.journal = Mock()
         self.shadow = IntentShadow(None, "http://127.0.0.1/decide", self.journal)
-        self.shadow.begin(1, 1)
-        self.addAsyncCleanup(self.shadow.close)
+        self.tasks = CallTasks(self.shadow, propose_site)
+        self.tasks.begin(1, 1)
+        self.addAsyncCleanup(self.tasks.close)
 
     def feed(self, text, window, final=False, turn=1):
         self.shadow.observe(dict(turn_id=turn, speech_epoch=turn, window_id=window,
@@ -58,7 +61,7 @@ class IntentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.shadow.decide.await_args.args[0].text, "改搜AMD")
         first, second = self.journal.event.call_args_list
         self.assertEqual(first.kwargs["effective"], "WAIT")
-        self.assertFalse(second.kwargs["navigation_candidate"])
+        self.assertFalse(second.kwargs["action_candidate"])
         self.assertNotIn("AMD", str(self.journal.mock_calls))
 
     async def test_same_text_final_deduplicated_and_supplies_context(self):
@@ -67,12 +70,53 @@ class IntentTests(unittest.IsolatedAsyncioTestCase):
         self.feed("打开B站", 1, True)
         await self.shadow.worker
         self.shadow.decide.assert_awaited_once()
-        self.assertTrue(self.journal.event.call_args.kwargs["navigation_candidate"])
-        self.shadow.begin(2, 2)
+        self.assertTrue(self.journal.event.call_args.kwargs["action_candidate"])
+        self.tasks.begin(2, 2)
         self.feed("作废", 2, True)
         self.feed("改搜AMD", 1, True, turn=2)
         await self.shadow.worker
         self.assertEqual(self.shadow.decide.await_args.args[0].prior, "打开B站")
+
+    async def test_stable_site_survives_continuation_but_never_reuses_old_decision(self):
+        self.shadow.decide = AsyncMock(return_value=("START", 0.99))
+        self.feed("帮我打开 B 站", 2)
+        self.tasks.since -= 0.25
+        self.feed("帮我打开B站，我想看", 3)
+        await self.shadow.worker
+        self.assertEqual(self.shadow.decide.await_args.args[0].text, "帮我打开B站，我想看")
+        self.assertTrue(self.journal.event.call_args.kwargs["action_candidate"])
+        self.feed("帮我打开B站搜英伟达", 4, True)
+        await self.shadow.worker
+        self.assertFalse(self.journal.event.call_args.kwargs["action_candidate"])
+
+    async def test_fast_start_confirmed_by_later_final_without_second_request(self):
+        self.shadow.decide = AsyncMock(return_value=("START", 0.99))
+        self.feed("打开B站", 1)
+        await self.shadow.worker
+        self.assertFalse(self.journal.event.call_args.kwargs["action_candidate"])
+        self.feed("打开B站", 1, True)
+        self.shadow.decide.assert_awaited_once()
+        self.assertTrue(self.journal.event.call_args.kwargs["action_candidate"])
+        self.assertEqual(self.journal.event.call_args.kwargs["source"], "cached")
+
+    async def test_invalid_alignment_supersedes_same_text_in_flight(self):
+        self.shadow.decide = AsyncMock(return_value=("START", 0.99))
+        self.feed("打开B站", 1)
+        self.shadow.observe(dict(turn_id=1, speech_epoch=1, window_id=1, sentence_text="打开B站",
+                                 asr_final=True, alignment_valid=False))
+        await self.shadow.worker
+        self.shadow.decide.assert_not_awaited()
+        self.assertEqual(self.journal.event.call_args.kwargs["effective"], "WAIT")
+
+    async def test_unsafe_site_continuations_suppressed_even_on_model_start(self):
+        self.shadow.decide = AsyncMock(return_value=("START", 0.99))
+        for turn, text in enumerate(("他说打开B站", "不要打开B站", "打开B站吗？", "打开B站账号设置",
+                                     "打开B站我想看，算了", "打开B站搜英伟达改成搜AMD",
+                                     "打开B站我想看，不要打开了", "打开B站搜一下然后停"), 1):
+            self.tasks.begin(turn, turn)
+            self.feed(text, 1, True, turn=turn)
+            await self.shadow.worker
+            self.assertFalse(self.journal.event.call_args.kwargs["action_candidate"], text)
 
     async def test_stop_preempts_pending_and_invalid_response_fails_closed(self):
         self.shadow.decide = AsyncMock(side_effect=asyncio.TimeoutError)
@@ -81,7 +125,7 @@ class IntentTests(unittest.IsolatedAsyncioTestCase):
         await self.shadow.worker
         self.shadow.decide.assert_not_awaited()
         self.assertEqual(self.journal.event.call_args.kwargs["effective"], "CANCEL")
-        self.shadow.begin(2, 2)
+        self.tasks.begin(2, 2)
         self.feed("不要打开B站", 3, True, turn=2)
         await self.shadow.worker
         self.assertEqual(self.journal.event.call_args.kwargs["effective"], "WAIT")

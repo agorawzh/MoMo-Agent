@@ -51,6 +51,8 @@ class Turn:
     confirmed_contact: ContactCandidate | None = None
     live: bool = False
     ready: threading.Event = field(default_factory=threading.Event)
+    verified: bool = False
+    deciding: threading.Event = field(default_factory=threading.Event)
 
 
 class BrowseTurns:

@@ -258,6 +258,20 @@ def preobserve(data, call, body):
     return frame_reply(data, call, body, result)
 
 
+def desktop_status(data, call, app=None):
+    """Never consult personal retrieval or expose the set of installed apps."""
+    scope = {}
+    access, revision = window_access(data, call, scope)
+    if access != "shared" or not revision or scope.get("live_steering") is not True:
+        return {"direct": False}
+    result = {"direct": True, "revision": revision}
+    if isinstance(app, str) and re.fullmatch(r"[\w -]{2,48}", app):
+        roots = ("/Applications", "/System/Applications", "/System/Applications/Utilities")
+        if any((Path(root) / (app + ".app")).is_dir() for root in roots):
+            result["app"] = app
+    return result
+
+
 def computer_step(data, call, body):
     scope = {}
     access, revision = window_access(data, call, scope)
@@ -380,6 +394,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, window_request(data, call, "open", digest=body["digest"]))
             if self.path == "/desktop/close":
                 return self.send(200, window_request(data, call, "close"))
+            if self.path == "/desktop/status":
+                return self.send(200, desktop_status(data, call, body.get("app")))
             if self.path == "/desktop/observe":
                 result = observe_window(data, call, body.get("revision"))
                 if body.get("known_jpeg"):
