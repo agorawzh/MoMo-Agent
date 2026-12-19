@@ -258,6 +258,44 @@ def preobserve(data, call, body):
     return frame_reply(data, call, body, result)
 
 
+def installed_app(name):
+    if not isinstance(name, str) or not re.fullmatch(r"[\w -]{2,48}", name):
+        return None
+    roots = ("/Applications", "/System/Applications", "/System/Applications/Utilities")
+    if any((Path(root) / (name + ".app")).is_dir() for root in roots):
+        return name
+    # Spotlight supplies the localized display name. Require one exact installed
+    # bundle, never the launcher's fuzzy prefix or substring fallback.
+    if sys.platform != "darwin":
+        return None
+    query = f'kMDItemContentType == "com.apple.application-bundle" && kMDItemDisplayName == "{name}"c'
+    try:
+        matches = subprocess.run(["/usr/bin/mdfind", "-onlyin", roots[0], "-onlyin", roots[1], query],
+                                 capture_output=True, text=True, check=True, timeout=.35)
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return None
+    paths = [Path(line) for line in matches.stdout.splitlines()]
+    if len(paths) != 1:
+        return None
+    path = paths[0]
+    if str(path.parent) in roots and path.suffix == ".app" and path.is_dir():
+        return path.stem
+    return None
+
+
+def desktop_status(data, call, app=None):
+    """Never consult personal retrieval or expose the set of installed apps."""
+    scope = {}
+    access, revision = window_access(data, call, scope)
+    if access != "shared" or not revision or scope.get("live_steering") is not True:
+        return {"direct": False}
+    result = {"direct": True, "revision": revision}
+    installed = installed_app(app)
+    if installed:
+        result.update(app=app, installed=installed)
+    return result
+
+
 def computer_step(data, call, body):
     scope = {}
     access, revision = window_access(data, call, scope)
@@ -380,6 +418,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, window_request(data, call, "open", digest=body["digest"]))
             if self.path == "/desktop/close":
                 return self.send(200, window_request(data, call, "close"))
+            if self.path == "/desktop/status":
+                return self.send(200, desktop_status(data, call, body.get("app")))
             if self.path == "/desktop/observe":
                 result = observe_window(data, call, body.get("revision"))
                 if body.get("known_jpeg"):

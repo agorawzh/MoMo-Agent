@@ -1,9 +1,8 @@
-"""Observe incremental desktop intent without granting or dispatching actions."""
+"""Bounded JEV inference. No task or execution state lives here."""
 
 import asyncio
 from dataclasses import dataclass
 import math
-import re
 import time
 
 import aiohttp
@@ -35,7 +34,13 @@ class Snapshot:
     prior: str
     received: float
     final: bool
-    stable: bool = False
+    valid: bool
+    choice: str | None = None
+    confidence: float | None = None
+    plan: dict | None = None
+    local_reason: str | None = None
+    outcome: str | None = None
+    command: str | None = None
 
 
 def parse_choice(response):
@@ -52,7 +57,7 @@ def parse_choice(response):
 class IntentShadow:
     """One running request and one replaceable pending snapshot per call."""
 
-    def __init__(self, http, url, journal):
+    def __init__(self, http, url, journal, *, on_update=None):
         self.http = http
         self.url = url
         self.journal = journal
@@ -61,11 +66,15 @@ class IntentShadow:
         self.scope = None
         self.revision = 0
         self.closed = False
+        self.on_update = on_update
+        self.interpret = None
 
-    def begin(self, turn, epoch):
+    def begin(self, turn, epoch, *, prior=None):
         if self.scope == (turn, epoch):
             return
         self.scope = (turn, epoch)
+        if prior is not None or self.interpret:
+            self.previous = prior or ""
         self.latest = self.pending = None
 
     def observe(self, event):
@@ -82,19 +91,29 @@ class IntentShadow:
         prior = previous.prior if previous else self.previous
         if final:
             self.previous = "" if stop else text[-160:]
-        if previous and text == previous.text:
+        now = time.monotonic()
+        valid = bool(text) and not stop and len(text) <= 512 and event.get("alignment_valid") is not False
+        if valid and previous and not previous.local_reason and text == previous.text and previous.valid:
             # Same partial promoted to final: retain the in-flight decision.
-            previous.stable = previous.stable or time.monotonic() - previous.received >= 0.2
             previous.window = event["window_id"]
             previous.final = final
             if final:
                 self.journal.event("intent_final", turn=previous.turn, revision=self.revision)
+            if self.on_update:
+                self.on_update(previous, None)
+            if previous.choice == "START" or (final and previous.choice and self.interpret):
+                self.log(previous, self.revision, previous.choice, "cached", confidence=previous.confidence)
             return
         self.revision += 1
-        snapshot = Snapshot(*self.scope, event["window_id"], text, prior, time.monotonic(), final)
+        snapshot = Snapshot(*self.scope, event["window_id"], text, prior, now, final, valid)
         self.latest = snapshot
         self.pending = None
-        if not text or stop or len(text) > 512 or event.get("alignment_valid") is False:
+        if self.on_update:
+            self.on_update(snapshot, None)
+        if snapshot.local_reason and not stop:
+            self.log(snapshot, self.revision, "WAIT", "local")
+            return
+        if not valid:
             self.log(snapshot, self.revision, "CANCEL" if stop else "WAIT", "local")
             return
         self.pending = snapshot
@@ -102,8 +121,8 @@ class IntentShadow:
             self.worker = asyncio.create_task(self.run())
 
     async def decide(self, snapshot):
-        payload = {"state": {"已有请求": snapshot.prior, "用户当前说": snapshot.text}, "questions": QUESTIONS}
-        timeout = aiohttp.ClientTimeout(total=15, sock_connect=2)
+        payload = {"state": {"已有请求": snapshot.prior, "用户当前说": snapshot.command or snapshot.text}, "questions": QUESTIONS}
+        timeout = aiohttp.ClientTimeout(total=2 if self.interpret else 15, sock_connect=2)
         async with self.http.post(self.url, json=payload, timeout=timeout, allow_redirects=False) as response:
             response.raise_for_status()
             return parse_choice(await response.json())
@@ -118,29 +137,48 @@ class IntentShadow:
             self.pending = None
             revision = self.revision
             started = time.monotonic()
+            plan = asyncio.create_task(self.interpret(snapshot)) if self.interpret else None
             try:
-                choice, confidence = await self.decide(snapshot)
-                source = "jev"
-            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, KeyError, TypeError, OSError):
-                choice, confidence, source = "WAIT", None, "unavailable"
+                try:
+                    choice, confidence = await self.decide(snapshot)
+                    source = "jev"
+                except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, KeyError, TypeError, OSError):
+                    choice, confidence, source = "WAIT", None, "unavailable"
+                model_ms = round((time.monotonic() - started) * 1000)
+                if plan and choice != "CANCEL" and snapshot is self.latest:
+                    snapshot.plan = await plan
+            finally:
+                if plan:
+                    plan.cancel()
+                    await asyncio.gather(plan, return_exceptions=True)
             self.log(snapshot, revision, choice, source, confidence=confidence,
-                     model_ms=round((time.monotonic() - started) * 1000))
+                     model_ms=model_ms)
 
     def log(self, snapshot, revision, choice, source, **fields):
         stale = self.closed or self.latest is not snapshot
-        # Only record whether navigation would be a candidate. The probe has no executor.
-        candidate = (not stale and source == "jev" and choice == "START" and (snapshot.final or snapshot.stable)
-                     and re.fullmatch(r"(?:请|帮我|麻烦|你|一下|给我){0,5}打开(?:一下)?(?:b站|哔哩哔哩)[。！!]*",
-                                      re.sub(r"\s+", "", snapshot.text.lower())) is not None)
-        effective = "WAIT" if stale or (source == "jev" and choice == "CANCEL" and not snapshot.prior) else choice
+        if not stale and source == "jev":
+            snapshot.choice = choice
+            snapshot.confidence = fields["confidence"]
+        effective = "WAIT" if stale else choice
+        candidate = False
+        if not stale and self.on_update:
+            candidate = self.on_update(snapshot, effective)
+        if self.interpret and snapshot.final:
+            plan = snapshot.plan or {}
+            self.journal.event("dive_decision", turn=snapshot.turn, revision=revision,
+                               action=plan.get("action"), granted=bool(plan.get("_grant")),
+                               reason="stale_revision" if stale else snapshot.local_reason or snapshot.outcome or effective.lower(),
+                               source_kind=source, choice=effective, admitted=candidate or snapshot.outcome == "revised")
         self.journal.event("intent_shadow", turn=snapshot.turn, speech_epoch=snapshot.epoch,
                            window=snapshot.window, revision=revision, final=snapshot.final,
                            choice=choice, effective=effective, source=source, stale=stale,
-                           navigation_candidate=candidate,
+                           action_candidate=candidate,
                            elapsed_ms=round((time.monotonic() - snapshot.received) * 1000), **fields)
 
     async def close(self):
         self.closed = True
+        self.on_update = None
+        self.interpret = None
         self.pending = self.latest = None
         self.previous = ""
         if self.worker:

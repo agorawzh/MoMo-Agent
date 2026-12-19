@@ -6,9 +6,12 @@ import threading
 
 import aiohttp
 from agora_agent.agentkit.token import generate_client_token
+from sessions import HTTP
 
 from .pipeline import VoicePipeline
 from .intent import IntentShadow
+from .tasks import CallTasks
+from .dive import Dive
 
 
 class TenEngine:
@@ -47,6 +50,10 @@ class TenEngine:
         room = rtc["channel"]
         if room in self.sessions:
             return room
+        url = self.calls.env.get("MOMO_JEV_URL")
+        dive_enabled = self.calls.env.get("MOMO_PIPECAT_DIVE") == "1"
+        if dive_enabled and not url:
+            raise ValueError("Dive requires MOMO_JEV_URL")
         token = generate_client_token(rtc["appID"], self.calls.env["AGORA_APP_CERTIFICATE"],
                                       room, rtc["agentUID"], token_expire=86400)
         http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30, sock_connect=5, sock_read=12))
@@ -65,9 +72,15 @@ class TenEngine:
                 except (OSError, ValueError):
                     return {"context_unavailable": True}
 
-            url = self.calls.env.get("MOMO_JEV_URL")
-            intent = IntentShadow(http, url, self.calls.journal(call_id)) if url else None
-            pipeline = VoicePipeline(http, ws, self.config, rtc["uid"], context, intent=intent)
+            tasks = None
+            if url:
+                intent = IntentShadow(http, url, self.calls.journal(call_id))
+                dive = Dive(self.calls, HTTP, call_id) if dive_enabled else None
+                tasks = CallTasks(intent, Dive.resolve, dive.execute if dive else None, dive=dive)
+            pipeline = VoicePipeline(http, ws, self.config, rtc["uid"], None if dive_enabled else context,
+                                     tasks=tasks)
+            self.calls.journal(call_id).event("pipecat_mode", mode="operations_only" if dive_enabled else "voice",
+                                              revision=self.calls.env.get("MOMO_VOICE_REVISION", "unknown"))
             self.sessions[room] = pipeline
             pipeline.background = asyncio.create_task(self._run(pipeline, call_id, http))
             return room

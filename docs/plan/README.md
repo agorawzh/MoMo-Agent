@@ -6,7 +6,7 @@
 
 | 文档 | 内容 |
 | --- | --- |
-| [Dive 纯操作模式与跨发言任务理解修复方案](dive-intent-lifecycle-repair.md) | 2026-12-19 实机复盘已核对。含 13 段发言与 3 次派发的证据、静默操作、跨段口述、中断续接和复测判据。方案待评审、待实施。 |
+| [Dive 纯操作模式与跨发言任务理解修复方案](dive-intent-lifecycle-repair.md) | 2026-12-19 实机复盘、静默操作、跨段口述、中断续接和复测判据。[首版实现](../implementation/pipecat-dive.md)已通过隔离联调，待真机验收。 |
 | [Pipecat 实时语音与通话内桌面任务施工方案](pipecat-live-voice.md) | 独立 TEN 语音服务、语义断句、边说边操作、改口和撤销。含接口、施工顺序、回放用例与灰度门槛。 |
 | [通话中的 Mac 桌面协作](live-voice-desktop.md) | 设计提案。先在电话里问当前窗口，再逐步加入受控操作、改口与接管、视觉指引和带记忆的回拨。 |
 | [通话反馈与长期记忆施工方案](voice-feedback-memory.md) | 复用 VoiceMem 的反馈判断，先离线验证 Qwen4，再接入 Dream 和会议回拨开场。 |
