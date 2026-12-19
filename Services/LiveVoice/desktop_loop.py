@@ -26,6 +26,24 @@ class PendingSend:
 
 
 @dataclass
+class StreamWindow:
+    """Authority of a single spoken revision, shared with its desktop thread."""
+    scope: tuple[int, int]
+    mode: str
+    literal: str | None
+    transcript: str
+    current: threading.Event = field(default_factory=threading.Event)
+    confirmed: threading.Event = field(default_factory=threading.Event)
+
+    def __post_init__(self):
+        self.current.set()
+
+    def confirm(self):
+        self.confirmed.set()
+        self.current.set()
+
+
+@dataclass
 class Turn:
     operation: str
     cancelled: threading.Event = field(default_factory=threading.Event)
@@ -57,6 +75,7 @@ class Turn:
     wrote_body: bool = False
     editor_before: str = ""
     operations_only: bool = False
+    stream: StreamWindow | None = None
     activated: str | None = None
     stalled_batches: int = 0
     stop_reason: str = ""

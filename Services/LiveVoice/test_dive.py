@@ -6,6 +6,7 @@ import threading
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
+import aiohttp
 import mac_bridge
 
 if find_spec("pipecat") is None:
@@ -14,8 +15,8 @@ if find_spec("pipecat") is None:
 from pipecat.workers.runner import WorkerRunner
 from realtime.dive import Dive, named_app
 from realtime.intent import IntentShadow
-from realtime.pipeline import VoicePipeline
-from realtime.tasks import CallTasks
+from realtime.pipeline import FinalConsumerError, VoicePipeline
+from realtime.tasks import CallTasks, Receipt
 
 
 class DiveTests(unittest.IsolatedAsyncioTestCase):
@@ -37,7 +38,7 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
 
     def mac(self, path, body):
         if path == "/desktop/status":
-            return dict(direct=self.direct, revision=self.revision, app="Safari")
+            return dict(direct=self.direct, revision=self.revision, stream_actions=True)
         if path == "/desktop/observe":
             return dict(status="ok", scope="display", jpeg="image")
         self.assertEqual(path, "/desktop/computer")
@@ -70,6 +71,303 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
             while len(self.commands()) < len(commands):
                 await asyncio.sleep(.01)
         self.assertEqual(self.commands(), commands)
+
+    async def promote(self, *, rotate=False):
+        self.tasks.execute = AsyncMock(return_value=Receipt("verified", ""))
+        self.model.return_value = dict(content='{"action":"computer","goal":"打开日历"}')
+        self.feed("打开日历", final=False)
+        await self.intent.worker
+        if rotate:
+            self.revision = "grant-B"
+        self.feed("打开日历", window=2)
+        await self.intent.worker
+        if self.tasks.goal:
+            await self.tasks.goal.worker
+        self.feed("打开日历", window=3)
+
+    async def test_final_reuses_success_and_rechecks_grant(self):
+        await self.promote()
+        self.assertEqual((self.model.call_count, self.intent.decide.await_count), (1, 1))
+        self.tasks.execute.assert_awaited_once()
+
+    async def test_final_retries_only_failed_qwen(self):
+        self.model.side_effect = [TimeoutError(), dict(content='{"action":"computer","goal":"打开日历"}')]
+        await self.promote()
+        self.assertEqual((self.model.call_count, self.intent.decide.await_count), (2, 1))
+        self.tasks.execute.assert_awaited_once()
+
+    async def test_final_retries_only_failed_jev(self):
+        self.intent.decide.side_effect = [TimeoutError(), ("START", .99)]
+        await self.promote()
+        self.assertEqual((self.model.call_count, self.intent.decide.await_count), (1, 2))
+        self.tasks.execute.assert_awaited_once()
+
+    async def test_final_retry_is_bounded_and_unavailable_is_not_wait(self):
+        self.intent.decide.side_effect = TimeoutError()
+        await self.promote()
+        self.assertEqual(self.intent.decide.await_count, 2)
+        self.assertEqual(self.intent.latest.outcome, "jev_unavailable")
+        self.assertFalse(self.dive.pending)
+        self.tasks.execute.assert_not_called()
+
+    async def test_jev_permanent_http_failures_do_not_retry_on_final(self):
+        self.tasks.execute = AsyncMock()
+        self.model.return_value = dict(content='{"action":"computer","goal":"打开日历"}')
+        for turn, status in enumerate((400, 401, 403, 429, 200), 1):
+            error = aiohttp.ContentTypeError if status == 200 else aiohttp.ClientResponseError
+            self.intent.decide.side_effect = error(Mock(), (), status=status)
+            self.feed("打开日历", turn, final=False)
+            await self.intent.worker
+            self.feed("打开日历", turn, window=2)
+            await self.intent.worker
+            self.assertEqual(self.intent.decide.await_count, turn)
+            self.assertEqual(self.intent.latest.outcome, "jev_invalid")
+        self.tasks.execute.assert_not_called()
+
+    async def test_busy_seals_body_until_explicit_reconfirmation(self):
+        release = asyncio.Event()
+        async def execute(goal):
+            await release.wait()
+            return Receipt("verified", "")
+        self.tasks.execute = AsyncMock(side_effect=execute)
+        await self.say("打开备忘录", "START", "computer", 1, goal="打开备忘录")
+        first = self.tasks.goal
+        self.feed("开始口述，今天完成联调", 2)
+        await self.dive.grant_check
+        await self.say("就写到这里", "START", "computer", 3, goal="写入")
+        self.assertEqual(self.intent.latest.outcome, "busy")
+        self.assertTrue(self.dive.draft.sealed)
+        release.set()
+        await first.worker
+        await self.say("现在几点了", "CHAT", "chat", 4)
+        self.assertEqual(self.dive.draft.body, "今天完成联调")
+        self.tasks.execute.assert_awaited_once()
+        await self.say("就写到这里", "START", "computer", 5, goal="写入")
+        await self.tasks.goal.worker
+        self.assertEqual(self.tasks.execute.await_count, 2)
+        self.assertEqual(self.tasks.goal.plan["body"], "今天完成联调")
+
+    async def test_final_does_not_retry_explicit_wait(self):
+        self.intent.decide.return_value = ("WAIT", .99)
+        self.model.side_effect = TimeoutError()
+        await self.promote()
+        self.assertEqual(self.model.call_count, 1)
+        self.tasks.execute.assert_not_called()
+
+    async def test_denied_grant_prevents_final_retry(self):
+        self.direct = False
+        self.model.side_effect = TimeoutError()
+        await self.promote()
+        self.assertEqual(self.model.call_count, 1)
+        self.tasks.execute.assert_not_called()
+
+    async def test_rotated_grant_rejects_cached_decision_before_dispatch(self):
+        await self.promote(rotate=True)
+        self.assertEqual(self.intent.latest.outcome, "grant_changed")
+        self.tasks.execute.assert_not_called()
+
+    async def test_grant_rotation_while_retrying_jev_never_dispatches(self):
+        async def classify(snapshot):
+            if self.intent.decide.await_count == 1:
+                raise TimeoutError()
+            self.revision = "grant-B"
+            return "START", .99
+        self.intent.decide.side_effect = classify
+        await self.promote()
+        self.assertEqual(self.intent.latest.outcome, "grant_changed")
+        self.tasks.execute.assert_not_called()
+
+    async def test_final_arrives_during_partial_inference(self):
+        self.tasks.execute = AsyncMock(return_value=Receipt("verified", ""))
+        started, release = threading.Event(), threading.Event()
+        def infer(*args, **kwargs):
+            if self.model.call_count == 1:
+                started.set()
+                release.wait(2)
+                raise TimeoutError()
+            return dict(content='{"action":"computer","goal":"打开日历"}')
+        self.model.side_effect = infer
+        self.feed("打开日历", final=False)
+        try:
+            self.assertTrue(await asyncio.to_thread(started.wait, 1))
+            self.feed("打开日历", window=2)
+        finally:
+            release.set()
+        await self.intent.worker
+        await self.tasks.goal.worker
+        self.assertEqual((self.model.call_count, self.intent.decide.await_count), (2, 1))
+        self.tasks.execute.assert_awaited_once()
+
+    async def queue_final(self, turn=1, seq=1):
+        if not self.pipe.clock:
+            await self.pipe.handle(dict(event="audio.start", seq=seq, sample_rate=16000, channels=1,
+                                        samples=160, unix_ms=1800000000000, timestamp=0))
+            seq += 1
+        await self.pipe.handle(dict(event="speech.start", seq=seq, turn_id=turn, speech_epoch=turn))
+        data = dict(turn_id=turn, speech_epoch=turn, window_id=1, asr_final=True, alignment_valid=True,
+                    speech_start_ms=0, window_start_ms=0, window_end_ms=500, sentence_text="打开日历",
+                    audio_timestamp_basis="audio_frame_timestamp", trigger="final")
+        await self.pipe.handle(dict(event="aligned_periodic_asr_result", seq=seq+1, result=data))
+        await self.pipe.handle(dict(event="speech.end_confirmed", seq=seq+2, turn_id=turn,
+                                    speech_epoch=turn, timestamp=500))
+
+    async def start_worker(self):
+        runner = WorkerRunner(handle_sigint=False)
+        await runner.add_workers(self.pipe.worker)
+        running = asyncio.create_task(runner.run())
+        async def cleanup():
+            await self.pipe.worker.cancel()
+            await asyncio.wait_for(running, 3)
+        self.addAsyncCleanup(cleanup)
+
+    async def pending_final(self):
+        """Hold one completed interpretation across the next speech start."""
+        await self.start_worker()
+        entered, release = asyncio.Event(), asyncio.Event()
+        self.addCleanup(release.set)
+        self.tasks.execute = AsyncMock(return_value=Receipt("verified", ""))
+        self.model.return_value = dict(content='{"action":"computer","goal":"打开日历"}')
+        original = self.intent.interpret
+        async def delayed(snapshot):
+            result = await original(snapshot)
+            if snapshot.turn == 1:
+                entered.set()
+                await release.wait()
+            return result
+        self.intent.interpret = delayed
+        await self.queue_final()
+        await asyncio.wait_for(entered.wait(), 2)
+        initial = self.intent.latest
+        await self.pipe.handle(dict(event="speech.start", seq=5, turn_id=2, speech_epoch=2))
+        self.assertEqual(self.pipe.history()[0]["content"], "打开日历")
+        self.assertIs(self.tasks.waiting, initial)
+        self.tasks.execute.assert_not_called()
+        return initial, release
+
+    async def test_next_append_combines_once_without_waiting_for_old_model(self):
+        previous, release = await self.pending_final()
+        await asyncio.wait_for(self.say("切到周视图", "APPEND", "computer", 2, goal="打开日历并切到周视图"), 1)
+        await self.tasks.goal.worker
+        release.set()
+        await self.intent.draining
+        self.assertEqual(previous.disposition, "merged")
+        self.assertIn("打开日历", self.intent.latest.prior)
+        self.assertEqual(self.tasks.goal.summary(), "打开日历并切到周视图")
+        self.tasks.execute.assert_awaited_once()
+
+    async def test_next_correction_replaces_pending_final(self):
+        previous, release = await self.pending_final()
+        release.set()
+        await self.intent.worker
+        await self.say("改成备忘录", "STEER", "computer", 2, goal="打开备忘录")
+        await self.tasks.goal.worker
+        self.assertEqual(previous.disposition, "replaced")
+        self.assertEqual(self.tasks.goal.summary(), "打开备忘录")
+        self.tasks.execute.assert_awaited_once()
+
+    async def test_stop_preempts_unresolved_final(self):
+        previous, release = await self.pending_final()
+        self.feed("停一下", turn=2)
+        self.assertEqual(previous.disposition, "cancelled")
+        release.set()
+        await self.intent.worker
+        self.tasks.execute.assert_not_called()
+
+    async def test_unrelated_chat_cannot_unlock_final_and_close_discards_it(self):
+        previous, release = await self.pending_final()
+        release.set()
+        await self.intent.worker
+        await self.say("现在几点了", "CHAT", "chat", 2)
+        self.assertIs(self.tasks.waiting, previous)
+        await self.tasks.close()
+        self.assertIsNone(self.tasks.waiting)
+        self.assertEqual(previous.disposition, "closed")
+        self.tasks.execute.assert_not_called()
+
+    async def test_missing_next_final_freezes_preceding_request(self):
+        previous, release = await self.pending_final()
+        self.pipe.missing_final()
+        release.set()
+        await self.intent.worker
+        self.assertEqual(previous.disposition, "missing_final")
+        self.tasks.execute.assert_not_called()
+
+    async def test_waiting_expiry_before_next_text_drops_only_inference_context(self):
+        previous, release = await self.pending_final()
+        self.tasks.finish_waiting("expired")
+        release.set()
+        await self.intent.worker
+        await self.say("下周的呢", "APPEND", "computer", 2, goal="打开下周的日历")
+        self.assertEqual(self.intent.latest.prior, "")
+        self.assertNotIn("打开日历", str(self.model.call_args))
+        self.assertEqual(previous.disposition, "expired")
+        self.assertEqual(self.pipe.history()[0]["content"], "打开日历")
+        self.tasks.execute.assert_not_called()
+
+    async def test_waiting_expiry_drops_partial_before_same_text_final(self):
+        previous, release = await self.pending_final()
+        release.set()
+        await self.intent.worker
+        self.feed("下周的呢", turn=2, final=False)
+        await self.intent.worker
+        partial = self.intent.latest
+        self.assertEqual(partial.prior, previous.text)
+        self.tasks.finish_waiting("expired")
+        self.model.reset_mock()
+        self.intent.decide.reset_mock()
+        self.revision = "grant-B"
+        self.intent.decide.return_value = ("APPEND", .99)
+        self.feed("下周的呢", turn=2, window=2)
+        await self.intent.worker
+        self.assertIsNot(self.intent.latest, partial)
+        self.assertEqual(self.intent.latest.prior, "")
+        self.assertNotIn(previous.text, str(self.model.call_args))
+        self.assertEqual((self.model.call_count, self.intent.decide.await_count), (1, 1))
+        self.tasks.execute.assert_not_called()
+
+    async def test_new_authorization_cannot_commit_pending_final(self):
+        previous, release = await self.pending_final()
+        self.revision = "grant-B"
+        await self.say("切到周视图", "APPEND", "computer", 2, goal="打开日历并切到周视图")
+        release.set()
+        await self.intent.draining
+        self.assertEqual(previous.disposition, "revoked")
+        self.tasks.execute.assert_not_called()
+
+    async def test_consumer_timeout_isolated_from_next_turn_and_late_ack(self):
+        await self.start_worker()
+        self.tasks.execute = AsyncMock(return_value=Receipt("verified", ""))
+        self.model.return_value = dict(content='{"action":"computer","goal":"打开日历"}')
+        self.pipe.consumption_timeout = .15
+        original = self.pipe.worker.queue_frame
+        with patch.object(self.pipe.worker, "queue_frame", new=AsyncMock()) as enqueue:
+            await self.queue_final()
+            self.assertTrue(self.tasks.sealed)
+            old_frame = enqueue.await_args.args[0]
+            async def out_of_order(frame):
+                if not frame.result["asr_final"]:
+                    await original(frame)
+                    return
+                await original(old_frame)
+                await asyncio.sleep(.02)
+                self.assertFalse(self.tasks.consuming[1].done())
+                await original(frame)
+            enqueue.side_effect = out_of_order
+            await self.queue_final(turn=2, seq=5)
+        await self.intent.worker
+        await self.tasks.goal.worker
+        self.assertEqual(self.tasks.goal.origin, (2, 2))
+        self.tasks.execute.assert_awaited_once()
+        self.assertEqual(len(self.pipe.entries), 2)
+
+    async def test_dead_consumer_stops_safely(self):
+        self.pipe.runner_task = asyncio.create_task(asyncio.sleep(0))
+        with patch.object(self.pipe.worker, "queue_frame", new=AsyncMock()):
+            with self.assertRaisesRegex(FinalConsumerError, "consumer_exited"):
+                await self.queue_final()
+        self.assertIsNone(self.tasks.consuming)
+        self.assertTrue(self.tasks.sealed)
+        self.assertFalse(self.requests)
 
     async def test_full_goal_updates_use_one_mac_goal_and_one_budget(self):
         await self.say("打开日历", "START", "computer", 1, goal="打开日历")
@@ -134,7 +432,7 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("steer", self.commands())
         self.assertTrue(all(req["revision"] == "grant-A" for req in self.requests))
 
-    async def test_partial_app_activation_is_the_only_speculative_command(self):
+    async def test_partial_app_activation_is_not_replayed_at_final(self):
         original = self.mac
 
         def frames(path, body):
@@ -144,7 +442,7 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
             return original(path, body)
 
         self.calls.mac.side_effect = frames
-        self.model.return_value = dict(content='{"action":"computer","goal":"打开 Safari"}')
+        self.model.return_value = dict(content='{"action":"computer","goal":"打开 Safari","open_app":"Safari","stream":"navigate"}')
         self.feed("打开 Safari", final=False)
         self.tasks.since -= .25
         self.feed("打开 Safari", window=2, final=False)
@@ -153,7 +451,8 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.requests[1]["text"], "open Safari")
         self.feed("打开 Safari", window=2)
         await self.intent.worker
-        await self.wait_for(["start", "step", "steer"])
+        self.assertEqual(self.commands(), ["start", "step"])
+        self.assertIsNone(self.tasks.goal.provisional)
         self.assertEqual(self.model.call_count, 1)
 
     async def test_steer_does_not_wait_for_or_dispatch_obsolete_visual_decision(self):
@@ -246,13 +545,13 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.requests)
 
     async def test_continued_partial_only_admits_named_app(self):
-        self.model.return_value = dict(content='{"action":"computer","goal":"打开 Safari 然后搜索日历"}')
+        self.model.return_value = dict(content='{"action":"computer","goal":"打开 Safari 然后搜索日历","stream":"navigate","open_app":"Safari"}')
         self.feed("打开 Safari", final=False)
         self.tasks.since -= .3
         self.feed("打开 Safari，然后搜索日历", window=2, final=False)
         await self.intent.worker
         await self.wait_for(["start"])
-        self.assertEqual(self.requests[0]["text"], "打开Safari")
+        self.assertEqual(self.requests[0]["text"], "打开 Safari 然后搜索日历")
         self.assertEqual(self.tasks.goal.plan["app"], "Safari")
 
     async def test_explicit_negation_cannot_be_overridden_by_two_wrong_predictions(self):
@@ -418,9 +717,10 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.commands(), ["start", "interrupt"])
 
     def test_localized_name_requires_exact_unambiguous_installation(self):
-        self.assertEqual(named_app("然后，呃，你再打开日历，然后切到周视图"), "日历")
-        self.assertIsNone(named_app("他说打开日历"))
-        self.assertIsNone(named_app("能否帮我打开日历？"))
+        decision = dict(goal="打开日历", open_app="日历")
+        self.assertEqual(named_app("把日历调出来", decision), "日历")
+        self.assertIsNone(named_app("打开浏览器", decision))
+        self.assertIsNone(named_app("他说打开日历", dict(goal="转述")))
         with patch("mac_bridge.sys.platform", "darwin"), patch("mac_bridge.subprocess.run") as query, \
              patch.object(mac_bridge.Path, "is_dir", lambda path: path.name == "Calendar.app"):
             query.return_value.stdout = "/System/Applications/Calendar.app\n"

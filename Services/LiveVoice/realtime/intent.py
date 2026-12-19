@@ -41,6 +41,17 @@ class Snapshot:
     local_reason: str | None = None
     outcome: str | None = None
     command: str | None = None
+    body_revision: int | None = None
+    jev_error: str | None = None
+    model_error: str | None = None
+    grant_error: str | None = None
+    partial_started: bool = False
+    dispatched: bool = False
+    deadline: float | None = None
+    disposition: str | None = None
+    grant_revision: str | None = None
+    revision: int = 0
+    prior_revision: int | None = None
 
 
 def parse_choice(response):
@@ -55,7 +66,7 @@ def parse_choice(response):
 
 
 class IntentShadow:
-    """One running request and one replaceable pending snapshot per call."""
+    """Coalesce partials. One older inference may drain across a speech boundary."""
 
     def __init__(self, http, url, journal, *, on_update=None):
         self.http = http
@@ -68,6 +79,10 @@ class IntentShadow:
         self.closed = False
         self.on_update = on_update
         self.interpret = None
+        self.revalidate = None
+        self.draining = None
+        self.processing = None
+        self.streaming = False
 
     def begin(self, turn, epoch, *, prior=None):
         if self.scope == (turn, epoch):
@@ -101,11 +116,16 @@ class IntentShadow:
                 self.journal.event("intent_final", turn=previous.turn, revision=self.revision)
             if self.on_update:
                 self.on_update(previous, None)
-            if previous.choice == "START" or (final and previous.choice and self.interpret):
+            if final and self.interpret and previous.partial_started:
+                # One promotion per snapshot. If inference is still running,
+                # finish that pair before deciding which half needs another try.
+                self.schedule(previous)
+            elif previous.choice == "START" and (not self.interpret or previous.plan is not None):
                 self.log(previous, self.revision, previous.choice, "cached", confidence=previous.confidence)
             return
         self.revision += 1
-        snapshot = Snapshot(*self.scope, event["window_id"], text, prior, now, final, valid)
+        snapshot = Snapshot(*self.scope, event["window_id"], text, prior, now, final, valid,
+                            revision=self.revision)
         self.latest = snapshot
         self.pending = None
         if self.on_update:
@@ -116,34 +136,82 @@ class IntentShadow:
         if not valid:
             self.log(snapshot, self.revision, "CANCEL" if stop else "WAIT", "local")
             return
+        self.schedule(snapshot)
+
+    def schedule(self, snapshot):
         self.pending = snapshot
+        if (self.interpret and self.worker and not self.worker.done() and self.processing
+                and (self.processing.turn, self.processing.epoch) != self.scope
+                and (not self.draining or self.draining.done())):
+            self.draining, self.worker = self.worker, None
+            self.processing = None
         if not self.worker or self.worker.done():
+            self.processing = None
             self.worker = asyncio.create_task(self.run())
 
     async def decide(self, snapshot):
-        payload = {"state": {"已有请求": snapshot.prior, "用户当前说": snapshot.command or snapshot.text}, "questions": QUESTIONS}
+        questions = QUESTIONS
+        if self.streaming:
+            questions = {"intent": dict(QUESTIONS["intent"], instructions=(
+                "判断已有请求与当前语音的关系。语音仍在继续时，前面已经完整而可独立执行的请求可以开始。"
+                "只有目标或必要参数仍不清楚才等待，优先采纳改口和停止。"))}
+        payload = {"state": {"已有请求": snapshot.prior, "用户当前说": snapshot.command or snapshot.text}, "questions": questions}
         timeout = aiohttp.ClientTimeout(total=2 if self.interpret else 15, sock_connect=2)
         async with self.http.post(self.url, json=payload, timeout=timeout, allow_redirects=False) as response:
             response.raise_for_status()
             return parse_choice(await response.json())
 
+    async def classify(self, snapshot):
+        try:
+            snapshot.choice, snapshot.confidence = await self.decide(snapshot)
+            snapshot.jev_error = None
+        except aiohttp.ClientResponseError as error:
+            snapshot.jev_error = "jev_unavailable" if 500 <= error.status < 600 else "jev_invalid"
+        except (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError, OSError):
+            snapshot.jev_error = "jev_unavailable"
+        except (aiohttp.ClientError, ValueError, KeyError, TypeError):
+            snapshot.jev_error = "jev_invalid"
+
+    async def promote(self, snapshot):
+        if not await self.revalidate(snapshot) or self.latest is not snapshot:
+            return "cached"
+        source = "cached"
+        if not snapshot.dispatched and snapshot.jev_error == "jev_unavailable":
+            await self.classify(snapshot)
+            source = "final_retry"
+        if (not snapshot.dispatched and snapshot.model_error == "qwen_unavailable"
+                and snapshot.choice in ("START", "STEER", "APPEND") and self.latest is snapshot
+                and not snapshot.local_reason and time.monotonic() < snapshot.deadline):
+            snapshot.plan = await self.interpret(snapshot)
+            source = "final_retry"
+        if source == "final_retry" and self.latest is snapshot and not (snapshot.jev_error or snapshot.model_error):
+            # The lease may have rotated while the failed dependency was retried.
+            await self.revalidate(snapshot)
+        return source
+
     async def run(self):
-        while self.pending:
-            if not self.pending.final:
+        while self.pending and self.worker is asyncio.current_task():
+            if not self.streaming and not self.pending.final:
                 await asyncio.sleep(0.2)
+                if self.worker is not asyncio.current_task():
+                    return
             snapshot = self.pending
             if snapshot is None:
                 return
+            self.processing = snapshot
             self.pending = None
             revision = self.revision
             started = time.monotonic()
+            if self.interpret and snapshot.final and snapshot.partial_started:
+                source = await self.promote(snapshot)
+                self.log(snapshot, revision, snapshot.choice or "WAIT", source, confidence=snapshot.confidence)
+                continue
+            snapshot.partial_started = not snapshot.final
             plan = asyncio.create_task(self.interpret(snapshot)) if self.interpret else None
             try:
-                try:
-                    choice, confidence = await self.decide(snapshot)
-                    source = "jev"
-                except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, KeyError, TypeError, OSError):
-                    choice, confidence, source = "WAIT", None, "unavailable"
+                await self.classify(snapshot)
+                choice = snapshot.choice or "WAIT"
+                source = "unavailable" if snapshot.jev_error else "jev"
                 model_ms = round((time.monotonic() - started) * 1000)
                 if plan and choice != "CANCEL" and snapshot is self.latest:
                     snapshot.plan = await plan
@@ -151,23 +219,27 @@ class IntentShadow:
                 if plan:
                     plan.cancel()
                     await asyncio.gather(plan, return_exceptions=True)
-            self.log(snapshot, revision, choice, source, confidence=confidence,
+            if self.pending is snapshot:
+                continue
+            self.log(snapshot, revision, choice, source, confidence=snapshot.confidence,
                      model_ms=model_ms)
 
     def log(self, snapshot, revision, choice, source, **fields):
         stale = self.closed or self.latest is not snapshot
-        if not stale and source == "jev":
-            snapshot.choice = choice
-            snapshot.confidence = fields["confidence"]
         effective = "WAIT" if stale else choice
         candidate = False
         if not stale and self.on_update:
             candidate = self.on_update(snapshot, effective)
+            snapshot.dispatched |= candidate or snapshot.outcome == "revised"
         if self.interpret and snapshot.final:
             plan = snapshot.plan or {}
+            reason = snapshot.local_reason or snapshot.outcome or effective.lower()
+            if not snapshot.disposition:
+                snapshot.disposition = "stale_revision" if stale else reason
             self.journal.event("dive_decision", turn=snapshot.turn, revision=revision,
-                               action=plan.get("action"), granted=bool(plan.get("_grant")),
-                               reason="stale_revision" if stale else snapshot.local_reason or snapshot.outcome or effective.lower(),
+                               speech_epoch=snapshot.epoch, action=plan.get("action"),
+                               granted=bool(plan.get("_grant")) and not snapshot.grant_error,
+                               reason=snapshot.disposition,
                                source_kind=source, choice=effective, admitted=candidate or snapshot.outcome == "revised")
         self.journal.event("intent_shadow", turn=snapshot.turn, speech_epoch=snapshot.epoch,
                            window=snapshot.window, revision=revision, final=snapshot.final,
@@ -179,8 +251,10 @@ class IntentShadow:
         self.closed = True
         self.on_update = None
         self.interpret = None
+        self.revalidate = None
         self.pending = self.latest = None
         self.previous = ""
-        if self.worker:
-            self.worker.cancel()
-            await asyncio.gather(self.worker, return_exceptions=True)
+        workers = [task for task in (self.worker, self.draining) if task]
+        for task in workers:
+            task.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)

@@ -168,6 +168,8 @@ final class VoiceComputer {
     private var target: Int?
     private var requestedFocus: ElementBinding?
     private var elementMethod: String?
+    private var streamedSearch: (field: AXUIElement, text: String)?
+    private var submittingSearch = false
     private var copyStart: (count: Int, pid: pid_t)?
     private var copiedText: (value: String, count: Int)?
     private var textResult: (id: String, value: String, count: Int?)?
@@ -181,6 +183,8 @@ final class VoiceComputer {
     }
 
     private func beginSource(_ text: String) {
+        streamedSearch = nil
+        submittingSearch = false
         sourceRequest = text.components(separatedBy: "本轮原话：").last ?? text
         copyStart = nil
         copiedText = nil
@@ -477,12 +481,17 @@ final class VoiceComputer {
                       activePID == NSWorkspace.shared.frontmostApplication?.processIdentifier else { return .deny }
                 if binding == nil { return .refresh(current) }
             }
-            if direct, typing {
+            if direct, typing || submittingSearch {
                 let now = await VoiceFocus.read(pid: activePID)
                 guard taskAuthorized, approvedGoal == self.approvedGoal,
                       activePID == NSWorkspace.shared.frontmostApplication?.processIdentifier else { return .deny }
                 if now?.kind == "secure" { return .deny }
                 if focus?.element != now?.element { return .refresh(current) }
+                if submittingSearch {
+                    guard let streamedSearch, now?.kind == "search", now?.element == streamedSearch.field,
+                          AXNode(streamedSearch.field).value == streamedSearch.text else { return .deny }
+                    self.streamedSearch = nil
+                }
             }
             if prepared {
                 // A small control can move without changing the whole-screen average.
@@ -621,6 +630,24 @@ final class VoiceComputer {
                 guard taskAuthorized, let token = request["frame"] as? String, token == output?["frame"] as? String,
                       let commands = request["text"] as? String, let observationID, let transport else {
                     return ["status": "stale"]
+                }
+                submittingSearch = false
+                if let method = request["stream_action"] as? String {
+                    guard direct, request["paste_result"] == nil, !commands.contains(where: \.isNewline),
+                          case .success(let command)? = CommandParser.parse(commands) else { return ["status": "stale"] }
+                    let control = (request["element"] as? Int).flatMap { controls?.control($0) }
+                    guard StreamAction.permits(method, command: command, control: control, focus: focus?.kind,
+                                               selection: controls?.selection,
+                                               searchMatches: streamedSearch != nil && streamedSearch?.field == focus?.element)
+                    else { return ["status": "requires_final"] }
+                    submittingSearch = method == "search"
+                    if case .type(let text) = command, let focus, focus.kind == "search" {
+                        streamedSearch = (focus.element, text)
+                    } else if !submittingSearch {
+                        streamedSearch = nil
+                    }
+                } else {
+                    streamedSearch = nil
                 }
                 pasteResult = request["paste_result"] as? String
                 if let reference = request["element"] {

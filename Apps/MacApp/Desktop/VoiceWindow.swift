@@ -96,7 +96,8 @@ final class VoiceWindow {
         if bridge, action == "status" {
             var reply: [String: Any] = ["status": confirmed ? "shared" : "private", "viewer": viewer ?? "", "revision": revision ?? "",
                                         "navigation": canNavigate, "browse": canBrowse, "computer": computer?.stopped == false,
-                                        "steering": computer?.direct == true]
+                                        "steering": computer?.direct == true,
+                                        "stream_actions": computer?.direct == true]
             if let goal = computer?.interruptedGoal { reply["interrupted_goal"] = goal }
             if let source = computer?.availableText { reply["text_result"] = source }
             return reply

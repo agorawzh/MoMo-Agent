@@ -10,6 +10,10 @@ public final class Observation: @unchecked Sendable {
     public let selection: NSRange?
     public let truncated: Bool
 
+    public func control(_ number: Int) -> AXElementInfo? {
+        entries[number]?.info
+    }
+
     private init(token: String, wire: Data, entries: [Int: ElementEntry<AXNode>],
                  owner: NSRunningApplication, focused: Int?, truncated: Bool) {
         self.token = token

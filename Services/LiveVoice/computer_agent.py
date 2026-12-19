@@ -786,6 +786,42 @@ def dictation_step(http, event, turn, timeout):
     return command
 
 
+def stream_action(stream, request, event, entered):
+    """Classify one actual step, independently of the model's high-level goal."""
+    text = request["text"]
+    if text.splitlines() != [text]:
+        return None
+    if text.startswith("done ") or re.fullmatch(r"wait \d{1,4}", text):
+        return "observe"
+    if stream.mode == "navigate":
+        if re.fullmatch(r"open [\w -]{2,80}", text) and text[5:].casefold() in stream.transcript.casefold():
+            return "open"
+        if re.fullmatch(r"scroll \d{1,4}, *\d{1,4} (up|down|left|right)( \d{1,2})?", text):
+            return "scroll"
+        if text in ("press pageup", "press pagedown", "press cmd+f", "press cmd+l"):
+            return "navigate"
+        if entered and event.get("focus") == "search" and text == "press return":
+            return "search"
+    if "element" not in request:
+        return None
+    if re.fullmatch(r"click \d{1,4}, *\d{1,4}", text):
+        return "focus" if stream.mode == "edit" else "click"
+    if (not entered and stream.literal and text == "type " + stream.literal
+            and "\\" not in stream.literal and not event.get("has_selection")
+            and (event.get("focus") == "search" if stream.mode == "navigate"
+                 else event.get("focus") in ("text_field", "text_area"))):
+        return "type"
+    return None
+
+
+def wait_for_stream(turn, signal, deadline):
+    while not signal.is_set():
+        if turn.cancelled.is_set() or time.monotonic() >= deadline:
+            return False
+        signal.wait(.05)
+    return not turn.cancelled.is_set() and time.monotonic() < deadline
+
+
 def run(calls, http, call, turn, context, mode, *, deadline=None, preview_app=None):
     if deadline is None:
         deadline = time.monotonic() + 90
@@ -813,19 +849,40 @@ def run(calls, http, call, turn, context, mode, *, deadline=None, preview_app=No
     checkpoint = None
     relocated = False
     preview_sent = False
+    entered = False
+    streamed_steps = set()
+    typed = None
     try:
         while not turn.cancelled.is_set() and time.monotonic() < deadline:
             if turn.live and not turn.ready.is_set():
                 if not turn.ready.wait(12) or turn.cancelled.is_set():
                     break
             phase = request["command"]
+            if turn.stream and not wait_for_stream(turn, turn.stream.current, deadline):
+                break
             if phase == "step" and turn.operations_only:
                 command = request["text"]
+                if typed and any(line.strip() == typed for line in command.splitlines()):
+                    raise TaskBlocked("duplicate_stream_input")
+                if turn.stream and not turn.stream.confirmed.is_set():
+                    method = stream_action(turn.stream, request, event, entered)
+                    if method and not turn.stream.confirmed.is_set():
+                        if method in ("type", "search", "click", "focus", "open", "navigate"):
+                            key = (method, command)
+                            if key in streamed_steps:
+                                raise TaskBlocked("duplicate_stream_step")
+                            streamed_steps.add(key)
+                        request["stream_action"] = method
+                    elif not method:
+                        if not wait_for_stream(turn, turn.stream.confirmed, deadline):
+                            break
+                        # Do not replay a speculative command with broader
+                        # authority. Re-observe the screen for the same goal.
+                        request = dict(base, command="steer", text=goal)
+                        continue
                 if turn.activated and any(line.strip().casefold() == "open " + turn.activated.casefold()
                                           for line in command.splitlines()):
                     raise TaskBlocked("already_activated")
-                if preview_app:
-                    turn.activated = preview_app
                 if any(re.match(r"^\s*say(?:\s|:)", line, re.I) for line in command.splitlines()):
                     raise TaskBlocked("speech_disabled")
                 if turn.interrupted_command and any(
@@ -839,6 +896,17 @@ def run(calls, http, call, turn, context, mode, *, deadline=None, preview_app=No
                 if any(line.startswith(("type ", "text ", "press return", "press enter", "press cmd+v"))
                        for line in command.splitlines()):
                     turn.input_sent = True
+            if "stream_action" in request:
+                journal.event("dive_stream_step", goal=turn.operation, action=request["stream_action"])
+                if turn.cancelled.is_set() or not turn.stream.current.is_set():
+                    streamed_steps.discard((request.pop("stream_action"), request["text"]))
+                    continue
+                if request["stream_action"] == "type":
+                    # A lost reply is not permission to submit this text again.
+                    typed = request["text"]
+            if preview_app and phase == "step" and request["text"] == "open " + preview_app:
+                # A correction can arrive while the bridge is still handling open.
+                turn.activated = preview_app
             sent = time.monotonic()
             try:
                 event = calls.mac("/desktop/computer", request)
@@ -859,6 +927,25 @@ def run(calls, http, call, turn, context, mode, *, deadline=None, preview_app=No
             if turn.cancelled.is_set():
                 return
             status = event["status"]
+            if status == "requires_final" and turn.stream and "stream_action" in request:
+                # Mac explicitly refused before execution. Discard the old
+                # command, and use a fresh frame after confirmation.
+                if request["stream_action"] == "type":
+                    typed = None
+                if request["stream_action"] == "open":
+                    turn.activated = None
+                if not wait_for_stream(turn, turn.stream.confirmed, deadline):
+                    break
+                request = dict(base, command="steer", text=goal)
+                continue
+            if event.get("rejected_before_execution") and "stream_action" in request:
+                streamed_steps.discard((request["stream_action"], request["text"]))
+                if request["stream_action"] == "type":
+                    typed = None
+                if request["stream_action"] == "open":
+                    turn.activated = None
+            if typed and event.get("element_method") in ("ax_insert", "keyboard"):
+                entered = True
             method = event.get("element_method")
             if method in ("ax_focus", "ax_press", "ax_insert", "keyboard", "pointer", "uncertain"):
                 journal.event("element_result", method=method)
@@ -904,12 +991,7 @@ def run(calls, http, call, turn, context, mode, *, deadline=None, preview_app=No
             if (turn.operations_only and submitted_frame and event.get("previous_frame") == submitted_frame
                     and not event.get("rejected_before_execution") and freefall.progressed(event)):
                 turn.stalled_batches = 0
-            if preview_app:
-                # Speculation can activate one explicitly named app only. A
-                # committed turn must steer the same goal before any other input.
-                if preview_sent:
-                    turn.cancelled.wait(1)
-                    continue
+            if preview_app and not preview_sent and preview_app != turn.activated:
                 preview_sent = True
                 submitted_frame = event["frame"]
                 request = dict(base, command="step", frame=submitted_frame, text="open " + preview_app)

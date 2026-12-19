@@ -2,7 +2,26 @@
 
 2026-12-19 · [Pipecat 通话状态](pipecat-call-tasks.md) · [网关入口](../../Services/LiveVoice/realtime/ten.py)
 
-后续 [Dive 通用控件操作](dive-native-elements.md) 在 Mac 增加原生控件聚焦、按下、选区输入及本机读回。下文保留纯操作首版的试验记录。
+新的[流式动作](dive-stream-actions.md)允许目标明确且通过授权检查的动作在终稿前派发，覆盖旧版仅允许提前打开应用的试用范围。
+
+[Dive 通用控件操作](dive-native-elements.md) 在 Mac 增加原生控件聚焦、按下、选区输入及本机读回。下文保留纯操作首版的试验记录。
+
+## 终稿接纳与正文封存 · 2026-12-19
+
+基线 `1074207b`。本批限于 LiveVoice 网关和隔离测试，沿用[原方案](../plan/dive-intent-lifecycle-repair.md)中的单桌面目标和静默模式。Mac 协议、设备权限和默认通话选择保持原样。
+
+- [口述](../../Services/LiveVoice/realtime/dictation.py)在识别到独立结束语、完整引用或跨段目标确认时先封存正文，再请求理解与授权。桌面忙时不自动写入。无关发言不追加正文，用户可明确重新确认。继续口述或修改会使上一次确认失效。暂停和过期的草稿须先明确恢复。
+- [意图处理](../../Services/LiveVoice/realtime/intent.py)将同文本临时预测提升为终稿时，复用成功判断，重新核对授权。临时推理遇到短暂故障时，只有尚未派发、终稿有效且仍有预算的请求才允许补算失败项一次。明确等待、无效响应和拒绝授权不会触发补算。
+- [CallTasks](../../Services/LiveVoice/realtime/tasks.py)至多保留一份未裁决的终稿供下一段理解。开声本身不触发旧动作。补充和改口只有在原授权仍有效、目标可确定时才能形成新决定。停止、冲突、过期和关闭使旧请求失去执行资格。按发言、语音段和修订号关联 `dive_final` 与 `dive_decision`，不记录正文。
+- [管线](../../Services/LiveVoice/realtime/pipeline.py)分别处理识别终稿缺失、处理器消费超时和处理器退出。每个已提交的帧单独确认，超时帧迟到不能代替新帧确认。通话归档不提供执行权。
+
+### 验证与回退
+
+在仓库根目录使用 `uv run --no-project --with-requirements Services/LiveVoice/requirements-replay.txt python3 -B -m unittest discover -s Services/LiveVoice`。确认已加载 Pipecat 相关用例。检查口述中的问句原样保留、收尾后问句不追加、空稿不提交、授权变化不派发、停止后迟到结果无效。模拟写入回包丢失时只查询原操作，正文回读不一致时即使 Mac 返回 finished 也不能判成功。
+
+本轮 LiveVoice 230 项全部通过，另做了 23 项独立交叉检查。核心运行时 440 项中 433 项通过，7 项跳过。架构检查通过。用例使用合成语音事件、真实 Pipecat Worker 和模拟的模型及桌面回执。未部署，设备端写入、端到端时延和真实通话仍需单独验证。
+
+灰度时如出现错写、重复执行、停止失效或授权串用，立即停新派发并撤销控制，核查在途结果。撤回未消费试用，旧会话退出后关闭 Dive 或恢复已验证版本，不重放旧命令。
 
 ## 纯操作试用 · 2026-12-19
 
