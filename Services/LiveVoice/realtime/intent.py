@@ -35,7 +35,25 @@ class Snapshot:
     prior: str
     received: float
     final: bool
+    valid: bool
+    navigation_since: float | None = None
     stable: bool = False
+    start_confidence: float | None = None
+
+
+def bilibili_request(text):
+    """Recognize only a direct site request, optionally followed by a viewing/search clause."""
+    compact = re.sub(r"\s+", "", text.lower())
+    match = re.fullmatch(
+        r"(?:请|帮我|麻烦|你|一下|给我){0,5}打开(?:一下)?(?:b站|哔哩哔哩)"
+        r"[，,、。！!]*(?P<rest>.*)", compact)
+    if not match:
+        return False
+    rest = match["rest"]
+    return not rest or (
+        rest.startswith(("我想看", "我要看", "搜", "帮我搜"))
+        and not re.search(r"不|别|取消|算了|改|停|换|关闭|关掉|撤|等下|等一下|[吗呢么?？]", rest)
+    )
 
 
 def parse_choice(response):
@@ -61,12 +79,14 @@ class IntentShadow:
         self.scope = None
         self.revision = 0
         self.closed = False
+        self.navigation_reported = False
 
     def begin(self, turn, epoch):
         if self.scope == (turn, epoch):
             return
         self.scope = (turn, epoch)
         self.latest = self.pending = None
+        self.navigation_reported = False
 
     def observe(self, event):
         if self.closed or self.scope != (event["turn_id"], event["speech_epoch"]):
@@ -82,21 +102,31 @@ class IntentShadow:
         prior = previous.prior if previous else self.previous
         if final:
             self.previous = "" if stop else text[-160:]
-        if previous and text == previous.text:
+        now = time.monotonic()
+        valid = bool(text) and not stop and len(text) <= 512 and event.get("alignment_valid") is not False
+        if valid and previous and text == previous.text and previous.valid:
             # Same partial promoted to final: retain the in-flight decision.
-            previous.stable = previous.stable or time.monotonic() - previous.received >= 0.2
+            previous.stable = previous.navigation_since is not None and now - previous.navigation_since >= 0.2
             previous.window = event["window_id"]
             previous.final = final
             if final:
                 self.journal.event("intent_final", turn=previous.turn, revision=self.revision)
+            if (previous.start_confidence is not None and previous.navigation_since is not None
+                    and not self.navigation_reported and (previous.stable or final)):
+                self.log(previous, self.revision, "START", "cached", confidence=previous.start_confidence)
             return
         self.revision += 1
-        snapshot = Snapshot(*self.scope, event["window_id"], text, prior, time.monotonic(), final)
+        snapshot = Snapshot(*self.scope, event["window_id"], text, prior, now, final, valid)
         self.latest = snapshot
         self.pending = None
-        if not text or stop or len(text) > 512 or event.get("alignment_valid") is False:
+        if not valid:
             self.log(snapshot, self.revision, "CANCEL" if stop else "WAIT", "local")
             return
+        if bilibili_request(text):
+            # A continuation can retain the target, never a superseded model decision.
+            since = previous.navigation_since if previous else None
+            snapshot.navigation_since = now if since is None else since
+            snapshot.stable = now - snapshot.navigation_since >= 0.2
         self.pending = snapshot
         if not self.worker or self.worker.done():
             self.worker = asyncio.create_task(self.run())
@@ -129,9 +159,12 @@ class IntentShadow:
     def log(self, snapshot, revision, choice, source, **fields):
         stale = self.closed or self.latest is not snapshot
         # Only record whether navigation would be a candidate. The probe has no executor.
-        candidate = (not stale and source == "jev" and choice == "START" and (snapshot.final or snapshot.stable)
-                     and re.fullmatch(r"(?:请|帮我|麻烦|你|一下|给我){0,5}打开(?:一下)?(?:b站|哔哩哔哩)[。！!]*",
-                                      re.sub(r"\s+", "", snapshot.text.lower())) is not None)
+        if not stale and source == "jev" and choice == "START":
+            snapshot.start_confidence = fields["confidence"]
+        candidate = (not stale and not self.navigation_reported and snapshot.start_confidence is not None
+                     and snapshot.navigation_since is not None and (snapshot.final or snapshot.stable))
+        if candidate:
+            self.navigation_reported = True
         effective = "WAIT" if stale or (source == "jev" and choice == "CANCEL" and not snapshot.prior) else choice
         self.journal.event("intent_shadow", turn=snapshot.turn, speech_epoch=snapshot.epoch,
                            window=snapshot.window, revision=revision, final=snapshot.final,
