@@ -46,7 +46,8 @@ class DesktopToolTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(send.await_count, 1)
 
     async def submit(self, seconds):
-        goal = self.tasks.goal = Goal("desktop", (1, 1), "fixture", time.monotonic() + seconds)
+        goal = self.tasks.goal = Goal("desktop", (1, 1), "fixture", time.monotonic() + seconds,
+                                      plan=dict(text="fixture", revision="grant", action="computer", delivery={}))
         goal.worker = asyncio.get_running_loop().create_future()
         await self.tools.submit(goal)
         return goal
@@ -66,6 +67,9 @@ class DesktopToolTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(first.worker, 2)
         self.assertTrue(cleanup.is_set())
         self.assertEqual(first.state, "expired")
+        self.assertIn(("grant", "fixture"), self.tasks.uncertain)
+        self.assertTrue(any(event.args[0] == "call_task" and event.kwargs.get("state") == "expired"
+                            for event in self.tasks.journal.event.call_args_list))
         self.execute.side_effect = None
         second = await self.submit(.5)
         await asyncio.wait_for(second.worker, 2)
