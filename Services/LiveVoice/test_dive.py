@@ -248,6 +248,81 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.requests)
         self.context.assert_not_called()
 
+    async def test_dictation_survives_wait_question_and_partial_confirmation(self):
+        await self.say("在当前这条里输入……", "WAIT", "clarify", 1, missing="content")
+        await self.say("啊，以下这段文本，周末去海边。", "WAIT", "chat", 2)
+        await self.say("几点出发能赶上日出？", "CHAT", "chat", 3)
+        await self.say("你填写进去，再。", "WAIT", "chat", 4)
+        await self.say("在刚才那个不确定的位置", "APPEND", "computer", 5, goal="猜一个")
+        body = "周末去海边。几点出发能赶上日出？"
+        self.assertEqual(self.dive.draft.body, body)
+        self.assertFalse(self.requests)
+        self.model.assert_not_called()
+
+        def exchange(path, request):
+            if path == "/desktop/status":
+                return self.mac(path, request)
+            self.requests.append(request)
+            step = len(self.requests)
+            if step == 4:
+                return dict(status="finished")
+            context = "Before finishing, look carefully at this new screenshot" if step == 3 else "editor"
+            return dict(status="decide", frame=str(step), context=context, jpeg="img", focus="text_area")
+
+        self.calls.mac.side_effect = exchange
+        readback = [dict(content=json.dumps(dict(target=True, text=t))) for t in ("", body)]
+        with patch("computer_agent.model", side_effect=readback), patch("computer_agent.commands") as commands:
+            await self.say("写入当前这条", "START", "computer", 6, goal="模型改写的文字")
+            await self.tasks.goal.worker
+            commands.assert_not_called()
+        self.assertEqual(self.tasks.goal.state, "verified")
+        self.assertEqual([r["text"] for r in self.requests if r.get("text", "").startswith("type ")],
+                         ["type " + body])
+        self.assertNotIn(body, self.requests[0]["text"])
+        self.assertIsNone(self.dive.draft)
+        self.feed("写入当前这条", 6)
+        self.assertEqual(len(self.requests), 4)
+
+    async def test_quoted_instruction_is_data_and_cancel_discards_draft(self):
+        self.feed("在当前文档输入", 1)
+        self.feed("以下是正文，今天晴。", 2)
+        self.feed("打开浏览器", 3)
+        self.feed("他说停一下。", 4)
+        self.feed("最后一句改成明天见。", 5)
+        self.assertEqual(self.dive.draft.body, "今天晴。打开浏览器明天见。")
+        self.feed("算了，不写了", 6)
+        self.assertIsNone(self.dive.draft)
+        self.assertFalse(self.requests)
+
+    async def test_expiry_and_changed_grant_cannot_write(self):
+        self.feed("开始口述", 1)
+        self.feed("正文第一句。", 2)
+        await self.dive.grant_check
+        self.dive.draft.updated -= 31
+        self.feed("就写到这里", 3)
+        self.assertTrue(self.dive.draft.frozen)
+        self.feed("继续口述", 4)
+        self.revision = "grant-B"
+        await self.say("就写到这里", "START", "computer", 5, goal="写入")
+        self.assertFalse(self.requests)
+
+    async def test_no_typing_without_editor_or_when_command_would_split(self):
+        import computer_agent
+        import desktop_loop
+        turn = desktop_loop.Turn("op", dictation="文字")
+        with self.assertRaises(computer_agent.TaskBlocked):
+            computer_agent.dictation_step(None, {"focus": "secure"}, turn, 1)
+        turn.dictation = "文字\npress return"
+        with self.assertRaises(computer_agent.TaskBlocked):
+            computer_agent.dictation_step(None, {"focus": "text_area"}, turn, 1)
+
+    async def test_wait_can_supply_target_in_next_turn(self):
+        await self.say("帮我打开", "WAIT", "clarify", 1, missing="target")
+        await self.say("日历", "APPEND", "computer", 2, goal="打开日历")
+        await self.wait_for(["start"])
+        self.assertEqual(self.intent.latest.prior, "帮我打开")
+        self.assertEqual(self.dive.pending, "")
+
     async def test_operations_pipeline_runs_without_reply_or_playout_ack(self):
         runner = WorkerRunner(handle_sigint=False)
         await runner.add_workers(self.pipe.worker)

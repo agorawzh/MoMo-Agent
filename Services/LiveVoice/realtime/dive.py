@@ -3,11 +3,13 @@
 import asyncio
 from http.client import IncompleteRead
 import re
+import time
 
 import computer_agent
 import desktop_loop
 import voice_decision
 
+from . import dictation
 from .tasks import Proposal, Receipt
 
 ERRORS = (OSError, IncompleteRead, ValueError, KeyError, TypeError, IndexError)
@@ -27,6 +29,10 @@ class Dive:
         self.calls, self.http, self.call = calls, http, call
         self.journal = calls.journal(call)
         self.history = {}
+        self.draft = None
+        self.grant_check = None
+        self.pending = ""
+        self.pending_since = 0
 
     @staticmethod
     def resolve(text):
@@ -38,7 +44,75 @@ class Dive:
     @staticmethod
     def veto(text):
         # Explicit refusal takes precedence even if both inference results say START.
+        if re.fullmatch(r"(?:关闭|取消口述|停止口述|不写了|不要写了)[。！!]*", text):
+            return True
         return bool(re.match(r"^(?:请|你|先|还是|那|嗯|，|\s)*(?:别(?:动|弄|开|做|发|再|继续)|不要|不用|取消|算了|停止操作)", text))
+
+    def clear(self):
+        self.history.clear()
+        self.pending = ""
+        self.draft = None
+        if self.grant_check and not self.grant_check.done():
+            self.grant_check.cancel()
+        self.grant_check = None
+
+    async def grant(self, app=None):
+        try:
+            status = await asyncio.to_thread(self.calls.mac, "/desktop/status", dict(id=self.call, app=app))
+            revision = status.get("revision")
+            if status.get("direct") is True and isinstance(revision, str) and revision:
+                return status
+        except ERRORS:
+            pass
+        return {}
+
+    def prior(self, goal):
+        if self.pending:
+            if time.monotonic() - self.pending_since < 30:
+                return self.pending[:160]
+            self.pending = ""
+            self.history.clear()
+        if goal and goal.state in ("running", "verified", "interrupted"):
+            return goal.summary()
+        return ""
+
+    def capture(self, snapshot, goal):
+        """Seal user words before asynchronous recognition can be superseded."""
+        if not snapshot.valid:
+            if self.draft and snapshot.final:
+                self.draft.frozen = True
+            return
+        text = snapshot.text
+        if not snapshot.final:
+            if self.draft or dictation.INTRO.search(text) or dictation.WRITE.search(text) or dictation.QUOTED.fullmatch(text):
+                snapshot.local_reason = "awaiting_final"
+            return
+        if self.draft and re.match(r"^(?:换个任务|另一个任务|结束口述[，,]然后打开|改为打开|改成打开)", text):
+            self.clear()
+        if self.draft:
+            reason = self.draft.consume(snapshot.turn, text)
+        else:
+            self.draft, reason = dictation.start(snapshot.turn, text)
+            if self.draft:
+                self.grant_check = asyncio.create_task(self.grant())
+                if goal and goal.state in ("running", "verified"):
+                    self.draft.revision = goal.plan["revision"]
+                    self.draft.target = goal.summary() + "；" + self.draft.target
+        if self.draft:
+            if len(self.draft.parts) > 128 or len(self.draft.body.encode()) > 4096:
+                self.clear()
+                snapshot.local_reason = "body_too_long"
+                return
+            if reason == "body_ready":
+                snapshot.command = "在已选定的文档输入已确认的口述正文。目标：" + self.draft.target
+                snapshot.prior = ""
+            else:
+                snapshot.local_reason = reason
+            return
+        if dictation.END.fullmatch(text) or dictation.EDIT.fullmatch(text):
+            snapshot.local_reason = "missing_draft"
+            return
+        self.remember(snapshot)
 
     def remember(self, snapshot):
         self.history[snapshot.turn, snapshot.epoch] = snapshot.text
@@ -46,26 +120,35 @@ class Dive:
             self.history.pop(next(iter(self.history)))
 
     async def interpret(self, snapshot, goal):
-        app = named_app(snapshot.text)
+        app = None if snapshot.command else named_app(snapshot.text)
         running = goal is not None and goal.state == "running"
         tools = dict(computer=True, steer=running, navigation=False, browse=False, resume=False, review=False)
         messages = [{"role": "user", "content": text} for scope, text in self.history.items()
                     if scope != (snapshot.turn, snapshot.epoch)]
-        messages.append({"role": "user", "content": snapshot.text})
+        if snapshot.command:
+            messages = []
+        messages.append({"role": "user", "content": snapshot.command or snapshot.text})
         tasks = []
-        if goal and goal.state in ("running", "verified"):
+        if goal and goal.state in ("running", "verified", "interrupted"):
             tasks.append({"goal": goal.summary(), "status": goal.state})
         context = {"running_goal": goal.summary()} if running else {}
 
-        async def grant():
-            try:
-                return await asyncio.to_thread(self.calls.mac, "/desktop/status", dict(id=self.call, app=app))
-            except ERRORS:
-                return {}
-
+        tools["operations_only"] = True
+        if self.pending and not snapshot.command and snapshot.prior == self.pending[:160]:
+            context["pending_instruction"] = self.pending
+        check = self.grant_check if snapshot.command else None
         try:
             decision, status = await asyncio.gather(
-                asyncio.to_thread(voice_decision.decide, self.http, messages, context, tasks, tools), grant())
+                asyncio.to_thread(voice_decision.decide, self.http, messages, context, tasks, tools), self.grant(app))
+            if check:
+                if check.cancelled():
+                    return {}
+                await asyncio.wait({check})
+                if check.cancelled():
+                    return {}
+                initial = check.result()
+                if not initial or initial["revision"] != status.get("revision"):
+                    return {}
             # Never allow model fields to manufacture a grant or an app name.
             decision.pop("_grant", None)
             decision.pop("_app", None)
@@ -85,7 +168,15 @@ class Dive:
         action = decision.get("action")
         if choice not in ("START", "APPEND", "STEER") or not decision.get("_grant"):
             return None
-        if action not in ("computer", "browse", "steer", "up", "down", "find"):
+        if snapshot.command:
+            draft = self.draft
+            if not draft or draft.frozen or action not in ("computer", "steer") or decision.get("delivery"):
+                return None
+            if draft.revision and draft.revision != decision["_grant"]:
+                return None
+            return dict(text=snapshot.command, revision=decision["_grant"], app=None,
+                        action="dictation", delivery={}, body=draft.body)
+        if action not in ("computer", "steer", "up", "down", "find"):
             return None
         preview = None
         if not snapshot.final:
@@ -103,6 +194,8 @@ class Dive:
         target = decision.get("goal") or snapshot.text
         target = target.removeprefix("任务：").strip()
         if not target:
+            return None
+        if re.search(r"朗读|念给我|播报|读给我|语音回答|出声回答", snapshot.text):
             return None
         if preview:
             target = "打开" + preview
@@ -126,6 +219,7 @@ class Dive:
             plan = goal.plan
             turn = desktop_loop.Turn(goal.id, computer=True, live=True, goal=plan["text"],
                                      revision=plan["revision"], delivery=plan["delivery"].copy())
+            turn.dictation = plan.get("body")
             if plan["action"] in ("up", "down"):
                 turn.scroll_direction = plan["action"]
                 turn.scroll_count = plan["count"]

@@ -38,6 +38,8 @@ class Snapshot:
     choice: str | None = None
     confidence: float | None = None
     plan: dict | None = None
+    local_reason: str | None = None
+    command: str | None = None
 
 
 def parse_choice(response):
@@ -90,7 +92,7 @@ class IntentShadow:
             self.previous = "" if stop else text[-160:]
         now = time.monotonic()
         valid = bool(text) and not stop and len(text) <= 512 and event.get("alignment_valid") is not False
-        if valid and previous and text == previous.text and previous.valid:
+        if valid and previous and not previous.local_reason and text == previous.text and previous.valid:
             # Same partial promoted to final: retain the in-flight decision.
             previous.window = event["window_id"]
             previous.final = final
@@ -107,6 +109,9 @@ class IntentShadow:
         self.pending = None
         if self.on_update:
             self.on_update(snapshot, None)
+        if snapshot.local_reason and not stop:
+            self.log(snapshot, self.revision, "WAIT", "local")
+            return
         if not valid:
             self.log(snapshot, self.revision, "CANCEL" if stop else "WAIT", "local")
             return
@@ -115,7 +120,7 @@ class IntentShadow:
             self.worker = asyncio.create_task(self.run())
 
     async def decide(self, snapshot):
-        payload = {"state": {"已有请求": snapshot.prior, "用户当前说": snapshot.text}, "questions": QUESTIONS}
+        payload = {"state": {"已有请求": snapshot.prior, "用户当前说": snapshot.command or snapshot.text}, "questions": QUESTIONS}
         timeout = aiohttp.ClientTimeout(total=2 if self.interpret else 15, sock_connect=2)
         async with self.http.post(self.url, json=payload, timeout=timeout, allow_redirects=False) as response:
             response.raise_for_status()
@@ -157,6 +162,12 @@ class IntentShadow:
         candidate = False
         if not stale and self.on_update:
             candidate = self.on_update(snapshot, effective)
+        if self.interpret and snapshot.final:
+            plan = snapshot.plan or {}
+            self.journal.event("dive_decision", turn=snapshot.turn, revision=revision,
+                               action=plan.get("action"), granted=bool(plan.get("_grant")),
+                               reason="stale_revision" if stale else snapshot.local_reason,
+                               source_kind=source, choice=effective, admitted=candidate)
         self.journal.event("intent_shadow", turn=snapshot.turn, speech_epoch=snapshot.epoch,
                            window=snapshot.window, revision=revision, final=snapshot.final,
                            choice=choice, effective=effective, source=source, stale=stale,

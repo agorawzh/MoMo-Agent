@@ -113,8 +113,14 @@ def decide(http, messages, context, tasks, tools):
         content = [current[0], {"type": "text", "text": json.dumps(payload, ensure_ascii=False)}]
     else:
         content = json.dumps(payload, ensure_ascii=False)
+    policy = POLICY
+    if tools.get("operations_only"):
+        policy += """
+当前为纯操作模式。问答、读屏、朗读、代答、咨询和进度一律 chat，禁止以电脑操作代替回答。
+pending_instruction 是用户本通话尚待补齐的指令。合并相关补充，缺少信息用 clarify。
+用户明确要求输入已确认的口述正文时选 computer，正文由本地执行器提供，禁止生成内容或发送。"""
     reply = review_tool.model(
-        http, [{"role": "system", "content": POLICY}, {"role": "user", "content": content}],
+        http, [{"role": "system", "content": policy}, {"role": "user", "content": content}],
         response_format={"type": "json_object"}, max_tokens=320, timeout=5,
     )
     choice = json.loads(reply["content"])

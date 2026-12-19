@@ -268,7 +268,13 @@ class VoicePipeline:
                 self.record("user", final["sentence_text"], final["speech_epoch_start_ms"], self.speech_end)
                 if not self.operations_only:
                     self.committed_epoch = self.epoch
+                if self.operations_only:
+                    # A subsequent speech.start must not retire this final before the
+                    # processor has stored it. Model and Mac I/O run independently.
+                    self.tasks.consumed.clear()
                 await self.worker.queue_frame(self.clock.frame(final, self.user))
+                if self.operations_only:
+                    await asyncio.wait_for(self.tasks.consumed.wait(), 1.5)
             elif not self.operations_only:
                 await self.worker.queue_frame(UserStoppedSpeakingFrame())
 

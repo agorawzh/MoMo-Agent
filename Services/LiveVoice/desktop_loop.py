@@ -52,6 +52,9 @@ class Turn:
     live: bool = False
     ready: threading.Event = field(default_factory=threading.Event)
     verified: bool = False
+    dictation: str | None = None
+    wrote_body: bool = False
+    editor_before: str = ""
     deciding: threading.Event = field(default_factory=threading.Event)
 
 

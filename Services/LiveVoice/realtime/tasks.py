@@ -75,6 +75,7 @@ class CallTasks(FrameProcessor):
         self.reported = self.sealed = self.closed = False
         self.related = False
         self.retiring = set()
+        self.consumed = asyncio.Event()
 
     async def process_frame(self, frame, direction):
         await super().process_frame(frame, direction)
@@ -83,6 +84,8 @@ class CallTasks(FrameProcessor):
         elif isinstance(frame, (InterimTranscriptionFrame, TranscriptionFrame)) and frame.result:
             if not self.final_seen or frame.result["asr_final"]:
                 self.intent.observe(frame.result)
+            if self.dive and frame.result["asr_final"]:
+                self.consumed.set()
         await self.push_frame(frame, direction)
 
     def begin(self, turn, epoch):
@@ -96,7 +99,10 @@ class CallTasks(FrameProcessor):
         self.reported = self.sealed = self.related = False
         # The recognizer's window is per utterance. The goal and deadline are per call.
         active = self.goal and self.goal.state in ("running", "verified")
-        self.intent.begin(turn, epoch, prior=self.goal.summary() if active else None)
+        prior = self.goal.summary() if active else None
+        if self.dive:
+            prior = self.dive.prior(self.goal)
+        self.intent.begin(turn, epoch, prior=prior)
 
     def check_final(self, event):
         """An early final may precede semantic EOS. Invalidate pending input immediately."""
@@ -107,6 +113,8 @@ class CallTasks(FrameProcessor):
         if emergency_stop(text) or (self.dive and self.dive.veto(text)):
             self.stop()
         elif not text or not event["alignment_valid"]:
+            if self.dive and self.dive.draft:
+                self.dive.draft.frozen = True
             if self.goal and self.goal.origin == self.scope:
                 self.stop("invalid_final")
             self.sealed = True
@@ -121,6 +129,11 @@ class CallTasks(FrameProcessor):
 
     def stop(self, reason="cancelled"):
         self.sealed = True
+        if self.dive:
+            if reason in ("cancelled", "closed", "revoked"):
+                self.dive.clear()
+            elif self.dive.draft:
+                self.dive.draft.frozen = True
         goal = self.goal
         if goal and goal.state == "running":
             self.related = True
@@ -144,17 +157,21 @@ class CallTasks(FrameProcessor):
             self.stable = bool(repeated and time.monotonic() - self.since >= .2)
             self.proposal = proposed
             self.latest = snapshot
-            if self.dive and snapshot.valid and snapshot.final:
-                self.dive.remember(snapshot)
-            if self.dive and self.dive.veto(snapshot.text):
-                self.stop()
-                return False
+            if self.dive and not self.sealed:
+                if self.dive.veto(snapshot.text):
+                    self.stop()
+                    return False
+                self.dive.capture(snapshot, self.goal)
             goal = self.goal
             replaced = proposed and goal and proposed.key != goal.key
             if goal and goal.origin == self.scope and (not snapshot.valid or replaced):
                 self.stop("superseded")
             return False
         if self.latest is not snapshot:
+            return False
+        if snapshot.local_reason:
+            if snapshot.final and self.goal and self.goal.origin == self.scope and self.goal.plan["app"]:
+                self.stop("unconfirmed")
             return False
         if choice == "CANCEL" or (self.dive and (snapshot.plan or {}).get("action") == "pause"):
             self.stop()
@@ -168,10 +185,22 @@ class CallTasks(FrameProcessor):
         if self.dive:
             plan = self.dive.plan(snapshot, choice)
             if not plan:
+                if snapshot.final and not self.dive.draft and snapshot.valid and (snapshot.plan or {}).get("_grant") and (
+                        choice == "WAIT" or (snapshot.plan or {}).get("action") == "clarify"):
+                    self.dive.pending = snapshot.text
+                    self.dive.pending_since = time.monotonic()
                 if (snapshot.final and goal and goal.origin == self.scope and goal.plan["app"]):
                     self.stop("unconfirmed")
                 return False
+            if self.dive.pending and not goal and choice == "APPEND" and snapshot.final:
+                choice = "START"
+            if plan["action"] == "dictation":
+                if goal and goal.state == "running":
+                    return False
+                choice = "START"
             if goal and goal.state == "running":
+                if goal.plan["action"] == "dictation":
+                    return False
                 if goal.plan["revision"] != plan["revision"]:
                     self.stop("revoked")
                     return False
@@ -225,6 +254,10 @@ class CallTasks(FrameProcessor):
         if self.retiring and not self.dive:
             return False
         self.related = True
+        if self.dive:
+            self.dive.pending = ""
+            if plan["action"] == "dictation":
+                self.dive.clear()
         self.goal = Goal(proposal.key, self.scope, snapshot.text, time.monotonic() + self.budget, plan=plan)
         self.record(self.goal)
         self.goal.worker = asyncio.create_task(self.run_step(self.goal))
@@ -279,6 +312,4 @@ class CallTasks(FrameProcessor):
         self.closed = True
         self.stop("closed")
         await self.intent.close()
-        if self.dive:
-            self.dive.history.clear()
         await asyncio.gather(*self.retiring, return_exceptions=True)
