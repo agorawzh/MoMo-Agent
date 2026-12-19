@@ -195,6 +195,47 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
         await self.say("切到月视图", "APPEND", "computer", 2, goal="在日历切到月视图")
         await self.wait_for(["start", "start"])
         self.assertNotEqual(old.id, self.tasks.goal.id)
+        self.assertEqual(old.task_id, self.tasks.goal.task_id)
+        self.assertEqual(old.deadline, self.tasks.goal.deadline)
+
+    async def test_repeat_guard_requires_new_page_evidence_before_follow_up(self):
+        def exchange(path, body):
+            if path != "/desktop/computer" or body["command"] == "interrupt":
+                return self.mac(path, body)
+            self.requests.append(body)
+            return dict(status="decide", frame=str(len(self.requests)), jpeg="page", context="browser")
+
+        self.calls.mac.side_effect = exchange
+        with patch("computer_agent.commands", return_value="click 10,20"):
+            await self.say("打开视频网站", "START", "computer", 1, goal="打开视频网站")
+            old = self.tasks.goal
+            await old.worker
+        self.assertEqual(old.receipt.reason, "repeat")
+        self.assertEqual(self.commands(), ["start", "step", "step", "interrupt"])
+        self.assertEqual(old.stalled_batches, 2)
+        with patch("computer_agent.model", return_value=dict(content='{"ready":true}')), \
+             patch("computer_agent.commands", return_value="open Browser"):
+            await self.say("在这个页面找纪录片", "APPEND", "computer", 2, goal="在当前页面找纪录片")
+            await self.tasks.goal.worker
+        self.assertNotEqual(old.id, self.tasks.goal.id)
+        self.assertEqual(old.task_id, self.tasks.goal.task_id)
+        self.assertEqual(old.deadline, self.tasks.goal.deadline)
+        self.assertEqual(self.commands(), ["start", "step", "step", "interrupt", "start", "interrupt"])
+        self.assertEqual(sum(c.args[0] == "/desktop/observe" for c in self.calls.mac.call_args_list), 1)
+
+    async def test_unknown_or_expired_operation_cannot_restart_on_append(self):
+        await self.say("打开日历", "START", "computer", 1, goal="打开日历")
+        await self.wait_for(["start"])
+        old = self.tasks.goal
+        old.invalidate()
+        await old.worker
+        old.state = "interrupted"
+        await self.say("切到周视图", "APPEND", "computer", 2, goal="日历中切到周视图")
+        old.state = "verified"
+        old.deadline = 0
+        await self.say("改成月视图", "APPEND", "computer", 3, goal="日历中切到月视图")
+        self.assertIs(self.tasks.goal, old)
+        self.assertEqual(self.commands(), ["start"])
 
     async def test_no_early_typing_or_external_submission(self):
         self.model.return_value = dict(content='{"action":"computer","goal":"输入文字并提交"}')

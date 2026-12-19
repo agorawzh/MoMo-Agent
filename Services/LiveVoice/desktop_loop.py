@@ -55,6 +55,12 @@ class Turn:
     dictation: str | None = None
     wrote_body: bool = False
     editor_before: str = ""
+    operations_only: bool = False
+    stalled_batches: int = 0
+    stop_reason: str = ""
+    interrupted_command: str = ""
+    input_sent: bool = False
+    decision_frame: str = ""
     deciding: threading.Event = field(default_factory=threading.Event)
 
 

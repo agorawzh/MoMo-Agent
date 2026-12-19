@@ -39,6 +39,7 @@ class Snapshot:
     confidence: float | None = None
     plan: dict | None = None
     local_reason: str | None = None
+    outcome: str | None = None
     command: str | None = None
 
 
@@ -166,8 +167,8 @@ class IntentShadow:
             plan = snapshot.plan or {}
             self.journal.event("dive_decision", turn=snapshot.turn, revision=revision,
                                action=plan.get("action"), granted=bool(plan.get("_grant")),
-                               reason="stale_revision" if stale else snapshot.local_reason,
-                               source_kind=source, choice=effective, admitted=candidate)
+                               reason="stale_revision" if stale else snapshot.local_reason or snapshot.outcome or effective.lower(),
+                               source_kind=source, choice=effective, admitted=candidate or snapshot.outcome == "revised")
         self.journal.event("intent_shadow", turn=snapshot.turn, speech_epoch=snapshot.epoch,
                            window=snapshot.window, revision=revision, final=snapshot.final,
                            choice=choice, effective=effective, source=source, stale=stale,

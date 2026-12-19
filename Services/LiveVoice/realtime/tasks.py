@@ -21,6 +21,7 @@ class Proposal:
 class Receipt:
     state: str
     message: str
+    reason: str = ""
 
 
 @dataclass
@@ -30,6 +31,9 @@ class Goal:
     request: str
     deadline: float
     id: str = field(default_factory=lambda: str(uuid.uuid4()))
+    task_id: str = field(default_factory=lambda: str(uuid.uuid4()))
+    stalled_batches: int = 0
+    interrupted_command: str = ""
     revision: int = 1
     state: str = "running"
     receipt: Receipt | None = None
@@ -91,6 +95,8 @@ class CallTasks(FrameProcessor):
     def begin(self, turn, epoch):
         if self.closed or self.scope == (turn, epoch):
             return
+        if self.dive and self.scope and (turn, epoch) < self.scope:
+            return
         if self.dive and self.goal and self.goal.plan["app"] and self.goal.state == "running":
             self.stop("unconfirmed")
         self.scope = (turn, epoch)
@@ -124,7 +130,8 @@ class CallTasks(FrameProcessor):
             self.latest = None
 
     def record(self, goal):
-        self.journal.event("call_task", goal=goal.id, revision=goal.revision,
+        self.journal.event("call_task", goal=goal.id, task_id=goal.task_id, revision=goal.revision,
+                           reason=goal.receipt.reason if goal.receipt else None,
                            turn=goal.origin[0], speech_epoch=goal.origin[1], state=goal.state)
 
     def stop(self, reason="cancelled"):
@@ -144,12 +151,15 @@ class CallTasks(FrameProcessor):
             goal.worker.cancel()
             self.retiring.add(goal.worker)
             goal.worker.add_done_callback(self.retiring.discard)
+        elif self.dive and goal and reason in ("cancelled", "revoked"):
+            self.goal = None
 
     def update(self, snapshot, choice):
         """Apply recognition and semantic events synchronously, before scheduling I/O."""
         if self.closed or (snapshot.turn, snapshot.epoch) != self.scope:
             return False
         if choice is None:
+            snapshot.outcome = None
             proposed = self.resolve(snapshot.text) if snapshot.valid else None
             repeated = proposed and proposed == self.proposal
             if not repeated:
@@ -168,6 +178,7 @@ class CallTasks(FrameProcessor):
                 self.stop("superseded")
             return False
         if self.latest is not snapshot:
+            snapshot.outcome = "stale_revision"
             return False
         if snapshot.local_reason:
             if snapshot.final and self.goal and self.goal.origin == self.scope and self.goal.plan["app"]:
@@ -182,11 +193,19 @@ class CallTasks(FrameProcessor):
             return False
         goal, proposal = self.goal, self.proposal
         plan = None
+        follow_up = False
         if self.dive:
             plan = self.dive.plan(snapshot, choice)
             if not plan:
-                if snapshot.final and not self.dive.draft and snapshot.valid and (snapshot.plan or {}).get("_grant") and (
-                        choice == "WAIT" or (snapshot.plan or {}).get("action") == "clarify"):
+                decision = snapshot.plan or {}
+                if choice in ("WAIT", "CHAT"):
+                    snapshot.outcome = "incomplete" if choice == "WAIT" else "ignored"
+                elif not decision.get("_grant"):
+                    snapshot.outcome = "grant_missing"
+                else:
+                    snapshot.outcome = "intent_conflict"
+                if (snapshot.final and not self.dive.draft and snapshot.valid and decision.get("_grant")
+                        and (choice == "WAIT" or decision.get("action") == "clarify")):
                     self.dive.pending = snapshot.text
                     self.dive.pending_since = time.monotonic()
                 if (snapshot.final and goal and goal.origin == self.scope and goal.plan["app"]):
@@ -196,10 +215,13 @@ class CallTasks(FrameProcessor):
                 choice = "START"
             if plan["action"] == "dictation":
                 if goal and goal.state == "running":
+                    snapshot.outcome = "busy"
                     return False
+                follow_up = bool(goal and goal.state == "verified" and goal.plan["revision"] == plan["revision"])
                 choice = "START"
             if goal and goal.state == "running":
                 if goal.plan["action"] == "dictation":
+                    snapshot.outcome = "busy"
                     return False
                 if goal.plan["revision"] != plan["revision"]:
                     self.stop("revoked")
@@ -208,14 +230,16 @@ class CallTasks(FrameProcessor):
                     return False
                 choice = "STEER" if plan["action"] == "steer" or goal.origin == self.scope else choice
             elif choice in ("APPEND", "STEER"):
-                # A completed Mac goal no longer accepts steer. Only a newly
-                # confirmed, distinct request may follow a verified step.
-                if not (goal and goal.state == "verified" and snapshot.final
-                        and goal.origin != self.scope and plan["revision"] == goal.plan["revision"]
-                        and plan["text"] != goal.plan["text"] and not plan["delivery"]
-                        and not goal.plan["delivery"] and plan["action"] != "steer"):
+                if not self.dive.can_continue(goal, snapshot, plan):
+                    snapshot.outcome = "cannot_continue"
                     return False
+                follow_up = True
+                if goal.state == "interrupted":
+                    plan["recover"] = goal.summary()
                 choice = "START"
+            if follow_up and (time.monotonic() >= goal.deadline or goal.stalled_batches >= 60):
+                snapshot.outcome = "expired"
+                return False
         if choice in ("WAIT", "CHAT"):
             return False
         same = goal and proposal and goal.key == proposal.key
@@ -238,6 +262,7 @@ class CallTasks(FrameProcessor):
                 if goal.invalidate:
                     goal.invalidate()
             if changed:
+                snapshot.outcome = "revised"
                 self.record(goal)
             return False
         if choice != "START" or not proposal or not proposal.admissible or self.reported:
@@ -258,8 +283,16 @@ class CallTasks(FrameProcessor):
             self.dive.pending = ""
             if plan["action"] == "dictation":
                 self.dive.clear()
-        self.goal = Goal(proposal.key, self.scope, snapshot.text, time.monotonic() + self.budget, plan=plan)
+        deadline = goal.deadline if follow_up else time.monotonic() + self.budget
+        self.goal = Goal(proposal.key, self.scope, snapshot.text, deadline, plan=plan)
+        if follow_up:
+            self.goal.task_id = goal.task_id
+            self.goal.revision = goal.revision + 1
+            self.goal.stalled_batches = goal.stalled_batches
+            if plan.get("recover"):
+                self.goal.interrupted_command = goal.interrupted_command
         self.record(self.goal)
+        snapshot.outcome = "dispatch"
         self.goal.worker = asyncio.create_task(self.run_step(self.goal))
         return True
 
