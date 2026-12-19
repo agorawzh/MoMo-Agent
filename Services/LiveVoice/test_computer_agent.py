@@ -69,6 +69,95 @@ class ComputerAgentTests(unittest.TestCase):
         self.assertEqual([(c.args[1]["text"], c.args[1].get("element")) for c in self.calls.mac.call_args_list[1:]],
                          [("click 21,12", 1), ("type 文字", 14)])
 
+    def dictation_turn(self, body="今天完成联调"):
+        turn = desktop_loop.Turn("op", live=True, operations_only=True, dictation=body, goal="已选文档")
+        turn.ready.set()
+        return turn
+
+    @staticmethod
+    def editor_reply(text):
+        return dict(content=json.dumps(dict(target=True, text=text)))
+
+    def test_lost_type_receipt_recovers_by_poll_and_verifies_once(self):
+        turn = self.dictation_turn()
+        self.calls.mac.side_effect = [
+            self.editor("a", "text_area"),
+            OSError("lost type reply"),
+            self.editor("b", "text_area", element_method="ax_insert"),
+            dict(status="decide", frame="c", context="Before finishing", jpeg="img", focus="text_area"),
+            dict(status="finished"),
+        ]
+        with patch("computer_agent.model", side_effect=[self.editor_reply(""), self.editor_reply("今天完成联调")]):
+            list(computer_agent.run(self.calls, None, self.call, turn, {}, "start"))
+        requests = [c.args[1] for c in self.calls.mac.call_args_list]
+        self.assertEqual([r["command"] for r in requests], ["start", "step", "poll", "step", "step"])
+        self.assertEqual(sum(r.get("text", "").startswith("type ") for r in requests), 1)
+        self.assertEqual(requests[1]["goal"], turn.operation)
+        self.assertEqual(requests[2]["goal"], requests[1]["goal"])
+        self.assertTrue(turn.verified)
+        methods = [c.kwargs["method"] for c in self.calls.journal.return_value.event.call_args_list
+                   if c.args[0] == "element_result"]
+        self.assertEqual(methods, ["ax_insert"])
+
+    def test_deadline_after_type_cancels_without_success_or_replay(self):
+        turn = self.dictation_turn()
+        clock = Mock()
+        clock.monotonic.return_value = 1
+
+        def exchange(path, request):
+            if len(self.calls.mac.call_args_list) == 1:
+                return self.editor("a", "text_area")
+            if request.get("text", "").startswith("type "):
+                clock.monotonic.return_value = 100
+                return dict(status="working")
+            return dict(status="cancelled")
+
+        self.calls.mac.side_effect = exchange
+        with patch("computer_agent.time", clock), patch("computer_agent.model", return_value=self.editor_reply("")):
+            list(computer_agent.run(self.calls, None, self.call, turn, {}, "start", deadline=91))
+        requests = [c.args[1] for c in self.calls.mac.call_args_list]
+        self.assertEqual([r["command"] for r in requests], ["start", "step", "cancel"])
+        self.assertEqual(sum(r.get("text", "").startswith("type ") for r in requests), 1)
+        self.assertEqual(turn.status, "interrupted")
+        self.assertFalse(turn.verified)
+
+    def test_readback_mismatch_never_reports_success_or_types_again(self):
+        turn = self.dictation_turn()
+        self.calls.mac.side_effect = [
+            self.editor("a", "text_area"),
+            self.editor("b", "text_area", element_method="ax_insert"),
+            dict(status="decide", frame="c", context="Before finishing", jpeg="img", focus="text_area"),
+            dict(status="finished", answer="已写入。"),
+        ]
+        with patch("computer_agent.model", side_effect=[
+            self.editor_reply(""),
+            self.editor_reply("今天完成联调但还有额外内容"),
+        ]):
+            list(computer_agent.run(self.calls, None, self.call, turn, {}, "start"))
+        requests = [c.args[1] for c in self.calls.mac.call_args_list]
+        self.assertEqual(sum(r.get("text", "").startswith("type ") for r in requests), 1)
+        self.assertEqual(turn.status, "unverified")
+        self.assertFalse(turn.verified)
+
+    def test_recovery_poll_failure_marks_unknown_without_type_retry(self):
+        turn = self.dictation_turn()
+        self.calls.mac.side_effect = [
+            self.editor("a", "text_area"),
+            OSError("lost type reply"),
+            OSError("poll unavailable"),
+            dict(status="cancelled"),
+        ]
+        with patch("computer_agent.model", return_value=self.editor_reply("")):
+            spoken = list(computer_agent.run(self.calls, None, self.call, turn, {}, "start"))
+        requests = [c.args[1] for c in self.calls.mac.call_args_list]
+        self.assertEqual([r["command"] for r in requests], ["start", "step", "poll", "interrupt"])
+        self.assertEqual(sum(r.get("text", "").startswith("type ") for r in requests), 1)
+        self.assertEqual(requests[1]["goal"], turn.operation)
+        self.assertEqual(requests[2]["goal"], requests[1]["goal"])
+        self.assertEqual(turn.status, "interrupted")
+        self.assertFalse(turn.verified)
+        self.assertIn("没确认操作结果", spoken[-1])
+
     def setUp(self):
         self.call = str(uuid.uuid4())
         self.turn = desktop_loop.Turn(str(uuid.uuid4()), revision=str(uuid.uuid4()), goal="打开计算器", computer=True)

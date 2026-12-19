@@ -24,6 +24,10 @@ from pipecat.workers.runner import WorkerRunner
 from .events import AudioClock, SpeechTurn
 
 
+class FinalConsumerError(RuntimeError):
+    """The Pipecat consumer cannot safely accept further turns."""
+
+
 class ExternalTurns(LLMUserAggregator):
     async def process_frame(self, frame, direction):
         await super().process_frame(frame, direction)
@@ -99,6 +103,8 @@ class VoicePipeline:
         self.audio_start = None
         self.speech_end = None
         self.final_timeout = None
+        self.consumption_timeout = 1.5
+        self.runner_task = None
         self.late_turns = {}
         self.operations_only = bool(tasks and tasks.dive)
         processors = [tasks] if tasks else []
@@ -218,12 +224,32 @@ class VoicePipeline:
         if self.final_timeout:
             self.final_timeout.cancel()
             self.final_timeout = None
-        if self.tasks.dive.draft:
-            self.tasks.dive.draft.frozen = True
-        if self.tasks.goal and self.tasks.goal.origin == self.tasks.scope:
-            self.tasks.stop("missing_final")
-        self.tasks.sealed = True
+        self.tasks.invalidate_final("missing_final")
         self.tasks.journal.event("dive_incomplete", turn=self.turn.turn_id, reason="missing_final")
+
+    async def consume_final(self, frame):
+        ack = asyncio.get_running_loop().create_future()
+        self.tasks.consuming = (frame, ack)
+        try:
+            await self.worker.queue_frame(frame)
+            waiters = {ack}
+            if self.runner_task:
+                waiters.add(self.runner_task)
+            done, _ = await asyncio.wait(waiters, timeout=self.consumption_timeout,
+                                         return_when=asyncio.FIRST_COMPLETED)
+            if ack in done:
+                return
+            ack.cancel()
+            exited = self.worker.has_finished() or self.tasks.closed or self.runner_task in done
+            reason = "consumer_exited" if exited else "consumer_timeout"
+            self.tasks.invalidate_final(reason)
+            self.tasks.journal.event("dive_incomplete", turn=frame.result["turn_id"],
+                                     speech_epoch=frame.result["speech_epoch"], reason=reason)
+            if exited or self.worker.started_at is None:
+                raise FinalConsumerError(reason)
+        finally:
+            self.tasks.consuming = None
+            ack.cancel()
 
     async def handle(self, event):
         if event["seq"] <= self.last_seq:
@@ -309,15 +335,12 @@ class VoicePipeline:
             final = self.turn.committed_snapshot() if self.operations_only else self.turn.segments[max(self.turn.segments)]
             if final["sentence_text"].strip():
                 self.record("user", final["sentence_text"], final["speech_epoch_start_ms"], self.speech_end)
+                frame = self.clock.frame(final, self.user)
                 if not self.operations_only:
                     self.committed_epoch = self.epoch
-                else:
-                    # A subsequent speech.start must not retire this final before the
-                    # processor has stored it. Model and Mac I/O run independently.
-                    self.tasks.consumed.clear()
-                await self.worker.queue_frame(self.clock.frame(final, self.user))
-                if self.operations_only:
-                    await asyncio.wait_for(self.tasks.consumed.wait(), 1.5)
+                    await self.worker.queue_frame(frame)
+                elif not self.tasks.sealed:
+                    await self.consume_final(frame)
             elif not self.operations_only:
                 await self.worker.queue_frame(UserStoppedSpeakingFrame())
 
@@ -330,7 +353,7 @@ class VoicePipeline:
     async def run(self):
         runner = WorkerRunner(handle_sigint=False)
         await runner.add_workers(self.worker)
-        task = asyncio.create_task(runner.run())
+        task = self.runner_task = asyncio.create_task(runner.run())
         joining = asyncio.create_task(self.wait_for_phone())
         try:
             async for message in self.ws:
