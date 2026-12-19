@@ -15,6 +15,80 @@ from PIL import Image
 
 
 class ComputerAgentTests(unittest.TestCase):
+    def test_uncertain_control_never_speaks_machine_codes(self):
+        self.calls.mac.side_effect = [dict(status="failed", element_method="uncertain"), dict(status="cancelled")]
+        heard = list(computer_agent.run(self.calls, None, self.call, self.turn, {}, "start"))
+        self.assertNotIn("outcome_unknown", str(heard))
+        self.assertIn("确认", heard[-1])
+        self.assertEqual(self.turn.stop_reason, "outcome_unknown")
+
+    @patch("computer_agent.model")
+    def test_dynamic_page_is_verified_before_another_toggle(self, model):
+        self.turn.live = True
+        self.turn.ready.set()
+        frames = [dict(status="decide", frame=f"f{i}", jpeg=f"image{i}", system="test",
+                       context="screen", focus="other") for i in range(4)]
+        frames[2].update(rejected_before_execution=True, comparison_frame="f1", dispatched=False,
+                         reason="frame_changed", stage="preflight", retryable=True)
+        frames[3].update(context="Before finishing, look carefully at this new screenshot", comparison_frame="f2")
+        self.calls.mac.side_effect = frames + [dict(status="finished")]
+        def click(point):
+            return {"tool_calls": [{"function": {"name": "computer", "arguments": {"commands": "click " + point}}}]}
+        model.side_effect = [click("101,200"), click("501,321")] + [
+            {"content": '{"verified":true,"answer":"已播放"}'}] * 2
+        list(computer_agent.run(self.calls, None, self.call, self.turn, {}, "start"))
+        steps = [c.args[1]["text"] for c in self.calls.mac.call_args_list if c.args[1]["command"] == "step"]
+        self.assertEqual(steps, ["click 101,200", "click 501,321", "done 已播放", "done 已播放"])
+        for call in model.call_args_list[-2:]:
+            self.assertNotIn("tools", call.kwargs)
+            self.assertEqual(sum(p["type"] == "image_url" for p in call.args[1][1]["content"]), 2)
+        self.assertTrue(self.turn.verified)
+
+    def test_done_summary_cannot_become_a_second_mac_command(self):
+        for text in ("done\n已打开新标签页", "done\npress return", "done 已完成\nclick 20,40"):
+            response = {"tool_calls": [{"function": {"name": "computer", "arguments": {"commands": text}}}]}
+            result = computer_agent.parse_commands(response)
+            self.assertEqual(result.splitlines(), [" ".join(text.split())])
+
+    def test_run_never_replays_input_when_rejection_evidence_conflicts(self):
+        allowed = dict(stage="preflight", reason="focus_changed", retryable=True, dispatched=False)
+        for proof, count in [
+            ({}, 2), (allowed, 2), (dict(allowed, reason="authorization", retryable=False), 1),
+            (dict(allowed, reason="outcome_unknown", stage="execution", dispatched=True), 1),
+            (dict(allowed, retryable=False), 1), (dict(allowed, dispatched=True), 1),
+        ]:
+            with self.subTest(proof=proof):
+                calls = Mock()
+                turn = desktop_loop.Turn("op", live=True, goal="编辑", operations_only=True)
+                turn.ready.set()
+                calls.mac.side_effect = [self.editor("a", "text_area"),
+                    self.editor("b", "text_area", rejected_before_execution=True, **proof), dict(status="failed")]
+                with patch("computer_agent.commands", return_value="type 测试"):
+                    list(computer_agent.run(calls, None, self.call, turn, {}, "start"))
+                self.assertEqual(sum(c.args[1].get("text") == "type 测试" for c in calls.mac.call_args_list), count)
+
+    def test_mac_failure_preserves_reason_without_leaking_answer_or_replaying(self):
+        self.turn.live = True
+        self.turn.ready.set()
+        self.calls.mac.side_effect = [self.editor("a"), dict(status="failed", reason="foreground_changed",
+            stage="preflight", dispatched=False, answer="private document title")]
+        with patch("computer_agent.commands", return_value="click 21,12"):
+            list(computer_agent.run(self.calls, None, self.call, self.turn, {}, "start"))
+        self.assertEqual(self.turn.stop_reason, "foreground_changed")
+        self.assertEqual(self.calls.mac.call_count, 2)
+        events = self.calls.journal.return_value.event.call_args_list
+        self.assertIn("foreground_changed", str(events))
+        self.assertNotIn("private document title", str(events))
+
+    def test_only_explicit_preflight_rejection_allows_replanning(self):
+        event = dict(status="decide", reason="target_changed", stage="preflight", dispatched=False,
+                     retryable=True, rejected_before_execution=True)
+        self.assertTrue(computer_agent.desktop_receipt(event)["retryable"])
+        for update in [dict(dispatched=True), dict(dispatched=None), dict(status="failed"),
+                       dict(rejected_before_execution=False), dict(stage="execution")]:
+            self.assertFalse(computer_agent.desktop_receipt({**event, **update})["retryable"])
+        self.assertEqual(computer_agent.desktop_receipt(dict(reason="private text")), {})
+
     @staticmethod
     def editor(frame, focus="other", *, number=14, **extra):
         controls = [dict(n=n, role="AXButton", x=20*n, y=10, w=14, h=10) for n in range(1, 14)]

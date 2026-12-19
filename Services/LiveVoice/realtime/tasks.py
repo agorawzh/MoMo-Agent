@@ -38,7 +38,7 @@ class Goal:
     state: str = "running"
     receipt: Receipt | None = None
     updates: dict = field(default_factory=dict)
-    worker: asyncio.Task | None = None
+    worker: asyncio.Future | None = None
     plan: dict | None = None
     invalidate: Callable | None = None
 
@@ -74,6 +74,7 @@ class CallTasks(FrameProcessor):
         self.resolve = resolve
         self.execute = execute
         self.dive = dive
+        self.tools = None
         if dive:
             self.intent.streaming = True
             self.intent.interpret = lambda snapshot: dive.interpret(snapshot, self.goal)
@@ -86,6 +87,8 @@ class CallTasks(FrameProcessor):
         self.reported = self.sealed = self.closed = False
         self.related = False
         self.retiring = set()
+        # Local to this call and grant. Pipecat call IDs change across turns.
+        self.uncertain = set()
         self.waiting = None
         self.waiting_timer = None
         self.consuming = None
@@ -102,9 +105,9 @@ class CallTasks(FrameProcessor):
         self.waiting_timer.cancel()
         self.waiting_timer = None
         self.disposition(snapshot, state)
-        self.dive.history.pop((snapshot.turn, snapshot.epoch), None)
         if state in ("merged", "replaced"):
             return
+        self.dive.context.set_messages([])
         # begin() may have copied this context before the new transcript
         # arrived. Invalidate its derivative predictions, not archived speech.
         self.intent.previous = ""
@@ -146,6 +149,9 @@ class CallTasks(FrameProcessor):
                     if not ack.done() and self.scope == (frame.result["turn_id"], frame.result["speech_epoch"]):
                         self.intent.observe(frame.result)
                         ack.set_result(None)
+                        if not self.sealed and not self.dive.draft and self.latest and self.latest.valid:
+                            await self.push_frame(frame, direction)
+                return
             elif not self.final_seen or frame.result["asr_final"] or (
                     self.dive and frame.result.get("before_eos") and not self.sealed):
                 self.intent.observe(frame.result)
@@ -164,6 +170,12 @@ class CallTasks(FrameProcessor):
             self.goal.plan["stream"] = None
         if self.dive:
             self.hold_final()
+            # A failed operation has no authority over another utterance.
+            # Only a verified result or a repeat with a fresh-page check can be continued.
+            previous = self.goal
+            if previous and previous.state not in ("running", "verified") and not (
+                    previous.state == "interrupted" and previous.receipt and previous.receipt.reason == "repeat"):
+                self.goal = None
         self.scope = (turn, epoch)
         self.final_seen = False
         self.latest = self.proposal = None
@@ -246,9 +258,15 @@ class CallTasks(FrameProcessor):
             self.record(goal)
             if goal.invalidate:
                 goal.invalidate()
-            goal.worker.cancel()
-            self.retiring.add(goal.worker)
-            goal.worker.add_done_callback(self.retiring.discard)
+            if self.tools:
+                if not goal.worker.done():
+                    goal.worker.set_result(None)
+                retiring = self.create_task(self.tools.cancel_function_call(goal.id, reason=reason))
+            else:
+                goal.worker.cancel()
+                retiring = goal.worker
+            self.retiring.add(retiring)
+            retiring.add_done_callback(self.retiring.discard)
         elif self.dive and goal and reason in ("cancelled", "revoked"):
             self.goal = None
 
@@ -270,6 +288,7 @@ class CallTasks(FrameProcessor):
             self.latest = snapshot
             if self.dive and not self.sealed:
                 if snapshot.deadline is None:
+                    snapshot.history = tuple(self.dive.context.get_messages()[-10:])
                     snapshot.deadline = snapshot.received + self.budget
                     if self.waiting:
                         snapshot.prior_revision = self.waiting.revision
@@ -300,7 +319,7 @@ class CallTasks(FrameProcessor):
         plan = None
         follow_up = False
         if self.dive:
-            failure = snapshot.grant_error or snapshot.jev_error or snapshot.model_error
+            failure = snapshot.grant_error or snapshot.model_error
             if failure or time.monotonic() >= snapshot.deadline:
                 snapshot.outcome = failure or "expired"
                 if snapshot.grant_error in ("grant_changed", "grant_denied"):
@@ -320,9 +339,14 @@ class CallTasks(FrameProcessor):
                 if (snapshot.final and not self.waiting and not self.dive.draft and snapshot.valid and decision.get("_grant")
                         and (choice == "WAIT" or decision.get("action") == "clarify")):
                     self.dive.pending_revision = decision["_grant"]
-                    self.dive.pending = snapshot.text
+                    self.dive.pending = (self.dive.pending + snapshot.text)[-512:]
                     self.dive.pending_since = time.monotonic()
                 if snapshot.final and goal and goal.provisional:
+                    self.stop("unconfirmed")
+                return False
+            if self.operation_keys(plan, snapshot.text) & self.uncertain:
+                snapshot.outcome = "outcome_unknown"
+                if goal and goal.provisional:
                     self.stop("unconfirmed")
                 return False
             if goal and goal.provisional:
@@ -378,15 +402,18 @@ class CallTasks(FrameProcessor):
                     choice = "START"
                 else:
                     self.finish_waiting("replaced")
-            if self.dive.pending and not goal and choice == "APPEND":
+            # Completing a fragment or replacing a finished navigation is
+            # a fresh operation. Never replay a write as a continuation.
+            if self.dive.pending and choice == "APPEND" and not plan["delivery"]:
                 choice = "START"
-            if (goal and goal.state in ("unconfirmed", "missing_final") and goal.origin != self.scope
-                    and choice == "STEER" and goal.plan["revision"] == plan["revision"]
-                    and not plan["delivery"] and plan.get("stream") and plan["stream"].mode == "navigate"
-                    and goal.summary() != plan["text"]):
-                # Correcting an abandoned partial needs a fresh operation.
-                # Never resume the interrupted goal or inherit a pending write.
+            if choice == "STEER" and (not goal or goal.state != "running"):
+                # Only a self-contained navigation may replace an abandoned prefix.
+                if (snapshot.plan.get("stream") != "navigate" or plan["delivery"] or
+                        (snapshot.final and snapshot.plan.get("literal"))):
+                    snapshot.outcome = "missing_active_goal"
+                    return False
                 choice = "START"
+                plan["action"] = "computer"
             if plan["action"] == "dictation":
                 if goal and goal.state == "running":
                     snapshot.outcome = "busy"
@@ -453,6 +480,7 @@ class CallTasks(FrameProcessor):
             self.stop("superseded")
             if not self.dive or not snapshot.final:
                 return False
+            self.sealed = False
         if self.retiring and not self.dive:
             return False
         self.related = True
@@ -471,7 +499,11 @@ class CallTasks(FrameProcessor):
                 self.goal.interrupted_command = goal.interrupted_command
         self.record(self.goal)
         snapshot.outcome = "dispatch"
-        self.goal.worker = asyncio.create_task(self.run_step(self.goal))
+        if self.dive:
+            self.goal.worker = asyncio.get_running_loop().create_future()
+            self.create_task(self.tools.submit(self.goal))
+        else:
+            self.goal.worker = asyncio.create_task(self.run_step(self.goal))
         return True
 
     async def run_step(self, goal):
@@ -484,9 +516,27 @@ class CallTasks(FrameProcessor):
             receipt = Receipt("expired", "任务已超时，结果尚未核实。")
         except (OSError, ValueError, KeyError, TypeError):
             receipt = Receipt("unverified", "暂时无法核实这次操作的结果。")
+        self.settle(goal, receipt)
+
+    @staticmethod
+    def operation_keys(plan, speech):
+        text = plan["text"].split("\n本轮原话：", 1)[0].removeprefix("任务：")
+        return {(plan["revision"], key) for phrase in (text, speech)
+                if (key := phrase.strip(" ，。！？,.!?").casefold())}
+
+    def settle(self, goal, receipt):
+        if self.dive and not goal.worker.done():
+            goal.worker.set_result(None)
         if not self.closed and self.goal is goal and goal.state == "running":
             goal.receipt = receipt
             goal.state = receipt.state
+            if self.dive:
+                if receipt.reason in ("outcome_unknown", "unknown", "contact_lost", "deadline",
+                                      "function_call_timed_out", "function_call_failed"):
+                    self.uncertain.update(self.operation_keys(goal.plan, goal.request))
+                    for speech in goal.updates.values():
+                        self.uncertain.update(self.operation_keys(goal.plan, speech))
+                self.dive.remember_result(goal)
             self.record(goal)
         else:
             self.journal.event("late_receipt", goal=goal.id, state=receipt.state)

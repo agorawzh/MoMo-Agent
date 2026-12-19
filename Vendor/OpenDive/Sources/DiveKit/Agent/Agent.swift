@@ -104,9 +104,19 @@ struct StepBudget {
     public var captureFrame: @MainActor (CGDirectDisplayID, pid_t?) async throws -> Frame = {
         try await ScreenCapture.capture(display: $0, application: $1)
     }
-    public enum BatchCheck {
-        case allow, deny, refresh(Frame), bound(ElementBinding)
+    /// Stable, content-free reasons. Never persist command text or AX labels in diagnostics.
+    public enum Issue: String, Sendable {
+        case authorization, invalid_command, invalid_batch, verification_only, display_changed
+        case foreground_changed, capture_failed, frame_changed, binding_changed, target_changed
+        case secure_input, focus_changed, search_changed, paste_changed, stale_frame, step_limit
+        case outcome_unknown, action_failed, agent_failed
     }
+    public enum BatchCheck {
+        case allow, deny(Issue), refresh(Frame, Issue), bound(ElementBinding)
+    }
+    public private(set) var lastIssue: Issue?
+    public private(set) var reachedExecutor = false
+
     public var isAuthorized: () -> Bool = { true }
     public var authorizeBatch: ((Frame, [String]) async -> BatchCheck)?
     public var onTakeover: (() -> Void)?
@@ -462,6 +472,8 @@ struct StepBudget {
         defer { receiver.cancel() }
         var frame: Frame? { didSet { currentFrame = frame; state.observed() } }
         var refreshes = 0
+        lastIssue = nil
+        reachedExecutor = false
         rejectedBeforeExecution = false
         var step = 0, nudges = 0, connected = false, invalidFrames = 0
         var budget = StepBudget()
@@ -591,6 +603,8 @@ struct StepBudget {
                 emit(gen, .said(speech))
 
             case .toolCall(let id, let commands, let observationID):
+                lastIssue = nil
+                reachedExecutor = false
                 guard !state.cancelled.contains(id) else { continue }
                 if state.awaitingSpeech {
                     let pause = "Paused for new speech. Do not retry. Wait for the user."
@@ -612,6 +626,7 @@ struct StepBudget {
                 log.event("reply", ["step": step, "commands": commands, "speech": speech])
                 speech = ""
                 guard budget.admit(limit: settings.maxSteps) else {
+                    lastIssue = .step_limit
                     return fail(gen, settings.renewStepsOnProgress
                                 ? "连续 \(settings.maxSteps) 步未检测到进展，已停止操作。"
                                 : "Stopped after \(settings.maxSteps) steps.")
@@ -634,20 +649,25 @@ struct StepBudget {
                     invalidFrames = 0
                     state.receivedReply()
                 }
-                if invalidFrames >= 3 { return fail(gen, "Three outdated or missing screenshot IDs. No action taken on those calls.") }
+                if invalidFrames >= 3 { lastIssue = .stale_frame; return fail(gen, "Three outdated or missing screenshot IDs. No action taken on those calls.") }
                 if !state.sameIntent(issued) { continue }
                 if validObservation {
                     let lines = Self.lines(commands).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
-                    guard (1...8).contains(lines.count), isAuthorized() else { return fail(gen, "操作指令无效或共享授权已结束") }
+                    guard (1...8).contains(lines.count), isAuthorized() else {
+                        lastIssue = isAuthorized() ? .invalid_batch : .authorization
+                        return fail(gen, "操作指令无效或共享授权已结束")
+                    }
                     var binding: ElementBinding?
                     if let authorizeBatch {
                         let check = await authorizeBatch(current, lines)
                         guard isCurrent(gen), !Task.isCancelled, isAuthorized() else { return }
                         guard state.accepts(issued) else { continue }
                         switch check {
-                        case .deny:
-                            return fail(gen, "前台窗口、显示器或操作权限已变化，已停止")
-                        case .refresh(let fresh):
+                        case .deny(let reason):
+                            lastIssue = reason
+                            return fail(gen, "操作条件不满足，已停止（\(reason.rawValue)）")
+                        case .refresh(let fresh, let reason):
+                            lastIssue = reason
                             guard refreshes < 2 else { return fail(gen, "页面持续变化，暂时无法安全操作") }
                             refreshes += 1
                             await fresh.prepareJPEG()
@@ -656,7 +676,7 @@ struct StepBudget {
                             frame = fresh
                             rejectedBeforeExecution = true
                             waitingForModel = true
-                            live.respond(id: id, output: "Previous batch rejected before execution. Re-evaluate the current screen.\n" + describe(fresh), frame: fresh.jpeg)
+                            live.respond(id: id, output: "Previous batch rejected before execution (\(reason.rawValue)). Re-evaluate the current screen. Use one valid command.\n" + describe(fresh), frame: fresh.jpeg)
                             continue
                         case .bound(let control): binding = control
                         case .allow: break
@@ -665,6 +685,7 @@ struct StepBudget {
                         rejectedBeforeExecution = false
                     }
                     executor.userInterrupted = false
+                    reachedExecutor = true
                     let number = step
                     log.event("dispatch", ["step": step, "ageMs": Int((ProcessInfo.processInfo.systemUptime - current.capturedAt) * 1000)])
                     let action = Task { [binding] in
@@ -674,7 +695,9 @@ struct StepBudget {
                     batch = await action.value
                     state.batch = nil
                     guard isCurrent(gen), !Task.isCancelled else { return }
+                    if batch.failed { lastIssue = .action_failed }
                     if batch.uncertainElementAction {
+                        lastIssue = .outcome_unknown
                         return fail(gen, "未能确认控件操作结果，已停止。请检查当前画面。")
                     }
                     lastEvent = Date()

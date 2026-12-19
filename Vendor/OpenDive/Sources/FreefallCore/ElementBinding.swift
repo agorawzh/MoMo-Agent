@@ -1,6 +1,22 @@
 import AppKit
 
 extension AXNode {
+    /// Web editors may advertise a writable selection without dispatching
+    /// the DOM input events the page requires. Decide before any AX write.
+    var inWebContent: Bool {
+        var cursor = parent
+        for _ in 0..<24 {
+            guard let node = cursor, node.pid == pid else { break }
+            AXUIElementSetMessagingTimeout(node.element, 0.04)
+            switch node.role {
+            case "AXWebArea": return true
+            case "AXWindow", "AXApplication": return false
+            default: cursor = node.parent
+            }
+        }
+        return false
+    }
+
     public var selectedRange: NSRange? {
         guard let raw = attr(kAXSelectedTextRangeAttribute), CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
         var range = CFRange()
@@ -119,7 +135,7 @@ public struct ElementBinding: @unchecked Sendable {
             if let text {
                 guard point == nil, focused else { return .stale }
                 guard let selection else { return .stale }
-                guard node.isSettable(kAXSelectedTextAttribute) else { return .unsupported }
+                guard node.isSettable(kAXSelectedTextAttribute), !node.inWebContent else { return .unsupported }
                 guard let count = node.attr(kAXNumberOfCharactersAttribute) as? Int, (0...32768).contains(count),
                       let value = node.attr(kAXValueAttribute) as? String, value.utf16.count == count,
                       let edit = AXEdit(value: value, selection: selection, inserting: text) else { return .stale }

@@ -58,6 +58,9 @@ class StreamActionTests(unittest.IsolatedAsyncioTestCase):
         self.fixture.enterContext = self.enterContext
         self.fixture.setUp()
 
+    async def asyncSetUp(self):
+        await self.fixture.start_worker()
+
     async def stream(self, text, *, choice="START", action="computer", turn=1, window=1,
                      final=False, **fields):
         self.fixture.intent.decide.return_value = choice, .99
@@ -95,10 +98,12 @@ class StreamActionTests(unittest.IsolatedAsyncioTestCase):
     async def test_wait_or_chat_with_navigation_metadata_does_not_start_early(self):
         for choice in ("WAIT", "CHAT"):
             with self.subTest(choice=choice):
-                await self.stream("打开日历", choice=choice, goal="打开日历", stream="navigate")
+                await self.stream("打开日历", choice="START", action="clarify" if choice == "WAIT" else "ignore",
+                                  missing="target", goal="打开日历", stream="navigate")
                 self.assertNotIn("start", self.commands())
                 await self.fixture.tasks.close()
                 self.fixture.setUp()
+                await self.fixture.start_worker()
 
     async def test_rejected_stream_grant_does_not_start(self):
         self.fixture.direct = False
@@ -147,6 +152,7 @@ class StreamActionTests(unittest.IsolatedAsyncioTestCase):
 
         await self.fixture.tasks.close()
         self.fixture.setUp()
+        await self.fixture.start_worker()
         await self.stream("把这句话写进去", goal="在当前文档写入已确认正文", stream="edit")
         self.assertNotIn("start", self.commands())
 
