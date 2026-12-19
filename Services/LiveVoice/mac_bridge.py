@@ -225,6 +225,7 @@ def window_access(data, call, context=None):
         context["computer_control"] = True
         if grant.get("steering") is True:
             context["live_steering"] = True
+            context["stream_actions"] = grant.get("stream_actions") is True
             if isinstance(grant.get("text_result"), dict):
                 context["text_result"] = grant["text_result"]
             if isinstance(grant.get("interrupted_goal"), str):
@@ -290,6 +291,8 @@ def desktop_status(data, call, app=None):
     if access != "shared" or not revision or scope.get("live_steering") is not True:
         return {"direct": False}
     result = {"direct": True, "revision": revision}
+    if scope.get("stream_actions"):
+        result["stream_actions"] = True
     installed = installed_app(app)
     if installed:
         result.update(app=app, installed=installed)
@@ -313,6 +316,18 @@ def computer_step(data, call, body):
     frame = str(uuid.UUID(body["frame"])) if command == "step" else ""
     observation = body.get("observation", "") if command == "start" and scope.get("live_steering") else ""
     reference = {}
+    if "stream_action" in body:
+        method = body["stream_action"]
+        if (command != "step" or not scope.get("stream_actions") or "paste_result" in body
+                or method not in ("open", "scroll", "navigate", "click", "focus", "type", "search", "observe")
+                or text.splitlines() != [text]):
+            return {"status": "stale"}
+        if method == "open":
+            installed = installed_app(text[5:]) if text.startswith("open ") else None
+            if not installed:
+                return {"status": "requires_final"}
+            text = "open " + installed
+        reference["stream_action"] = method
     if "paste_result" in body:
         if (command != "step" or text != "press cmd+v"
                 or (scope.get("text_result") or {}).get("id") != body["paste_result"]):

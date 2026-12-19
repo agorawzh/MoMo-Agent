@@ -17,16 +17,13 @@ from .tasks import Proposal, Receipt
 ERRORS = (OSError, IncompleteRead, ValueError, KeyError, TypeError, IndexError)
 
 
-def named_app(text):
-    # Preserve an explicit first clause as ASR adds the rest of the instruction.
-    if re.search(r"别|不要|取消|算了|改成|换成|停下|能否|[?？吗]", text):
-        return None
-    request = re.sub(r"^(?:嗯|呃|啊|然后|接下来|请|帮我|麻烦|你|给我|再|先|[，,\s]){0,16}打开(?:一下)?\s*",
-                     "", text.strip(), count=1)
-    if request == text.strip():
-        return None
-    app = re.split(r"[，,。！!]|然后|接下来", request, maxsplit=1)[0].strip()
-    return app if re.fullmatch(r"[\w -]{2,48}", app) else None
+def named_app(text, decision):
+    """The model identifies the name. The Mac resolves the actual installation."""
+    app = decision.get("open_app")
+    if (isinstance(app, str) and re.fullmatch(r"[\w -]{2,48}", app)
+            and app.casefold() in text.casefold() and app.casefold() in decision["goal"].casefold()):
+        return app
+    return None
 
 
 class Dive:
@@ -42,10 +39,7 @@ class Dive:
 
     @staticmethod
     def resolve(text):
-        # The name is evidence for stability only. The bridge must independently
-        # confirm the exact installed bundle and a direct grant.
-        app = named_app(text)
-        return Proposal("desktop", evidence=app)
+        return Proposal("desktop")
 
     @staticmethod
     def veto(text):
@@ -152,7 +146,6 @@ class Dive:
             return {}
 
     async def interpret(self, snapshot, goal):
-        app = None if snapshot.command else named_app(snapshot.text)
         running = goal is not None and goal.state == "running"
         tools = dict(computer=True, steer=running, navigation=False, browse=False, resume=False, review=False)
         messages = [{"role": "user", "content": text} for scope, text in self.history.items()
@@ -173,7 +166,7 @@ class Dive:
         check = self.grant_check if snapshot.command else None
         try:
             decision, status = await asyncio.gather(
-                self.extract(snapshot, messages, context, tasks, tools), self.grant(app, snapshot))
+                self.extract(snapshot, messages, context, tasks, tools), self.grant(snapshot=snapshot))
             # The model never owns authorization, even when a lookup failed.
             decision = {k: v for k, v in decision.items() if not k.startswith("_")}
             if not status:
@@ -197,12 +190,7 @@ class Dive:
                 return {}
             if status.get("direct") is True and isinstance(revision, str) and revision:
                 decision["_grant"] = revision
-                if (app and status.get("app") == app and decision.get("action") == "computer"
-                        and app.casefold() in decision["goal"].casefold()):
-                    installed = status.get("installed", app)
-                    if isinstance(installed, str) and re.fullmatch(r"[\w -]{2,80}", installed):
-                        decision["_app"] = app
-                        decision["_installed"] = installed
+                decision["_stream"] = status.get("stream_actions") is True
             return decision
         except ERRORS as error:
             snapshot.model_error = "qwen_invalid"
@@ -225,11 +213,6 @@ class Dive:
                         action="dictation", delivery={}, body=draft.body)
         if action not in ("computer", "steer", "up", "down", "find"):
             return None
-        preview = None
-        if not snapshot.final:
-            preview = decision.get("_app")
-            if not preview or action != "computer" or choice != "START":
-                return None
         delivery = decision.get("delivery", {})
         if action in ("up", "down", "find"):
             # These decisions have no validated goal field.
@@ -244,19 +227,33 @@ class Dive:
             return None
         if re.search(r"朗读|念给我|播报|读给我|语音回答|出声回答", snapshot.text):
             return None
-        if preview:
-            target = "打开" + preview
-            preview = decision["_installed"]
+        stream = None
+        app = None
+        if not snapshot.final:
+            mode = decision.get("stream", "navigate" if action in ("up", "down", "find") else None)
+            if (not decision.get("_stream") or mode not in ("navigate", "edit") or delivery
+                    or self.draft or snapshot.command):
+                return None
+            literal = decision.get("literal")
+            if (not isinstance(literal, str) or not literal.strip() or literal != literal.strip()
+                    or snapshot.text.count(literal) != 1 or any(ord(c) < 32 for c in literal)):
+                if mode == "edit":
+                    return None
+                # Navigation can proceed, but never type a paraphrase.
+                literal = None
+            stream = desktop_loop.StreamWindow((snapshot.turn, snapshot.epoch), mode, literal, snapshot.text)
+            if action == "computer" and mode == "navigate":
+                app = named_app(snapshot.text, decision)
         elif target != snapshot.text:
             target = f"任务：{target}\n本轮原话：{snapshot.text}"
         if len(target.encode()) > 4096:
             return None
         return dict(text=target, revision=decision["_grant"],
-                    app=preview, delivery=delivery, action=action, count=decision.get("count", 1))
+                    app=app, stream=stream, delivery=delivery, action=action, count=decision.get("count", 1))
 
     @staticmethod
     def can_continue(goal, snapshot, plan):
-        if not goal or not snapshot.final or goal.origin == (snapshot.turn, snapshot.epoch):
+        if not goal or (not snapshot.final and goal.state != "verified"):
             return False
         if goal.plan["revision"] != plan["revision"] or goal.plan["text"] == plan["text"]:
             return False
@@ -330,6 +327,7 @@ class Dive:
             turn = desktop_loop.Turn(goal.id, computer=True, live=True, goal=plan["text"],
                                      revision=plan["revision"], delivery=plan["delivery"].copy())
             turn.operations_only = True
+            turn.stream = plan.get("stream")
             turn.activated = activated
             turn.dictation = plan.get("body")
             turn.stalled_batches = goal.stalled_batches
@@ -349,7 +347,7 @@ class Dive:
 
             goal.invalidate = invalidate
             self.journal.event("dive_dispatch", goal=goal.id, task_id=goal.task_id, revision=goal.revision,
-                               mode=mode, preview=bool(plan["app"]))
+                               mode=mode, preview=turn.stream is not None, stream=turn.stream.mode if turn.stream else None)
             try:
                 if not await self.monitor(turn, worker):
                     return Receipt("unverified", "", "contact_lost")
@@ -364,7 +362,8 @@ class Dive:
             goal.stalled_batches = turn.stalled_batches
             activated = turn.activated
             if goal.plan is not plan and turn.cancelled.is_set():
-                if turn.delivery.get("submitted") or turn.wrote_body or goal.plan["revision"] != turn.revision:
+                if (turn.delivery.get("submitted") or turn.wrote_body or goal.plan["revision"] != turn.revision
+                        or (turn.stream and turn.stream.mode == "edit" and turn.input_sent)):
                     await asyncio.to_thread(desktop_loop.cancel, self.calls, self.call, turn)
                     return Receipt("unverified", "")
                 mode = "steer"

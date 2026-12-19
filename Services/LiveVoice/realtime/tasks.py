@@ -42,6 +42,11 @@ class Goal:
     plan: dict | None = None
     invalidate: Callable | None = None
 
+    @property
+    def provisional(self):
+        stream = self.plan and self.plan.get("stream")
+        return stream if stream and not stream.confirmed.is_set() else None
+
     def revise(self, scope, text):
         prior = self.request if scope == self.origin else None
         if self.updates.get(scope, prior) == text:
@@ -70,6 +75,7 @@ class CallTasks(FrameProcessor):
         self.execute = execute
         self.dive = dive
         if dive:
+            self.intent.streaming = True
             self.intent.interpret = lambda snapshot: dive.interpret(snapshot, self.goal)
             self.intent.revalidate = self.revalidate
         self.budget = budget
@@ -140,7 +146,8 @@ class CallTasks(FrameProcessor):
                     if not ack.done() and self.scope == (frame.result["turn_id"], frame.result["speech_epoch"]):
                         self.intent.observe(frame.result)
                         ack.set_result(None)
-            elif not self.final_seen or frame.result["asr_final"]:
+            elif not self.final_seen or frame.result["asr_final"] or (
+                    self.dive and frame.result.get("before_eos") and not self.sealed):
                 self.intent.observe(frame.result)
         await self.push_frame(frame, direction)
 
@@ -149,8 +156,12 @@ class CallTasks(FrameProcessor):
             return
         if self.dive and self.scope and (turn, epoch) < self.scope:
             return
-        if self.dive and self.goal and self.goal.plan["app"] and self.goal.state == "running":
-            self.stop("unconfirmed")
+        if self.dive and self.goal and self.goal.provisional:
+            if self.goal.state == "running":
+                self.stop("unconfirmed")
+            # A previous speech epoch can no longer authorize or block an
+            # independent request. The worker keeps its cancelled local copy.
+            self.goal.plan["stream"] = None
         if self.dive:
             self.hold_final()
         self.scope = (turn, epoch)
@@ -178,20 +189,22 @@ class CallTasks(FrameProcessor):
             self.finish_waiting("invalid_final")
             if self.dive and self.dive.draft:
                 self.dive.draft.frozen = True
-            if self.goal and self.goal.origin == self.scope:
+            if self.goal and (self.goal.origin == self.scope or self.goal.provisional):
                 self.stop("invalid_final")
             self.sealed = True
         elif self.latest and self.latest.text != text:
             # Until the committed frame arrives even a delayed START for the
             # previous partial must not acquire execution rights.
             self.latest = None
+            if self.goal and self.goal.provisional:
+                self.goal.provisional.current.clear()
 
     def invalidate_final(self, reason):
         """Remove execution rights before allowing new audio or late frames."""
         self.finish_waiting(reason)
         if self.dive.draft:
             self.dive.draft.frozen = True
-        if self.goal and self.goal.origin == self.scope:
+        if self.goal and (self.goal.origin == self.scope or self.goal.provisional):
             self.stop(reason)
         self.sealed = True
         self.latest = None
@@ -246,10 +259,9 @@ class CallTasks(FrameProcessor):
         if choice is None:
             snapshot.outcome = None
             proposed = self.resolve(snapshot.text) if snapshot.valid else None
-            if (self.dive and self.goal and self.goal.origin == self.scope and self.goal.plan["app"]
-                    and self.proposal and proposed != self.proposal):
-                self.stop("superseded")
-                return False
+            if self.goal and self.goal.provisional and self.latest is not snapshot:
+                # No further steps from an older interpretation during a correction.
+                self.goal.provisional.current.clear()
             repeated = proposed and proposed == self.proposal
             if not repeated:
                 self.since = time.monotonic()
@@ -267,20 +279,20 @@ class CallTasks(FrameProcessor):
                 self.dive.capture(snapshot, self.goal)
             goal = self.goal
             replaced = proposed and goal and proposed.key != goal.key
-            if goal and goal.origin == self.scope and (not snapshot.valid or replaced):
+            if goal and (goal.origin == self.scope or goal.provisional) and (not snapshot.valid or replaced):
                 self.stop("superseded")
             return False
         if self.latest is not snapshot:
             snapshot.outcome = "stale_revision"
             return False
         if snapshot.local_reason:
-            if snapshot.final and self.goal and self.goal.origin == self.scope and self.goal.plan["app"]:
+            if snapshot.final and self.goal and self.goal.provisional:
                 self.stop("unconfirmed")
             return False
         if choice == "CANCEL" or (self.dive and (snapshot.plan or {}).get("action") == "pause"):
             self.stop()
             return False
-        if choice == "CHAT" and self.goal and self.goal.origin == self.scope:
+        if choice == "CHAT" and self.goal and (self.goal.origin == self.scope or self.goal.provisional):
             self.stop("superseded")
         if self.sealed:
             return False
@@ -293,11 +305,8 @@ class CallTasks(FrameProcessor):
                 snapshot.outcome = failure or "expired"
                 if snapshot.grant_error in ("grant_changed", "grant_denied"):
                     self.stop("revoked")
-                elif goal and goal.origin == self.scope and goal.plan["app"]:
+                elif goal and goal.provisional and snapshot.final:
                     self.stop("unconfirmed")
-                return False
-            if self.waiting and not snapshot.final:
-                snapshot.outcome = "awaiting_final"
                 return False
             plan = self.dive.plan(snapshot, choice)
             if not plan:
@@ -313,11 +322,47 @@ class CallTasks(FrameProcessor):
                     self.dive.pending_revision = decision["_grant"]
                     self.dive.pending = snapshot.text
                     self.dive.pending_since = time.monotonic()
-                if (snapshot.final and goal and goal.origin == self.scope and goal.plan["app"]):
+                if snapshot.final and goal and goal.provisional:
                     self.stop("unconfirmed")
                 return False
+            if goal and goal.provisional:
+                stream = goal.provisional
+                if goal.plan["revision"] != plan["revision"]:
+                    self.stop("revoked")
+                    snapshot.outcome = "grant_changed"
+                    return False
+                target = plan["text"].split("\n本轮原话：", 1)[0].removeprefix("任务：")
+                # ASR frequently adds sentence punctuation at finalization.
+                # A paraphrased model goal for the same utterance must not
+                # click again. Never normalize the literal input itself.
+                same_speech = stream.transcript.rstrip(" ，。！？,.!?") == snapshot.text.rstrip(" ，。！？,.!?")
+                same_target = goal.plan["text"].rstrip(" 。.") == target.rstrip(" 。.")
+                if (stream.scope == self.scope and (same_target or same_speech)
+                        and (not stream.literal or stream.literal in snapshot.text)
+                        and goal.plan["count"] == plan.get("count") and not plan["delivery"]
+                        and (goal.plan["action"] == plan["action"]
+                             or {goal.plan["action"], plan["action"]} == {"computer", "steer"})
+                        and (snapshot.final or (stream.literal == plan["stream"].literal
+                                                and stream.mode == plan["stream"].mode))):
+                    if snapshot.final:
+                        stream.confirm()
+                    else:
+                        stream.current.set()
+                    snapshot.outcome = "confirmed" if snapshot.final else "unchanged"
+                    return False
+                if goal.state != "running":
+                    # A completed prefix can only advance with a verified receipt.
+                    if goal.state != "verified" or not self.dive.can_continue(goal, snapshot, plan):
+                        snapshot.outcome = "cannot_continue"
+                        return False
+                    self.reported = False
+                    follow_up = True
+                    choice = "START"
             if snapshot.prior_revision is not None:
                 prior = self.waiting
+                if not snapshot.final and prior and prior.command:
+                    snapshot.outcome = "awaiting_confirmation"
+                    return False
                 if not prior or snapshot.prior_revision != prior.revision:
                     snapshot.outcome = "expired"
                     return False
@@ -333,7 +378,14 @@ class CallTasks(FrameProcessor):
                     choice = "START"
                 else:
                     self.finish_waiting("replaced")
-            if self.dive.pending and not goal and choice == "APPEND" and snapshot.final:
+            if self.dive.pending and not goal and choice == "APPEND":
+                choice = "START"
+            if (goal and goal.state in ("unconfirmed", "missing_final") and goal.origin != self.scope
+                    and choice == "STEER" and goal.plan["revision"] == plan["revision"]
+                    and not plan["delivery"] and plan.get("stream") and plan["stream"].mode == "navigate"
+                    and goal.summary() != plan["text"]):
+                # Correcting an abandoned partial needs a fresh operation.
+                # Never resume the interrupted goal or inherit a pending write.
                 choice = "START"
             if plan["action"] == "dictation":
                 if goal and goal.state == "running":
@@ -348,9 +400,8 @@ class CallTasks(FrameProcessor):
                 if goal.plan["revision"] != plan["revision"]:
                     self.stop("revoked")
                     return False
-                if not snapshot.final:
-                    return False
-                choice = "STEER" if plan["action"] == "steer" or goal.origin == self.scope else choice
+                if plan["action"] == "steer" or goal.origin == self.scope or goal.provisional:
+                    choice = "STEER"
             elif choice in ("APPEND", "STEER"):
                 if not self.dive.can_continue(goal, snapshot, plan):
                     snapshot.outcome = "cannot_continue"
@@ -367,7 +418,7 @@ class CallTasks(FrameProcessor):
         same = goal and proposal and goal.key == proposal.key
         if self.dive and choice == "START" and goal and goal.origin != self.scope:
             same = False
-        continuation = goal and (goal.state == "running" or goal.origin == self.scope)
+        continuation = goal and (goal.state == "running" or (goal.origin == self.scope and not follow_up))
         if continuation and (choice in ("APPEND", "STEER") or same):
             self.related = True
             if choice == "STEER" and proposal and not same:
@@ -389,12 +440,16 @@ class CallTasks(FrameProcessor):
             return False
         if choice != "START" or not proposal or not proposal.admissible or self.reported:
             return False
-        if not snapshot.final and not self.stable:
+        if not self.dive and not snapshot.final and not self.stable:
             return False
         self.reported = True
         if not self.execute:
             return True
         if goal and goal.state == "running":
+            if self.dive and not snapshot.final:
+                self.reported = False
+                snapshot.outcome = "busy"
+                return False
             self.stop("superseded")
             if not self.dive or not snapshot.final:
                 return False

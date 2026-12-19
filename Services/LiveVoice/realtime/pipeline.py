@@ -320,6 +320,12 @@ class VoicePipeline:
                 return
             if self.tasks:
                 self.tasks.check_final(snapshot)
+                if (self.operations_only and not self.turn.committed and len(self.turn.segments) == 1
+                        and not self.tasks.sealed and snapshot["alignment_valid"]):
+                    # ASR can finish before semantic EOS. Give it the same
+                    # limited execution rights as any other interim window.
+                    provisional = dict(snapshot, asr_final=False, before_eos=True)
+                    await self.worker.queue_frame(self.clock.frame(provisional, self.user))
         elif kind == "speech.end_confirmed":
             if not self.turn.accept(event):
                 return

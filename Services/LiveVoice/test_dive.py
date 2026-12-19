@@ -38,7 +38,7 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
 
     def mac(self, path, body):
         if path == "/desktop/status":
-            return dict(direct=self.direct, revision=self.revision, app="Safari")
+            return dict(direct=self.direct, revision=self.revision, stream_actions=True)
         if path == "/desktop/observe":
             return dict(status="ok", scope="display", jpeg="image")
         self.assertEqual(path, "/desktop/computer")
@@ -345,6 +345,9 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(self.tasks.sealed)
             old_frame = enqueue.await_args.args[0]
             async def out_of_order(frame):
+                if not frame.result["asr_final"]:
+                    await original(frame)
+                    return
                 await original(old_frame)
                 await asyncio.sleep(.02)
                 self.assertFalse(self.tasks.consuming[1].done())
@@ -429,7 +432,7 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("steer", self.commands())
         self.assertTrue(all(req["revision"] == "grant-A" for req in self.requests))
 
-    async def test_partial_app_activation_is_the_only_speculative_command(self):
+    async def test_partial_app_activation_is_not_replayed_at_final(self):
         original = self.mac
 
         def frames(path, body):
@@ -439,7 +442,7 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
             return original(path, body)
 
         self.calls.mac.side_effect = frames
-        self.model.return_value = dict(content='{"action":"computer","goal":"打开 Safari"}')
+        self.model.return_value = dict(content='{"action":"computer","goal":"打开 Safari","open_app":"Safari","stream":"navigate"}')
         self.feed("打开 Safari", final=False)
         self.tasks.since -= .25
         self.feed("打开 Safari", window=2, final=False)
@@ -448,7 +451,8 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.requests[1]["text"], "open Safari")
         self.feed("打开 Safari", window=2)
         await self.intent.worker
-        await self.wait_for(["start", "step", "steer"])
+        self.assertEqual(self.commands(), ["start", "step"])
+        self.assertIsNone(self.tasks.goal.provisional)
         self.assertEqual(self.model.call_count, 1)
 
     async def test_steer_does_not_wait_for_or_dispatch_obsolete_visual_decision(self):
@@ -541,13 +545,13 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.requests)
 
     async def test_continued_partial_only_admits_named_app(self):
-        self.model.return_value = dict(content='{"action":"computer","goal":"打开 Safari 然后搜索日历"}')
+        self.model.return_value = dict(content='{"action":"computer","goal":"打开 Safari 然后搜索日历","stream":"navigate","open_app":"Safari"}')
         self.feed("打开 Safari", final=False)
         self.tasks.since -= .3
         self.feed("打开 Safari，然后搜索日历", window=2, final=False)
         await self.intent.worker
         await self.wait_for(["start"])
-        self.assertEqual(self.requests[0]["text"], "打开Safari")
+        self.assertEqual(self.requests[0]["text"], "打开 Safari 然后搜索日历")
         self.assertEqual(self.tasks.goal.plan["app"], "Safari")
 
     async def test_explicit_negation_cannot_be_overridden_by_two_wrong_predictions(self):
@@ -713,9 +717,10 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.commands(), ["start", "interrupt"])
 
     def test_localized_name_requires_exact_unambiguous_installation(self):
-        self.assertEqual(named_app("然后，呃，你再打开日历，然后切到周视图"), "日历")
-        self.assertIsNone(named_app("他说打开日历"))
-        self.assertIsNone(named_app("能否帮我打开日历？"))
+        decision = dict(goal="打开日历", open_app="日历")
+        self.assertEqual(named_app("把日历调出来", decision), "日历")
+        self.assertIsNone(named_app("打开浏览器", decision))
+        self.assertIsNone(named_app("他说打开日历", dict(goal="转述")))
         with patch("mac_bridge.sys.platform", "darwin"), patch("mac_bridge.subprocess.run") as query, \
              patch.object(mac_bridge.Path, "is_dir", lambda path: path.name == "Calendar.app"):
             query.return_value.stdout = "/System/Applications/Calendar.app\n"

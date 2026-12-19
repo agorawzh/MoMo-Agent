@@ -82,6 +82,7 @@ class IntentShadow:
         self.revalidate = None
         self.draining = None
         self.processing = None
+        self.streaming = False
 
     def begin(self, turn, epoch, *, prior=None):
         if self.scope == (turn, epoch):
@@ -149,7 +150,12 @@ class IntentShadow:
             self.worker = asyncio.create_task(self.run())
 
     async def decide(self, snapshot):
-        payload = {"state": {"已有请求": snapshot.prior, "用户当前说": snapshot.command or snapshot.text}, "questions": QUESTIONS}
+        questions = QUESTIONS
+        if self.streaming:
+            questions = {"intent": dict(QUESTIONS["intent"], instructions=(
+                "判断已有请求与当前语音的关系。语音仍在继续时，前面已经完整而可独立执行的请求可以开始。"
+                "只有目标或必要参数仍不清楚才等待，优先采纳改口和停止。"))}
+        payload = {"state": {"已有请求": snapshot.prior, "用户当前说": snapshot.command or snapshot.text}, "questions": questions}
         timeout = aiohttp.ClientTimeout(total=2 if self.interpret else 15, sock_connect=2)
         async with self.http.post(self.url, json=payload, timeout=timeout, allow_redirects=False) as response:
             response.raise_for_status()
@@ -185,7 +191,7 @@ class IntentShadow:
 
     async def run(self):
         while self.pending and self.worker is asyncio.current_task():
-            if not self.pending.final:
+            if not self.streaming and not self.pending.final:
                 await asyncio.sleep(0.2)
                 if self.worker is not asyncio.current_task():
                     return

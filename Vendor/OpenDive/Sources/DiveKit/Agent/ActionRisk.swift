@@ -1,7 +1,47 @@
 import AppKit
+import FreefallCore
+
+/// A streaming request cannot turn an arbitrary command into an approved input.
+/// The host must still validate the frame, lease and bound element before execution.
+public enum StreamAction {
+    public static func permits(_ method: String, command: Command, control: AXElementInfo?,
+                               focus: String?, selection: NSRange?, searchMatches: Bool) -> Bool {
+        if let control, control.enabled == false { return false }
+        switch (method, command) {
+        case ("open", .open), ("scroll", .scroll), ("observe", .done), ("observe", .wait):
+            return control == nil
+        case ("navigate", .press(let keys, 1)):
+            return control == nil && [["cmd", "f"], ["cmd", "l"], ["pageup"], ["pagedown"]].contains(keys)
+        case ("search", .press(["return"], 1)):
+            return control == nil && focus == "search" && searchMatches
+        case ("type", .type(let text)):
+            guard let control, AXNode.textRoles.contains(control.role), selection?.length == 0,
+                  ["search", "text_field", "text_area"].contains(focus) else { return false }
+            return !text.isEmpty && !text.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) }
+        case ("focus", .click(.some, .some, .left, 1)), ("click", .click(.some, .some, .left, 1)):
+            guard let control, control.layer == nil else { return false }
+            if AXNode.textRoles.contains(control.role) { return true }
+            guard method == "click", AXNode.pressRoles.contains(control.role) else { return false }
+            let labels = [control.title, control.label, control.help].compactMap {
+                $0?.trimmingCharacters(in: .whitespacesAndNewlines)
+            }.filter { !$0.isEmpty }
+            return !labels.isEmpty && !labels.contains(where: ActionRisk.requiresFinal)
+        default: return false
+        }
+    }
+}
 
 /// Additional local checks for common irreversible actions. Not a universal classifier.
 enum ActionRisk {
+    static func requiresFinal(_ label: String) -> Bool {
+        let text = label.lowercased()
+        let confirmations = ["确认", "确定", "同意", "继续", "清空", "移除", "执行", "保存", "转发", "结算"]
+        return (chinese + confirmations).contains(where: text.contains)
+            || (verbs + ["ok", "confirm", "agree", "continue", "accept", "save", "remove"]).contains {
+                text.range(of: "\\b" + NSRegularExpression.escapedPattern(for: $0) + "\\b",
+                           options: .regularExpression) != nil
+            }
+    }
     private static let verbs = ["send", "delete", "erase", "empty trash", "pay", "buy", "purchase",
                                 "allow", "grant access", "authorize", "share", "post", "reply all", "subscribe", "place order", "publish", "submit", "move to trash", "transfer money"]
     private static let chinese = ["允许", "授权", "共享", "订阅", "发送", "删除", "永久删除", "清空废纸篓", "付款", "支付", "购买", "提交", "发布", "确认下单", "转账"]
