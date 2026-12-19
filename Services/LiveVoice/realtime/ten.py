@@ -8,7 +8,7 @@ import aiohttp
 from agora_agent.agentkit.token import generate_client_token
 from sessions import HTTP
 
-from .pipeline import VoicePipeline
+from .pipeline import FinalConsumerError, VoicePipeline
 from .intent import IntentShadow
 from .tasks import CallTasks
 from .dive import Dive
@@ -91,6 +91,8 @@ class TenEngine:
     async def _run(self, pipeline, call_id, http):
         try:
             await pipeline.run()
+        except FinalConsumerError as error:
+            logging.warning("Pipecat final consumer stopped: %s", error)
         except (ValueError, OSError, KeyError, aiohttp.ClientError, asyncio.TimeoutError) as error:
             logging.warning("TEN disconnected: %s", type(error).__name__)
         finally:
