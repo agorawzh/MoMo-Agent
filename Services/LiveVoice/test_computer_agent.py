@@ -15,6 +15,23 @@ from PIL import Image
 
 
 class ComputerAgentTests(unittest.TestCase):
+    def test_run_never_replays_input_when_rejection_evidence_conflicts(self):
+        allowed = dict(stage="preflight", reason="focus_changed", retryable=True, dispatched=False)
+        for proof, count in [
+            ({}, 2), (allowed, 2), (dict(allowed, reason="authorization", retryable=False), 1),
+            (dict(allowed, reason="outcome_unknown", stage="execution", dispatched=True), 1),
+            (dict(allowed, retryable=False), 1), (dict(allowed, dispatched=True), 1),
+        ]:
+            with self.subTest(proof=proof):
+                calls = Mock()
+                turn = desktop_loop.Turn("op", live=True, goal="编辑", operations_only=True)
+                turn.ready.set()
+                calls.mac.side_effect = [self.editor("a", "text_area"),
+                    self.editor("b", "text_area", rejected_before_execution=True, **proof), dict(status="failed")]
+                with patch("computer_agent.commands", return_value="type 测试"):
+                    list(computer_agent.run(calls, None, self.call, turn, {}, "start"))
+                self.assertEqual(sum(c.args[1].get("text") == "type 测试" for c in calls.mac.call_args_list), count)
+
     def test_mac_failure_preserves_reason_without_leaking_answer_or_replaying(self):
         self.turn.live = True
         self.turn.ready.set()

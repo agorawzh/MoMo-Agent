@@ -59,7 +59,8 @@ def desktop_receipt(event):
     sent = event.get("dispatched")
     return dict(reason=reason, stage=stage if stage in ("preflight", "execution", "agent") else "agent",
                 dispatched=sent if type(sent) is bool else None,
-                retryable=stage == "preflight" and event.get("retryable") is True and sent is False and
+                retryable=reason in ("invalid_command", "frame_changed", "target_changed", "binding_changed", "focus_changed")
+                          and stage == "preflight" and event.get("retryable") is True and sent is False and
                           event.get("rejected_before_execution") is True and event.get("status") == "decide")
 
 
@@ -948,6 +949,17 @@ def run(calls, http, call, turn, context, mode, *, deadline=None, preview_app=No
             if turn.cancelled.is_set():
                 return
             status = event["status"]
+            receipt = desktop_receipt(event)
+            rejected = event.get("rejected_before_execution") is True
+            # Legacy hosts only sent the rejection bit. A structured receipt
+            # must independently prove rejection before releasing any dedupe key.
+            structured = any(key in event for key in ("reason", "retryable", "dispatched", "stage"))
+            if (event.get("element_method") == "uncertain" or receipt.get("reason") == "outcome_unknown"
+                    or (status == "decide" and rejected and structured and not receipt.get("retryable"))
+                    or (status == "requires_final" and structured and
+                        (event.get("dispatched") is not False or event.get("retryable") is not True))):
+                journal.event("computer_rejection_conflict", **receipt)
+                raise TaskBlocked("outcome_unknown")
             if status == "requires_final" and turn.stream and "stream_action" in request:
                 # Mac explicitly refused before execution. Discard the old
                 # command, and use a fresh frame after confirmation.
@@ -970,7 +982,6 @@ def run(calls, http, call, turn, context, mode, *, deadline=None, preview_app=No
             method = event.get("element_method")
             if method in ("ax_focus", "ax_press", "ax_insert", "keyboard", "pointer", "uncertain"):
                 journal.event("element_result", method=method)
-            receipt = desktop_receipt(event)
             journal.event("computer_step", command=phase, status=status, recovered=recovering, **receipt,
                           milliseconds=round((time.monotonic() - sent) * 1000))
             recovering = False
@@ -1193,7 +1204,8 @@ def run(calls, http, call, turn, context, mode, *, deadline=None, preview_app=No
     except TaskBlocked as error:
         abort = "interrupt"
         turn.answer = str(error)
-        turn.stop_reason = "repeat" if isinstance(error, RepeatedAction) else "blocked"
+        turn.stop_reason = ("repeat" if isinstance(error, RepeatedAction) else
+                            "outcome_unknown" if turn.answer == "outcome_unknown" else "blocked")
         reason = turn.stop_reason if turn.operations_only else turn.answer
         if turn.answer in ("invalid_control", "editor_changed", "invalid_editor", "ambiguous_target",
                            "duplicate_or_unexpected_edit", "unsupported_dictation"):
