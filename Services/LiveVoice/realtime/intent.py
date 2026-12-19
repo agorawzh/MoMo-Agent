@@ -37,6 +37,7 @@ class Snapshot:
     valid: bool
     choice: str | None = None
     confidence: float | None = None
+    plan: dict | None = None
 
 
 def parse_choice(response):
@@ -63,13 +64,14 @@ class IntentShadow:
         self.revision = 0
         self.closed = False
         self.on_update = on_update
+        self.interpret = None
 
     def begin(self, turn, epoch, *, prior=None):
         if self.scope == (turn, epoch):
             return
         self.scope = (turn, epoch)
-        if prior is not None:
-            self.previous = prior
+        if prior is not None or self.interpret:
+            self.previous = prior or ""
         self.latest = self.pending = None
 
     def observe(self, event):
@@ -96,7 +98,7 @@ class IntentShadow:
                 self.journal.event("intent_final", turn=previous.turn, revision=self.revision)
             if self.on_update:
                 self.on_update(previous, None)
-            if previous.choice == "START":
+            if previous.choice == "START" or (final and previous.choice and self.interpret):
                 self.log(previous, self.revision, previous.choice, "cached", confidence=previous.confidence)
             return
         self.revision += 1
@@ -114,7 +116,7 @@ class IntentShadow:
 
     async def decide(self, snapshot):
         payload = {"state": {"已有请求": snapshot.prior, "用户当前说": snapshot.text}, "questions": QUESTIONS}
-        timeout = aiohttp.ClientTimeout(total=15, sock_connect=2)
+        timeout = aiohttp.ClientTimeout(total=2 if self.interpret else 15, sock_connect=2)
         async with self.http.post(self.url, json=payload, timeout=timeout, allow_redirects=False) as response:
             response.raise_for_status()
             return parse_choice(await response.json())
@@ -129,13 +131,22 @@ class IntentShadow:
             self.pending = None
             revision = self.revision
             started = time.monotonic()
+            plan = asyncio.create_task(self.interpret(snapshot)) if self.interpret else None
             try:
-                choice, confidence = await self.decide(snapshot)
-                source = "jev"
-            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, KeyError, TypeError, OSError):
-                choice, confidence, source = "WAIT", None, "unavailable"
+                try:
+                    choice, confidence = await self.decide(snapshot)
+                    source = "jev"
+                except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, KeyError, TypeError, OSError):
+                    choice, confidence, source = "WAIT", None, "unavailable"
+                model_ms = round((time.monotonic() - started) * 1000)
+                if plan and choice != "CANCEL" and snapshot is self.latest:
+                    snapshot.plan = await plan
+            finally:
+                if plan:
+                    plan.cancel()
+                    await asyncio.gather(plan, return_exceptions=True)
             self.log(snapshot, revision, choice, source, confidence=confidence,
-                     model_ms=round((time.monotonic() - started) * 1000))
+                     model_ms=model_ms)
 
     def log(self, snapshot, revision, choice, source, **fields):
         stale = self.closed or self.latest is not snapshot
@@ -155,6 +166,7 @@ class IntentShadow:
     async def close(self):
         self.closed = True
         self.on_update = None
+        self.interpret = None
         self.pending = self.latest = None
         self.previous = ""
         if self.worker:

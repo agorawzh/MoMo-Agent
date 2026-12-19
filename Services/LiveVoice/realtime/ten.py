@@ -11,7 +11,7 @@ from sessions import HTTP
 from .pipeline import VoicePipeline
 from .intent import IntentShadow
 from .tasks import CallTasks
-from .navigation import Navigation, propose_site
+from .dive import Dive
 
 
 class TenEngine:
@@ -50,6 +50,10 @@ class TenEngine:
         room = rtc["channel"]
         if room in self.sessions:
             return room
+        url = self.calls.env.get("MOMO_JEV_URL")
+        dive_enabled = self.calls.env.get("MOMO_PIPECAT_DIVE") == "1"
+        if dive_enabled and not url:
+            raise ValueError("Dive requires MOMO_JEV_URL")
         token = generate_client_token(rtc["appID"], self.calls.env["AGORA_APP_CERTIFICATE"],
                                       room, rtc["agentUID"], token_expire=86400)
         http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30, sock_connect=5, sock_read=12))
@@ -68,17 +72,11 @@ class TenEngine:
                 except (OSError, ValueError):
                     return {"context_unavailable": True}
 
-            url = self.calls.env.get("MOMO_JEV_URL")
             tasks = None
             if url:
-                async def navigate(goal):
-                    if goal.key != "open:bilibili":
-                        raise ValueError("unsupported pilot action")
-                    return await Navigation(self.calls, HTTP, call_id, goal).run()
-
                 intent = IntentShadow(http, url, self.calls.journal(call_id))
-                enabled = self.calls.env.get("MOMO_PIPECAT_NAVIGATION") == "bilibili"
-                tasks = CallTasks(intent, propose_site, navigate if enabled else None)
+                dive = Dive(self.calls, HTTP, call_id) if dive_enabled else None
+                tasks = CallTasks(intent, Dive.resolve, dive.execute if dive else None, dive=dive)
             pipeline = VoicePipeline(http, ws, self.config, rtc["uid"], context, tasks=tasks)
             self.sessions[room] = pipeline
             pipeline.background = asyncio.create_task(self._run(pipeline, call_id, http))

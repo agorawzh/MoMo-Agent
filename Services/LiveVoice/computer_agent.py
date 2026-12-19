@@ -717,8 +717,9 @@ def correct_contact_focus(text, goal, event, recent):
     return text
 
 
-def run(calls, http, call, turn, context, mode):
-    deadline = time.monotonic() + 90
+def run(calls, http, call, turn, context, mode, *, deadline=None, preview_app=None):
+    if deadline is None:
+        deadline = time.monotonic() + 90
     journal = calls.journal(call)
     goal = turn.goal
     task = {"goal": goal, "memory": {
@@ -742,6 +743,7 @@ def run(calls, http, call, turn, context, mode):
     previous = None
     checkpoint = None
     relocated = False
+    preview_sent = False
     try:
         while not turn.cancelled.is_set() and time.monotonic() < deadline:
             if turn.live and not turn.ready.is_set():
@@ -775,6 +777,7 @@ def run(calls, http, call, turn, context, mode):
                 raise ValueError("Mac did not advance past submitted frame")
             if status in ("finished", "failed", "stopped", "no_task", "busy", "private", "stale"):
                 terminal = True
+                turn.verified = status == "finished" and task.get("verified") is True
                 turn.status = "unverified" if status == "finished" and task.get("verified") is False else status
                 if turn.status == "finished":
                     turn.verified_chat = task.get("verified_chat")
@@ -806,6 +809,16 @@ def run(calls, http, call, turn, context, mode):
                 continue
             if status != "decide":
                 raise ValueError("Missing computer observation")
+            if preview_app:
+                # Speculation can activate one explicitly named app only. A
+                # committed turn must steer the same goal before any other input.
+                if preview_sent:
+                    turn.cancelled.wait(1)
+                    continue
+                preview_sent = True
+                submitted_frame = event["frame"]
+                request = dict(base, command="step", frame=submitted_frame, text="open " + preview_app)
+                continue
             if turn.live and "focus" in event:
                 verifying = "Before finishing, look carefully at this new screenshot" in event["context"]
                 if not event.get("image_uuid") and not verifying:
@@ -838,6 +851,7 @@ def run(calls, http, call, turn, context, mode):
                 break
             phase = "model"
             decision_end = min(deadline, time.monotonic() + 12)
+            turn.deciding.set()
             if turn.scroll_count:
                 before_scroll = before_scroll or event["jpeg"]
                 text = commands(http, event, task, min(12, remaining), before_scroll=before_scroll)
@@ -848,6 +862,9 @@ def run(calls, http, call, turn, context, mode):
                     task["remaining_scrolls"] -= 1
             else:
                 text = commands(http, event, task, min(12, remaining))
+            turn.deciding.clear()
+            if turn.cancelled.is_set():
+                return
             if cached_image:
                 journal.event("image_reference", hit=bool(event.get("image_uuid")))
             if turn.live and "focus" in event:

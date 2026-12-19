@@ -1,0 +1,262 @@
+"""Pipecat direct mode. Use real decision validation, task scheduling and desktop loop."""
+import asyncio
+from importlib.util import find_spec
+import json
+import threading
+import unittest
+from unittest.mock import AsyncMock, Mock, patch
+
+import mac_bridge
+
+if find_spec("pipecat") is None:
+    raise unittest.SkipTest("Install requirements-replay.txt to run Pipecat tests")
+
+from realtime.dive import Dive
+from realtime.intent import IntentShadow
+from realtime.pipeline import VoicePipeline
+from realtime.tasks import CallTasks
+
+
+class DiveTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.calls = Mock()
+        self.calls.mac.side_effect = self.mac
+        self.requests = []
+        self.direct = True
+        self.revision = "grant-A"
+        self.dive = Dive(self.calls, None, "call")
+        self.intent = IntentShadow(None, "", Mock())
+        self.tasks = CallTasks(self.intent, self.dive.resolve, self.dive.execute, dive=self.dive)
+        self.addAsyncCleanup(self.tasks.close)
+        self.intent.decide = AsyncMock(return_value=("START", .98))
+        self.model = self.enterContext(patch("voice_decision.review_tool.model"))
+        self.ws = AsyncMock()
+        self.context = AsyncMock(side_effect=AssertionError("Dive must not request personal context"))
+        self.pipe = VoicePipeline(None, self.ws, {}, 100, self.context, tasks=self.tasks)
+        self.pipe.flushed.set()
+
+    def mac(self, path, body):
+        if path == "/desktop/status":
+            return dict(direct=self.direct, revision=self.revision, app="Safari")
+        if path == "/desktop/observe":
+            return dict(status="ok", scope="display", jpeg="image")
+        self.assertEqual(path, "/desktop/computer")
+        self.requests.append(body)
+        if body["command"] == "interrupt":
+            return dict(status="cancelled")
+        if not self.direct or self.revision != body["revision"]:
+            return dict(status="private")
+        if body["command"] == "poll":
+            threading.Event().wait(.015)
+        return dict(status="working")
+
+    def feed(self, text, turn=1, window=1, final=True):
+        self.tasks.begin(turn, turn)
+        self.intent.observe(dict(turn_id=turn, speech_epoch=turn, window_id=window, sentence_text=text,
+                                 alignment_valid=True, asr_final=final))
+
+    async def say(self, text, choice, action, turn, **fields):
+        self.intent.decide.return_value = choice, .99
+        self.model.return_value = {"content": json.dumps(dict(action=action, **fields))}
+        self.feed(text, turn)
+        return await self.tasks.reply()
+
+    def commands(self):
+        return [r["command"] for r in self.requests if r["command"] != "poll"]
+
+    async def wait_for(self, commands):
+        async with asyncio.timeout(2):
+            while len(self.commands()) < len(commands):
+                await asyncio.sleep(.01)
+        self.assertEqual(self.commands(), commands)
+
+    async def test_full_goal_updates_use_one_mac_goal_and_one_budget(self):
+        self.assertEqual(await self.say("打开日历", "START", "computer", 1, goal="打开日历"), "")
+        await self.wait_for(["start"])
+        goal = self.tasks.goal
+        deadline = goal.deadline
+        self.assertEqual(await self.say("再切到周视图", "APPEND", "steer", 2, goal="日历中切到周视图"), "")
+        await self.wait_for(["start", "steer"])
+        self.assertEqual(await self.say("改成月视图", "STEER", "steer", 3, goal="日历中切到月视图"), "")
+        await self.wait_for(["start", "steer", "steer"])
+        self.assertIsNone(await self.say("现在几点了", "CHAT", "chat", 4))
+        self.assertIs(self.tasks.goal, goal)
+        self.assertEqual(goal.deadline, deadline)
+        self.assertEqual(goal.revision, 3)
+        self.assertEqual(goal.summary(), "日历中切到月视图")
+        self.assertEqual(await self.say("停一下", "WAIT", "chat", 5), "")
+        await self.wait_for(["start", "steer", "steer", "interrupt"])
+        self.assertEqual({r["goal"] for r in self.requests}, {goal.id})
+        self.assertEqual([r["text"] for r in self.requests if r["command"] == "steer"],
+                         ["任务：日历中切到周视图\n本轮原话：再切到周视图", "任务：日历中切到月视图\n本轮原话：改成月视图"])
+        self.assertEqual(goal.state, "cancelled")
+
+    async def test_verified_completion_is_silent_until_explicit_progress_question(self):
+        def exchange(path, body):
+            if path == "/desktop/status":
+                return self.mac(path, body)
+            return (dict(status="decide", frame="f", context="frame", jpeg="x")
+                    if body["command"] == "start" else dict(status="finished", answer="已核实目标窗口。"))
+
+        def verify(http, event, task, timeout):
+            self.assertEqual(task["memory"], {})
+            task["verified"] = True
+            return "done 已核实目标窗口。"
+
+        self.calls.mac.side_effect = exchange
+        self.model.return_value = dict(content='{"action":"computer","goal":"打开日历"}')
+        self.feed("打开日历")
+        with patch("computer_agent.commands", side_effect=verify), patch("realtime.pipeline.synthesize") as tts:
+            await self.intent.worker
+            await self.tasks.goal.worker
+            await self.pipe.respond(Mock(), self.pipe.epoch)
+            self.assertEqual(self.tasks.goal.state, "verified")
+            self.ws.send_json.assert_not_called()
+            self.ws.send_bytes.assert_not_called()
+            tts.assert_not_called()
+            self.context.assert_not_called()
+        self.assertEqual(await self.say("完成了吗", "CHAT", "progress", 2), "已核实目标窗口。")
+
+    async def test_claimed_model_grant_cannot_override_mac_or_route_to_personal_tools(self):
+        self.direct = False
+        await self.say("打开日历", "START", "computer", 1, goal="打开日历", _grant="fake", _app="日历")
+        await self.say("回顾会议", "START", "review", 2)
+        self.assertFalse(self.requests)
+        self.assertIsNone(self.tasks.goal)
+        self.assertTrue(all(c.args[0] == "/desktop/status" for c in self.calls.mac.call_args_list))
+
+    async def test_authorization_change_cannot_redirect_a_running_goal(self):
+        await self.say("打开日历", "START", "computer", 1, goal="打开日历")
+        await self.wait_for(["start"])
+        self.revision = "grant-B"
+        await self.say("换个视图", "STEER", "steer", 2, goal="日历切换视图")
+        self.assertNotIn("steer", self.commands())
+        self.assertTrue(all(req["revision"] == "grant-A" for req in self.requests))
+
+    async def test_partial_app_activation_is_the_only_speculative_command(self):
+        original = self.mac
+
+        def frames(path, body):
+            if path == "/desktop/computer" and body["command"] == "start":
+                self.requests.append(body)
+                return dict(status="decide", frame="f1")
+            return original(path, body)
+
+        self.calls.mac.side_effect = frames
+        self.model.return_value = dict(content='{"action":"computer","goal":"打开 Safari"}')
+        self.feed("打开 Safari", final=False)
+        self.tasks.since -= .25
+        self.feed("打开 Safari", window=2, final=False)
+        await self.intent.worker
+        await self.wait_for(["start", "step"])
+        self.assertEqual(self.requests[1]["text"], "open Safari")
+        self.feed("打开 Safari", window=2)
+        self.assertEqual(await self.tasks.reply(), "")
+        await self.wait_for(["start", "step", "steer"])
+        self.assertEqual(self.model.call_count, 1)
+
+    async def test_steer_does_not_wait_for_or_dispatch_obsolete_visual_decision(self):
+        started = threading.Event()
+        release = threading.Event()
+        original = self.mac
+
+        def exchange(path, body):
+            if path == "/desktop/computer" and body["command"] == "start":
+                self.requests.append(body)
+                return dict(status="decide", frame="old")
+            return original(path, body)
+
+        def slow(*args, **kwargs):
+            started.set()
+            release.wait(4)
+            return "open Calendar"
+
+        self.calls.mac.side_effect = exchange
+        with patch("computer_agent.commands", side_effect=slow):
+            try:
+                await self.say("打开日历", "START", "computer", 1, goal="打开日历")
+                self.assertTrue(await asyncio.to_thread(started.wait, 1))
+                await self.say("换成备忘录", "STEER", "steer", 2, goal="打开备忘录")
+                await self.wait_for(["start", "steer"])
+                self.assertFalse(release.is_set())
+            finally:
+                release.set()
+        await self.say("停止", "CANCEL", "pause", 3)
+        await self.wait_for(["start", "steer", "interrupt"])
+
+    async def test_verified_previous_step_can_be_followed_by_a_distinct_new_operation(self):
+        await self.say("打开日历", "START", "computer", 1, goal="打开日历")
+        await self.wait_for(["start"])
+        old = self.tasks.goal
+        old.invalidate()
+        await old.worker
+        old.state = "verified"
+        await self.say("切到月视图", "APPEND", "computer", 2, goal="在日历切到月视图")
+        await self.wait_for(["start", "start"])
+        self.assertNotEqual(old.id, self.tasks.goal.id)
+
+    async def test_no_early_typing_or_external_submission(self):
+        self.model.return_value = dict(content='{"action":"computer","goal":"输入文字并提交"}')
+        self.feed("输入文字并提交", final=False)
+        self.tasks.since -= .25
+        self.feed("输入文字并提交", window=2, final=False)
+        await self.intent.worker
+        self.assertFalse(self.requests)
+
+    async def test_continued_partial_only_admits_named_app(self):
+        self.model.return_value = dict(content='{"action":"computer","goal":"打开 Safari 然后搜索日历"}')
+        self.feed("打开 Safari", final=False)
+        self.tasks.since -= .3
+        self.feed("打开 Safari，然后搜索日历", window=2, final=False)
+        await self.intent.worker
+        await self.wait_for(["start"])
+        self.assertEqual(self.requests[0]["text"], "打开Safari")
+        self.assertEqual(self.tasks.goal.plan["app"], "Safari")
+
+    async def test_explicit_negation_cannot_be_overridden_by_two_wrong_predictions(self):
+        await self.say("不要打开日历", "START", "computer", 1, goal="打开日历")
+        self.assertFalse(self.requests)
+        self.assertIsNone(self.tasks.goal)
+
+    async def test_parallel_understanding_and_suppression_of_stale_text(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        def interpret(*args, **kwargs):
+            started.set()
+            release.wait(2)
+            return dict(content='{"action":"computer","goal":"打开日历"}')
+
+        async def classify(snapshot):
+            self.assertTrue(await asyncio.to_thread(started.wait, 1))
+            self.feed("不要打开了", window=2)
+            release.set()
+            return "START", .99
+
+        self.intent.decide.side_effect = classify
+        self.model.side_effect = interpret
+        self.feed("打开日历", final=False)
+        await self.intent.worker
+        self.assertTrue(release.is_set())
+        self.assertFalse(self.requests)
+
+    async def test_clarification_and_user_questions_still_use_voice_without_memory(self):
+        self.assertEqual(await self.say("帮我打开", "WAIT", "clarify", 1, missing="target"), "你指的是哪一个？")
+        self.assertIsNone(await self.say("屏幕上有什么", "CHAT", "observe", 2))
+        self.assertIn("image_url", await self.dive.observation(self.intent.latest))
+        self.assertFalse(self.requests)
+        self.context.assert_not_called()
+
+    @patch("mac_bridge.window_access")
+    def test_exact_installed_app_only_under_direct_grant(self, access):
+        def grant(data, call, scope):
+            scope.update(live_steering=True)
+            return "shared", "rev"
+
+        access.side_effect = grant
+        with patch("mac_bridge.Path.is_dir", return_value=True):
+            self.assertEqual(mac_bridge.desktop_status(None, "call", "Safari")["app"], "Safari")
+            self.assertNotIn("app", mac_bridge.desktop_status(None, "call", "../Safari"))
+        access.side_effect = None
+        access.return_value = "private", None
+        self.assertEqual(mac_bridge.desktop_status(None, "call", "Safari"), {"direct": False})

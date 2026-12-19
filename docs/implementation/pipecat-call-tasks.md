@@ -1,5 +1,7 @@
 # Pipecat 通话内任务的生命周期
 
+> 后续实现见 [Dive 通用调度](pipecat-dive.md)。下文记录首个站点试验，旧站点开关已退出实时管线。
+
 2026-12-19 · [施工方案](../plan/pipecat-live-voice.md) · [上一轮 JEV 旁路验证](pipecat-jev-intent.md)
 
 ## 任务跟随通话
