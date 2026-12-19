@@ -438,7 +438,9 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError
                 try:
                     result = (
-                        calls.start(call_id, retain_audio, str(uuid.UUID(body["invitation_id"])) if "invitation_id" in body else None)
+                        calls.start(call_id, retain_audio,
+                                    str(uuid.UUID(body["invitation_id"])) if "invitation_id" in body else None,
+                                    mode=body.get("mode"))
                         if self.path.endswith("/start")
                         else calls.stop(call_id)
                     )

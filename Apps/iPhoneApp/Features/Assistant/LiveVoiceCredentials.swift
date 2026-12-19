@@ -1,5 +1,9 @@
 import Foundation
 
+enum LiveVoiceMode: String, Codable, Sendable {
+    case convai, dive
+}
+
 struct LiveVoiceInvitation: Decodable, Identifiable, Sendable {
     let id: UUID
     let reason: String
@@ -16,17 +20,26 @@ struct LiveVoiceCredentials: Codable {
     let expiresAt: TimeInterval
     var retainAudio: Bool?
     var windowProof: String?
+    var mode: LiveVoiceMode?
+    var diveAvailable: Bool?
+
+    func checkMode(_ requested: LiveVoiceMode) throws {
+        guard mode == requested else { throw Problem.modeMismatch }
+        if requested == .dive, windowProof?.isEmpty != false { throw Problem.diveUnavailable }
+    }
 
     static let retainAudioPreference = "liveVoice.retainDiagnosticAudio"
 
     enum Problem: LocalizedError {
-        case missing, invalid, expired
+        case missing, invalid, expired, modeMismatch, diveUnavailable
 
         var errorDescription: String? {
             switch self {
             case .missing: String(localized: "请导入本次通话的入会凭据。")
             case .invalid: String(localized: "入会凭据无效，请重新导入。")
             case .expired: String(localized: "入会凭据已过期，请导入新的凭据。")
+            case .modeMismatch: String(localized: "语音网关未确认通话模式，请更新网关。")
+            case .diveUnavailable: String(localized: "暂时无法进入 Dive 模式，请检查 Mac 连接。")
             }
         }
     }
@@ -136,14 +149,22 @@ struct LiveVoiceAccess: Codable, Sendable {
         _ = try await request("incoming", body: ["action": "ignore", "id": invitation.uuidString.lowercased()])
     }
 
-    func start(_ id: UUID, retainAudio: Bool, invitationID: UUID? = nil) async throws -> LiveVoiceCredentials {
-        var body: [String: Any] = ["call_id": id.uuidString.lowercased(), "retain_audio": retainAudio]
+    func start(_ id: UUID, retainAudio: Bool, invitationID: UUID? = nil,
+               mode: LiveVoiceMode) async throws -> LiveVoiceCredentials {
+        var body: [String: Any] = ["call_id": id.uuidString.lowercased(), "retain_audio": retainAudio,
+                                   "mode": mode.rawValue]
         if let invitationID { body["invitation_id"] = invitationID.uuidString.lowercased() }
-        return try await LiveVoiceCredentials.decode(request("start", body: body, id: id))
+        let credentials = try await LiveVoiceCredentials.decode(request("start", body: body, id: id))
+        try credentials.checkMode(mode)
+        return credentials
     }
 
-    func stop(_ id: UUID) async throws {
-        _ = try await request("stop", body: ["call_id": id.uuidString.lowercased()], id: id)
+    func stop(_ id: UUID) async throws -> Bool {
+        struct Reply: Decodable { let stopped: Bool; let desktopClosed: Bool? }
+        let data = try await request("stop", body: ["call_id": id.uuidString.lowercased()], id: id)
+        let result = try JSONDecoder().decode(Reply.self, from: data)
+        guard result.stopped else { throw URLError(.badServerResponse) }
+        return result.desktopClosed == true
     }
 
     func observation(_ id: UUID, revision: UUID, proof: String, event: String) async throws {

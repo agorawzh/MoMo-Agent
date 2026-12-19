@@ -2,60 +2,33 @@ import AVFAudio
 import SwiftUI
 import UniformTypeIdentifiers
 
-private struct WindowShareButton: View {
-    let share: VoiceWindowShare
+private struct DiveModeButton: View {
+    let session: LiveVoiceSession
+    @State private var confirmEntry = false
 
     var body: some View {
-        VStack(spacing: 8) {
-            if let notice = share.notice {
-                Text(notice).phoneText(.caption).foregroundStyle(MoMoPalette.muted)
+        Button {
+            if session.mode == .dive {
+                session.toggleDive()
+            } else {
+                confirmEntry = true
             }
-            if share.navigationGranted {
-                Button("暂停操作", systemImage: "pause.circle.fill") { share.request("pause") }
-                    .buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
-                    .tint(MoMoPalette.ink).foregroundStyle(MoMoPalette.canvas)
-                    .disabled(share.busy)
-                    .accessibilityIdentifier("assistant.liveVoice.pauseNavigation")
-            }
-            Button {
-                share.request(share.sharedApp == nil ? "preview_display" : "revoke")
-            } label: {
-                if let app = share.sharedApp {
-                    Label("停止共享 · \(app)", systemImage: "xmark.circle")
-                } else {
-                    Label("共享 Mac 整屏", systemImage: "display")
-                }
-            }
-            .disabled(share.busy)
-            .buttonStyle(.bordered).buttonBorderShape(.capsule)
-            .tint(MoMoPalette.ink)
-            .accessibilityIdentifier("assistant.liveVoice.window")
-            .contextMenu {
-                if share.sharedApp == nil {
-                    Button("仅共享 Mac 当前窗口", systemImage: "macwindow") { share.request("preview") }
-                }
-            }
-            .accessibilityAction(named: "仅共享 Mac 当前窗口") {
-                if share.sharedApp == nil { share.request("preview") }
+        } label: {
+            if session.mode == .dive {
+                Label("退出 Dive 模式", systemImage: "xmark.circle")
+            } else {
+                Label("Dive 模式", systemImage: "display")
             }
         }
-        .padding(.horizontal)
-        .alert(share.preview?.scope == "display" ? "共享 Mac 整屏？" : "共享这个窗口？", isPresented: Binding(get: { share.preview != nil }, set: {
-            if !$0 { share.preview = nil }
-        }), presenting: share.preview) { _ in
-            Button("仅查看") { share.request("allow") }
-            Button("允许滚动与定位") { share.request("allow_navigation") }
-            if share.preview?.scope == "display" {
-                Button("允许连续浏览") { share.request("allow_browse") }
-                Button("允许跨应用操作") { share.request("allow_computer_direct") }
-            }
+        .buttonStyle(.bordered)
+        .buttonBorderShape(.capsule)
+        .tint(MoMoPalette.ink)
+        .accessibilityIdentifier("assistant.liveVoice.dive")
+        .alert("进入 Dive 模式？", isPresented: $confirmEntry) {
             Button("取消", role: .cancel) {}
-        } message: { target in
-            if target.scope == "display" {
-                Text("共享持续到停止共享或挂断。整屏截图可能包含其他应用和通知。允许跨应用操作后，共享开始和你说话时会提前把画面送到语音网关，供自部署的 Qwen 使用。MoMo 会直接执行指令，包括明确要求的发送和提交。可随时暂停操作。通话会保存到聊天。")
-            } else {
-                Text("\(target.app ?? "Mac") · \(target.title ?? "")\n共享持续到停止共享或挂断，包含同窗口切换后的标签页。提问时会将标题和部分文字发送给语音模型，通话会保存到聊天。允许操作后，可说「往下翻一点」「找到路线图」或「停」。")
-            }
+            Button("允许并进入") { session.toggleDive() }
+        } message: {
+            Text("MoMo 将暂停语音回复，按你的指令直接操作 Mac，包括发送和提交。Mac 整屏画面会传给语音网关和自部署的 Qwen，可能包含其他应用和通知。退出后停止共享并恢复语音对话。")
         }
     }
 }
@@ -69,14 +42,20 @@ struct LiveVoiceView: View {
     @State private var importFailure: String?
 
     private var status: String {
+        if session.switching {
+            return session.mode == .dive ? String(localized: "正在进入 Dive 模式…") : String(localized: "正在恢复语音对话…")
+        }
         switch session.phase {
-        case .idle, .connecting: String(localized: "正在连接…")
-        case .waiting: String(localized: "等待 MoMo 加入…")
-        case .reconnecting: String(localized: "正在重连…")
+        case .idle, .connecting: return String(localized: "正在连接…")
+        case .waiting: return String(localized: "等待 MoMo 加入…")
+        case .reconnecting: return String(localized: "正在重连…")
         case .connected:
-            session.agentSpeaking ? String(localized: "MoMo 正在说话") :
+            if session.mode == .dive {
+                return session.muted ? String(localized: "Dive 模式 · 麦克风已静音") : String(localized: "Dive 模式 · 静默操作 Mac")
+            }
+            return session.agentSpeaking ? String(localized: "MoMo 正在说话") :
                 (session.muted ? String(localized: "麦克风已静音") : String(localized: "正在听"))
-        case .credentials(let message), .failed(let message): message
+        case .credentials(let message), .failed(let message): return message
         }
     }
 
@@ -116,8 +95,12 @@ struct LiveVoiceView: View {
             }
             .padding(.horizontal, 28)
             Spacer()
-            if let share = session.windowShare, session.phase == .connected {
-                WindowShareButton(share: share)
+            if let notice = session.modeNotice, session.phase == .connected {
+                Text(verbatim: notice).phoneText(.caption).foregroundStyle(MoMoPalette.muted)
+                    .multilineTextAlignment(.center).padding(.horizontal)
+            }
+            if (session.mode == .dive || session.canEnterDive), session.phase == .connected {
+                DiveModeButton(session: session)
                     .padding(.bottom, 24)
             }
             HStack(spacing: 26) {

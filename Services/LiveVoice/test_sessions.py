@@ -49,6 +49,16 @@ class VoiceCallTests(unittest.TestCase):
         self.assertEqual(self.calls.prepare_frame(self.call, body), {"status": "ready"})
         return body
 
+    def dive_engine(self):
+        engine = Mock()
+        engine.binding.side_effect = lambda call: dict(appID="ten", uid=11, agentUID=22, channel=call)
+        engine.credentials.side_effect = lambda rtc: rtc
+        engine.join.side_effect = lambda call, *_: call
+        engine.history.return_value = []
+        self.calls.engines["pipecat"] = engine
+        self.calls.env.update(MOMO_PIPECAT_DIVE="1", MOMO_JEV_URL="fixture")
+        return engine
+
     @patch("sessions.HTTP.open")
     def test_prepared_image_only_fills_a_new_authorized_receipt(self, opened):
         body = self.prime()
@@ -388,68 +398,138 @@ class VoiceCallTests(unittest.TestCase):
         self.assertEqual(joins[-1]["properties"]["llm"]["greeting_message"], "会议结束了吗？")
         engine.join.assert_not_called()
 
-    def test_ten_dive_default_survives_hangup_and_keeps_invitations_on_convai(self):
-        engine = Mock()
-        engine.binding.side_effect = lambda call: dict(appID="ten", uid=11, agentUID=22, channel=call)
-        engine.credentials.side_effect = lambda rtc: rtc
-        engine.join.side_effect = lambda call, *_: call
-        engine.history.return_value = []
-        self.calls.engines["pipecat"] = engine
-        self.calls.env.update(MOMO_TEN_DIVE_DEFAULT="1", MOMO_PIPECAT_DIVE="1", MOMO_JEV_URL="fixture")
-        for call in (self.call, str(uuid.uuid4())):
-            self.assertEqual(self.calls.start(call)["appID"], "ten")
-            self.calls.stop(call)
-        self.assertEqual(engine.join.call_count, 2)
-        self.calls.api.assert_not_called()
-        invite, incoming = str(uuid.uuid4()), str(uuid.uuid4())
-        self.calls.invite(dict(id=invite, reason="会议", opening="开会吗？", context="会议"))
-        self.assertEqual(self.calls.start(incoming, invitation_id=invite)["uid"], 1000)
-        self.calls.stop(incoming)
-        self.assertEqual(engine.join.call_count, 2)
-
-    def test_ten_dive_default_fails_closed_if_unavailable_and_releases_failed_join(self):
+    def test_default_and_explicit_convai_ignore_old_implicit_dive_inputs(self):
+        engine = self.dive_engine()
         self.calls.env["MOMO_TEN_DIVE_DEFAULT"] = "1"
-        engine = Mock()
+        pilot = self.calls.path.parent / "pipecat-next"
+        pilot.touch()
+
+        for requested in (None, "convai"):
+            call = str(uuid.uuid4())
+            result = self.calls.start(call, mode=requested)
+            self.assertEqual((result["mode"], result["diveAvailable"]), ("convai", True))
+            self.assertTrue(pilot.exists())
+            self.calls.stop(call)
+
+        engine.join.assert_not_called()
+        self.assertEqual(sum(c.args[0] == "/join" for c in self.calls.api.call_args_list), 2)
+
+    def test_explicit_dive_requires_complete_configuration_and_incoming_cannot_choose_it(self):
         for missing in ("engine", "dive", "jev"):
             with self.subTest(missing=missing):
                 if missing != "engine":
-                    self.calls.engines["pipecat"] = engine
-                self.calls.env.update(MOMO_PIPECAT_DIVE="0" if missing == "dive" else "1",
-                                      MOMO_JEV_URL="" if missing == "jev" else "fixture")
+                    self.dive_engine()
+                self.calls.env.update(
+                    MOMO_PIPECAT_DIVE="0" if missing == "dive" else "1",
+                    MOMO_JEV_URL="" if missing == "jev" else "fixture",
+                )
                 with self.assertRaises(CallError) as problem:
-                    self.calls.start(self.call)
+                    self.calls.start(str(uuid.uuid4()), mode="dive")
                 self.assertEqual(problem.exception.status, 503)
-        engine.binding.assert_not_called()
-        self.calls.env["MOMO_JEV_URL"] = "fixture"
-        engine.binding.return_value = dict(appID="ten", uid=11, agentUID=22, channel="outbound")
-        engine.join.side_effect = OSError("TEN unavailable")
+
+        engine = self.dive_engine()
+        invite = str(uuid.uuid4())
+        self.calls.invite(dict(id=invite, reason="会议", opening="开会吗？", context="会议"))
+        with self.assertRaises(CallError) as problem:
+            self.calls.start(str(uuid.uuid4()), invitation_id=invite, mode="dive")
+        self.assertEqual(problem.exception.status, 400)
+
+        with self.assertRaises(CallError) as problem:
+            self.calls.start(str(uuid.uuid4()), mode="automatic")
+        self.assertEqual(problem.exception.status, 400)
+        engine.join.assert_not_called()
+
+    def test_explicit_dive_binds_the_call_and_omitted_retry_inherits_its_mode(self):
+        engine = self.dive_engine()
+        first = self.calls.start(self.call, mode="dive")
+        self.assertEqual((first["mode"], first["diveAvailable"]), ("dive", True))
+        retry = self.calls.start(self.call)
+        self.assertEqual(retry["mode"], "dive")
+        self.assertEqual(self.calls.start(self.call, mode="dive")["mode"], "dive")
+        with self.assertRaises(CallError) as problem:
+            self.calls.start(self.call, mode="convai")
+        self.assertEqual(problem.exception.status, 409)
+        self.assertEqual(engine.join.call_count, 1)
+
+    def test_conversation_dive_conversation_has_one_speaker_and_no_shared_grant(self):
+        engine = self.dive_engine()
+        self.calls.mac.side_effect = lambda endpoint, _: (
+            {"status": "ready"} if endpoint == "/desktop/open" else {"ready": True})
+        ids = [str(uuid.uuid4()) for _ in range(3)]
+        for ident, mode in zip(ids, ("convai", "dive", "convai")):
+            response = self.calls.start(ident, mode=mode)
+            self.assertEqual(response["mode"], mode)
+            self.assertEqual("windowProof" in response, mode == "dive")
+            self.assertEqual(bool(self.calls.authorize_callback(self.calls.callback_key(ident))), mode == "convai")
+            self.calls.stop(ident)
+            self.assertIsNone(self.calls.authorize_callback(self.calls.callback_key(ident)))
+        joins = [c.args[1]["properties"]["llm"] for c in self.calls.api.call_args_list if c.args[0] == "/join"]
+        self.assertEqual(len(joins), 2)
+        self.assertTrue(all(item["greeting_message"] for item in joins))
+        self.assertEqual([c.args[1]["id"] for c in self.calls.mac.call_args_list if c.args[0] == "/desktop/open"], [ids[1]])
+        engine.leave.assert_called_once()
+
+    def test_failed_dive_join_does_not_block_conversation_recovery(self):
+        engine = self.dive_engine()
+        engine.join.side_effect = OSError("TEN offline")
         engine.discover.return_value = None
         with self.assertRaises(OSError):
-            self.calls.start(self.call)
+            self.calls.start(self.call, mode="dive")
+        engine.leave.assert_called_once_with(self.call)
         with closing(self.calls.db()) as db:
             self.assertEqual(db.execute("SELECT state FROM calls WHERE id=?", (self.call,)).fetchone()[0], "stopped")
-        self.calls.api.assert_not_called()
+        self.assertEqual(self.calls.start(str(uuid.uuid4()), mode="convai")["mode"], "convai")
 
-    def test_pilot_reservation_is_consumed_by_one_outgoing_call(self):
-        engine = Mock()
-        engine.binding.return_value = dict(appID="pilot", uid=11, agentUID=22, channel="trial")
-        engine.credentials.side_effect = lambda rtc: rtc
-        engine.join.return_value = "trial"
-        engine.history.return_value = []
-        self.calls.engines["pipecat"] = engine
-        pilot = self.calls.path.parent / "pipecat-next"
-        pilot.touch()
-        invite = str(uuid.uuid4())
-        incoming = str(uuid.uuid4())
-        self.calls.invite(dict(id=invite, reason="会议", opening="开会吗？", context="会议"))
-        self.calls.start(incoming, invitation_id=invite)
-        self.calls.stop(incoming)
-        self.assertTrue(pilot.exists())
-        self.assertEqual(self.calls.start(self.call)["appID"], "pilot")
-        self.assertFalse(pilot.exists())
-        self.assertEqual(self.calls.start(self.call)["channel"], "trial")
-        self.calls.stop(self.call)
-        self.assertEqual(self.calls.start(str(uuid.uuid4()))["uid"], 1000)
+    def test_start_route_requires_explicit_mode_and_reports_desktop_close(self):
+        engine = self.dive_engine()
+        self.calls.mac.side_effect = lambda path, _: (
+            {"status": "closed"} if path == "/desktop/close" else {"status": "ready"})
+        handler = Mock()
+        handler.server.calls = self.calls
+        handler.server.config = {"phone_key": "fixture"}
+        def send(action, ident, **options):
+            body = json.dumps({"call_id": ident, **options}).encode()
+            handler.path = "/v1/session/" + action
+            handler.rfile = BytesIO(body)
+            handler.headers = {"Authorization": "Bearer fixture", "Content-Length": str(len(body)),
+                               "Idempotency-Key": ident}
+            Handler.do_POST(handler)
+            code, result = handler.reply.call_args.args
+            self.assertEqual(code, 200)
+            return result
+        self.assertEqual(send("start", self.call)["mode"], "convai")
+        self.assertTrue(send("stop", self.call)["stopped"])
+        other = str(uuid.uuid4())
+        self.assertEqual(send("start", other, mode="dive")["mode"], "dive")
+        self.assertTrue(send("stop", other)["desktopClosed"])
+        engine.join.assert_called_once()
+
+    def test_mode_switch_requires_stopping_old_call_and_a_new_uuid(self):
+        engine = self.dive_engine()
+        old = str(uuid.uuid4())
+        self.assertEqual(self.calls.start(old, mode="convai")["mode"], "convai")
+        switched = str(uuid.uuid4())
+        with self.assertRaises(CallError) as problem:
+            self.calls.start(switched, mode="dive")
+        self.assertEqual(problem.exception.status, 409)
+
+        self.calls.stop(old)
+        self.assertEqual(self.calls.start(switched, mode="dive")["mode"], "dive")
+        self.assertEqual(engine.join.call_count, 1)
+        with closing(self.calls.db()) as db:
+            active = db.execute("SELECT id FROM calls WHERE state IN ('starting','active','stopping')").fetchall()
+        self.assertEqual([row["id"] for row in active], [switched])
+
+    def test_dive_availability_is_reported_without_implicitly_selecting_it(self):
+        call = str(uuid.uuid4())
+        result = self.calls.start(call)
+        self.assertEqual((result["mode"], result["diveAvailable"]), ("convai", False))
+        self.calls.stop(call)
+
+        engine = self.dive_engine()
+        call = str(uuid.uuid4())
+        result = self.calls.start(call, allowlisted=True)
+        self.assertEqual(result["diveAvailable"], True)
         engine.join.assert_called_once()
 
     def test_existing_calls_migrate_as_convai_and_retain_their_outbox(self):

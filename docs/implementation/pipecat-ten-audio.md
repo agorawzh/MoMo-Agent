@@ -2,7 +2,11 @@
 
 2026-12-19 · [施工方案 PR B](../plan/pipecat-live-voice.md) · 服务端试用
 
-## 主动拨出默认使用 TEN Dive
+## 当前通话入口
+
+新拨号和来电由 ConvAI 接入。用户在通话中主动选择 Dive 并确认授权后，切到静默 TEN 操作。见[普通通话与 Dive 模式](convai-dive-switch.md)。以下默认路由和试用标记仅供追溯。
+
+## 旧版主动拨出默认使用 TEN Dive
 
 在单用户网关配置 `MOMO_TEN_DIVE_DEFAULT=1`、`MOMO_PIPECAT_DIVE=1`、`MOMO_TEN_URL`、`MOMO_TEN_KEY` 和 `MOMO_JEV_URL`，在无活动通话时重启网关。此后每次新主动拨出都进入静默 Dive，不依赖一小时试用标记。缺少所需引擎或配置时建会失败，避免意外切回语音聊天。桌面共享和控制仍需用户逐通授权。
 

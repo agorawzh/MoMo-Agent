@@ -12,6 +12,90 @@ import MoMoLink
 @testable import MoMoAgent
 
 @MainActor
+final class LiveVoiceModeTests: XCTestCase {
+    private func response(_ status: String) throws -> VoiceWindowReply {
+        try JSONDecoder().decode(VoiceWindowReply.self, from: JSONSerialization.data(withJSONObject: [
+            "status": status, "scope": "display", "leaseSeconds": 120
+        ]))
+    }
+
+    func testModeAndGrantMustMatchBeforeJoining() throws {
+        let session = LiveVoiceSession()
+        XCTAssertEqual(session.mode, .convai)
+        session.toggleDive()
+        XCTAssertEqual(session.mode, .convai)
+        var credentials = LiveVoiceCredentials(appID: "fixture", channel: "test", uid: 1, agentUID: 2,
+                                               token: "fixture", expiresAt: 12345)
+        XCTAssertThrowsError(try credentials.checkMode(.convai))
+        credentials.mode = .convai
+        XCTAssertNoThrow(try credentials.checkMode(.convai))
+        XCTAssertThrowsError(try credentials.checkMode(.dive))
+        credentials.mode = .dive
+        XCTAssertThrowsError(try credentials.checkMode(.dive))
+        credentials.windowProof = "fixture"
+        XCTAssertNoThrow(try credentials.checkMode(.dive))
+        XCTAssertThrowsError(try credentials.checkMode(.convai))
+    }
+
+    func testDirectGrantAndRevokeUseOneRevision() async throws {
+        var actions: [String] = []
+        var revisions: Set<UUID> = []
+        let share = VoiceWindowShare(control: { action, revision in
+            actions.append(action)
+            revisions.insert(revision)
+            switch action {
+            case "preview_display": return try self.response("preview")
+            case "allow_computer_direct": return try self.response("shared_direct")
+            default: return try self.response("private")
+            }
+        }, observation: { _, _ in })
+        try await share.authorize { _ in XCTFail("Unexpected lease loss") }
+        let revoked = await share.close().value
+        XCTAssertTrue(revoked)
+        XCTAssertEqual(actions, ["preview_display", "allow_computer_direct", "revoke"])
+        XCTAssertEqual(revisions.count, 1)
+    }
+
+    func testDeniedOrReadOnlyResponseNeverStartsDive() async throws {
+        for status in ["locked", "shared", "shared_navigation", "busy"] {
+            let share = VoiceWindowShare(control: { action, _ in
+                try self.response(action == "preview_display" ? "preview" : status)
+            }, observation: { _, _ in XCTFail("No screen preparation without direct access") })
+            do {
+                try await share.authorize { _ in }
+                XCTFail("Accepted \(status)")
+            } catch {
+                XCTAssertFalse(error.localizedDescription.isEmpty)
+            }
+        }
+    }
+
+    func testCloseDuringApprovalRejectsLateGrant() async throws {
+        final class CurrentShare { weak var value: VoiceWindowShare? }
+        let current = CurrentShare()
+        var revokes = 0
+        let share = VoiceWindowShare(control: { action, _ in
+            switch action {
+            case "preview_display": return try self.response("preview")
+            case "allow_computer_direct":
+                _ = await current.value?.close().value
+                return try self.response("shared_direct")
+            default:
+                revokes += 1
+                return try self.response("private")
+            }
+        }, observation: { _, _ in XCTFail("Stale grant generated a signal") })
+        current.value = share
+        do {
+            try await share.authorize { _ in XCTFail("Stale grant created a lease") }
+            XCTFail("Late grant survived hangup")
+        } catch is CancellationError {
+            XCTAssertEqual(revokes, 2)
+        }
+    }
+}
+
+@MainActor
 final class ChatVoiceInputTests: XCTestCase {
     func testRecognitionTimeoutRestoresComposerAndIgnoresLateResult() async throws {
         let gate = VoiceRecognitionGate()

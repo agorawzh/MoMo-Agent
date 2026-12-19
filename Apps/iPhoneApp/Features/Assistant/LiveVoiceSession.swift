@@ -4,44 +4,47 @@ import Observation
 import OSLog
 @preconcurrency import AgoraRtcKit
 
-@MainActor @Observable
+@MainActor
 final class VoiceWindowShare {
-    private let client: AgentClient
-    private let access: LiveVoiceAccess
-    private let call: UUID
-    private let proof: String
-    private var revision = UUID()
-    private(set) var sharedApp: String?
-    private(set) var navigationGranted = false
-    private(set) var busy = false
-    private(set) var notice: String?
-    var preview: VoiceWindowReply?
-    private(set) var computerGranted = false
-    @ObservationIgnored private var keepAlive: Task<Void, Never>?
-    @ObservationIgnored private var preparing: Task<Void, Never>?
-    @ObservationIgnored private var lastSpeech: ContinuousClock.Instant?
-    @ObservationIgnored private var speaking = false
+    typealias Control = @MainActor (String, UUID) async throws -> VoiceWindowReply
+    typealias ObservationSignal = @MainActor (String, UUID) async throws -> Void
+    private let control: Control
+    private let observation: ObservationSignal
+    private let revision = UUID()
+    private var closed = false
+    private var granted = false
+    private var requestedControl = false
+    private var keepAlive: Task<Void, Never>?
+    private var preparing: Task<Void, Never>?
+    private var lastSpeech: ContinuousClock.Instant?
+    private var speaking = false
 
-    init(client: AgentClient, access: LiveVoiceAccess, call: UUID, proof: String) {
-        self.client = client
-        self.access = access
-        self.call = call
-        self.proof = proof
+    init(control: @escaping Control, observation: @escaping ObservationSignal) {
+        self.control = control
+        self.observation = observation
+    }
+
+    convenience init(client: AgentClient, access: LiveVoiceAccess, call: UUID, proof: String) {
+        self.init(control: { action, revision in
+            try await client.voiceWindow(call: call, proof: proof, revision: revision, action: action)
+        }, observation: { event, revision in
+            try await access.observation(call, revision: revision, proof: proof, event: event)
+        })
     }
 
     private func signal(_ event: String) {
         let token = revision
         let previous = preparing
-        preparing = Task { [access, call, proof] in
+        preparing = Task { [observation] in
             await previous?.value
             guard !Task.isCancelled else { return }
             // Losing a hint leaves normal on-demand capture available.
-            _ = try? await access.observation(call, revision: token, proof: proof, event: event)
+            try? await observation(event, token)
         }
     }
 
     func localSpeech(_ voiced: Bool) {
-        guard computerGranted, !busy else { return }
+        guard granted, !closed else { return }
         if voiced {
             lastSpeech = .now
             if !speaking {
@@ -59,119 +62,75 @@ final class VoiceWindowShare {
         lastSpeech = nil
     }
 
-    private func clearObservation() {
-        resetSpeech()
-        guard computerGranted else { return }
-        preparing?.cancel()
-        preparing = nil
-        signal("clear")
-    }
-
-    private func maintainShare(leaseSeconds: Int?) {
-        keepAlive?.cancel()
-        let token = revision
-        let lifetime = Duration.seconds(leaseSeconds ?? 120)
-        keepAlive = Task { [weak self, client, call, proof] in
+    func authorize(onLoss: @escaping @MainActor (String) -> Void) async throws {
+        let preview = try await control("preview_display", revision)
+        guard !closed, !Task.isCancelled else { throw CancellationError() }
+        guard preview.status == "preview", preview.scope == "display" else { throw problem(preview.status) }
+        requestedControl = true
+        let reply = try await control("allow_computer_direct", revision)
+        guard !closed, !Task.isCancelled else {
+            _ = await revoke()
+            throw CancellationError()
+        }
+        guard reply.status == "shared_direct" else { throw problem(reply.status) }
+        granted = true
+        signal("ready")
+        let lifetime = Duration.seconds(reply.leaseSeconds ?? 120)
+        let action = reply.leaseSeconds == nil ? "computer_status" : "share_heartbeat"
+        keepAlive = Task { [weak self, control, revision] in
             var deadline = ContinuousClock.now.advanced(by: lifetime)
-            while !Task.isCancelled, self?.revision == token, self?.sharedApp != nil {
-                let checkingComputer = self?.computerGranted == true
-                let next = ContinuousClock.now.advanced(by: .seconds(checkingComputer ? 5 : 30))
-                do { try await Task.sleep(until: min(next, deadline), clock: .continuous) } catch { return }
-                guard let self, token == revision, !Task.isCancelled else { return }
-                if .now >= deadline {
-                    endShare(String(localized: "本次共享已到期"))
-                    return
-                }
-                // Older Macs only support the original fixed grant.
-                guard leaseSeconds != nil || computerGranted else { continue }
-                let sent = ContinuousClock.now
+            while !Task.isCancelled {
                 do {
-                    let action = leaseSeconds == nil ? "computer_status" : "share_heartbeat"
-                    let reply = try await client.voiceWindow(call: call, proof: proof, revision: token, action: action)
-                    guard token == revision, !Task.isCancelled else { return }
-                    if reply.status == "private" {
-                        endShare(String(localized: "本次共享已结束"))
-                        return
-                    }
-                    guard ["active", "paused", "shared_navigation"].contains(reply.status) else { continue }
-                    if leaseSeconds != nil { deadline = sent.advanced(by: lifetime) }
-                    if reply.status == "paused", navigationGranted {
-                        clearObservation()
-                        computerGranted = false
-                        navigationGranted = false
-                        notice = String(localized: "电脑操作已停止")
-                    }
+                    try await Task.sleep(until: min(ContinuousClock.now.advanced(by: .seconds(5)), deadline), clock: .continuous)
+                    guard self?.closed == false, !Task.isCancelled else { return }
+                    let sent = ContinuousClock.now
+                    guard sent < deadline else { break }
+                    let status = try await control(action, revision)
+                    guard self?.closed == false, !Task.isCancelled else { return }
+                    guard status.status == "active" else { break }
+                    if action == "share_heartbeat" { deadline = sent.advanced(by: lifetime) }
                 } catch {
                     if Task.isCancelled { return }
+                    if ContinuousClock.now >= deadline { break }
                 }
+            }
+            if self?.closed == false, !Task.isCancelled {
+                onLoss(String(localized: "Mac 操作权限已结束，已退出 Dive 模式。"))
             }
         }
     }
 
-    private func endShare(_ message: String? = nil) {
+    private func problem(_ status: String) -> NSError {
+        let message: String
+        switch status {
+        case "permission": message = String(localized: "请在 Mac 上为 MoMo Agent 开启辅助功能权限")
+        case "screen_permission": message = String(localized: "请在 Mac 上为 MoMo Agent 开启屏幕录制权限")
+        case "busy": message = String(localized: "电脑正在被操作，请稍后重试")
+        case "locked": message = String(localized: "请先解锁 Mac")
+        default: message = String(localized: "暂时无法进入 Dive 模式，请检查 Mac 连接。")
+        }
+        return NSError(domain: "MoMoLiveVoice", code: 409, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+
+    private func revoke() async -> Bool {
+        do {
+            let reply = try await control("revoke", revision)
+            return reply.status == "private"
+        } catch {
+            return false
+        }
+    }
+
+    func close() -> Task<Bool, Never> {
+        closed = true
         keepAlive?.cancel()
-        keepAlive = nil
-        clearObservation()
-        sharedApp = nil
-        computerGranted = false
-        navigationGranted = false
-        notice = message
-    }
-
-    func request(_ action: String) {
-        guard !busy else { return }
-        if action == "pause" || action == "revoke" { clearObservation() }
-        if action == "revoke" { keepAlive?.cancel() }
-        if action == "preview" || action == "preview_display" { revision = UUID() }
-        let token = revision
-        busy = true
-        notice = nil
-        Task {
-            defer { if token == revision { busy = false } }
-            do {
-                let reply = try await client.voiceWindow(call: call, proof: proof, revision: token, action: action)
-                guard token == revision else { return }
-                switch reply.status {
-                case "preview": preview = reply
-                case "shared", "shared_navigation", "shared_direct":
-                    navigationGranted = reply.status != "shared"
-                    computerGranted = reply.status == "shared_direct"
-                    if computerGranted { signal("ready") }
-                    sharedApp = reply.app ?? "Mac"
-                    maintainShare(leaseSeconds: reply.leaseSeconds)
-                case "paused":
-                    computerGranted = false
-                    navigationGranted = false
-                    notice = String(localized: "已暂停操作。重新共享可再次授权。")
-                case "private":
-                    endShare()
-                case "permission": notice = String(localized: "请在 Mac 上为 MoMo Agent 开启辅助功能权限")
-                case "busy": notice = String(localized: "电脑正在被操作，请稍后重试")
-                case "screen_permission": notice = String(localized: "请在 Mac 上为 MoMo Agent 开启屏幕录制权限")
-                case "locked": notice = String(localized: "请先解锁 Mac")
-                case "window_changed": notice = String(localized: "当前窗口不可用，点「共享 Mac 整屏」可直接共享屏幕")
-                default: notice = String(localized: "窗口授权已过期，请重新选择")
-                }
-            } catch {
-                guard token == revision else { return }
-                if action.hasPrefix("allow") {
-                    sharedApp = "Mac"
-                    busy = false
-                    request("revoke")
-                }
-                notice = sharedApp == nil ? String(localized: "暂时连不到已配对的 Mac") :
-                    String(localized: "共享状态尚未确认，请停止共享或挂断")
-            }
+        preparing?.cancel()
+        resetSpeech()
+        if granted { signal("clear") }
+        return Task {
+            let confirmed = await revoke()
+            return confirmed || !requestedControl
         }
-    }
-
-    func close() {
-        let shouldRevoke = sharedApp != nil || busy
-        endShare()
-        let token = revision
-        revision = UUID()
-        guard shouldRevoke else { return }
-        Task { _ = try? await client.voiceWindow(call: call, proof: proof, revision: token, action: "revoke") }
     }
 }
 
@@ -193,11 +152,17 @@ final class LiveVoiceSession {
     @ObservationIgnored private var releaseAudio: (() -> Void)?
     @ObservationIgnored private var agentPresent = false
     @ObservationIgnored private var call: (access: LiveVoiceAccess, id: UUID)?
-    @ObservationIgnored private var closing: Task<Void, Never>?
+    @ObservationIgnored private var closing: Task<Bool, Never>?
     @ObservationIgnored private var deadline: Task<Void, Never>?
     @ObservationIgnored private var journal: PhoneVoiceJournal?
 
-    private(set) var windowShare: VoiceWindowShare?
+    @ObservationIgnored private var windowShare: VoiceWindowShare?
+    @ObservationIgnored private var desktopClient: AgentClient?
+    @ObservationIgnored private var retainAudio = false
+    private(set) var mode = LiveVoiceMode.convai
+    private(set) var switching = false
+    private(set) var canEnterDive = false
+    private(set) var modeNotice: String?
 
     func start(earphone: EarphoneCaptureRuntime?, client: AgentClient? = nil, invitationID: UUID? = nil, stopPlayback: @escaping () async -> Void) {
         end()
@@ -208,7 +173,7 @@ final class LiveVoiceSession {
         prepare = Task { [weak self] in
             await previous?.value
             await Self.teardown?.value
-            await lastClose?.value
+            _ = await lastClose?.value
             guard let self, generation == id, !Task.isCancelled else { return }
             let configuration: LiveVoiceCredentials.Configuration
             do {
@@ -234,14 +199,13 @@ final class LiveVoiceSession {
             case .session(let access):
                 call = (access, id)
                 journal = PhoneVoiceJournal(id: id)
-                let retainAudio = UserDefaults.standard.bool(forKey: LiveVoiceCredentials.retainAudioPreference)
+                retainAudio = UserDefaults.standard.bool(forKey: LiveVoiceCredentials.retainAudioPreference)
                 journal?.event("session_requested", ["retain_audio": retainAudio])
                 do {
-                    credentials = try await access.start(id, retainAudio: retainAudio, invitationID: invitationID)
-                    if generation == id, let proof = credentials.windowProof, let client {
-                        windowShare = VoiceWindowShare(client: client, access: access, call: id, proof: proof)
-                    }
+                    credentials = try await access.start(id, retainAudio: retainAudio, invitationID: invitationID, mode: .convai)
                     if generation == id {
+                        desktopClient = client
+                        canEnterDive = client != nil && credentials.diveAvailable == true
                         journal?.wantsAudio = retainAudio && credentials.retainAudio == true
                     }
                 } catch {
@@ -260,43 +224,100 @@ final class LiveVoiceSession {
                 return
             }
             releaseAudio = { earphone?.reclaimAudioSession() }
-            let listener = VoiceDelegate(agentUID: credentials.agentUID) { [weak self] event in
-                Task { @MainActor in
-                    guard let self, self.generation == id else { return }
-                    self.receive(event)
-                }
-            }
-            delegate = listener
-            let config = AgoraRtcEngineConfig()
-            config.appId = credentials.appID
-            config.channelProfile = .communication
-            config.audioScenario = .aiClient
-            let rtc = AgoraRtcEngineKit.sharedEngine(with: config, delegate: listener)
-            engine = rtc
-            let options = AgoraRtcChannelMediaOptions()
-            options.channelProfile = config.channelProfile
-            options.clientRoleType = .broadcaster
-            options.publishMicrophoneTrack = true
-            options.publishCameraTrack = false
-            options.autoSubscribeAudio = true
-            options.autoSubscribeVideo = false
-            rtc.enableAudio()
-            rtc.setDefaultAudioRouteToSpeakerphone(true)
-            let subscribe = rtc.setSubscribeAudioAllowlist([NSNumber(value: credentials.agentUID)])
-            guard subscribe == 0 else {
-                fail(code: Int(subscribe))
+            join(credentials, id: id)
+        }
+    }
+
+    func toggleDive() {
+        guard phase == .connected, !switching, mode == .dive || canEnterDive else { return }
+        changeMode(to: mode == .convai ? .dive : .convai)
+    }
+
+    private func changeMode(to next: LiveVoiceMode, notice: String? = nil) {
+        guard let access = call?.access, let client = desktopClient else { return }
+        closeLeg(keepAudio: true)
+        let id = generation
+        let stopped = closing
+        phase = .connecting
+        switching = true
+        mode = next
+        modeNotice = notice
+        prepare = Task { [weak self] in
+            await Self.teardown?.value
+            let closed = await stopped?.value
+            guard let self, self.generation == id, !Task.isCancelled else { return }
+            guard closed == true else {
+                end()
+                phase = .failed(String(localized: "未能确认上一段通话已结束，请重试。"))
                 return
             }
-            rtc.enableAudioVolumeIndication(150, smooth: 3, reportVad: true)
-            let result = rtc.joinChannel(byToken: credentials.token, channelId: credentials.channel,
-                                         uid: credentials.uid, mediaOptions: options)
-            if result != 0 { fail(code: Int(result)); return }
-            deadline = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(35))
-                guard !Task.isCancelled, let self, self.generation == id, self.phase != .connected else { return }
-                self.end()
-                self.phase = .failed(String(localized: "MoMo 未能加入通话，请重试。"))
+            call = (access, id)
+            journal = PhoneVoiceJournal(id: id)
+            journal?.event("session_requested", ["mode": next.rawValue, "retain_audio": retainAudio])
+            do {
+                let credentials = try await access.start(id, retainAudio: retainAudio, mode: next)
+                guard generation == id, !Task.isCancelled else { return }
+                journal?.wantsAudio = retainAudio && credentials.retainAudio == true
+                canEnterDive = credentials.diveAvailable == true
+                if next == .dive {
+                    guard let proof = credentials.windowProof else { throw LiveVoiceCredentials.Problem.diveUnavailable }
+                    let share = VoiceWindowShare(client: client, access: access, call: id, proof: proof)
+                    windowShare = share
+                    try await share.authorize { [weak self] message in
+                        guard let self, self.generation == id else { return }
+                        self.changeMode(to: .convai, notice: message)
+                    }
+                    guard generation == id, !Task.isCancelled else { return }
+                }
+                join(credentials, id: id)
+            } catch {
+                guard generation == id, !Task.isCancelled else { return }
+                if next == .dive {
+                    changeMode(to: .convai, notice: error.localizedDescription)
+                } else {
+                    end()
+                    phase = .failed(error.localizedDescription)
+                }
             }
+        }
+    }
+
+    private func join(_ credentials: LiveVoiceCredentials, id: UUID) {
+        let listener = VoiceDelegate(agentUID: credentials.agentUID) { [weak self] event in
+            Task { @MainActor in
+                guard let self, self.generation == id else { return }
+                self.receive(event)
+            }
+        }
+        delegate = listener
+        let config = AgoraRtcEngineConfig()
+        config.appId = credentials.appID
+        config.channelProfile = .communication
+        config.audioScenario = .aiClient
+        let rtc = AgoraRtcEngineKit.sharedEngine(with: config, delegate: listener)
+        engine = rtc
+        let options = AgoraRtcChannelMediaOptions()
+        options.channelProfile = config.channelProfile
+        options.clientRoleType = .broadcaster
+        options.publishMicrophoneTrack = !muted
+        options.publishCameraTrack = false
+        options.autoSubscribeAudio = true
+        options.autoSubscribeVideo = false
+        rtc.enableAudio()
+        rtc.setDefaultAudioRouteToSpeakerphone(true)
+        let subscribe = rtc.setSubscribeAudioAllowlist([NSNumber(value: credentials.agentUID)])
+        guard subscribe == 0 else {
+            fail(code: Int(subscribe))
+            return
+        }
+        rtc.enableAudioVolumeIndication(150, smooth: 3, reportVad: true)
+        let result = rtc.joinChannel(byToken: credentials.token, channelId: credentials.channel,
+                                     uid: credentials.uid, mediaOptions: options)
+        if result != 0 { fail(code: Int(result)); return }
+        deadline = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(35))
+            guard !Task.isCancelled, let self, self.generation == id, self.phase != .connected else { return }
+            self.connectionFailed(String(localized: "MoMo 未能加入通话，请重试。"))
         }
     }
 
@@ -310,11 +331,22 @@ final class LiveVoiceSession {
     }
 
     func waitUntilClosed() async {
-        await closing?.value
+        _ = await closing?.value
     }
 
     func end() {
-        windowShare?.close()
+        closeLeg(keepAudio: false)
+        desktopClient = nil
+        canEnterDive = false
+        mode = .convai
+        switching = false
+        modeNotice = nil
+        muted = false
+        phase = .idle
+    }
+
+    private func closeLeg(keepAudio: Bool) {
+        let revocation = windowShare?.close()
         windowShare = nil
         generation = UUID()
         prepare?.cancel()
@@ -323,20 +355,24 @@ final class LiveVoiceSession {
         if let call {
             self.call = nil
             closing = Task {
+                let desktopClosed: Bool
                 // A lost stop can be retried with the same ID; Agora also expires empty rooms.
-                do { try await call.access.stop(call.id) }
+                do { desktopClosed = try await call.access.stop(call.id) }
                 catch {
                     try? await Task.sleep(for: .seconds(1))
-                    try? await call.access.stop(call.id)
+                    do { desktopClosed = try await call.access.stop(call.id) }
+                    catch { return false }
                 }
+                if desktopClosed { return true }
+                return await revocation?.value ?? true
             }
         }
         if let engine {
             journal?.finishRecording(engine)
             engine.leaveChannel(nil)
             self.engine = nil
-            let reclaim = releaseAudio
-            releaseAudio = nil
+            let reclaim = keepAudio ? nil : releaseAudio
+            if !keepAudio { releaseAudio = nil }
             Self.teardown = Task {
                 await withCheckedContinuation { (finished: CheckedContinuation<Void, Never>) in
                     DispatchQueue.global(qos: .userInitiated).async {
@@ -349,15 +385,28 @@ final class LiveVoiceSession {
         delegate = nil
         journal?.event("session_closed")
         journal = nil
-        releaseAudio?()
-        releaseAudio = nil
+        if !keepAudio {
+            releaseAudio?()
+            releaseAudio = nil
+        }
         agentPresent = false
         agentSpeaking = false
-        muted = false
-        phase = .idle
+    }
+
+    private func connectionFailed(_ message: String) {
+        if mode == .dive, call != nil {
+            changeMode(to: .convai, notice: message)
+        } else {
+            end()
+            phase = .failed(message)
+        }
     }
 
     private func fail(code: Int) {
+        if mode == .dive {
+            connectionFailed(String(localized: "Dive 连接中断，已退出操作模式。"))
+            return
+        }
         end()
         if [101, 109, 110].contains(abs(code)) {
             phase = .credentials(String(localized: "入会凭据失效，请导入新的凭据。"))
@@ -370,6 +419,7 @@ final class LiveVoiceSession {
         switch event {
         case .joined:
             phase = agentPresent ? .connected : .waiting
+            if agentPresent { switching = false }
         case .didJoinChannel:
             journal?.event("rtc_joined")
             if let engine { journal?.startRecording(engine) }
@@ -378,10 +428,9 @@ final class LiveVoiceSession {
         case .agent(let present):
             agentPresent = present
             agentSpeaking = false
-            if present { deadline?.cancel() }
+            if present { deadline?.cancel(); switching = false }
             if !present, call != nil {
-                end()
-                phase = .failed(String(localized: "MoMo 已离开通话。"))
+                connectionFailed(String(localized: "MoMo 已离开通话。"))
                 return
             }
             if phase != .reconnecting { phase = present ? .connected : .waiting }
