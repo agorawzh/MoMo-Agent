@@ -14,6 +14,7 @@ MoMo Agent 的 Mac 桌面操作基于 [OpenDive 31e39f9f](https://github.com/zic
 - `Tests/FreefallCoreTests` 取自上游的 ElementTableTests、ElementContextTests 和 FrameGateDriftTests，保留控件排序、身份检查、表淘汰、上下文和渐变检测用例。
 - `Services/LiveVoice/freefall.py` 移植 commands.py 的控件描述、elements.py 的表解析和 live/resolve.py 的匹配逻辑，适配中文名称、序数和无标签控件。computer_agent.py 对接 Qwen 候选选择、截图定位，并按 brain/loop.py 的变化反馈机制处理连续无效点击。
 - 2026-12-19 参照同一版本 [FreefallClient/Executor.swift 的 executeElement](https://github.com/walidboulanouar/freefall/blob/67d375713405aab12cea4bc5eadab121d822af71/app/Sources/FreefallClient/Executor.swift#L893-L1014)，在 [ElementBinding.swift](Sources/FreefallCore/ElementBinding.swift) 接入 AX 聚焦、按下及选区写入。AXSearch 报告未完成遍历。Agent 与 Executor 保留原有授权和接管检查，按批次传递经过核对的控件。原生动作结果不明时禁止改用事件重试。范围及验证见 [Dive 通用控件操作](../../docs/implementation/dive-native-elements.md)。
+- 2026-12-19 MoMo Agent 在同一上游版本上调整 AXSearch 的批量属性读取和遍历顺序，Elements 按焦点、角色与请求中出现的名称选择摘要，Observation 单独报告文本控件覆盖情况。ElementBinding 对未带编号的单次左键点击执行系统命中测试。原始引用留在当前 Mac 任务，继续交给 OpenDive 的 Executor 核验和派发。
 
 原样复用的文件包括以下模块。
 

@@ -236,6 +236,17 @@ class StreamActionTests(unittest.IsolatedAsyncioTestCase):
             await d.wait_for(["start", "step"])
             self.assertEqual(d.requests[1]["stream_action"], "type")
 
+    async def test_truncated_view_uses_current_focus_for_streamed_input(self):
+        d = self.fixture
+        frame = self.frame("partial", "AXTextArea", "text_area")
+        frame["ax"].update(truncated=True, fields_complete=False)
+        self.desktop(frame)
+        with patch.object(computer_agent, "commands", return_value="type 记录草稿"):
+            await self.stream("输入记录草稿", goal="输入记录草稿", stream="edit", literal="记录草稿")
+            await d.wait_for(["start", "step"])
+        step = d.requests[1]
+        self.assertEqual((step["frame"], step["element"], step["stream_action"]), ("partial", 1, "type"))
+
     async def test_stream_cannot_smuggle_submission_and_stop_wins(self):
         d = self.fixture
         self.desktop(self.frame("f", "AXTextArea", "text_area"))

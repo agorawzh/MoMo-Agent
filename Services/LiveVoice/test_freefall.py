@@ -27,6 +27,27 @@ class FreefallTests(unittest.TestCase):
             freefall.resolve('click @"吕毅"', self.event, self.choose)
         self.choose.assert_not_called()
 
+    def test_incomplete_table_never_decides_ordinals_or_unique_fields(self):
+        self.table["truncated"] = True
+        for line in ('click @"第二个联系人"', 'focus @"搜索框"'):
+            with self.assertRaises(ValueError):
+                freefall.resolve(line, self.event, self.choose)
+        locate = Mock(return_value="click 112,195")
+        self.assertEqual(freefall.resolve('click @"最后一个联系人"', self.event, self.choose, locate),
+                         ("click 112,195", None))
+        self.table["fields_complete"] = True
+        self.assertEqual(freefall.resolve('focus @"搜索框"', self.event, self.choose), ("click 200,110", 1))
+        self.choose.assert_not_called()
+
+    def test_truncated_view_preserves_explicit_identity_but_never_infers_a_button(self):
+        self.table.update(truncated=True, fields_complete=False)
+        self.items.append(dict(n=4, role="AXButton", title="展开", x=450, y=450, w=100, h=100))
+        line, number = freefall.resolve("press #4", self.event, self.choose)
+        self.assertIsNone(freefall.bind_action(line, self.event))
+        self.assertEqual(freefall.bind_action(line, self.event, number), 4)
+        with self.assertRaises(ValueError):
+            freefall.bind_action("click 900,900", self.event, number)
+
     def test_secure_disabled_mismatched_and_stale_references(self):
         self.items[0].update(value="private text")
         self.items[1].update(role="AXSecureTextField")

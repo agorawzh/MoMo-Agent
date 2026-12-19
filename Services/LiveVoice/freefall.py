@@ -104,6 +104,7 @@ class ElementTable:
     height: int
     elements: dict[int, dict]
     truncated: bool = False
+    fields_complete: bool = False
     t: float = field(default_factory=time.monotonic)
 
     def get(self, n: int) -> dict | None:
@@ -200,7 +201,12 @@ def parse_table(data: dict) -> ElementTable:
         if len(out) >= MAX_ELEMENTS:
             break
     capped = len(out) >= MAX_ELEMENTS and len(els) > len(out)
-    return ElementTable(table, seq, w, h, out, truncated=data.get("truncated") is True or capped)
+    truncated = data.get("truncated", False) is not False or capped
+    # Legacy hosts have only one completeness bit. Never infer uniqueness
+    # from a filtered payload, an open layer or a truthy non-boolean.
+    fields_complete = (data.get("fields_complete", not truncated) is True
+                       and len(out) == len(els) and not any(el.get("layer") for el in out.values()))
+    return ElementTable(table, seq, w, h, out, truncated=truncated, fields_complete=fields_complete)
 
 
 TEXT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"}
@@ -336,7 +342,7 @@ def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tup
     )]
     if exact:
         return (exact[0], 1.0) if len(exact) == 1 else None
-    ordinal_cn = re.fullmatch(r"(?:第([一二三四五六七八九十]|[1-9][0-9]?)|(最后)一?)个?(.+)", target)
+    ordinal_cn = ORDINAL_CN.fullmatch(target)
     if ordinal_cn:
         index, last, target = ordinal_cn.groups()
         number = -1 if last else int(index) if index.isdigit() else "一二三四五六七八九十".index(index) + 1
@@ -393,7 +399,7 @@ def current_table(event):
 def unique_editor(event):
     """A focus candidate, never evidence of the user's intended document."""
     table = current_table(event)
-    if not table or table.truncated or any(el.get("layer") for el in table.elements.values()):
+    if not table or not table.fields_complete:
         return None
     editors = [n for n, el in table.elements.items()
                if el["role"] == "AXTextArea" and el.get("enabled") is not False]
@@ -411,7 +417,7 @@ def bind_action(text, event, element=None):
         el = table.get(element) if table and type(element) is int else None
         if not el or el.get("enabled") is False:
             raise ValueError("Invalid control")
-    elif not table or table.truncated:
+    elif not table or (table.truncated and not typing):
         return None
     if typing:
         focused = event["ax"].get("focused")
@@ -440,9 +446,9 @@ def bind_action(text, event, element=None):
 
 
 def search_field(event):
-    """Resolve only an unambiguous, enabled search box on a complete table."""
+    """Resolve only an unambiguous, enabled search box with complete field coverage."""
     table = current_table(event)
-    if not table or table.truncated:
+    if not table or not table.fields_complete:
         return None
     fields = [n for n, el in table.elements.items() if el.get("enabled") is not False and
               (el["role"] == "AXSearchField" or
@@ -460,6 +466,7 @@ def search_field(event):
 
 
 REFERENCE = re.compile(r'(click|press|focus|type)\s+(?:#([1-9]\d*)|@"([^"\n]{1,100})")(?:\s+(.+))?', re.I)
+ORDINAL_CN = re.compile(r"(?:第([一二三四五六七八九十]|[1-9][0-9]?)|(最后)一?)个?(.+)")
 
 
 def resolve(line, event, choose, locate=None):
@@ -478,6 +485,17 @@ def resolve(line, event, choose, locate=None):
     if raw_id:
         n = int(raw_id)
     else:
+        # A ranked subset has no reliable ordinal positions. Never let a
+        # language-model tie-breaker pick the nth row from only that subset.
+        normalized = unicodedata.normalize("NFKC", target).strip().casefold()
+        ordinal = ORDINAL_CN.fullmatch(normalized) or any(w in ORDINALS for w in words(normalized))
+        field_query = normalized in ROLE_WORDS and ROLE_WORDS[normalized] <= TEXT_ROLES
+        if (table.truncated and ordinal) or (field_query and not table.fields_complete):
+            if locate and verb == "click" and not text:
+                point = locate(target)
+                if point:
+                    return point, None
+            raise ValueError("Incomplete target coverage")
         candidates = [c for c in table.elements.values() if c.get("enabled") is not False]
         found = match_ax(target, candidates)
         if found:
