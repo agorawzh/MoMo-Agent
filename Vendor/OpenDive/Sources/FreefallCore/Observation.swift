@@ -9,13 +9,14 @@ public final class Observation: @unchecked Sendable {
     public let focused: Int?
     public let selection: NSRange?
     public let truncated: Bool
+    public let fieldsComplete: Bool
 
     public func control(_ number: Int) -> AXElementInfo? {
         entries[number]?.info
     }
 
     private init(token: String, wire: Data, entries: [Int: ElementEntry<AXNode>],
-                 owner: NSRunningApplication, focused: Int?, truncated: Bool) {
+                 owner: NSRunningApplication, focused: Int?, truncated: Bool, fieldsComplete: Bool) {
         self.token = token
         self.wire = wire
         self.entries = entries
@@ -23,17 +24,23 @@ public final class Observation: @unchecked Sendable {
         self.focused = focused
         self.selection = focused.flatMap { entries[$0]?.ref.selectedRange }
         self.truncated = truncated
+        self.fieldsComplete = fieldsComplete
     }
 
-    public static func read(pid: pid_t, token: String, bounds: CGRect) async -> Observation? {
+    public static func read(pid: pid_t, token: String, bounds: CGRect, request: String = "") async -> Observation? {
         await Task.detached(priority: .userInitiated) {
             guard let app = NSRunningApplication(processIdentifier: pid), app.isActive,
                   pid != ProcessInfo.processInfo.processIdentifier, !bounds.isEmpty else { return nil }
             let display = DisplayGeometry(id: 0, x: bounds.minX, y: bounds.minY,
                                           widthPt: bounds.width, heightPt: bounds.height, scale: 1)
             let mapping = Mapping(shotW: 1000, shotH: 1000, display: display)
-            let (items, truncated) = ElementReader.table(of: app, mapping: mapping, limit: 64)
+            let walk = AXSearch.collect(of: app, mapping: mapping)
             let focused = AXNode.application(pid: pid).focused
+            let (items, truncated, fieldsComplete) = ElementReader.targets(
+                walk.entries, request: request, limit: 64, incomplete: walk.incomplete, overlay: walk.overlay
+            ) { node in
+                focused.map { CFEqual($0.element, node.element) } ?? false
+            }
             var controls = [Int: ElementEntry<AXNode>]()
             var visible = [AXElementInfo]()
             var focusID: Int?
@@ -53,7 +60,7 @@ public final class Observation: @unchecked Sendable {
             guard !visible.isEmpty, app.isActive, !app.isTerminated,
                   let wire = try? JSONEncoder().encode(visible) else { return nil }
             return Observation(token: token, wire: wire, entries: controls, owner: app,
-                               focused: focusID, truncated: truncated)
+                               focused: focusID, truncated: truncated, fieldsComplete: fieldsComplete)
         }.value
     }
 
@@ -61,7 +68,7 @@ public final class Observation: @unchecked Sendable {
     public func binding(_ number: Int, at point: CGPoint?) async -> ElementBinding? {
         guard let item = entries[number], item.snapshot.enabled,
               point != nil || focused == number else { return nil }
-        let binding = ElementBinding(item: item, owner: owner, point: point, selection: selection)
+        let binding = ElementBinding(ref: item.ref, snapshot: item.snapshot, owner: owner, point: point, selection: selection)
         return await binding.isCurrent() ? binding : nil
     }
 }

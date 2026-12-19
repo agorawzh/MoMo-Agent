@@ -13,36 +13,89 @@ extension AXNode {
 /// Frame-local adaptation of Freefall's executeElement. Only reads run on a
 /// detached task. OpenDive checks the live input lease immediately before dispatch.
 public struct ElementBinding: @unchecked Sendable {
-    let item: ElementEntry<AXNode>
+    let ref: AXNode
+    let snapshot: ElementSnapshot
     let owner: NSRunningApplication
     package let point: CGPoint?
     let selection: NSRange?
+    var visual = false
 
-    public var requestsFocus: Bool { point != nil && AXNode.textRoles.contains(item.snapshot.role) }
+    public enum Hit: Sendable {
+        case bound(ElementBinding), pointer, refresh
+    }
+
+    enum HitPolicy: Equatable { case bind, parent, pointer, refresh }
+
+    static func policy(role: String, secure: Bool, enabled: Bool, sameOwner: Bool) -> HitPolicy {
+        guard sameOwner, !secure, enabled, !role.isEmpty else { return .refresh }
+        if ElementReader.actionable.contains(role) { return .bind }
+        // Climb through decoration only. A canvas, slider or other custom
+        // control owns its own click even when a parent supports AXPress.
+        return ["AXStaticText", "AXImage", "AXGroup"].contains(role) ? .parent : .pointer
+    }
+
+    /// Discover the real hit, including controls omitted from the model's table.
+    /// A changed or forbidden target must never degrade to a free click.
+    public static func discover(at point: CGPoint, pid: pid_t) async -> Hit {
+        await Task.detached(priority: .userInitiated) { () -> Hit in
+            guard pid != ProcessInfo.processInfo.processIdentifier,
+                  let app = NSRunningApplication(processIdentifier: pid), app.isActive else { return .refresh }
+            let system = AXNode.systemWide
+            AXUIElementSetMessagingTimeout(system.element, 0.06)
+            guard var node = system.element(at: point) else { return .pointer }
+            for _ in 0..<8 {
+                guard node.pid == pid else { return .refresh }
+                AXUIElementSetMessagingTimeout(node.element, 0.04)
+                let role = node.role
+                switch policy(role: role, secure: AXSearch.isSecure(role: role, subrole: node.subrole),
+                              enabled: node.enabled, sameOwner: app.isActive && !app.isTerminated) {
+                case .refresh: return .refresh
+                case .pointer: return .pointer
+                case .parent:
+                    guard let parent = node.parent else { return .pointer }
+                    node = parent
+                case .bind:
+                    guard node.frame?.contains(point) == true, let snap = ElementReader.snapshot(node),
+                          snap.role == role, snap.enabled, snap.pid == pid else { return .refresh }
+                    let binding = ElementBinding(ref: node, snapshot: snap, owner: app, point: point,
+                                                 selection: nil, visual: true)
+                    return binding.valid() ? .bound(binding) : .refresh
+                }
+            }
+            return .pointer
+        }.value
+    }
+
+    public var requestsFocus: Bool { point != nil && AXNode.textRoles.contains(snapshot.role) }
 
     public func matchesFocus(_ element: AXUIElement) -> Bool {
-        CFEqual(item.ref.element, element)
+        CFEqual(ref.element, element)
     }
 
     private var focused: Bool {
-        guard let current = AXNode.application(pid: item.snapshot.pid).focused else { return false }
-        return CFEqual(current.element, item.ref.element)
+        guard let current = AXNode.application(pid: snapshot.pid).focused else { return false }
+        return CFEqual(current.element, ref.element)
     }
 
     private func valid() -> Bool {
-        let node = item.ref
+        let node = ref
         AXUIElementSetMessagingTimeout(node.element, 0.06)
-        guard owner.isActive, !owner.isTerminated, owner.processIdentifier == item.snapshot.pid,
+        guard owner.isActive, !owner.isTerminated, owner.processIdentifier == snapshot.pid,
               !node.isSecure, let now = ElementReader.snapshot(node), now.enabled,
-              ElementCheck.changed(item.snapshot, now) == nil else { return false }
+              ElementCheck.changed(snapshot, now) == nil else { return false }
         guard let point else {
             guard let selection else { return false }
             return node.isText && focused && selection == node.selectedRange
         }
-        var hit = AXNode.systemWide.element(at: point)
+        let system = AXNode.systemWide
+        AXUIElementSetMessagingTimeout(system.element, 0.06)
+        var hit = system.element(at: point)
         for _ in 0..<8 {
             guard let current = hit, current.pid == now.pid, !current.isSecure else { return false }
             if CFEqual(current.element, node.element) { return true }
+            if visual && Self.policy(role: current.role, secure: false, enabled: current.enabled, sameOwner: true) != .parent {
+                return false
+            }
             // A nested actionable control owns the click, never its enclosing button.
             if current.isText || AXNode.pressRoles.contains(current.role) { return false }
             hit = current.parent
@@ -62,7 +115,7 @@ public struct ElementBinding: @unchecked Sendable {
     package func prepare(text: String?) async -> Preparation {
         await Task.detached(priority: .userInitiated) { () -> Preparation in
             guard valid() else { return .stale }
-            let node = item.ref
+            let node = ref
             if let text {
                 guard point == nil, focused else { return .stale }
                 guard let selection else { return .stale }
@@ -80,8 +133,13 @@ public struct ElementBinding: @unchecked Sendable {
             }
             guard point != nil else { return .stale }
             if node.isText {
-                guard node.isSettable(kAXFocusedAttribute) else { return .unsupported }
-                return .ready(AXAction(method: "ax_focus", recheck: { valid() }, dispatch: {
+                // A visual click may position the caret. Focus alone is equivalent
+                // only for empty fields, and only while they remain empty.
+                func canFocus() -> Bool {
+                    !visual || (node.attr(kAXNumberOfCharactersAttribute) as? Int) == 0
+                }
+                guard canFocus(), node.isSettable(kAXFocusedAttribute) else { return .unsupported }
+                return .ready(AXAction(method: "ax_focus", recheck: { valid() && canFocus() }, dispatch: {
                     node.set(kAXFocusedAttribute, kCFBooleanTrue)
                 }, verify: { focused }))
             }

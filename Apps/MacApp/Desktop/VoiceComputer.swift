@@ -480,6 +480,17 @@ final class VoiceComputer {
                       self.controls === controls, self.target == target,
                       activePID == NSWorkspace.shared.frontmostApplication?.processIdentifier else { return .deny }
                 if binding == nil { return .refresh(current) }
+            } else if direct, lines.count == 1, let pid = activePID,
+                      case .success(.click(let x?, let y?, .left, 1))? = CommandParser.parse(lines[0]) {
+                let hit = await ElementBinding.discover(at: frame.point(x, y), pid: pid)
+                guard taskAuthorized, approvedGoal == self.approvedGoal, self.target == nil,
+                      activePID == pid, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+                      activeDisplay == ScreenCapture.displayUnderPointer() else { return .deny }
+                switch hit {
+                case .bound(let control): binding = control
+                case .refresh: return .refresh(current)
+                case .pointer: break
+                }
             }
             if direct, typing || submittingSearch {
                 let now = await VoiceFocus.read(pid: activePID)
@@ -691,14 +702,16 @@ final class VoiceComputer {
             async let focusRead = VoiceFocus.read(pid: pidAtCapture)
             if !verifying, let frame = agent.currentFrame,
                NSRunningApplication(processIdentifier: pidAtCapture)?.bundleIdentifier != "com.apple.Chess" {
-                let table = await FreefallCore.Observation.read(pid: pidAtCapture, token: token, bounds: frame.bounds)
+                let table = await FreefallCore.Observation.read(pid: pidAtCapture, token: token,
+                                                               bounds: frame.bounds, request: sourceRequest)
                 guard token == output?["frame"] as? String, pidAtCapture == NSWorkspace.shared.frontmostApplication?.processIdentifier
                 else { return ["status": "stale"] }
                 controls = table
                 if let table, let entries = try? JSONSerialization.jsonObject(with: table.wire) {
                     if let selection = table.selection { output?["has_selection"] = selection.length > 0 }
                     output?["ax"] = ["table": token, "frame_seq": 0, "frame": [1000, 1000],
-                                     "elements": entries, "truncated": table.truncated, "focused": table.focused ?? 0]
+                                     "elements": entries, "truncated": table.truncated,
+                                     "fields_complete": table.fieldsComplete, "focused": table.focused ?? 0]
                 }
             }
             let snapshot = await focusRead

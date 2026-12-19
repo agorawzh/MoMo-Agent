@@ -3,13 +3,16 @@ import unittest
 import freefall
 
 
+_MISSING = object()
+
+
 class ElementBindingTests(unittest.TestCase):
     @staticmethod
     def element(number, role, x, y, width, height, **extra):
         return dict(n=number, role=role, x=x, y=y, w=width, h=height, **extra)
 
-    def event(self, elements, *, focused=0, table="frame-1", frame="frame-1",
-              truncated=False, size=(1000, 1000)):
+    def event(self, elements, *, focused=0, focus_kind="other", table="frame-1", frame="frame-1",
+              truncated=False, fields_complete=_MISSING, size=(1000, 1000)):
         ax = dict(
             table=table,
             frame_seq=0,
@@ -18,7 +21,9 @@ class ElementBindingTests(unittest.TestCase):
             truncated=truncated,
             focused=focused,
         )
-        return dict(frame=frame, ax=ax, focus="other")
+        if fields_complete is not _MISSING:
+            ax["fields_complete"] = fields_complete
+        return dict(frame=frame, ax=ax, focus=focus_kind)
 
     def test_explicit_click_and_type_validate_the_current_table(self):
         event = self.event([
@@ -143,6 +148,129 @@ class ElementBindingTests(unittest.TestCase):
         ], truncated=True)
         self.assertIsNone(freefall.unique_editor(truncated))
         self.assertIsNone(freefall.unique_editor(dict(frame="frame-1")))
+
+    def test_truncated_unique_editor_requires_strict_completion_and_no_layer(self):
+        elements = [
+            self.element(1, "AXButton", 100, 100, 120, 40),
+            self.element(2, "AXTextArea", 100, 300, 600, 200),
+        ]
+        complete = self.event(elements, truncated=True, fields_complete=True)
+        self.assertEqual(freefall.unique_editor(complete), 2)
+
+        for value in (False, None, 0, 1, "true", [], {}):
+            with self.subTest(fields_complete=value):
+                event = self.event(elements, truncated=True, fields_complete=value)
+                self.assertIsNone(freefall.unique_editor(event))
+
+        missing = self.event(elements, truncated=True)
+        self.assertIsNone(freefall.unique_editor(missing))
+        layered = self.event([
+            self.element(1, "AXTextArea", 100, 300, 600, 200),
+            self.element(2, "AXButton", 100, 100, 120, 40, layer="dialog"),
+        ], truncated=True, fields_complete=True)
+        self.assertIsNone(freefall.unique_editor(layered))
+
+    def test_truncated_unique_editor_still_rejects_ambiguous_or_disabled_targets(self):
+        two_editors = self.event([
+            self.element(1, "AXTextArea", 100, 300, 600, 200),
+            self.element(2, "AXTextArea", 100, 550, 600, 200),
+        ], truncated=True, fields_complete=True)
+        self.assertIsNone(freefall.unique_editor(two_editors))
+
+        disabled = self.event([
+            self.element(1, "AXTextArea", 100, 300, 600, 200, enabled=False),
+        ], truncated=True, fields_complete=True)
+        self.assertIsNone(freefall.unique_editor(disabled))
+
+        untruncated = self.event([
+            self.element(1, "AXTextArea", 100, 300, 600, 200),
+        ])
+        self.assertEqual(freefall.unique_editor(untruncated), 1)
+
+    def test_truncated_search_field_requires_strict_completion_and_no_layer(self):
+        elements = [
+            self.element(1, "AXButton", 100, 100, 120, 40),
+            self.element(2, "AXSearchField", 100, 300, 600, 40),
+        ]
+        complete = self.event(elements, truncated=True, fields_complete=True)
+        self.assertEqual(freefall.search_field(complete), 2)
+
+        for value in (False, None, 0, 1, 2.0, "true", [], {}):
+            with self.subTest(fields_complete=value):
+                event = self.event(elements, truncated=True, fields_complete=value)
+                self.assertIsNone(freefall.search_field(event))
+
+        missing = self.event(elements, truncated=True)
+        self.assertIsNone(freefall.search_field(missing))
+        layered = self.event([
+            self.element(1, "AXSearchField", 100, 300, 600, 40),
+            self.element(2, "AXButton", 100, 100, 120, 40, layer="popover"),
+        ], truncated=True, fields_complete=True)
+        self.assertIsNone(freefall.search_field(layered))
+
+        multiple = self.event([
+            self.element(1, "AXSearchField", 100, 300, 600, 40),
+            self.element(2, "AXSearchField", 100, 500, 600, 40),
+        ], truncated=True, fields_complete=True)
+        self.assertIsNone(freefall.search_field(multiple))
+
+        disabled = self.event([
+            self.element(1, "AXSearchField", 100, 300, 600, 40, enabled=False),
+        ], truncated=True, fields_complete=True)
+        self.assertIsNone(freefall.search_field(disabled))
+
+        untruncated = self.event([
+            self.element(1, "AXSearchField", 100, 300, 600, 40),
+        ])
+        self.assertEqual(freefall.search_field(untruncated), 1)
+
+    def test_truncated_type_allows_only_the_current_focused_nonsecure_text_control(self):
+        for role in ("AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"):
+            with self.subTest(role=role):
+                event = self.event([
+                    self.element(1, role, 100, 300, 600, 40),
+                ], focused=1, focus_kind=role.lower(), truncated=True)
+                self.assertEqual(freefall.bind_action("type hello", event), 1)
+                self.assertEqual(freefall.bind_action("type hello", event, 1), 1)
+
+        secure = self.event([
+            self.element(1, "AXTextField", 100, 300, 600, 40),
+        ], focused=1, focus_kind="secure", truncated=True)
+        self.assertIsNone(freefall.bind_action("type hello", secure))
+
+        disabled = self.event([
+            self.element(1, "AXTextField", 100, 300, 600, 40, enabled=False),
+        ], focused=1, focus_kind="text_field", truncated=True)
+        self.assertIsNone(freefall.bind_action("type hello", disabled))
+
+        button = self.event([
+            self.element(1, "AXButton", 100, 100, 120, 40),
+        ], focused=1, truncated=True)
+        self.assertIsNone(freefall.bind_action("type hello", button))
+
+    def test_truncated_table_never_infers_a_coordinate_button(self):
+        truncated = self.event([
+            self.element(1, "AXButton", 100, 100, 120, 40, title="展开"),
+        ], truncated=True, fields_complete=True)
+        self.assertIsNone(freefall.bind_action("click 150,120", truncated))
+
+    def test_stale_or_malformed_completion_metadata_is_conservative(self):
+        stale = self.event([
+            self.element(1, "AXTextArea", 100, 300, 600, 200),
+            self.element(2, "AXSearchField", 100, 550, 600, 40),
+        ], table="old", frame="new", truncated=True, fields_complete=True)
+        for operation in (freefall.unique_editor, freefall.search_field):
+            with self.subTest(operation=operation.__name__), self.assertRaises(ValueError):
+                operation(stale)
+        with self.assertRaises(ValueError):
+            freefall.bind_action("type hello", stale)
+
+        malformed = self.event([
+            self.element(1, "AXTextArea", 100, 300, 600, 200),
+            self.element(2, "AXSearchField", 100, 550, 600, 40),
+        ], truncated=True, fields_complete={"complete": True})
+        self.assertIsNone(freefall.unique_editor(malformed))
+        self.assertIsNone(freefall.search_field(malformed))
 
 
 if __name__ == "__main__":
