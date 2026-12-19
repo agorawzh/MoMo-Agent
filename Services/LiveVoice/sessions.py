@@ -93,7 +93,7 @@ class ConvAI:
                         **({"tools": [review_tool.tool(
                             self.env["MOMO_LLM_URL"], call_id + "." + self.calls.tool_key(call_id)
                         )]} if ready.get("meeting_reviews") else {}),
-                        **({"greeting_message": event["opening"]} if event else {}),
+                        "greeting_message": event["opening"] if event else "我在。",
                         "url": self.env["MOMO_LLM_URL"],
                         "api_key": secret,
                         "vendor": "custom",
@@ -476,7 +476,13 @@ class Calls:
             raise CallError(503, "voice_engine_unavailable")
         return engine
 
-    def start(self, call_id, retain_audio=False, invitation_id=None, *, allowlisted=False):
+    def dive_available(self):
+        return ("pipecat" in self.engines and self.env.get("MOMO_PIPECAT_DIVE") == "1"
+                and bool(self.env.get("MOMO_JEV_URL")))
+
+    def start(self, call_id, retain_audio=False, invitation_id=None, *, mode=None, allowlisted=False):
+        if mode not in (None, "convai", "dive") or (invitation_id is not None and mode == "dive"):
+            raise CallError(400, "invalid_voice_mode")
         with self.lock, closing(self.db()) as db:
             row = db.execute("SELECT * FROM calls WHERE id=?", (call_id,)).fetchone()
             if row:
@@ -485,19 +491,18 @@ class Calls:
                     raise CallError(409, "call_invitation_conflict")
             if row and row["state"] in ("stopped", "stopping"):
                 raise CallError(409, "call_ended")
-            # Only a server-side admission decision may opt a new outgoing call in.
+            # Each RTC leg is immutable. Switching requires a fresh ID after stop.
             if row:
+                if mode is not None and row["engine"] != ("pipecat" if mode == "dive" else "convai"):
+                    raise CallError(409, "call_mode_conflict")
+                name = row["engine"]
                 engine = self.engine_for(row)
                 rtc = json.loads(row["rtc"]) if row["rtc"] else engine.binding(call_id)
             else:
-                pilot = self.path.parent / "pipecat-next"
-                eligible = invitation_id is None and "pipecat" in self.engines
-                default_dive = invitation_id is None and self.env.get("MOMO_TEN_DIVE_DEFAULT") == "1"
-                if default_dive and (not eligible or self.env.get("MOMO_PIPECAT_DIVE") != "1"
-                                     or not self.env.get("MOMO_JEV_URL")):
+                if mode == "dive" and not self.dive_available():
                     raise CallError(503, "voice_engine_unavailable")
-                trial = eligible and pilot.exists() and pilot.stat().st_mtime + 3600 > time.time()
-                name = "pipecat" if default_dive or trial or (eligible and allowlisted) else "convai"
+                internal_trial = mode is None and allowlisted and invitation_id is None and "pipecat" in self.engines
+                name = "pipecat" if mode == "dive" or internal_trial else "convai"
                 engine = self.engines[name]
                 binding = engine.binding(call_id)
                 rtc = {key: binding[key] for key in ("appID", "channel", "uid", "agentUID")}
@@ -525,16 +530,17 @@ class Calls:
                         )
                         if retain_audio:
                             db.execute("INSERT INTO audio_capture VALUES(?)", (call_id,))
-                        if trial:
-                            pilot.unlink()
-                    self.journal(call_id).event("session_start", retain_audio=retain_audio)
+                    self.journal(call_id).event("session_start", retain_audio=retain_audio, engine=name)
                 existing = engine.discover(rtc["channel"]) if row else None
                 if not existing:
                     event = self.event_for_call(call_id) if invitation_id else None
                     try:
                         existing = engine.join(call_id, rtc, ready, event)
                     except (OSError, ValueError):
-                        if not row and (trial or default_dive) and not engine.discover(rtc["channel"]):
+                        if not row and mode == "dive" and not engine.discover(rtc["channel"]):
+                            # Serialize cleanup on TEN's event loop even when
+                            # a timed-out join never returned its room handle.
+                            engine.leave(rtc["channel"])
                             db.execute("UPDATE calls SET state='stopped' WHERE id=?", (call_id,))
                         raise
                 db.execute(
@@ -543,8 +549,10 @@ class Calls:
                 )
             return {
                 **engine.credentials(rtc),
+                "mode": "dive" if name == "pipecat" else "convai",
+                "diveAvailable": self.dive_available(),
                 "retainAudio": self.retains_audio(call_id),
-                **self.window_credentials(call_id),
+                **(self.window_credentials(call_id) if name == "pipecat" else {}),
             }
 
     def collect(self, db, row, *, heartbeat=False):
@@ -601,16 +609,20 @@ class Calls:
                 (call_id, time.time()),
             )
             row = db.execute("SELECT * FROM calls WHERE id=?", (call_id,)).fetchone()
+            desktop_closed = False
             if row["state"] != "stopped":
                 db.execute("UPDATE calls SET state='stopping' WHERE id=?", (call_id,))
                 self.clear_frame(call_id)
                 try:
-                    self.mac("/desktop/close", {"id": call_id})
+                    result = self.mac("/desktop/close", {"id": call_id})
+                    desktop_closed = result.get("status") == "closed"
                 except (OSError, ValueError):
                     pass  # The phone also revokes directly. Native grants expire independently.
                 engine = self.engine_for(row)
                 room = json.loads(row["rtc"])["channel"] if row["rtc"] else self.channel(call_id)
                 agent = row["agent"] or engine.discover(room)
+                if not agent and row["engine"] == "pipecat":
+                    agent = room
                 if agent:
                     if row["agent"]:
                         try:
@@ -624,7 +636,7 @@ class Calls:
                 self.deliver(db, call_id)
             except (OSError, ValueError):
                 pass  # The outbox is retried by maintain().
-            return {"stopped": True}
+            return {"stopped": True, "desktopClosed": desktop_closed}
 
     def maintain(self):
         while True:

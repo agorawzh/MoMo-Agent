@@ -2,6 +2,8 @@
 
 2026-12-19 · [Pipecat 通话状态](pipecat-call-tasks.md) · [网关入口](../../Services/LiveVoice/realtime/ten.py)
 
+当前手机入口见[普通通话与 Dive 模式](convai-dive-switch.md)。默认进入 ConvAI，只有手动进入 Dive 后才使用下面的静默流程。
+
 新的[流式动作](dive-stream-actions.md)允许目标明确且通过授权检查的动作在终稿前派发，覆盖旧版仅允许提前打开应用的试用范围。
 
 [Dive 通用控件操作](dive-native-elements.md) 在 Mac 增加原生控件聚焦、按下、选区输入及本机读回。下文保留纯操作首版的试验记录。
