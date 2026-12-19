@@ -469,8 +469,24 @@ REFERENCE = re.compile(r'(click|press|focus|type)\s+(?:#([1-9]\d*)|@"([^"\n]{1,1
 ORDINAL_CN = re.compile(r"(?:第([一二三四五六七八九十]|[1-9][0-9]?)|(最后)一?)个?(.+)")
 
 
+class IncompleteTarget(ValueError):
+    """A named target might be visible once the accessibility tree settles."""
+
+
 def resolve(line, event, choose, locate=None):
     """Return a single OpenDive line plus a local element binding for preflight."""
+    # Qwen sometimes uses the point marker before an element ID. Only
+    # reinterpret an isolated numeric reference, never coordinates or a literal.
+    line = re.sub(r"^click\s+@(\d{1,4}),\s*(\d{1,4})\Z", r"click \1,\2", line, flags=re.I)
+    line = re.sub(r"^(click|press|focus)\s+@([1-9]\d{0,2})\Z", r"\1 #\2", line, flags=re.I)
+    annotated = re.fullmatch(r'(click|press|focus)\s+[@#]([1-9]\d{0,2})\s+"([^"\n]{1,60})"', line, re.I)
+    if annotated:
+        verb, ref, label = annotated.groups()
+        table = current_table(event)
+        el = table.get(int(ref)) if table else None
+        if not el or element_name(el) != label:
+            raise IncompleteTarget("Reference label changed")
+        line = f"{verb} #{ref}"
     match = REFERENCE.fullmatch(line)
     if not match:
         if any(re.match(r'^(?:click|press|focus|type)\s+(?:#\d|@")', part.strip(), re.I)
@@ -495,7 +511,7 @@ def resolve(line, event, choose, locate=None):
                 point = locate(target)
                 if point:
                     return point, None
-            raise ValueError("Incomplete target coverage")
+            raise IncompleteTarget("Incomplete target coverage")
         candidates = [c for c in table.elements.values() if c.get("enabled") is not False]
         found = match_ax(target, candidates)
         if found:

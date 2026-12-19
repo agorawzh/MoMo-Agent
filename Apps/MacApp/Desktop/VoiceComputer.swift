@@ -427,6 +427,13 @@ final class VoiceComputer {
         if direct {
             output?["stream"] = vision.isSample(frame)
             let grid = frame.lumaGrid()
+            // This pair can establish an outcome, never progress credit for a
+            // rejected input. Only match observations on the same app/display.
+            if let prior, verifying || (agent.rejectedBeforeExecution && agent.lastIssue == .frame_changed),
+               prior.frame.displayID == frame.displayID, prior.frame.bounds == frame.bounds,
+               prior.frame.frontPID == frame.frontPID, frame.capturedAt > prior.frame.capturedAt {
+                output?["comparison_frame"] = prior.token
+            }
             if let prior, !verifying, !agent.rejectedBeforeExecution,
                prior.frame.displayID == frame.displayID, prior.frame.bounds == frame.bounds,
                prior.frame.frontPID == frame.frontPID, frame.capturedAt > prior.frame.capturedAt {

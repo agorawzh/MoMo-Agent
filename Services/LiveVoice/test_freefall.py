@@ -17,6 +17,18 @@ class FreefallTests(unittest.TestCase):
         self.event = dict(frame="token", ax=self.table, focus="other", context="Frontmost app: 企业微信.")
         self.choose = Mock(return_value=None)
 
+    def test_at_number_is_a_checked_control_not_a_coordinate_or_literal(self):
+        for verb in ("click", "press", "focus"):
+            self.assertEqual(freefall.resolve(f"{verb} @1", self.event, self.choose), ("click 200,110", 1))
+        with self.assertRaises(ValueError):
+            freefall.resolve("click @64", self.event, self.choose)
+        self.assertEqual(freefall.resolve("type @16", self.event, self.choose), ("type @16", None))
+        self.assertEqual(freefall.resolve("click 16,27", self.event, self.choose), ("click 16,27", None))
+        self.assertEqual(freefall.resolve("click @537,188", self.event, self.choose), ("click 537,188", None))
+        self.assertEqual(freefall.resolve('click @1 "搜索"', self.event, self.choose), ("click 200,110", 1))
+        with self.assertRaises(freefall.IncompleteTarget):
+            freefall.resolve('click @1 "其他"', self.event, self.choose)
+
     def test_chinese_exact_names_and_ordinals_in_reading_order(self):
         for target, expected in [("搜索框", 1), ("吕毅", 3), ("第二个联系人", 2), ("最后一个联系人", 2)]:
             _, number = freefall.resolve(f'click @"{target}"', self.event, self.choose)

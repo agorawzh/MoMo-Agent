@@ -124,6 +124,7 @@ final class VoiceWindow {
                 guard available, current["epoch"] as? Int == epoch, pending == nil, WindowText.unlocked else {
                     return denied
                 }
+                prepareWebContent()
                 let response = await computer.prepareObservation()
                 guard call == id, revision == token, self.computer === computer, .now < expires,
                       WindowText.unlocked else { return denied }
@@ -134,6 +135,9 @@ final class VoiceWindow {
                     pause()
                     return ["status": "stopped"]
                 }
+                // Direct Dive returns before the browse branch below. A browser
+                // opened after the grant also needs its web AX tree enabled.
+                prepareWebContent()
                 let response = await computer.exchange(request)
                 guard call == id, revision == token, self.computer === computer, .now < expires,
                       WindowText.unlocked else { return denied }
