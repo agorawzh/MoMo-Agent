@@ -98,6 +98,8 @@ class VoicePipeline:
         self.committed_epoch = None
         self.audio_start = None
         self.speech_end = None
+        self.final_timeout = None
+        self.late_turns = {}
         self.operations_only = bool(tasks and tasks.dive)
         processors = [tasks] if tasks else []
         if not self.operations_only:
@@ -212,6 +214,17 @@ class VoicePipeline:
             self.answer = None
         await self.ws.send_json(dict(event="playout.flush", epoch=self.epoch))
 
+    def missing_final(self):
+        if self.final_timeout:
+            self.final_timeout.cancel()
+            self.final_timeout = None
+        if self.tasks.dive.draft:
+            self.tasks.dive.draft.frozen = True
+        if self.tasks.goal and self.tasks.goal.origin == self.tasks.scope:
+            self.tasks.stop("missing_final")
+        self.tasks.sealed = True
+        self.tasks.journal.event("dive_incomplete", turn=self.turn.turn_id, reason="missing_final")
+
     async def handle(self, event):
         if event["seq"] <= self.last_seq:
             return
@@ -233,7 +246,24 @@ class VoicePipeline:
                 raise ValueError("playout gap")
             self.ack += 1
             self.acked.set()
-        if kind == "speech.start":
+        if kind == "speech.start" or (self.operations_only and kind == "speech.resumed"):
+            if self.operations_only and self.turn:
+                if event["turn_id"] < self.turn.turn_id:
+                    return
+                if event["turn_id"] == self.turn.turn_id:
+                    if event["speech_epoch"] <= max(self.turn.segments) or not self.turn.accept(event):
+                        return
+                    if self.final_timeout:
+                        self.final_timeout.cancel()
+                        self.final_timeout = None
+                    self.tasks.begin(event["turn_id"], event["speech_epoch"])
+                    return
+                if not self.turn.committed and (self.final_timeout or not self.turn.ended):
+                    self.missing_final()
+                if self.turn.ended and not self.turn.committed:
+                    self.late_turns[self.turn.turn_id] = (self.turn, self.speech_end)
+                    if len(self.late_turns) > 4:
+                        self.late_turns.pop(next(iter(self.late_turns)))
             if self.tasks:
                 self.tasks.begin(event["turn_id"], event["speech_epoch"])
             if not self.operations_only:
@@ -247,6 +277,14 @@ class VoicePipeline:
             return
         if kind == "aligned_periodic_asr_result":
             snapshot = self.clock.snapshot(event["result"])
+            if self.operations_only and snapshot["turn_id"] in self.late_turns:
+                # Restore history only. New speech has already revoked this turn's authority.
+                late, end = self.late_turns[snapshot["turn_id"]]
+                if snapshot["asr_final"] and late.accept(snapshot) and late.committed:
+                    prior = late.committed_snapshot()
+                    self.record("user", prior["sentence_text"], prior["speech_epoch_start_ms"], end)
+                    del self.late_turns[late.turn_id]
+                return
             if not self.turn.accept(snapshot):
                 if self.turn.conflict and self.tasks:
                     self.tasks.stop("conflict")
@@ -260,15 +298,20 @@ class VoicePipeline:
             if not self.turn.accept(event):
                 return
             self.speech_end = event["timestamp"] - self.clock.first_frame_ms
+            if self.operations_only and not self.turn.committed and not self.final_timeout:
+                self.final_timeout = asyncio.get_running_loop().call_later(1.5, self.missing_final)
         else:
             return
         if self.turn.committed:
-            final = self.turn.segments[max(self.turn.segments)]
+            if self.final_timeout:
+                self.final_timeout.cancel()
+                self.final_timeout = None
+            final = self.turn.committed_snapshot() if self.operations_only else self.turn.segments[max(self.turn.segments)]
             if final["sentence_text"].strip():
                 self.record("user", final["sentence_text"], final["speech_epoch_start_ms"], self.speech_end)
                 if not self.operations_only:
                     self.committed_epoch = self.epoch
-                if self.operations_only:
+                else:
                     # A subsequent speech.start must not retire this final before the
                     # processor has stored it. Model and Mac I/O run independently.
                     self.tasks.consumed.clear()
@@ -299,6 +342,9 @@ class VoicePipeline:
                 await self.handle(event)
         finally:
             joining.cancel()
+            if self.final_timeout:
+                self.final_timeout.cancel()
+            self.late_turns.clear()
             if self.tasks:
                 await self.tasks.close()
                 self.tasks.journal.event("pipecat_audio", operations_only=self.operations_only,

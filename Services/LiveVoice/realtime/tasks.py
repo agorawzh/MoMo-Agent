@@ -202,6 +202,10 @@ class CallTasks(FrameProcessor):
             plan = self.dive.plan(snapshot, choice)
             if not plan:
                 decision = snapshot.plan or {}
+                if decision.get("action") == "grant_changed":
+                    self.stop("revoked")
+                    snapshot.outcome = "grant_changed"
+                    return False
                 if choice in ("WAIT", "CHAT"):
                     snapshot.outcome = "incomplete" if choice == "WAIT" else "ignored"
                 elif not decision.get("_grant"):
@@ -210,6 +214,7 @@ class CallTasks(FrameProcessor):
                     snapshot.outcome = "intent_conflict"
                 if (snapshot.final and not self.dive.draft and snapshot.valid and decision.get("_grant")
                         and (choice == "WAIT" or decision.get("action") == "clarify")):
+                    self.dive.pending_revision = decision["_grant"]
                     self.dive.pending = snapshot.text
                     self.dive.pending_since = time.monotonic()
                 if (snapshot.final and goal and goal.origin == self.scope and goal.plan["app"]):
@@ -285,6 +290,7 @@ class CallTasks(FrameProcessor):
         self.related = True
         if self.dive:
             self.dive.pending = ""
+            self.dive.pending_revision = None
             if plan["action"] == "dictation":
                 self.dive.clear()
         deadline = goal.deadline if follow_up else time.monotonic() + self.budget

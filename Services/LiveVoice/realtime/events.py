@@ -96,6 +96,20 @@ class SpeechTurn:
         self.committed = False
         self.conflict = False
 
+    def committed_snapshot(self):
+        """Keep every confirmed epoch, including intentional repetitions."""
+        if not self.committed or self.conflict:
+            raise ValueError("incomplete speech")
+        parts = [self.segments[key] for key in sorted(self.segments)]
+        if len(parts) == 1:
+            return parts[0]
+        first = parts[0]["speech_epoch_start_ms"]
+        last = parts[-1]
+        end = last["speech_epoch_start_ms"] + last["window_end_ms"]
+        return dict(last, speech_epoch_start_ms=first, window_start_ms=0, window_end_ms=end - first,
+                    sentence_text="".join(part["sentence_text"] for part in parts),
+                    alignment_valid=all(part["alignment_valid"] for part in parts))
+
     def accept(self, event):
         if number(event["turn_id"]) != self.turn_id:
             return False

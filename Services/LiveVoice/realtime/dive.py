@@ -37,6 +37,7 @@ class Dive:
         self.grant_check = None
         self.pending = ""
         self.pending_since = 0
+        self.pending_revision = None
 
     @staticmethod
     def resolve(text):
@@ -55,6 +56,7 @@ class Dive:
     def clear(self):
         self.history.clear()
         self.pending = ""
+        self.pending_revision = None
         self.draft = None
         if self.grant_check and not self.grant_check.done():
             self.grant_check.cancel()
@@ -145,8 +147,6 @@ class Dive:
             decision, status = await asyncio.gather(
                 asyncio.to_thread(voice_decision.decide, self.http, messages, context, tasks, tools), self.grant(app))
             if check:
-                if check.cancelled():
-                    return {}
                 await asyncio.wait({check})
                 if check.cancelled():
                     return {}
@@ -158,6 +158,8 @@ class Dive:
             decision.pop("_app", None)
             decision.pop("_installed", None)
             revision = status.get("revision")
+            if self.pending and self.pending_revision != revision and not snapshot.command:
+                return {"action": "grant_changed"}
             if status.get("direct") is True and isinstance(revision, str) and revision:
                 decision["_grant"] = revision
                 if (app and status.get("app") == app and decision["action"] == "computer"

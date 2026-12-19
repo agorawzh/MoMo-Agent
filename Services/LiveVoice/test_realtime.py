@@ -135,6 +135,24 @@ class IntentTests(unittest.IsolatedAsyncioTestCase):
 
 
 class PipelineTests(unittest.IsolatedAsyncioTestCase):
+    def test_committed_epochs_keep_real_repetitions_and_reject_conflicting_final(self):
+        from realtime.events import SpeechTurn
+        turn = SpeechTurn(1)
+        for epoch in (1, 2):
+            turn.accept(dict(event="speech.start", turn_id=1, speech_epoch=epoch))
+            final = dict(event="asr.snapshot", turn_id=1, speech_epoch=epoch, asr_final=True,
+                         window_id=epoch, alignment_valid=True, speech_epoch_start_ms=epoch * 1000,
+                         window_start_ms=0, window_end_ms=700, sentence_text="很好")
+            self.assertTrue(turn.accept(final))
+            self.assertFalse(turn.accept(final))
+        turn.accept(dict(event="speech.end_confirmed", turn_id=1, speech_epoch=2))
+        merged = turn.committed_snapshot()
+        self.assertEqual(merged["sentence_text"], "很好很好")
+        self.assertEqual(merged["window_end_ms"], 1700)
+        self.assertFalse(turn.accept(dict(final, sentence_text="改口")))
+        with self.assertRaises(ValueError):
+            turn.committed_snapshot()
+
     async def test_packetizer_handles_split_samples_without_padding(self):
         async def chunks():
             for size in (13, 3, 1266):

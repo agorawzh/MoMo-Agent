@@ -364,6 +364,30 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.intent.latest.prior, "帮我打开")
         self.assertEqual(self.dive.pending, "")
 
+    async def test_wait_cannot_be_completed_under_a_new_grant(self):
+        await self.say("帮我打开", "WAIT", "clarify", 1, missing="target")
+        self.revision = "grant-B"
+        await self.say("日历", "APPEND", "computer", 2, goal="打开日历")
+        self.assertFalse(self.requests)
+        self.assertEqual(self.dive.pending, "")
+
+    async def test_late_final_is_archived_without_reopening_input(self):
+        self.feed("开始口述", 1)
+        await self.pipe.handle(dict(event="audio.start", seq=1, sample_rate=16000, channels=1,
+                                    samples=160, unix_ms=1800000000000, timestamp=0))
+        await self.pipe.handle(dict(event="speech.start", seq=2, turn_id=2, speech_epoch=2))
+        await self.pipe.handle(dict(event="speech.end_confirmed", seq=3, timestamp=1500,
+                                    turn_id=2, speech_epoch=2))
+        await self.pipe.handle(dict(event="speech.start", seq=4, turn_id=3, speech_epoch=3))
+        result = dict(turn_id=2, speech_epoch=2, window_id=1, asr_final=True, alignment_valid=True,
+                      speech_start_ms=1000, window_start_ms=1000, window_end_ms=1500,
+                      sentence_text="就写到这里", audio_timestamp_basis="audio_frame_timestamp", trigger="final")
+        await self.pipe.handle(dict(event="aligned_periodic_asr_result", seq=5, result=result))
+        self.assertTrue(self.dive.draft.frozen)
+        self.assertEqual(self.pipe.history()[0]["content"], "就写到这里")
+        self.assertFalse(self.requests)
+        self.assertIsNone(self.pipe.final_timeout)
+
     async def test_operations_pipeline_runs_without_reply_or_playout_ack(self):
         runner = WorkerRunner(handle_sigint=False)
         await runner.add_workers(self.pipe.worker)
