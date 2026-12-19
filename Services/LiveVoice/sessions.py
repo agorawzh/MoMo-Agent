@@ -492,9 +492,12 @@ class Calls:
             else:
                 pilot = self.path.parent / "pipecat-next"
                 eligible = invitation_id is None and "pipecat" in self.engines
+                default_dive = invitation_id is None and self.env.get("MOMO_TEN_DIVE_DEFAULT") == "1"
+                if default_dive and (not eligible or self.env.get("MOMO_PIPECAT_DIVE") != "1"
+                                     or not self.env.get("MOMO_JEV_URL")):
+                    raise CallError(503, "voice_engine_unavailable")
                 trial = eligible and pilot.exists() and pilot.stat().st_mtime + 3600 > time.time()
-                experimental = eligible and (allowlisted or trial)
-                name = "pipecat" if experimental else "convai"
+                name = "pipecat" if default_dive or trial or (eligible and allowlisted) else "convai"
                 engine = self.engines[name]
                 binding = engine.binding(call_id)
                 rtc = {key: binding[key] for key in ("appID", "channel", "uid", "agentUID")}
@@ -531,7 +534,7 @@ class Calls:
                     try:
                         existing = engine.join(call_id, rtc, ready, event)
                     except (OSError, ValueError):
-                        if not row and trial and not engine.discover(rtc["channel"]):
+                        if not row and (trial or default_dive) and not engine.discover(rtc["channel"]):
                             db.execute("UPDATE calls SET state='stopped' WHERE id=?", (call_id,))
                         raise
                 db.execute(
