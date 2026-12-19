@@ -161,6 +161,10 @@ class CallTasks(FrameProcessor):
         if choice is None:
             snapshot.outcome = None
             proposed = self.resolve(snapshot.text) if snapshot.valid else None
+            if (self.dive and self.goal and self.goal.origin == self.scope and self.goal.plan["app"]
+                    and self.proposal and proposed != self.proposal):
+                self.stop("superseded")
+                return False
             repeated = proposed and proposed == self.proposal
             if not repeated:
                 self.since = time.monotonic()

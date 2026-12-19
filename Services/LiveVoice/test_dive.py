@@ -12,7 +12,7 @@ if find_spec("pipecat") is None:
     raise unittest.SkipTest("Install requirements-replay.txt to run Pipecat tests")
 
 from pipecat.workers.runner import WorkerRunner
-from realtime.dive import Dive
+from realtime.dive import Dive, named_app
 from realtime.intent import IntentShadow
 from realtime.pipeline import VoicePipeline
 from realtime.tasks import CallTasks
@@ -392,6 +392,18 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(running, 4)
         self.assertTrue(self.tasks.closed)
         self.assertEqual(self.commands(), ["start", "interrupt"])
+
+    def test_localized_name_requires_exact_unambiguous_installation(self):
+        self.assertEqual(named_app("然后，呃，你再打开日历，然后切到周视图"), "日历")
+        self.assertIsNone(named_app("他说打开日历"))
+        self.assertIsNone(named_app("能否帮我打开日历？"))
+        with patch("mac_bridge.sys.platform", "darwin"), patch("mac_bridge.subprocess.run") as query, \
+             patch.object(mac_bridge.Path, "is_dir", lambda path: path.name == "Calendar.app"):
+            query.return_value.stdout = "/System/Applications/Calendar.app\n"
+            self.assertEqual(mac_bridge.installed_app("日历"), "Calendar")
+            query.return_value.stdout += "/Applications/Other.app\n"
+            self.assertIsNone(mac_bridge.installed_app("日历"))
+            self.assertIsNone(mac_bridge.installed_app("../Calendar"))
 
     @patch("mac_bridge.window_access")
     def test_exact_installed_app_only_under_direct_grant(self, access):

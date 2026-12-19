@@ -56,6 +56,7 @@ class Turn:
     wrote_body: bool = False
     editor_before: str = ""
     operations_only: bool = False
+    activated: str | None = None
     stalled_batches: int = 0
     stop_reason: str = ""
     interrupted_command: str = ""

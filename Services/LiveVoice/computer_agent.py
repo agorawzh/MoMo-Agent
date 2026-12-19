@@ -795,6 +795,11 @@ def run(calls, http, call, turn, context, mode, *, deadline=None, preview_app=No
             phase = request["command"]
             if phase == "step" and turn.operations_only:
                 command = request["text"]
+                if turn.activated and any(line.strip().casefold() == "open " + turn.activated.casefold()
+                                          for line in command.splitlines()):
+                    raise TaskBlocked("already_activated")
+                if preview_app:
+                    turn.activated = preview_app
                 if any(re.match(r"^\s*say(?:\s|:)", line, re.I) for line in command.splitlines()):
                     raise TaskBlocked("speech_disabled")
                 if turn.interrupted_command and any(

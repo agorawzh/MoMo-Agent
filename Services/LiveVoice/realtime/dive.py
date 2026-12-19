@@ -20,9 +20,12 @@ def named_app(text):
     # Preserve an explicit first clause as ASR adds the rest of the instruction.
     if re.search(r"别|不要|取消|算了|改成|换成|停下|能否|[?？吗]", text):
         return None
-    clause = re.split(r"[，,。]|然后|接下来", text.strip(), maxsplit=1)[0]
-    match = re.fullmatch(r"(?:请|帮我|麻烦|你|给我){0,5}打开(?:一下)?\s*([\w -]{2,48})[！!]*", clause)
-    return match[1].strip() if match else None
+    request = re.sub(r"^(?:嗯|呃|啊|然后|接下来|请|帮我|麻烦|你|给我|再|先|[，,\s]){0,16}打开(?:一下)?\s*",
+                     "", text.strip(), count=1)
+    if request == text.strip():
+        return None
+    app = re.split(r"[，,。！!]|然后|接下来", request, maxsplit=1)[0].strip()
+    return app if re.fullmatch(r"[\w -]{2,48}", app) else None
 
 
 class Dive:
@@ -153,12 +156,16 @@ class Dive:
             # Never allow model fields to manufacture a grant or an app name.
             decision.pop("_grant", None)
             decision.pop("_app", None)
+            decision.pop("_installed", None)
             revision = status.get("revision")
             if status.get("direct") is True and isinstance(revision, str) and revision:
                 decision["_grant"] = revision
                 if (app and status.get("app") == app and decision["action"] == "computer"
                         and app.casefold() in decision["goal"].casefold()):
-                    decision["_app"] = app
+                    installed = status.get("installed", app)
+                    if isinstance(installed, str) and re.fullmatch(r"[\w -]{2,80}", installed):
+                        decision["_app"] = app
+                        decision["_installed"] = installed
             return decision
         except ERRORS as error:
             self.journal.event("dive_decision_error", reason=type(error).__name__)
@@ -200,6 +207,7 @@ class Dive:
             return None
         if preview:
             target = "打开" + preview
+            preview = decision["_installed"]
         elif target != snapshot.text:
             target = f"任务：{target}\n本轮原话：{snapshot.text}"
         if len(target.encode()) > 4096:
@@ -271,6 +279,7 @@ class Dive:
 
     async def execute(self, goal):
         mode = "start"
+        activated = None
         if goal.plan.get("recover"):
             pending = goal.plan
             ready = await asyncio.to_thread(self.reconcile, pending)
@@ -282,6 +291,7 @@ class Dive:
             turn = desktop_loop.Turn(goal.id, computer=True, live=True, goal=plan["text"],
                                      revision=plan["revision"], delivery=plan["delivery"].copy())
             turn.operations_only = True
+            turn.activated = activated
             turn.dictation = plan.get("body")
             turn.stalled_batches = goal.stalled_batches
             turn.interrupted_command = goal.interrupted_command
@@ -313,6 +323,7 @@ class Dive:
             finally:
                 goal.invalidate = None
             goal.stalled_batches = turn.stalled_batches
+            activated = turn.activated
             if goal.plan is not plan and turn.cancelled.is_set():
                 if turn.delivery.get("submitted") or turn.wrote_body or goal.plan["revision"] != turn.revision:
                     await asyncio.to_thread(desktop_loop.cancel, self.calls, self.call, turn)
