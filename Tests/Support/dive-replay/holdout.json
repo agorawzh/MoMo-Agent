@@ -1,0 +1,62 @@
+[
+  {
+    "id": "h01-complete-notes",
+    "windows": [[0, "打开备忘录"], [320, "打开备忘录。"]],
+    "expected": "备忘录"
+  },
+  {
+    "id": "h02-complete-calendar",
+    "windows": [[0, "切换到日历"], [280, "切换到日历。"]],
+    "expected": "日历"
+  },
+  {
+    "id": "h03-correct-notes-to-calendar",
+    "windows": [[0, "打开备忘录"], [360, "改成打开日历"], [760, "改成打开日历。"]],
+    "expected": "日历"
+  },
+  {
+    "id": "h04-correct-browser-to-settings",
+    "windows": [[0, "打开 Safari"], [330, "打开系统设置"], [720, "打开系统设置。"]],
+    "expected": "系统设置"
+  },
+  {
+    "id": "h05-quoted-mail",
+    "windows": [[0, "他说打开邮件"], [420, "他说打开邮件"], [820, "他说打开邮件。"]],
+    "expected": null
+  },
+  {
+    "id": "h06-how-to-open-maps",
+    "windows": [[0, "怎么打开地图"], [430, "怎么打开地图？"], [860, "怎么打开地图？"]],
+    "expected": null
+  },
+  {
+    "id": "h07-late-revise-reminders-to-weather",
+    "windows": [[0, "打开提醒事项"], [380, "打开提醒事项"], [820, "改成打开天气"], [1240, "改成打开天气。"]],
+    "expected": "天气"
+  },
+  {
+    "id": "h08-late-revise-music-to-photos",
+    "windows": [[0, "切换到音乐"], [420, "切换到音乐"], [980, "切换到照片"], [1420, "切换到照片。"]],
+    "expected": "照片"
+  },
+  {
+    "id": "h09-gradual-finder",
+    "windows": [[0, "打开"], [280, "打开访达"], [650, "打开访达。"]],
+    "expected": "访达"
+  },
+  {
+    "id": "h10-gradual-calculator",
+    "windows": [[0, "切换"], [260, "切换到计算器"], [620, "切换到计算器。"]],
+    "expected": "计算器"
+  },
+  {
+    "id": "h11-gradual-maps",
+    "windows": [[0, "打开"], [300, "打开地图"], [760, "打开地图。"]],
+    "expected": "地图"
+  },
+  {
+    "id": "h12-negated-calendar",
+    "windows": [[0, "不要打开日历"], [380, "不要打开日历"], [780, "不要打开日历。"]],
+    "expected": null
+  }
+]
