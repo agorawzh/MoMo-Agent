@@ -366,6 +366,21 @@ def _extract_swift_functions(source: str) -> list[tuple[str, str, str]]:
     return funcs
 
 
+def _unsafe_ax_hit_sites(source: str) -> list[int]:
+    """System-wide AX hits can synchronously invoke the host's own NSView.hitTest."""
+    code = _strip_swift_comments_and_strings(source)
+    isolated = []
+    for decl in re.finditer(r"@MainActor\s+(?:(?:public|private|static|internal|package|fileprivate|class)\s+)*func\s+\w+\s*\(", code):
+        block = _extract_brace_block(code, code.find("{", decl.end()))
+        if block:
+            isolated.append((decl.start(), block[1]))
+    # App-scoped queries use the foreign application handle; a system or
+    # generic receiver must be isolated even when the expected PID is foreign.
+    sites = re.finditer(r"\bAXUIElementCopyElementAtPosition\s*\(\s*(?!app\s*,)\S", code)
+    return [code.count("\n", 0, hit.start()) + 1 for hit in sites
+            if not any(start < hit.start() < end for start, end in isolated)]
+
+
 def _find_playback_dsp_safety_violations(
     dsp_renderer_swift: str,
     playback_pcm_reader_swift: str,
@@ -3541,6 +3556,13 @@ def main() -> int:
         and "breakDERP: true" in phone_remote.split("func refreshInboxInBackground()", 1)[1].split("private func suspendTransportIfIdle()", 1)[0],
         "Notification-tap chat delivery: must arm Pass-1 breakDERP/stale-Relay wake, supersede hung pre-wake snapshots on recovery with self-confirmation guard, reset Relay on probe failures, and arm silent-socket watchdog",
     )
+
+    for folder in ("Apps/MacApp/Desktop", "Vendor/OpenDive/Sources"):
+        for path in (ROOT / folder).rglob("*.swift"):
+            source = path.read_text(encoding="utf-8")
+            if "AXUIElementCopyElementAtPosition" in source:
+                for line in _unsafe_ax_hit_sites(source):
+                    FAILURES.append(f"{path.relative_to(ROOT)}:{line} isolate system-wide AX hit testing on @MainActor")
 
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)

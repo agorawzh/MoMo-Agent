@@ -26,7 +26,7 @@ struct ReviewTarget: Equatable {
         return owner
     }
 
-    private static func resolvedOwner(_ point: CGPoint, layer: Int, fallback: pid_t) -> pid_t {
+    @MainActor private static func resolvedOwner(_ point: CGPoint, layer: Int, fallback: pid_t) -> pid_t {
         // Never look through an overlay. Only substitute an AX-confirmed foreground menu item.
         guard layer >= Int(CGWindowLevelForKey(.mainMenuWindow)), AXIsProcessTrusted() else { return fallback }
         let system = AXUIElementCreateSystemWide()
@@ -42,7 +42,7 @@ struct ReviewTarget: Equatable {
                          front: NSWorkspace.shared.frontmostApplication?.processIdentifier) ?? fallback
     }
 
-    static func windowAt(_ point: CGPoint) -> Self? {
+    @MainActor static func windowAt(_ point: CGPoint) -> Self? {
         guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                         kCGNullWindowID) as? [[String: Any]] else { return nil }
         var expected: pid_t?

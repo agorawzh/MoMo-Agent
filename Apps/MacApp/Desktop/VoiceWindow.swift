@@ -634,15 +634,21 @@ private final class WindowText: @unchecked Sendable {
         }
     }
 
+    // A system-wide AX query can call our own overlay's AppKit hit test.
+    @MainActor private func webHit(at point: CGPoint) -> sending AXUIElement? {
+        let system = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(system, 0.06)
+        var hit: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &hit) == .success else { return nil }
+        return hit
+    }
+
     /// OpenDive targets the viewport under the pointer. Keep the action inside the granted window.
     private func scrollWebPage(_ command: String, viewport: CGRect, directory: URL, epoch: Int,
                                expires: ContinuousClock.Instant) async -> String {
         let point = CGPoint(x: viewport.midX, y: viewport.midY)
-        let system = AXUIElementCreateSystemWide()
-        var hit: AXUIElement?
-        guard isCurrent(checkTitle: true),
-              AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &hit) == .success,
-              let hit, let window = Self.attribute(hit, "AXWindow"), CFEqual(window, element)
+        guard isCurrent(checkTitle: true), let hit = await webHit(at: point),
+              let window = Self.attribute(hit, "AXWindow"), CFEqual(window, element)
         else { return "window_changed" }
         let origin = Self.bounds(hit)?.minY
         if let error = await sendWheel(command, at: point, directory: directory, epoch: epoch, expires: expires) {

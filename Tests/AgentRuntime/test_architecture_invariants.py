@@ -20,6 +20,17 @@ _SPEC.loader.exec_module(INV)
 
 
 class TestArchitectureInvariantHelpers(unittest.TestCase):
+    def test_global_ax_hit_must_be_main_actor_isolated(self):
+        source = """@MainActor private static func hit() {
+    AXUIElementCopyElementAtPosition(system, x, y, &hit)
+}
+func readForeign() { AXUIElementCopyElementAtPosition(app, x, y, &hit) }
+// AXUIElementCopyElementAtPosition(element, x, y, &hit)
+"""
+        self.assertEqual(INV._unsafe_ax_hit_sites(source), [])
+        self.assertEqual(INV._unsafe_ax_hit_sites(source.replace("@MainActor ", "")), [2])
+        self.assertEqual(INV._unsafe_ax_hit_sites(source.replace("(app,", "(element,")), [4])
+
     def test_extract_python_function_survives_reordering_and_nested_helpers(self) -> None:
         source = """
 class Store:
