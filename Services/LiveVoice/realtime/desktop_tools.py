@@ -10,7 +10,7 @@ from pipecat.observers.function_call_observer import FunctionCallObserver
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.services.openai.llm import OpenAILLMService
 
-from voice_decision import DIVE_POLICY
+from voice_decision import DIVE_POLICY, DIVE_SCHEMA, DecisionRequestRejected
 from .tasks import Receipt
 
 
@@ -22,7 +22,7 @@ class DesktopTools(OpenAILLMService):
             api_key="local", base_url="http://127.0.0.1:17864/v1", run_in_parallel=False,
             settings=self.Settings(model="Qwen4-35B-A3B-FP8", temperature=0, max_tokens=320,
                                    system_instruction=DIVE_POLICY,
-                                   extra={"reasoning_effort": "none", "response_format": {"type": "json_object"}}))
+                                   extra={"reasoning_effort": "none"}))
         self.owner = tasks
         self.observer = FunctionCallObserver(include_arguments=False, include_results=False)
         self.observer.add_event_handler("on_function_call_event", self._event)
@@ -38,10 +38,11 @@ class DesktopTools(OpenAILLMService):
     async def predict(self, messages):
         try:
             async with asyncio.timeout(5):
-                value = await self.run_inference(LLMContext(messages=[m for m in messages if m["role"] != "system"]))
+                context = LLMContext(messages=[m for m in messages if m["role"] != "system"])
+                value = await self.run_inference(context, response_schema=DIVE_SCHEMA)
         except APIStatusError as error:
             if error.status_code < 500:
-                raise ValueError("Qwen request rejected") from error
+                raise DecisionRequestRejected("Qwen request rejected") from error
             raise OSError("Qwen unavailable") from error
         except APIConnectionError as error:
             raise OSError("Qwen unavailable") from error

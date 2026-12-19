@@ -35,7 +35,7 @@ class Dive:
         self.context = LLMContext()
         self.predict = None
         self.draft = None
-        self.grant_check = None
+        self.held_draft = None
         self.pending = ""
         self.pending_since = 0
         self.pending_revision = None
@@ -55,10 +55,10 @@ class Dive:
         self.context.set_messages([])
         self.pending = ""
         self.pending_revision = None
+        if self.draft or self.held_draft:
+            self.journal.event("draft_released", parts=sum(len(d.parts) for d in (self.draft, self.held_draft) if d))
         self.draft = None
-        if self.grant_check and not self.grant_check.done():
-            self.grant_check.cancel()
-        self.grant_check = None
+        self.held_draft = None
 
     async def grant(self, app=None, snapshot=None):
         try:
@@ -78,7 +78,13 @@ class Dive:
             {"desktop_result": goal.state, "reason": goal.receipt.reason}, ensure_ascii=False)})
         self.context.set_messages(self.context.get_messages()[-10:])
 
+    @property
+    def collecting(self):
+        return self.draft is not None and not self.draft.frozen and not self.draft.sealed
+
     def prior(self, goal):
+        if self.draft and time.monotonic() - self.draft.updated >= 30:
+            self.draft.frozen = True
         if self.pending:
             if time.monotonic() - self.pending_since < 30:
                 return self.pending[-160:]
@@ -88,57 +94,115 @@ class Dive:
             return goal.summary()
         return ""
 
-    def capture(self, snapshot, goal):
-        """Seal user words before asynchronous recognition can be superseded."""
-        if not snapshot.valid:
-            if self.draft and snapshot.final:
-                self.draft.frozen = True
-            return
+    def content_action(self, snapshot, goal):
+        """Interpret data only after Qwen, without letting a draft own the call."""
+        decision = snapshot.plan or {}
+        action = decision.get("action")
         text = snapshot.text
-        if not snapshot.final:
-            if self.draft or dictation.INTRO.search(text) or dictation.WRITE.search(text) or dictation.QUOTED.fullmatch(text):
-                snapshot.local_reason = "awaiting_final"
-            return
-        if self.draft and re.match(r"^(?:换个任务|另一个任务|结束口述[，,]然后打开|改为打开|改成打开)", text):
+        draft = self.draft
+        revision = decision.get("_grant")
+        if not revision or revision != snapshot.grant_revision:
+            return None
+        quoted = dictation.quoted(text)
+        literal = decision.get("literal")
+        if draft and draft.revision != revision:
             self.clear()
-        if self.draft:
-            reason = self.draft.consume(snapshot.turn, text)
-            if reason == "outside_dictation":
-                # A question after the end marker is independent. Only an
-                # explicit new dictation may replace the sealed draft here.
-                new, reason = dictation.start(snapshot.turn, text)
-                if not new:
-                    return
+            return "grant_changed"
+        if (snapshot.prior_revision is not None and dictation.explicit_next(snapshot.prior)
+                and not draft):
+            if not snapshot.final:
+                return "awaiting_final"
+            draft = self.draft = dictation.Draft(snapshot.prior, revision, "next")
+        # In a one-sentence quotation, imperative words are data. Never
+        # promote them to a desktop operation, including in a partial.
+        if draft and draft.scope == "next" and not draft.parts:
+            action, literal = "content", None
+        elif quoted:
+            action, literal = "collect", quoted[2]
+        elif dictation.explicit_next(text):
+            action, literal = "collect", None
+        elif draft and (dictation.CONFIRM.fullmatch(text) or (draft.ending and dictation.TARGET.fullmatch(text))):
+            action = "commit"
+        elif draft and dictation.TAIL.fullmatch(text):
+            action = "wait"
+        elif self.collecting and action == "clarify":
+            action = "wait"
+        elif action == "content":
+            literal = None
+        elif action not in ("collect", "content", "revise", "commit", "pause_content", "resume_content"):
+            if self.collecting and action in ("computer", "steer", "up", "down", "find"):
+                # A quoted imperative cannot switch apps. Require an explicit
+                # break when the user asked for verbatim continuous content.
+                if draft.verbatim and not re.match(r"^(?:换个任务|另一个任务|结束口述|暂停记录|先停一下记录)", text):
+                    return "ambiguous_target"
+                if decision.get("open_app") and not named_app(text, decision):
+                    return "ambiguous_target"
+                # Switching away never commits old text. A partial or a
+                # possible edit is not sufficient to redirect a live draft.
+                if not snapshot.final and not (decision.get("relation") == "new" and
+                                               decision.get("stream") == "navigate" and
+                                               named_app(text, decision)):
+                    return "awaiting_final"
+                if decision.get("stream") != "navigate" and decision.get("source") != "generate":
+                    return "ambiguous_target"
+            return None
+        if not snapshot.final:
+            return "awaiting_final"
+        if action == "collect":
+            single = bool(quoted or dictation.explicit_next(text))
+            # Only the user's explicit one-sentence limit makes the next
+            # utterance inert. Models sometimes confuse "接下来" with "下一句".
+            if not draft or draft.sealed or draft.frozen or draft.scope == "captured" or single:
+                if draft and draft.parts:
+                    draft.frozen = True
+                    self.held_draft = draft
+                    self.journal.event("draft_held", parts=len(draft.parts), version=draft.body_revision)
+                target = quoted[1] if quoted else decision.get("goal") or "当前选定的编辑区"
+                if goal and goal.state in ("running", "verified") and goal.plan["revision"] == revision:
+                    target = goal.summary() + "；" + target
+                scope = "quoted" if quoted else "next" if single else "continuous"
+                draft = self.draft = dictation.Draft(target, revision, scope)
+                draft.verbatim = bool(re.search("逐字|原样|照我说|照录", text)) and not single
+            self.pending = ""
+            self.pending_revision = None
+            if not literal:
+                return "missing_body" if not draft.parts else "collecting_body"
+            action = "content"
+        if action == "resume_content" and not draft and self.held_draft:
+            if self.held_draft.revision != revision:
                 self.clear()
-                self.draft = new
-        else:
-            self.draft, reason = dictation.start(snapshot.turn, text)
-        if self.draft:
-            if self.grant_check is None:
-                self.grant_check = asyncio.create_task(self.grant())
-                if goal and goal.state in ("running", "verified"):
-                    self.draft.revision = goal.plan["revision"]
-                    self.draft.target = goal.summary() + "；" + self.draft.target
-            if len(self.draft.parts) > 128 or len(self.draft.body.encode()) > 4096:
-                self.clear()
-                snapshot.local_reason = "body_too_long"
-                return
-            if reason == "body_ready":
-                snapshot.body_revision = self.draft.body_revision
-                snapshot.command = "在已选定的文档输入已确认的口述正文。目标：" + self.draft.target
-                snapshot.prior = ""
-            else:
-                snapshot.local_reason = reason
-            return
-        if dictation.END.fullmatch(text) or dictation.EDIT.fullmatch(text):
-            snapshot.local_reason = "missing_draft"
-            return
+                return "grant_changed"
+            draft, self.held_draft = self.held_draft, None
+            self.draft = draft
+        if not draft:
+            return "missing_draft"
+        reason = draft.apply(snapshot, action, literal, include_pending=decision.get("include_pending") is True)
+        if reason == "body_ready":
+            snapshot.body_revision = draft.body_revision
+            snapshot.command = "在指定编辑区仅输入已确认的原文，禁止提交或发送。目标：" + draft.target
+            snapshot.prior = ""
+            snapshot.plan = dict(action="computer", _grant=revision)
+        return reason
 
     async def extract(self, snapshot, messages, context, tasks, tools):
         try:
             payload, request = voice_decision.decision_request(messages, context, tasks, tools)
-            choice = await self.predict(request)
-            result = voice_decision.validate_decision(choice, payload, messages, context, tasks, tools)
+            for attempt in range(2):
+                try:
+                    choice = await self.predict(request)
+                    result = voice_decision.validate_decision(choice, payload, messages, context, tasks, tools)
+                    break
+                except (ValueError, TypeError, KeyError, IndexError) as error:
+                    # Formatting correction only. Do not retry HTTP rejection,
+                    # issue any Mac command, or reuse a stale grant here.
+                    if (attempt or not snapshot.final or snapshot.dispatched
+                            or isinstance(error, voice_decision.DecisionRequestRejected)
+                            or (snapshot.deadline and time.monotonic() >= snapshot.deadline)):
+                        raise
+                    self.journal.event("dive_format_retry", turn=snapshot.turn, revision=snapshot.revision,
+                                       reason=type(error).__name__)
+                    corrected = dict(payload, format_hint="只返回一个扁平 JSON 对象。给出 goal 或 action，信息不足用 action=wait。")
+                    request = [request[0], {"role": "user", "content": json.dumps(corrected, ensure_ascii=False)}]
             snapshot.model_error = None
             return result
         except ERRORS as error:
@@ -155,18 +219,21 @@ class Dive:
         messages = list(snapshot.history)
         if snapshot.command:
             messages = []
-        messages.append({"role": "user", "content": snapshot.command or snapshot.text})
+        messages.append({"role": "user", "content": snapshot.command or snapshot.semantic})
         tasks = []
         if goal and goal.state in ("running", "verified", "interrupted"):
             tasks.append({"goal": goal.summary(), "status": goal.state})
-        context = {"running_goal": goal.summary()} if running else {}
+        context = {"speech": snapshot.boundary}
+        if running:
+            context["running_goal"] = goal.summary()
+        if self.draft and not self.draft.frozen:
+            context["draft"] = self.draft.describe()
 
         tools["operations_only"] = True
         if snapshot.prior_revision is not None and not snapshot.command:
             context["pending_instruction"] = snapshot.prior
         elif self.pending and not snapshot.command and snapshot.prior == self.pending[-160:]:
             context["pending_instruction"] = self.pending
-        check = self.grant_check if snapshot.command else None
         try:
             decision, status = await asyncio.gather(
                 self.extract(snapshot, messages, context, tasks, tools), self.grant(snapshot=snapshot))
@@ -179,15 +246,9 @@ class Dive:
             if snapshot.grant_revision != revision:
                 snapshot.grant_error = "grant_changed"
                 return decision
-            if check:
-                await asyncio.wait({check})
-                if check.cancelled():
-                    snapshot.grant_error = "grant_changed"
-                    return {}
-                initial = check.result()
-                if not initial or initial["revision"] != revision:
-                    snapshot.grant_error = "grant_unavailable" if initial is None else "grant_changed"
-                    return {}
+            if self.collecting and self.draft.revision != revision:
+                snapshot.grant_error = "grant_changed"
+                return {}
             if self.pending and self.pending_revision != revision and not snapshot.command:
                 snapshot.grant_error = "grant_changed"
                 return {}
@@ -213,8 +274,12 @@ class Dive:
             if draft.revision and draft.revision != decision["_grant"]:
                 return None
             return dict(text=snapshot.command, revision=decision["_grant"], app=None,
-                        action="dictation", delivery={}, body=draft.body)
+                        action="dictation", delivery={}, body=draft.body, source=draft.scope)
         if action not in ("computer", "steer", "up", "down", "find"):
+            return None
+        if decision.get("source") == "pending":
+            return None
+        if decision.get("source") == "generate" and not snapshot.final:
             return None
         delivery = decision.get("delivery", {})
         if action in ("up", "down", "find"):
@@ -232,26 +297,36 @@ class Dive:
             return None
         stream = None
         app = None
+        source = decision.get("source")
+        literal = decision.get("literal")
+        exact_edit = source == "literal" and decision.get("stream") == "edit" and not delivery
+        evidence = snapshot.text
+        if self.pending and self.pending_revision == decision["_grant"] and snapshot.prior == self.pending[-160:]:
+            evidence = self.pending + evidence
+        if exact_edit and (not isinstance(literal, str) or not literal.strip()
+                           or any(ord(c) < 32 for c in literal) or literal not in evidence):
+            return None
         if not snapshot.final:
             mode = decision.get("stream", "navigate" if action in ("up", "down", "find") else None)
             if (not decision.get("_stream") or mode not in ("navigate", "edit") or delivery
-                    or self.draft or snapshot.command):
+                    or snapshot.command):
                 return None
-            literal = decision.get("literal")
             if (not isinstance(literal, str) or not literal.strip() or literal != literal.strip()
                     or snapshot.text.count(literal) != 1 or any(ord(c) < 32 for c in literal)):
                 if mode == "edit":
                     return None
                 # Navigation can proceed, but never type a paraphrase.
                 literal = None
-            stream = desktop_loop.StreamWindow((snapshot.turn, snapshot.epoch), mode, literal, snapshot.text)
+            stream = desktop_loop.StreamWindow((snapshot.turn, snapshot.epoch), mode, literal, snapshot.text,
+                                               received=snapshot.received)
             if action == "computer" and mode == "navigate":
                 app = named_app(snapshot.text, decision)
         elif target != snapshot.text:
             target = f"任务：{target}\n本轮原话：{snapshot.text}"
         if len(target.encode()) > 4096:
             return None
-        return dict(text=target, revision=decision["_grant"],
+        return dict(text=target, revision=decision["_grant"], source=source,
+                    literal=literal if exact_edit else None,
                     app=app, stream=stream, delivery=delivery, action=action, count=decision.get("count", 1))
 
     @staticmethod
@@ -331,6 +406,9 @@ class Dive:
                                      revision=plan["revision"], delivery=plan["delivery"].copy())
             turn.operations_only = True
             turn.stream = plan.get("stream")
+            turn.early_actions = plan["early_actions"]
+            turn.content_source = plan.get("source")
+            turn.literal = plan.get("literal")
             turn.activated = activated
             turn.dictation = plan.get("body")
             turn.stalled_batches = goal.stalled_batches
@@ -365,6 +443,9 @@ class Dive:
             goal.stalled_batches = turn.stalled_batches
             activated = turn.activated
             if goal.plan is not plan and turn.cancelled.is_set():
+                if turn.pending_action:
+                    await asyncio.to_thread(desktop_loop.cancel, self.calls, self.call, turn)
+                    return Receipt("interrupted", "", "outcome_unknown")
                 if (turn.delivery.get("submitted") or turn.wrote_body or goal.plan["revision"] != turn.revision
                         or (turn.stream and turn.stream.mode == "edit" and turn.input_sent)):
                     await asyncio.to_thread(desktop_loop.cancel, self.calls, self.call, turn)

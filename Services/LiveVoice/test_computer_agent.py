@@ -97,6 +97,18 @@ class ComputerAgentTests(unittest.TestCase):
                     ax=dict(table=frame, frame_seq=0, frame=[1000, 1000], elements=controls,
                             focused=number if focus == "text_area" else 0), **extra)
 
+    def test_quoted_value_in_a_form_is_data_only_and_requires_current_binding(self):
+        turn = desktop_loop.Turn("op", live=True, operations_only=True, dictation="打开 Safari。",
+                                 content_source="quoted", goal="在搜索框中输入")
+        event = self.editor("field", "search", has_selection=False)
+        with self.assertRaises(computer_agent.TaskBlocked):
+            computer_agent.dictation_step(None, event, turn, 2)
+        event["ax"]["elements"][-1]["role"] = "AXSearchField"
+        event["ax"]["focused"] = 14
+        with patch("computer_agent.model", return_value=self.editor_reply("")):
+            self.assertEqual(computer_agent.dictation_step(None, event, turn, 2), "type 打开 Safari。")
+        self.assertTrue(turn.wrote_body)
+
     def test_focus_then_rebind_new_frame_before_exactly_one_edit(self):
         turn = desktop_loop.Turn("op", live=True, operations_only=True, dictation="测试", goal="已选文档")
         turn.ready.set()
@@ -798,6 +810,15 @@ class ComputerAgentTests(unittest.TestCase):
         self.assertIn("frame2", str(model.call_args.args[1]))
         model.return_value = {"content": '{"verified":true,"answer":"已显示新闻结果。"}'}
         self.assertEqual(computer_agent.commands(None, event, task, 2), "done 已显示新闻结果。")
+
+    @patch("computer_agent.model")
+    def test_broken_response_envelope_can_retry_before_any_dispatch(self, model):
+        broken = json.JSONDecodeError("invalid envelope", "", 0)
+        tool = {"function": {"name": "computer", "arguments": {"commands": "press cmd+t"}}}
+        model.side_effect = [broken, {"tool_calls": [tool]}]
+        event = dict(jpeg="fixture", context="screen", system="OpenDive")
+        self.assertEqual(computer_agent.commands(None, event, {}, 5), "press cmd+t")
+        self.assertEqual(model.call_count, 2)
 
     @patch("computer_agent.model")
     def test_malformed_calls_retry_same_frame_once_before_any_execution(self, model):

@@ -4,6 +4,7 @@ import asyncio
 from dataclasses import dataclass
 import math
 import time
+import unicodedata
 
 import aiohttp
 from voice_decision import emergency_stop
@@ -23,6 +24,19 @@ QUESTIONS = {
         },
     },
 }
+
+
+def semantic_text(text, *, committed):
+    """Only the provisional Chinese sentence terminator is unstable.
+
+    Do not alter quoted punctuation, decimal points, identifiers, or the
+    archived transcript. An EOS is evidence about speech, not authorization.
+    """
+    return text if committed else text.rstrip("。").rstrip()
+
+
+def has_content(text):
+    return any(not ch.isspace() and not unicodedata.category(ch).startswith("P") for ch in text)
 
 
 @dataclass
@@ -53,6 +67,17 @@ class Snapshot:
     revision: int = 0
     prior_revision: int | None = None
     history: tuple = ()
+    before_eos: bool = False
+    eos: bool = False
+
+    @property
+    def semantic(self):
+        return semantic_text(self.text, committed=self.final)
+
+    @property
+    def boundary(self):
+        return {"turn": self.turn, "speech_epoch": self.epoch, "window": self.window,
+                "asr_final": self.final or self.before_eos, "semantic_eos": self.eos or self.final}
 
 
 def parse_choice(response):
@@ -104,6 +129,13 @@ class IntentShadow:
             return
         if previous and event["window_id"] == previous.window and not final:
             return
+        if self.streaming:
+            self.journal.event("asr_window", turn=self.scope[0], speech_epoch=self.scope[1],
+                               window=event["window_id"], asr_final=final or bool(event.get("before_eos")),
+                               semantic_eos=final or bool(event.get("semantic_eos")), committed=final,
+                               terminal_period=text.endswith("。"), chars=len(text))
+            if not has_content(text):
+                return
         stop = emergency_stop(text)
         prior = previous.prior if previous else self.previous
         if final:
@@ -114,6 +146,8 @@ class IntentShadow:
             # Same partial promoted to final: retain the in-flight decision.
             previous.window = event["window_id"]
             previous.final = final
+            previous.before_eos = bool(event.get("before_eos"))
+            previous.eos = final or bool(event.get("semantic_eos"))
             if final:
                 self.journal.event("intent_final", turn=previous.turn, revision=self.revision)
             if self.on_update:
@@ -127,7 +161,8 @@ class IntentShadow:
             return
         self.revision += 1
         snapshot = Snapshot(*self.scope, event["window_id"], text, prior, now, final, valid,
-                            revision=self.revision)
+                            revision=self.revision, before_eos=bool(event.get("before_eos")),
+                            eos=final or bool(event.get("semantic_eos")))
         self.latest = snapshot
         self.pending = None
         if self.on_update:
@@ -157,7 +192,10 @@ class IntentShadow:
             questions = {"intent": dict(QUESTIONS["intent"], instructions=(
                 "判断已有请求与当前语音的关系。语音仍在继续时，前面已经完整而可独立执行的请求可以开始。"
                 "只有目标或必要参数仍不清楚才等待，优先采纳改口和停止。"))}
-        payload = {"state": {"已有请求": snapshot.prior, "用户当前说": snapshot.command or snapshot.text}, "questions": questions}
+        state = {"已有请求": snapshot.prior, "用户当前说": snapshot.command or snapshot.semantic}
+        if self.streaming:
+            state.update(snapshot.boundary)
+        payload = {"state": state, "questions": questions}
         timeout = aiohttp.ClientTimeout(total=2 if self.interpret else 15, sock_connect=2)
         async with self.http.post(self.url, json=payload, timeout=timeout, allow_redirects=False) as response:
             response.raise_for_status()
@@ -190,7 +228,7 @@ class IntentShadow:
         action = (plan or {}).get("action")
         if action == "pause":
             return "CANCEL"
-        if action == "clarify":
+        if action in ("clarify", "wait", "collect", "content", "commit", "revise", "resume_content", "pause_content"):
             return "WAIT"
         if action not in ("computer", "steer", "up", "down", "find"):
             return "CHAT"

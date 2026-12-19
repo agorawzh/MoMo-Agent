@@ -36,7 +36,7 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
         self.context = AsyncMock(side_effect=AssertionError("Dive must not request personal context"))
         self.pipe = VoicePipeline(None, self.ws, {}, 100, self.context, tasks=self.tasks)
 
-        async def inference(context):
+        async def inference(context, **options):
             reply = await asyncio.to_thread(self.model, None, context.get_messages())
             return reply["content"]
         self.tasks.tools.run_inference = inference
@@ -142,8 +142,7 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
         self.tasks.execute = AsyncMock(side_effect=execute)
         await self.say("打开备忘录", "START", "computer", 1, goal="打开备忘录")
         first = self.tasks.goal
-        self.feed("开始口述，今天完成联调", 2)
-        await self.dive.grant_check
+        await self.say("开始口述，今天完成联调", "WAIT", "collect", 2, literal="今天完成联调")
         await self.say("就写到这里", "START", "computer", 3, goal="写入")
         self.assertEqual(self.intent.latest.outcome, "busy")
         self.assertTrue(self.dive.draft.sealed)
@@ -607,14 +606,14 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_dictation_survives_wait_question_and_partial_confirmation(self):
         await self.say("在当前这条里输入……", "WAIT", "clarify", 1, missing="content")
-        await self.say("啊，以下这段文本，周末去海边。", "WAIT", "chat", 2)
-        await self.say("几点出发能赶上日出？", "CHAT", "chat", 3)
+        await self.say("啊，以下这段文本，周末去海边。", "WAIT", "collect", 2, literal="周末去海边。")
+        await self.say("几点出发能赶上日出？", "CHAT", "content", 3)
         await self.say("你填写进去，再。", "WAIT", "chat", 4)
         await self.say("在刚才那个不确定的位置", "APPEND", "computer", 5, goal="猜一个")
         body = "周末去海边。几点出发能赶上日出？"
         self.assertEqual(self.dive.draft.body, body)
         self.assertFalse(self.requests)
-        self.model.assert_not_called()
+        self.assertEqual(self.model.call_count, 5)
 
         def exchange(path, request):
             if path == "/desktop/status":
@@ -641,24 +640,23 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.requests), 4)
 
     async def test_quoted_instruction_is_data_and_cancel_discards_draft(self):
-        self.feed("在当前文档输入", 1)
-        self.feed("以下是正文，今天晴。", 2)
-        self.feed("打开浏览器", 3)
-        self.feed("他说停一下。", 4)
-        self.feed("最后一句改成明天见。", 5)
+        await self.say("在当前文档输入", "WAIT", "clarify", 1, missing="content")
+        await self.say("以下是正文，今天晴。", "WAIT", "collect", 2, literal="今天晴。")
+        await self.say("打开浏览器", "WAIT", "content", 3)
+        await self.say("他说停一下。", "WAIT", "content", 4)
+        await self.say("最后一句改成明天见。", "WAIT", "revise", 5, literal="明天见。")
         self.assertEqual(self.dive.draft.body, "今天晴。打开浏览器明天见。")
         self.feed("算了，不写了", 6)
         self.assertIsNone(self.dive.draft)
         self.assertFalse(self.requests)
 
     async def test_expiry_and_changed_grant_cannot_write(self):
-        self.feed("开始口述", 1)
-        self.feed("正文第一句。", 2)
-        await self.dive.grant_check
+        await self.say("开始口述", "WAIT", "collect", 1)
+        await self.say("正文第一句。", "WAIT", "content", 2)
         self.dive.draft.updated -= 31
-        self.feed("就写到这里", 3)
+        await self.say("就写到这里", "WAIT", "commit", 3)
         self.assertTrue(self.dive.draft.frozen)
-        self.feed("继续口述", 4)
+        await self.say("继续口述", "WAIT", "resume_content", 4)
         self.revision = "grant-B"
         await self.say("就写到这里", "START", "computer", 5, goal="写入")
         self.assertFalse(self.requests)
@@ -688,7 +686,7 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.dive.pending, "")
 
     async def test_late_final_is_archived_without_reopening_input(self):
-        self.feed("开始口述", 1)
+        await self.say("开始口述", "WAIT", "collect", 1)
         await self.pipe.handle(dict(event="audio.start", seq=1, sample_rate=16000, channels=1,
                                     samples=160, unix_ms=1800000000000, timestamp=0))
         await self.pipe.handle(dict(event="speech.start", seq=2, turn_id=2, speech_epoch=2))
