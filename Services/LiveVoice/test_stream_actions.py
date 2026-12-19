@@ -58,6 +58,9 @@ class StreamActionTests(unittest.IsolatedAsyncioTestCase):
         self.fixture.enterContext = self.enterContext
         self.fixture.setUp()
 
+    async def asyncSetUp(self):
+        await self.fixture.start_worker()
+
     async def stream(self, text, *, choice="START", action="computer", turn=1, window=1,
                      final=False, **fields):
         self.fixture.intent.decide.return_value = choice, .99
@@ -147,6 +150,7 @@ class StreamActionTests(unittest.IsolatedAsyncioTestCase):
 
         await self.fixture.tasks.close()
         self.fixture.setUp()
+        await self.fixture.start_worker()
         await self.stream("把这句话写进去", goal="在当前文档写入已确认正文", stream="edit")
         self.assertNotIn("start", self.commands())
 

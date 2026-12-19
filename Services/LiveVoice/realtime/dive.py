@@ -7,6 +7,8 @@ import re
 import time
 from urllib.error import HTTPError
 
+from pipecat.processors.aggregators.llm_context import LLMContext
+
 import computer_agent
 import desktop_loop
 import voice_decision
@@ -30,7 +32,8 @@ class Dive:
     def __init__(self, calls, http, call):
         self.calls, self.http, self.call = calls, http, call
         self.journal = calls.journal(call)
-        self.history = {}
+        self.context = LLMContext()
+        self.predict = None
         self.draft = None
         self.grant_check = None
         self.pending = ""
@@ -49,7 +52,7 @@ class Dive:
         return bool(re.match(r"^(?:请|你|先|还是|那|嗯|，|\s)*(?:别(?:动|弄|开|做|发|再|继续)|不要|不用|取消|算了|停止操作)", text))
 
     def clear(self):
-        self.history.clear()
+        self.context.set_messages([])
         self.pending = ""
         self.pending_revision = None
         self.draft = None
@@ -74,7 +77,7 @@ class Dive:
             if time.monotonic() - self.pending_since < 30:
                 return self.pending[:160]
             self.pending = ""
-            self.history.clear()
+            self.context.set_messages([])
         if goal and goal.state in ("running", "verified", "interrupted"):
             return goal.summary()
         return ""
@@ -99,7 +102,6 @@ class Dive:
                 # explicit new dictation may replace the sealed draft here.
                 new, reason = dictation.start(snapshot.turn, text)
                 if not new:
-                    self.remember(snapshot)
                     return
                 self.clear()
                 self.draft = new
@@ -125,16 +127,12 @@ class Dive:
         if dictation.END.fullmatch(text) or dictation.EDIT.fullmatch(text):
             snapshot.local_reason = "missing_draft"
             return
-        self.remember(snapshot)
-
-    def remember(self, snapshot):
-        self.history[snapshot.turn, snapshot.epoch] = snapshot.text
-        if len(self.history) > 11:
-            self.history.pop(next(iter(self.history)))
 
     async def extract(self, snapshot, messages, context, tasks, tools):
         try:
-            result = await asyncio.to_thread(voice_decision.decide, self.http, messages, context, tasks, tools)
+            payload, request = voice_decision.decision_request(messages, context, tasks, tools)
+            choice = await self.predict(request)
+            result = voice_decision.validate_decision(choice, payload, messages, context, tasks, tools)
             snapshot.model_error = None
             return result
         except ERRORS as error:
@@ -148,8 +146,7 @@ class Dive:
     async def interpret(self, snapshot, goal):
         running = goal is not None and goal.state == "running"
         tools = dict(computer=True, steer=running, navigation=False, browse=False, resume=False, review=False)
-        messages = [{"role": "user", "content": text} for scope, text in self.history.items()
-                    if scope != (snapshot.turn, snapshot.epoch)]
+        messages = list(snapshot.history)
         if snapshot.command:
             messages = []
         messages.append({"role": "user", "content": snapshot.command or snapshot.text})
@@ -375,5 +372,5 @@ class Dive:
             if reason == "repeat" and not turn.input_sent:
                 goal.interrupted_command = turn.interrupted_command
             elif status == "interrupted" and turn.input_sent:
-                reason = "unknown"
+                reason = "unknown" if reason != "outcome_unknown" else reason
             return Receipt(status, turn.answer if turn.verified else "", reason)

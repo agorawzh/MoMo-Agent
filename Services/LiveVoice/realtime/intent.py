@@ -52,6 +52,7 @@ class Snapshot:
     grant_revision: str | None = None
     revision: int = 0
     prior_revision: int | None = None
+    history: tuple = ()
 
 
 def parse_choice(response):

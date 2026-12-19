@@ -108,13 +108,23 @@ class VoicePipeline:
         self.late_turns = {}
         self.operations_only = bool(tasks and tasks.dive)
         processors = [tasks] if tasks else []
-        if not self.operations_only:
+        observers = []
+        if self.operations_only:
+            from .desktop_tools import DesktopTools
+            tasks.tools = DesktopTools(tasks)
+            tasks.dive.predict = tasks.tools.predict
+            observers.append(tasks.tools.observer)
+            # TEN owns timing. Aggregate committed user text downstream of
+            # Qwen so context updates cannot start a second generation.
+            processors.extend([tasks.tools, ExternalTurns(tasks.dive.context, params=LLMUserAggregatorParams(
+                user_turn_strategies=ExternalUserTurnStrategies(enable_interruptions=False)))])
+        else:
             processors.extend([
                 ExternalTurns(LLMContext(), params=LLMUserAggregatorParams(
                     user_turn_strategies=ExternalUserTurnStrategies())),
                 Reply(self),
             ])
-        self.worker = PipelineWorker(Pipeline(processors), idle_timeout_secs=None, enable_rtvi=False)
+        self.worker = PipelineWorker(Pipeline(processors), observers=observers, idle_timeout_secs=None, enable_rtvi=False)
         self.audio_counts = dict(answers=0, tts_requests=0, playout_starts=0, pcm_packets=0)
 
     async def sentences(self, messages):
@@ -296,8 +306,7 @@ class VoicePipeline:
                 await self.interrupt()
             self.turn = SpeechTurn(event["turn_id"])
             self.turn.accept(event)
-            if not self.operations_only:
-                await self.worker.queue_frame(UserStartedSpeakingFrame())
+            await self.worker.queue_frame(UserStartedSpeakingFrame())
             return
         if not self.turn or not self.clock:
             return

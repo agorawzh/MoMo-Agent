@@ -36,6 +36,15 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
         self.context = AsyncMock(side_effect=AssertionError("Dive must not request personal context"))
         self.pipe = VoicePipeline(None, self.ws, {}, 100, self.context, tasks=self.tasks)
 
+        async def inference(context):
+            reply = await asyncio.to_thread(self.model, None, context.get_messages())
+            return reply["content"]
+        self.tasks.tools.run_inference = inference
+
+    async def asyncSetUp(self):
+        if self._testMethodName != "test_operations_pipeline_runs_without_reply_or_playout_ack":
+            await self.start_worker()
+
     def mac(self, path, body):
         if path == "/desktop/status":
             return dict(direct=self.direct, revision=self.revision, stream_actions=True)
@@ -212,6 +221,8 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
                                     speech_epoch=turn, timestamp=500))
 
     async def start_worker(self):
+        if self.pipe.worker.started_at is not None:
+            return
         runner = WorkerRunner(handle_sigint=False)
         await runner.add_workers(self.pipe.worker)
         running = asyncio.create_task(runner.run())
@@ -219,6 +230,9 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
             await self.pipe.worker.cancel()
             await asyncio.wait_for(running, 3)
         self.addAsyncCleanup(cleanup)
+        async with asyncio.timeout(3):
+            while self.pipe.worker.started_at is None:
+                await asyncio.sleep(.005)
 
     async def pending_final(self):
         """Hold one completed interpretation across the next speech start."""
@@ -345,7 +359,7 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(self.tasks.sealed)
             old_frame = enqueue.await_args.args[0]
             async def out_of_order(frame):
-                if not frame.result["asr_final"]:
+                if not getattr(frame, "result", None) or not frame.result["asr_final"]:
                     await original(frame)
                     return
                 await original(old_frame)

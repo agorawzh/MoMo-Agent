@@ -38,7 +38,7 @@ class Goal:
     state: str = "running"
     receipt: Receipt | None = None
     updates: dict = field(default_factory=dict)
-    worker: asyncio.Task | None = None
+    worker: asyncio.Future | None = None
     plan: dict | None = None
     invalidate: Callable | None = None
 
@@ -74,6 +74,7 @@ class CallTasks(FrameProcessor):
         self.resolve = resolve
         self.execute = execute
         self.dive = dive
+        self.tools = None
         if dive:
             self.intent.streaming = True
             self.intent.interpret = lambda snapshot: dive.interpret(snapshot, self.goal)
@@ -102,7 +103,8 @@ class CallTasks(FrameProcessor):
         self.waiting_timer.cancel()
         self.waiting_timer = None
         self.disposition(snapshot, state)
-        self.dive.history.pop((snapshot.turn, snapshot.epoch), None)
+        if state not in ("merged", "replaced"):
+            self.dive.context.set_messages([])
         if state in ("merged", "replaced"):
             return
         # begin() may have copied this context before the new transcript
@@ -146,6 +148,9 @@ class CallTasks(FrameProcessor):
                     if not ack.done() and self.scope == (frame.result["turn_id"], frame.result["speech_epoch"]):
                         self.intent.observe(frame.result)
                         ack.set_result(None)
+                        if not self.sealed and not self.dive.draft and self.latest and self.latest.valid:
+                            await self.push_frame(frame, direction)
+                return
             elif not self.final_seen or frame.result["asr_final"] or (
                     self.dive and frame.result.get("before_eos") and not self.sealed):
                 self.intent.observe(frame.result)
@@ -246,9 +251,15 @@ class CallTasks(FrameProcessor):
             self.record(goal)
             if goal.invalidate:
                 goal.invalidate()
-            goal.worker.cancel()
-            self.retiring.add(goal.worker)
-            goal.worker.add_done_callback(self.retiring.discard)
+            if self.tools:
+                if not goal.worker.done():
+                    goal.worker.set_result(None)
+                retiring = self.create_task(self.tools.cancel_function_call(goal.id, reason=reason))
+            else:
+                goal.worker.cancel()
+                retiring = goal.worker
+            self.retiring.add(retiring)
+            retiring.add_done_callback(self.retiring.discard)
         elif self.dive and goal and reason in ("cancelled", "revoked"):
             self.goal = None
 
@@ -276,6 +287,8 @@ class CallTasks(FrameProcessor):
                 if self.dive.veto(snapshot.text):
                     self.stop()
                     return False
+                if not repeated or not snapshot.history:
+                    snapshot.history = tuple(self.dive.context.get_messages()[-10:])
                 self.dive.capture(snapshot, self.goal)
             goal = self.goal
             replaced = proposed and goal and proposed.key != goal.key
@@ -471,7 +484,11 @@ class CallTasks(FrameProcessor):
                 self.goal.interrupted_command = goal.interrupted_command
         self.record(self.goal)
         snapshot.outcome = "dispatch"
-        self.goal.worker = asyncio.create_task(self.run_step(self.goal))
+        if self.tools:
+            self.goal.worker = asyncio.get_running_loop().create_future()
+            self.create_task(self.tools.submit(self.goal))
+        else:
+            self.goal.worker = asyncio.create_task(self.run_step(self.goal))
         return True
 
     async def run_step(self, goal):
@@ -484,6 +501,11 @@ class CallTasks(FrameProcessor):
             receipt = Receipt("expired", "任务已超时，结果尚未核实。")
         except (OSError, ValueError, KeyError, TypeError):
             receipt = Receipt("unverified", "暂时无法核实这次操作的结果。")
+        self.settle(goal, receipt)
+
+    def settle(self, goal, receipt):
+        if self.tools and not goal.worker.done():
+            goal.worker.set_result(None)
         if not self.closed and self.goal is goal and goal.state == "running":
             goal.receipt = receipt
             goal.state = receipt.state

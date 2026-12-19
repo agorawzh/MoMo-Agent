@@ -119,7 +119,7 @@ def uncertain_address(question, goal, messages):
     return any(address.lower() not in spoken for address in EMAIL.findall(goal))
 
 
-def decide(http, messages, context, tasks, tools):
+def decision_request(messages, context, tasks, tools):
     current = messages[-1]["content"]
     payload = {"history": messages[-11:-1], "tasks": tasks, "tools": tools,
                "memory": context, "current": current}
@@ -129,11 +129,16 @@ def decide(http, messages, context, tasks, tools):
     else:
         content = json.dumps(payload, ensure_ascii=False)
     policy = DIVE_POLICY if tools.get("operations_only") else POLICY
-    reply = review_tool.model(
-        http, [{"role": "system", "content": policy}, {"role": "user", "content": content}],
-        response_format={"type": "json_object"}, max_tokens=320, timeout=5,
-    )
-    choice = json.loads(reply["content"])
+    return payload, [{"role": "system", "content": policy}, {"role": "user", "content": content}]
+
+
+def decide(http, messages, context, tasks, tools):
+    payload, request = decision_request(messages, context, tasks, tools)
+    reply = review_tool.model(http, request, response_format={"type": "json_object"}, max_tokens=320, timeout=5)
+    return validate_decision(json.loads(reply["content"]), payload, messages, context, tasks, tools)
+
+
+def validate_decision(choice, payload, messages, context, tasks, tools):
     if isinstance(choice, dict) and "action" not in choice and isinstance(choice.get("json"), dict):
         choice = choice["json"]
     if not isinstance(choice, dict):
