@@ -1,4 +1,6 @@
 import AppKit
+import Carbon.HIToolbox
+import FreefallCore
 
 public struct LineResult: CustomStringConvertible, Sendable {
     public let line: String
@@ -9,6 +11,7 @@ public struct LineResult: CustomStringConvertible, Sendable {
 
 public struct BatchResult: Sendable {
     public var results: [LineResult] = []
+    var uncertainElementAction = false
     public var finished: String?
     public var said: [String] = []
     public var touchedDesktop = false
@@ -42,6 +45,7 @@ public enum InkEvent: Sendable {
     /// Set by the paired MoMo host only while its validated task owns the input lease.
     public var taskAuthorization: (() -> Bool)?
     public var onOutcomePending: ((Bool) -> Void)?
+    public var onElementAction: ((String) -> Void)?
 
     func recordOutcome(pending: Bool) {
         pendingOutcome = pending
@@ -205,10 +209,14 @@ public enum InkEvent: Sendable {
         }
     }
 
-    public func run(_ lines: [String], on frame: Frame, step: Int) async -> BatchResult {
+    public func run(_ lines: [String], on frame: Frame, step: Int, binding: ElementBinding? = nil) async -> BatchResult {
         let request = UUID()
         defer { if reviewID == request { reviewID = nil } }
         var batch = BatchResult()
+        if binding != nil && (lines.count != 1 || taskAuthorization?() != true || input.holdsAnything) {
+            batch.results.append(.init(line: "(element)", ok: false, note: "Invalid element batch."))
+            return batch
+        }
         if preview == pointerDisplay(), lastButton > previewStarted { preview = nil }
         let beganInPreview = preview == frame.displayID
         var skipping = false
@@ -334,7 +342,7 @@ public enum InkEvent: Sendable {
                         if !chord.isEmpty, ActionRisk.riskyShortcut(input.heldKeyNames + chord), taskAuthorization?() != true {
                             throw InputError("Shortcut requires confirm before one press. Ask the user before proceeding.")
                         }
-                        note = try await execute(command, frame: frame, batch: &batch)
+                        note = try await execute(command, frame: frame, batch: &batch, binding: binding)
                     }
                     try Task.checkCancellation()
                     batch.results.append(.init(line: line, ok: true, note: note))
@@ -407,7 +415,61 @@ public enum InkEvent: Sendable {
         return true
     }
 
-    private func execute(_ command: Command, frame: Frame, batch: inout BatchResult) async throws -> String? {
+    func runElement(_ action: AXAction, batch: inout BatchResult, validateInput: () throws -> Void) async throws {
+        guard await action.isCurrent() else { throw InputError("Control changed before dispatch.") }
+        try Task.checkCancellation()
+        try validateInput()
+        guard taskAuthorization?() == true, !userInterrupted else { throw InputError("Authorization expired.") }
+        guard await action.run() else {
+            batch.uncertainElementAction = true
+            recordOutcome(pending: true)
+            onElementAction?("uncertain")
+            throw InputError("Unconfirmed control action. Do not retry.")
+        }
+        onElementAction?(action.method)
+    }
+
+    /// A stale control never becomes a free coordinate or a keystroke.
+    private func execute(_ command: Command, frame: Frame, batch: inout BatchResult,
+                         binding: ElementBinding?) async throws -> String? {
+        if let binding {
+            let text: String?
+            switch command {
+            case .click(let x?, let y?, .left, 1) where binding.point == frame.point(x, y):
+                try await checkTarget(frame.point(x, y), on: frame)
+                text = nil
+            case .type(let value) where binding.point == nil:
+                text = value
+            default: throw InputError("Mismatched element command.")
+            }
+            let preparation = await binding.prepare(text: text)
+            try Task.checkCancellation()
+            try validate(command, frame: frame)
+            if text != nil && IsSecureEventInputEnabled() { throw InputError("Secure input is active.") }
+            switch preparation {
+            case .stale: throw InputError("Element changed. Observe again.")
+            case .unsupported:
+                if text != nil {
+                    guard await binding.isCurrent() else { throw InputError("Input selection changed.") }
+                    try Task.checkCancellation()
+                    try validate(command, frame: frame)
+                }
+            case .ready(let action):
+                if let point = binding.point {
+                    try refuseOwnWindow(at: point)
+                    try checkUnreviewedClick(point)
+                }
+                try await runElement(action, batch: &batch) {
+                    try self.validate(command, frame: frame)
+                    if text != nil && IsSecureEventInputEnabled() { throw InputError("Secure input is active.") }
+                }
+                if case .click(let x?, let y?, _, _) = command {
+                    focus = (x, y)
+                    preview = nil
+                }
+                return action.method
+            }
+        }
         switch command {
         case .open(let name):
             focus = nil
@@ -444,9 +506,14 @@ public enum InkEvent: Sendable {
                 guard hypot(input.pointer.x - p.x, input.pointer.y - p.y) <= 4 else {
                     throw InputError("Pointer did not reach the requested target.")
                 }
+                if let binding {
+                    guard await binding.isCurrent() else { throw InputError("Control changed before click.") }
+                    try Task.checkCancellation()
+                }
                 try validate(command, frame: frame)
                 try checkUnreviewedClick(p)
                 try await input.click(button: button, count: count)
+                if binding != nil { onElementAction?("pointer") }
                 preview = nil
                 focus = (x, y)
             } else {
@@ -485,7 +552,9 @@ public enum InkEvent: Sendable {
         case .scrollBy(let dy, let dx):
             try await input.scroll(pixelsDown: dy * frame.bounds.height / 1000, right: dx * frame.bounds.width / 1000); return nil
         case .type(let text):
-            try await dispatchType(text); return nil
+            try await dispatchType(text)
+            if binding != nil { onElementAction?("keyboard") }
+            return nil
         case .press(let keys, let count):
             let protected = ActionRisk.riskyShortcut(input.heldKeyNames + keys)
             let mark: (() -> Void)? = protected ? { self.recordOutcome(pending: true) } : nil

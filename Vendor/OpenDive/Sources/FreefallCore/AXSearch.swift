@@ -26,18 +26,18 @@ public enum AXSearch {
     }
 
     public static func elements(of a: NSRunningApplication?, mapping: Mapping?, limit: Int = 300, maxNodes: Int = 4000) -> (String?, [AXElementInfo]) {
-        let (name, found) = collect(of: a, mapping: mapping, limit: limit, maxNodes: maxNodes)
+        let (name, found, _) = collect(of: a, mapping: mapping, limit: limit, maxNodes: maxNodes)
         return (name, found.map(\.1))
     }
 
     /// The walk behind `elements` and the element table (`ElementReader`):
     /// each listed element with its AX handle.
-    static func collect(of a: NSRunningApplication?, mapping: Mapping?, limit: Int, maxNodes: Int) -> (String?, [(AXNode, AXElementInfo)]) {
-        guard let a, let m = mapping else { return (nil, []) }
+    static func collect(of a: NSRunningApplication?, mapping: Mapping?, limit: Int, maxNodes: Int) -> (String?, [(AXNode, AXElementInfo)], Bool) {
+        guard let a, let m = mapping else { return (nil, [], true) }
         let root = AXNode.application(pid: a.processIdentifier)
         var out: [(AXNode, AXElementInfo)] = []
         AXUIElementSetMessagingTimeout(root.element, 0.04)
-        guard let window = root.node(kAXFocusedWindowAttribute) else { return (nil, []) }
+        guard let window = root.node(kAXFocusedWindowAttribute) else { return (nil, [], true) }
         let windows = [window]
         let deadline = ProcessInfo.processInfo.systemUptime + 0.10
         // Open menus, popovers, sheets and dialogs are walked first, so the
@@ -91,7 +91,7 @@ public enum AXSearch {
                 stack.append(contentsOf: n.children.reversed().map { ($0, childAncestor, childDialog, layer, false) })
             }
         }
-        return (a.localizedName, out)
+        return (a.localizedName, out, !stack.isEmpty)
     }
 
     /// The app's open menus, popovers, sheets and dialogs, found cheaply

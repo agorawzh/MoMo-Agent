@@ -1,4 +1,5 @@
 import AppKit
+import FreefallCore
 
 /// Count tool batches since the last observed effect, independently of the log's step number.
 struct StepBudget {
@@ -104,7 +105,7 @@ struct StepBudget {
         try await ScreenCapture.capture(display: $0, application: $1)
     }
     public enum BatchCheck {
-        case allow, deny, refresh(Frame)
+        case allow, deny, refresh(Frame), bound(ElementBinding)
     }
     public var isAuthorized: () -> Bool = { true }
     public var authorizeBatch: ((Frame, [String]) async -> BatchCheck)?
@@ -638,6 +639,7 @@ struct StepBudget {
                 if validObservation {
                     let lines = Self.lines(commands).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
                     guard (1...8).contains(lines.count), isAuthorized() else { return fail(gen, "操作指令无效或共享授权已结束") }
+                    var binding: ElementBinding?
                     if let authorizeBatch {
                         let check = await authorizeBatch(current, lines)
                         guard isCurrent(gen), !Task.isCancelled, isAuthorized() else { return }
@@ -656,19 +658,25 @@ struct StepBudget {
                             waitingForModel = true
                             live.respond(id: id, output: "Previous batch rejected before execution. Re-evaluate the current screen.\n" + describe(fresh), frame: fresh.jpeg)
                             continue
-                        case .allow:
-                            refreshes = 0
-                            rejectedBeforeExecution = false
+                        case .bound(let control): binding = control
+                        case .allow: break
                         }
+                        refreshes = 0
+                        rejectedBeforeExecution = false
                     }
                     executor.userInterrupted = false
                     let number = step
                     log.event("dispatch", ["step": step, "ageMs": Int((ProcessInfo.processInfo.systemUptime - current.capturedAt) * 1000)])
-                    let action = Task { await executor.run(lines, on: current, step: number) }
+                    let action = Task { [binding] in
+                        await executor.run(lines, on: current, step: number, binding: binding)
+                    }
                     state.batch = action
                     batch = await action.value
                     state.batch = nil
                     guard isCurrent(gen), !Task.isCancelled else { return }
+                    if batch.uncertainElementAction {
+                        return fail(gen, "未能确认控件操作结果，已停止。请检查当前画面。")
+                    }
                     lastEvent = Date()
                 }
                 if state.cancelled.contains(id) { continue }

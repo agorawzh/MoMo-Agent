@@ -166,6 +166,8 @@ final class VoiceComputer {
     private var frameGate = FrameGate()
     private var controls: FreefallCore.Observation?
     private var target: Int?
+    private var requestedFocus: ElementBinding?
+    private var elementMethod: String?
     private var copyStart: (count: Int, pid: pid_t)?
     private var copiedText: (value: String, count: Int)?
     private var textResult: (id: String, value: String, count: Int?)?
@@ -231,6 +233,7 @@ final class VoiceComputer {
         companion.separatePointer = agent.executor.input.separatePointer
         agent.executor.input.onPress = { [weak self] down in self?.companion.press(down) }
         agent.executor.taskAuthorization = { [weak self] in self?.taskAuthorized == true }
+        agent.executor.onElementAction = { [weak self] method in self?.elementMethod = method }
         agent.transportFactory = { [weak self] _, _ in
             guard let self else { throw CancellationError() }
             let transport = CallTransport(host: self)
@@ -272,6 +275,7 @@ final class VoiceComputer {
     }
 
     private func complete(_ text: String, failed: Bool) {
+        requestedFocus = nil
         if !failed { publishText() }
         copiedText = nil
         copyStart = nil
@@ -285,11 +289,14 @@ final class VoiceComputer {
         watchdog?.cancel()
         watchdog = nil
         output = ["status": failed ? "failed" : "finished", "answer": String(text.prefix(600))]
+        output?["element_method"] = elementMethod
+        elementMethod = nil
         companion.finish(text, error: failed)
         ink.handle(.clear(id: nil))
     }
 
     func stop(_ reason: String, interrupt: Bool = false) {
+        requestedFocus = nil
         copiedText = nil
         copyStart = nil
         if !interrupt { textResult = nil }
@@ -380,7 +387,7 @@ final class VoiceComputer {
             return
         }
         activeDisplay = frame.displayID
-        activePID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        activePID = frame.frontPID
         if let copy = copyStart {
             copyStart = nil
             let pasteboard = NSPasteboard.general
@@ -401,6 +408,8 @@ final class VoiceComputer {
                   "jpeg": jpeg.base64EncodedString(), "context": context,
                   "rejected_before_execution": agent.rejectedBeforeExecution,
                   "system": DiveKit.Agent.systemPrompt()]
+        output?["element_method"] = elementMethod
+        elementMethod = nil
         if direct {
             output?["stream"] = vision.isSample(frame)
             let grid = frame.lumaGrid()
@@ -424,6 +433,7 @@ final class VoiceComputer {
 
     private func validateBatch(_ frame: Frame, _ lines: [String]) async -> DiveKit.Agent.BatchCheck {
         guard taskAuthorized, let approvedGoal else { return .deny }
+        var binding: ElementBinding?
         if verifying {
             guard lines.count == 1, case .success(.done)? = CommandParser.parse(lines[0]) else { return .deny }
         }
@@ -440,23 +450,32 @@ final class VoiceComputer {
             default: break
             }
         }
-        guard actions <= 8, activeDisplay == ScreenCapture.displayUnderPointer(),
+        guard actions <= 8, target == nil || (actions == 1 && lines.count == 1),
+              frame.frontPID == activePID, activeDisplay == ScreenCapture.displayUnderPointer(),
               activePID == NSWorkspace.shared.frontmostApplication?.processIdentifier else { return .deny }
         let prepared = initialObservation == frame.observationID
         if actions > 0 || prepared {
             guard let current = try? await ScreenCapture.capture(display: frame.displayID),
                   let change = FrameDiff.change(frame, current, region: CGRect(x: 0, y: 0, width: 1000, height: 1000)),
                   taskAuthorized, approvedGoal == self.approvedGoal,
-                  activeDisplay == ScreenCapture.displayUnderPointer(),
+                  current.frontPID == activePID, activeDisplay == ScreenCapture.displayUnderPointer(),
                   activePID == NSWorkspace.shared.frontmostApplication?.processIdentifier
             else { return .deny }
             if change >= 3 { return .refresh(current) }
             if let target {
-                guard let controls, lines.count == 1 else { return .deny }
-                let valid = await controls.checked(target, command: lines[0], bounds: current.bounds)
+                guard direct, let controls, case .success(let command)? = CommandParser.parse(lines[0])
+                else { return .deny }
+                let point: CGPoint?
+                switch command {
+                case .type: point = nil
+                case .click(let x?, let y?, .left, 1): point = frame.point(x, y)
+                default: return .deny
+                }
+                binding = await controls.binding(target, at: point)
                 guard taskAuthorized, approvedGoal == self.approvedGoal,
+                      self.controls === controls, self.target == target,
                       activePID == NSWorkspace.shared.frontmostApplication?.processIdentifier else { return .deny }
-                if !valid { return .refresh(current) }
+                if binding == nil { return .refresh(current) }
             }
             if direct, typing {
                 let now = await VoiceFocus.read(pid: activePID)
@@ -497,6 +516,10 @@ final class VoiceComputer {
         if actions > 0 {
             captureAfter = ProcessInfo.processInfo.systemUptime
             checkpoint.dispatched()
+        }
+        if let binding {
+            if binding.requestsFocus { requestedFocus = binding }
+            return .bound(binding)
         }
         return .allow
     }
@@ -573,6 +596,7 @@ final class VoiceComputer {
             if kind == "resume" && !sameSession && saved == nil { return ["status": "no_task"] }
             resumable = false
             goal = id
+            elementMethod = nil
             beginSource(text)
             pasteResult = nil
             prior = nil
@@ -615,6 +639,7 @@ final class VoiceComputer {
                 guard direct, taskAuthorized, agent.running, !agent.executor.pendingOutcome,
                       let text = request["text"] as? String, !text.isEmpty else { return ["status": "busy"] }
                 beginSource(text)
+                requestedFocus = nil
                 pasteResult = nil
                 prior = nil
                 controls = nil
@@ -633,15 +658,18 @@ final class VoiceComputer {
         }
         guard goal == id else { return ["status": "stale"] }
         if direct, let token = output?["frame"] as? String, output?["focus"] == nil {
-            let pidAtCapture = activePID
+            guard let pidAtCapture = activePID, agent.currentFrame?.frontPID == pidAtCapture,
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == pidAtCapture
+            else { return ["status": "stale"] }
             async let focusRead = VoiceFocus.read(pid: pidAtCapture)
-            if !verifying, let pid = pidAtCapture, let frame = agent.currentFrame,
-               NSRunningApplication(processIdentifier: pid)?.bundleIdentifier != "com.apple.Chess" {
-                let table = await FreefallCore.Observation.read(pid: pid, token: token, bounds: frame.bounds)
-                guard token == output?["frame"] as? String, pid == NSWorkspace.shared.frontmostApplication?.processIdentifier
+            if !verifying, let frame = agent.currentFrame,
+               NSRunningApplication(processIdentifier: pidAtCapture)?.bundleIdentifier != "com.apple.Chess" {
+                let table = await FreefallCore.Observation.read(pid: pidAtCapture, token: token, bounds: frame.bounds)
+                guard token == output?["frame"] as? String, pidAtCapture == NSWorkspace.shared.frontmostApplication?.processIdentifier
                 else { return ["status": "stale"] }
                 controls = table
                 if let table, let entries = try? JSONSerialization.jsonObject(with: table.wire) {
+                    if let selection = table.selection { output?["has_selection"] = selection.length > 0 }
                     output?["ax"] = ["table": token, "frame_seq": 0, "frame": [1000, 1000],
                                      "elements": entries, "truncated": table.truncated, "focused": table.focused ?? 0]
                 }
@@ -655,8 +683,13 @@ final class VoiceComputer {
                 else { return ["status": "stale"] }
                 output?["targets"] = targets
             }
-            guard taskAuthorized, goal == id, token == output?["frame"] as? String else { return ["status": "stale"] }
+            guard taskAuthorized, goal == id, token == output?["frame"] as? String,
+                  pidAtCapture == NSWorkspace.shared.frontmostApplication?.processIdentifier else { return ["status": "stale"] }
             focus = snapshot
+            if let requestedFocus {
+                output?["focus_matched"] = snapshot.map { requestedFocus.matchesFocus($0.element) } ?? false
+                self.requestedFocus = nil
+            }
             output?["focus"] = snapshot?.kind ?? "unknown"
         }
         return output ?? ["status": prompt == nil ? "working" : "review"]

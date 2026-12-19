@@ -721,16 +721,42 @@ def correct_contact_focus(text, goal, event, recent):
     return text
 
 
+def bound_step(base, event, text, journal, element=None):
+    """Last common gate after grounding, delivery policy and any corrections."""
+    request = dict(base, command="step", frame=event["frame"], text=text)
+    try:
+        number = freefall.bind_action(text, event, element)
+    except ValueError as error:
+        raise TaskBlocked("invalid_control") from error
+    if number is not None:
+        request["element"] = number
+        journal.event("element_action", action=text.split()[0])
+    return request
+
+
 def dictation_step(http, event, turn, timeout):
     """The model reads the editor. Only the host may construct the single type command."""
     body = turn.dictation
     if not body or body != body.strip() or len(body.splitlines()) != 1 or any(ord(c) < 32 for c in body):
         raise TaskBlocked("unsupported_dictation")
     command = "type " + body.replace("\\", "\\\\")
-    if len(command.encode()) > 4096 or event.get("focus") != "text_area":
+    if len(command.encode()) > 4096:
         raise TaskBlocked("invalid_editor")
-    if event.get("rejected_before_execution"):
+    if event.get("rejected_before_execution") or event.get("has_selection"):
         raise TaskBlocked("editor_changed")
+    if event.get("focus") != "text_area":
+        if (event.get("focus") != "other" or turn.requested_editor_focus or turn.wrote_body
+                or "Before finishing" in event.get("context", "")):
+            raise TaskBlocked("invalid_editor")
+        editor = freefall.unique_editor(event)
+        if not editor or event["ax"].get("focused") == editor:
+            raise TaskBlocked("invalid_editor")
+        turn.requested_editor_focus = True
+        return f"focus #{editor}"
+    if turn.requested_editor_focus and not turn.wrote_body:
+        editor = freefall.unique_editor(event)
+        if not editor or event["ax"].get("focused") != editor or event.get("focus_matched") is not True:
+            raise TaskBlocked("editor_changed")
     if turn.wrote_body and "Before finishing" not in event["context"]:
         return "done 已请求输入，等待核验。"
     prompt = (
@@ -833,6 +859,9 @@ def run(calls, http, call, turn, context, mode, *, deadline=None, preview_app=No
             if turn.cancelled.is_set():
                 return
             status = event["status"]
+            method = event.get("element_method")
+            if method in ("ax_focus", "ax_press", "ax_insert", "keyboard", "pointer", "uncertain"):
+                journal.event("element_result", method=method)
             journal.event("computer_step", command=phase, status=status, recovered=recovering,
                           milliseconds=round((time.monotonic() - sent) * 1000))
             recovering = False
@@ -886,6 +915,13 @@ def run(calls, http, call, turn, context, mode, *, deadline=None, preview_app=No
                 request = dict(base, command="step", frame=submitted_frame, text="open " + preview_app)
                 continue
             turn.decision_frame = event["frame"]
+            if turn.live and "focus" in event:
+                controls = event.get("ax", {})
+                entries = controls.get("elements", [])
+                journal.event("control_observation", dictation=turn.dictation is not None,
+                              focus=event["focus"], controls=len(entries),
+                              editors=sum(item.get("role") == "AXTextArea" for item in entries),
+                              truncated=controls.get("truncated") is True)
             if turn.dictation is not None:
                 turn.deciding.set()
                 try:
@@ -894,9 +930,12 @@ def run(calls, http, call, turn, context, mode, *, deadline=None, preview_app=No
                     turn.deciding.clear()
                 if turn.cancelled.is_set():
                     return
+                element = None
+                if text.startswith("focus #"):
+                    text, element = freefall.resolve(text, event, None)
                 task["verified"] = turn.verified
                 submitted_frame = event["frame"]
-                request = dict(base, command="step", frame=submitted_frame, text=text)
+                request = bound_step(base, event, text, journal, element)
                 continue
             if turn.live and "focus" in event:
                 verifying = "Before finishing, look carefully at this new screenshot" in event["context"]
@@ -1037,19 +1076,20 @@ def run(calls, http, call, turn, context, mode, *, deadline=None, preview_app=No
                     turn.interrupted_command = text
                     raise RepeatedAction("我正在重复同一个操作，先停下了。请帮我确认当前页面。")
             submitted_frame = event["frame"]
-            request = dict(base, command="step", frame=submitted_frame, text=text)
+            request = bound_step(base, event, text, journal, element if text == bound_text else None)
             if text == "press cmd+v" and task.get("paste_result"):
                 request["paste_result"] = task["paste_result"]
-            if element is not None and text == bound_text:
-                request["element"] = element
-                journal.event("element_action", action=text.split()[0])
         if not turn.cancelled.is_set():
             yield "这次操作时间到了，我先停下了。"
     except TaskBlocked as error:
         abort = "interrupt"
         turn.answer = str(error)
         turn.stop_reason = "repeat" if isinstance(error, RepeatedAction) else "blocked"
-        journal.event("computer_blocked", steps=steps, reason=turn.stop_reason if turn.operations_only else turn.answer)
+        reason = turn.stop_reason if turn.operations_only else turn.answer
+        if turn.answer in ("invalid_control", "editor_changed", "invalid_editor", "ambiguous_target",
+                           "duplicate_or_unexpected_edit", "unsupported_dictation"):
+            reason = turn.answer
+        journal.event("computer_blocked", steps=steps, reason=reason)
         if not turn.cancelled.is_set():
             yield turn.answer
     except (OSError, IncompleteRead, ValueError, TypeError, KeyError, IndexError, AttributeError) as error:

@@ -15,6 +15,60 @@ from PIL import Image
 
 
 class ComputerAgentTests(unittest.TestCase):
+    @staticmethod
+    def editor(frame, focus="other", *, number=14, **extra):
+        controls = [dict(n=n, role="AXButton", x=20*n, y=10, w=14, h=10) for n in range(1, 14)]
+        controls.append(dict(n=number, role="AXTextArea", x=400, y=200, w=500, h=600))
+        return dict(status="decide", frame=frame, context="document", jpeg="img", focus=focus,
+                    ax=dict(table=frame, frame_seq=0, frame=[1000, 1000], elements=controls,
+                            focused=number if focus == "text_area" else 0), **extra)
+
+    def test_focus_then_rebind_new_frame_before_exactly_one_edit(self):
+        turn = desktop_loop.Turn("op", live=True, operations_only=True, dictation="测试", goal="已选文档")
+        turn.ready.set()
+        self.calls.mac.side_effect = [
+            self.editor("a"), self.editor("b", "text_area", number=18, element_method="ax_focus", focus_matched=True),
+            self.editor("c", "text_area", element_method="ax_insert"),
+            dict(status="decide", frame="d", context="Before finishing", jpeg="img", focus="text_area"),
+            dict(status="finished")]
+        replies = [dict(content=json.dumps(dict(target=True, text=t))) for t in ("", "测试")]
+        with patch("computer_agent.model", side_effect=replies):
+            list(computer_agent.run(self.calls, None, self.call, turn, {}, "start"))
+        actions = [c.args[1] for c in self.calls.mac.call_args_list if c.args[1]["command"] == "step"]
+        self.assertEqual([(a["frame"], a["text"], a.get("element")) for a in actions if not a["text"].startswith("done ")],
+                         [("a", "click 650,500", 14), ("b", "type 测试", 18)])
+        self.assertTrue(turn.verified)
+        events = self.calls.journal.return_value.event.call_args_list
+        self.assertEqual([e.kwargs["method"] for e in events if e.args[0] == "element_result"], ["ax_focus", "ax_insert"])
+        self.assertNotIn("测试", str(events))
+
+    def test_focus_mismatch_selection_and_stale_receipts_never_retry_or_type(self):
+        for second in [self.editor("b"), self.editor("b", "search"), self.editor("b", "secure"),
+                       self.editor("b", "text_area", focus_matched=False),
+                       self.editor("b", "text_area", has_selection=True, focus_matched=True),
+                       self.editor("b", "text_area", rejected_before_execution=True),
+                       dict(status="private"), dict(status="failed", element_method="uncertain")]:
+            with self.subTest(second=second.get("focus")):
+                turn = desktop_loop.Turn("op", live=True, operations_only=True, dictation="测试", goal="已选文档")
+                turn.ready.set()
+                calls = Mock()
+                calls.mac.side_effect = [self.editor("a"), second, dict(status="cancelled")]
+                with patch("computer_agent.model") as model:
+                    list(computer_agent.run(calls, None, self.call, turn, {}, "start"))
+                model.assert_not_called()
+                steps = [c.args[1]["text"] for c in calls.mac.call_args_list if c.args[1]["command"] == "step"]
+                self.assertEqual(steps, ["click 650,500"])
+                self.assertFalse(turn.verified)
+
+    def test_coordinate_button_and_plain_type_use_the_same_final_binding_gate(self):
+        self.turn.live = True
+        self.turn.ready.set()
+        self.calls.mac.side_effect = [self.editor("a"), self.editor("b", "text_area"), dict(status="finished")]
+        with patch("computer_agent.commands", side_effect=["click 21,12", "type 文字"]):
+            list(computer_agent.run(self.calls, None, self.call, self.turn, {}, "start"))
+        self.assertEqual([(c.args[1]["text"], c.args[1].get("element")) for c in self.calls.mac.call_args_list[1:]],
+                         [("click 21,12", 1), ("type 文字", 14)])
+
     def setUp(self):
         self.call = str(uuid.uuid4())
         self.turn = desktop_loop.Turn(str(uuid.uuid4()), revision=str(uuid.uuid4()), goal="打开计算器", computer=True)
@@ -110,10 +164,13 @@ class ComputerAgentTests(unittest.TestCase):
                 context += "\nBefore finishing, look carefully at this new screenshot"
             frames.append(dict(status="decide", frame=f"f{i}", system="test", jpeg="image",
                                context=context, targets={"composer": composer}, focus="text_area" if i else "other"))
+            frames[-1]["ax"] = dict(table=f"f{i}", frame_seq=0, frame=[1000, 1000], focused=4 if i else 0,
+                                    elements=[dict(n=4, role="AXTextArea", x=390, y=870, w=420, h=100)])
         self.calls.mac.side_effect = frames + [dict(status="finished", answer="已发送")]
         list(computer_agent.run(self.calls, None, self.call, self.turn, {}, "start"))
         steps = [c.args[1]["text"] for c in self.calls.mac.call_args_list if c.args[1]["command"] == "step"]
         self.assertEqual(steps[:3], ["click 605,920", "type 明天见", "press return"])
+        self.assertEqual([c.args[1].get("element") for c in self.calls.mac.call_args_list[1:4]], [4, 4, None])
         self.assertEqual(steps.count("press return"), 1)
         self.assertEqual(self.turn.status, "finished")
 
