@@ -77,7 +77,9 @@ class TenEngine:
                 intent = IntentShadow(http, url, self.calls.journal(call_id))
                 dive = Dive(self.calls, HTTP, call_id) if dive_enabled else None
                 tasks = CallTasks(intent, Dive.resolve, dive.execute if dive else None, dive=dive)
-            pipeline = VoicePipeline(http, ws, self.config, rtc["uid"], context, tasks=tasks)
+            pipeline = VoicePipeline(http, ws, self.config, rtc["uid"], None if dive_enabled else context,
+                                     tasks=tasks)
+            self.calls.journal(call_id).event("pipecat_mode", mode="operations_only" if dive_enabled else "voice")
             self.sessions[room] = pipeline
             pipeline.background = asyncio.create_task(self._run(pipeline, call_id, http))
             return room

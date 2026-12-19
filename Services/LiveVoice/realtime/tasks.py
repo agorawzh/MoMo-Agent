@@ -144,6 +144,8 @@ class CallTasks(FrameProcessor):
             self.stable = bool(repeated and time.monotonic() - self.since >= .2)
             self.proposal = proposed
             self.latest = snapshot
+            if self.dive and snapshot.valid and snapshot.final:
+                self.dive.remember(snapshot)
             if self.dive and self.dive.veto(snapshot.text):
                 self.stop()
                 return False
@@ -247,19 +249,17 @@ class CallTasks(FrameProcessor):
 
     async def reply(self):
         """Bound the speech wait, never the lifetime of the underlying task."""
+        if self.dive:
+            return ""
         if not self.execute or self.closed:
             return None
         scope = self.scope
         if (self.proposal or self.goal) and self.intent.worker and not self.intent.worker.done():
-            await asyncio.wait({self.intent.worker}, timeout=5 if self.dive else 1)
+            await asyncio.wait({self.intent.worker}, timeout=1)
         if scope != self.scope or self.closed:
             return None
         self.sealed = True
         goal = self.goal
-        if self.dive:
-            if goal and goal.origin == scope and goal.plan["app"]:
-                self.stop("unconfirmed")
-            return self.dive.reply(self.latest, goal)
         if not goal or not self.related:
             return None
         if goal.state == "running":
@@ -279,4 +279,6 @@ class CallTasks(FrameProcessor):
         self.closed = True
         self.stop("closed")
         await self.intent.close()
+        if self.dive:
+            self.dive.history.clear()
         await asyncio.gather(*self.retiring, return_exceptions=True)

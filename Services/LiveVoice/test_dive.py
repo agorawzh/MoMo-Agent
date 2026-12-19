@@ -11,6 +11,7 @@ import mac_bridge
 if find_spec("pipecat") is None:
     raise unittest.SkipTest("Install requirements-replay.txt to run Pipecat tests")
 
+from pipecat.workers.runner import WorkerRunner
 from realtime.dive import Dive
 from realtime.intent import IntentShadow
 from realtime.pipeline import VoicePipeline
@@ -33,7 +34,6 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
         self.ws = AsyncMock()
         self.context = AsyncMock(side_effect=AssertionError("Dive must not request personal context"))
         self.pipe = VoicePipeline(None, self.ws, {}, 100, self.context, tasks=self.tasks)
-        self.pipe.flushed.set()
 
     def mac(self, path, body):
         if path == "/desktop/status":
@@ -59,7 +59,8 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
         self.intent.decide.return_value = choice, .99
         self.model.return_value = {"content": json.dumps(dict(action=action, **fields))}
         self.feed(text, turn)
-        return await self.tasks.reply()
+        if self.intent.worker:
+            await self.intent.worker
 
     def commands(self):
         return [r["command"] for r in self.requests if r["command"] != "poll"]
@@ -71,27 +72,27 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.commands(), commands)
 
     async def test_full_goal_updates_use_one_mac_goal_and_one_budget(self):
-        self.assertEqual(await self.say("打开日历", "START", "computer", 1, goal="打开日历"), "")
+        await self.say("打开日历", "START", "computer", 1, goal="打开日历")
         await self.wait_for(["start"])
         goal = self.tasks.goal
         deadline = goal.deadline
-        self.assertEqual(await self.say("再切到周视图", "APPEND", "steer", 2, goal="日历中切到周视图"), "")
+        await self.say("再切到周视图", "APPEND", "steer", 2, goal="日历中切到周视图")
         await self.wait_for(["start", "steer"])
-        self.assertEqual(await self.say("改成月视图", "STEER", "steer", 3, goal="日历中切到月视图"), "")
+        await self.say("改成月视图", "STEER", "steer", 3, goal="日历中切到月视图")
         await self.wait_for(["start", "steer", "steer"])
-        self.assertIsNone(await self.say("现在几点了", "CHAT", "chat", 4))
+        await self.say("现在几点了", "CHAT", "chat", 4)
         self.assertIs(self.tasks.goal, goal)
         self.assertEqual(goal.deadline, deadline)
         self.assertEqual(goal.revision, 3)
         self.assertEqual(goal.summary(), "日历中切到月视图")
-        self.assertEqual(await self.say("停一下", "WAIT", "chat", 5), "")
+        await self.say("停一下", "WAIT", "chat", 5)
         await self.wait_for(["start", "steer", "steer", "interrupt"])
         self.assertEqual({r["goal"] for r in self.requests}, {goal.id})
         self.assertEqual([r["text"] for r in self.requests if r["command"] == "steer"],
                          ["任务：日历中切到周视图\n本轮原话：再切到周视图", "任务：日历中切到月视图\n本轮原话：改成月视图"])
         self.assertEqual(goal.state, "cancelled")
 
-    async def test_verified_completion_is_silent_until_explicit_progress_question(self):
+    async def test_verified_completion_and_progress_are_both_silent(self):
         def exchange(path, body):
             if path == "/desktop/status":
                 return self.mac(path, body)
@@ -115,7 +116,7 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
             self.ws.send_bytes.assert_not_called()
             tts.assert_not_called()
             self.context.assert_not_called()
-        self.assertEqual(await self.say("完成了吗", "CHAT", "progress", 2), "已核实目标窗口。")
+        await self.say("完成了吗", "CHAT", "progress", 2)
 
     async def test_claimed_model_grant_cannot_override_mac_or_route_to_personal_tools(self):
         self.direct = False
@@ -151,7 +152,7 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
         await self.wait_for(["start", "step"])
         self.assertEqual(self.requests[1]["text"], "open Safari")
         self.feed("打开 Safari", window=2)
-        self.assertEqual(await self.tasks.reply(), "")
+        await self.intent.worker
         await self.wait_for(["start", "step", "steer"])
         self.assertEqual(self.model.call_count, 1)
 
@@ -240,12 +241,41 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(release.is_set())
         self.assertFalse(self.requests)
 
-    async def test_clarification_and_user_questions_still_use_voice_without_memory(self):
-        self.assertEqual(await self.say("帮我打开", "WAIT", "clarify", 1, missing="target"), "你指的是哪一个？")
-        self.assertIsNone(await self.say("屏幕上有什么", "CHAT", "observe", 2))
-        self.assertIn("image_url", await self.dive.observation(self.intent.latest))
+    async def test_clarification_and_user_questions_do_not_read_screen_or_reply(self):
+        await self.say("帮我打开", "WAIT", "clarify", 1, missing="target")
+        await self.say("屏幕上有什么", "CHAT", "observe", 2)
+        self.assertTrue(all(c.args[0] == "/desktop/status" for c in self.calls.mac.call_args_list))
         self.assertFalse(self.requests)
         self.context.assert_not_called()
+
+    async def test_operations_pipeline_runs_without_reply_or_playout_ack(self):
+        runner = WorkerRunner(handle_sigint=False)
+        await runner.add_workers(self.pipe.worker)
+        running = asyncio.create_task(runner.run())
+        self.model.return_value = dict(content='{"action":"computer","goal":"打开日历"}')
+        try:
+            with patch("realtime.pipeline.synthesize") as tts, patch.object(self.pipe, "start_answer") as answer:
+                await self.pipe.handle(dict(event="audio.start", seq=1, sample_rate=16000, channels=1,
+                                            samples=160, unix_ms=1800000000000, timestamp=0))
+                await self.pipe.handle(dict(event="speech.start", seq=2, turn_id=1, speech_epoch=1))
+                result = dict(turn_id=1, speech_epoch=1, window_id=1, asr_final=True, alignment_valid=True,
+                              speech_start_ms=0, window_start_ms=0, window_end_ms=500, sentence_text="打开日历",
+                              audio_timestamp_basis="audio_frame_timestamp", trigger="final")
+                await self.pipe.handle(dict(event="aligned_periodic_asr_result", seq=3, result=result))
+                await self.pipe.handle(dict(event="speech.end_confirmed", seq=4, turn_id=1, speech_epoch=1,
+                                            timestamp=500))
+                await self.wait_for(["start"])
+                self.assertEqual([m["role"] for m in self.pipe.history()], ["user"])
+                answer.assert_not_called()
+                self.context.assert_not_called()
+                tts.assert_not_called()
+                self.ws.send_json.assert_not_called()
+                self.ws.send_bytes.assert_not_called()
+        finally:
+            await self.pipe.worker.cancel()
+            await asyncio.wait_for(running, 4)
+        self.assertTrue(self.tasks.closed)
+        self.assertEqual(self.commands(), ["start", "interrupt"])
 
     @patch("mac_bridge.window_access")
     def test_exact_installed_app_only_under_direct_grant(self, access):
