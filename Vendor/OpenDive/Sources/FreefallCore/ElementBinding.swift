@@ -91,7 +91,14 @@ public struct ElementBinding: @unchecked Sendable {
             // Press only acknowledges dispatch. The next observation verifies the task.
             return .ready(AXAction(method: "ax_press", recheck: {
                 valid() && node.actions.contains(kAXPressAction)
-            }, dispatch: { node.perform(kAXPressAction) }))
+            }, dispatch: {
+                // AppKit can wait for the button highlight animation before
+                // acknowledging AXPress. The 60 ms inspection limit is too short.
+                guard owner.isActive, !owner.isTerminated,
+                      AXUIElementSetMessagingTimeout(node.element, 0.5) == .success,
+                      !Task.isCancelled else { return false }
+                return node.perform(kAXPressAction)
+            }))
         }.value
     }
 }
@@ -117,6 +124,14 @@ package struct AXAction: @unchecked Sendable {
     }
 
     @MainActor package func run() async -> Bool {
+        // Keep the longer AXPress acknowledgement off the host's main thread.
+        // A structured child inherits cancellation. Never dispatch a second press.
+        if method == "ax_press" {
+            return await withTaskGroup(of: Bool.self) { group in
+                group.addTask(priority: .userInitiated) { !Task.isCancelled && dispatch() }
+                return await group.next() == true
+            }
+        }
         guard dispatch() else { return false }
         guard let verify else { return true }
         return await Task.detached(priority: .userInitiated) {

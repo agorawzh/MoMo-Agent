@@ -3,6 +3,22 @@ import FreefallCore
 @testable import DiveKit
 
 final class ElementExecutionTests: XCTestCase {
+    @MainActor func testSlowButtonAcknowledgementDoesNotBlockOrReplay() async throws {
+        var presses = 0
+        let action = AXAction(method: "ax_press", recheck: { true }, dispatch: {
+            XCTAssertFalse(Thread.isMainThread)
+            presses += 1
+            Thread.sleep(forTimeInterval: 0.12)
+            return true
+        })
+        let executor = Executor()
+        executor.taskAuthorization = { true }
+        var batch = BatchResult()
+        try await executor.runElement(action, batch: &batch) {}
+        XCTAssertEqual(presses, 1)
+        XCTAssertFalse(batch.uncertainElementAction)
+    }
+
     @MainActor func testStaleControlOrChangedFrameRefusesBeforeWrite() async {
         for current in [false, true] {
             let executor = Executor()
