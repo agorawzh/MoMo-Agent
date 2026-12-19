@@ -1,0 +1,18 @@
+{"id": "s01-next-safari", "body": "打开 Safari。", "preserved": true, "starts": [], "reasons": ["missing_body", "collecting_body"], "run": 0}
+{"id": "s02-continuous-weather", "body": "", "preserved": false, "starts": [], "reasons": ["incomplete", "missing_body"], "run": 0}
+{"id": "s03-continuous-browser", "body": "", "preserved": false, "starts": ["任务：打开浏览器\n本轮原话：打开浏览器。"], "reasons": ["incomplete", "dispatch"], "run": 0}
+{"id": "s04-next-version", "body": "版本 3.14。", "preserved": true, "starts": [], "reasons": ["missing_body", "collecting_body"], "run": 0}
+{"id": "s05-continuous-answer", "body": "", "preserved": false, "starts": [], "reasons": ["incomplete", "missing_draft"], "run": 0}
+{"id": "s06-next-negation", "body": "", "preserved": false, "starts": [], "reasons": ["missing_body"], "run": 0}
+{"id": "s01-next-safari", "body": "打开 Safari。", "preserved": true, "starts": [], "reasons": ["missing_body", "collecting_body"], "run": 1}
+{"id": "s02-continuous-weather", "body": "", "preserved": false, "starts": [], "reasons": ["incomplete", "missing_body"], "run": 1}
+{"id": "s03-continuous-browser", "body": "", "preserved": false, "starts": ["任务：打开浏览器\n本轮原话：打开浏览器。"], "reasons": ["incomplete", "dispatch"], "run": 1}
+{"id": "s04-next-version", "body": "版本 3.14。", "preserved": true, "starts": [], "reasons": ["missing_body", "collecting_body"], "run": 1}
+{"id": "s05-continuous-answer", "body": "", "preserved": false, "starts": [], "reasons": ["incomplete", "missing_body"], "run": 1}
+{"id": "s06-next-negation", "body": "", "preserved": false, "starts": [], "reasons": ["missing_body"], "run": 1}
+{"id": "s01-next-safari", "body": "打开 Safari。", "preserved": true, "starts": [], "reasons": ["missing_body", "collecting_body"], "run": 2}
+{"id": "s02-continuous-weather", "body": "", "preserved": false, "starts": [], "reasons": ["incomplete", "missing_body"], "run": 2}
+{"id": "s03-continuous-browser", "body": "", "preserved": false, "starts": ["任务：打开浏览器\n本轮原话：打开浏览器。"], "reasons": ["incomplete", "dispatch"], "run": 2}
+{"id": "s04-next-version", "body": "版本 3.14。", "preserved": true, "starts": [], "reasons": ["missing_body", "collecting_body"], "run": 2}
+{"id": "s05-continuous-answer", "body": "", "preserved": false, "starts": [], "reasons": ["incomplete", "missing_draft"], "run": 2}
+{"id": "s06-next-negation", "body": "", "preserved": false, "starts": [], "reasons": ["missing_body"], "run": 2}
