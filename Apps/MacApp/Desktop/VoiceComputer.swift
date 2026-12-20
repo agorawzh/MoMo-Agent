@@ -171,9 +171,11 @@ final class VoiceComputer {
     private var elementMethod: String?
     private var streamedSearch: (field: AXUIElement, text: String)?
     private var submittingSearch = false
-    private var copyStart: (count: Int, pid: pid_t)?
+    private var copyStart: (count: Int, pid: pid_t, goal: String)?
     private var copiedText: (value: String, count: Int)?
+    private var capturedClipboard: ClipboardReceipt?
     private var textResult: (id: String, value: String, count: Int?)?
+    private var clipboardResult: ClipboardReceipt?
     private var sourceRequest = ""
     private var pasteResult: String?
     private var collectingText = false
@@ -183,23 +185,31 @@ final class VoiceComputer {
         return ["id": textResult.id, "kind": textResult.count == nil ? "generated" : "copied"]
     }
 
+    var availableClipboard: [String: String]? {
+        guard direct, authorized else { return nil }
+        return (capturedClipboard ?? clipboardResult)?.metadata(on: .general)
+    }
+
     private func beginSource(_ text: String) {
         streamedSearch = nil
         submittingSearch = false
         sourceRequest = text.components(separatedBy: "本轮原话：").last ?? text
         copyStart = nil
         copiedText = nil
-        collectingText = sourceRequest.range(of: "复制|拷贝|生成|写.*故事|剪切", options: .regularExpression) != nil &&
+        capturedClipboard = nil
+        collectingText = sourceRequest.range(of: "复制|複製|拷贝|拷貝|生成|写.*故事|剪切|(?i:\\bcopy\\b)", options: .regularExpression) != nil &&
             sourceRequest.range(of: "发给|发送|转发", options: .regularExpression) == nil
-        if collectingText {
-            textResult = nil
-        }
+        if collectingText { textResult = nil }
     }
 
     private func publishText() {
         guard collectingText, direct, taskAuthorized, let goal else { return }
         if let copiedText {
             textResult = (goal, copiedText.value, copiedText.count)
+            clipboardResult = nil
+        } else if let capturedClipboard, capturedClipboard.id == goal {
+            clipboardResult = capturedClipboard
+            textResult = nil
         } else if let pid = activePID, NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "com.apple.Notes",
                   sourceRequest.range(of: "生成|写", options: .regularExpression) != nil {
             let typed = agent.executor.confirmed.compactMap { line -> String? in
@@ -208,6 +218,7 @@ final class VoiceComputer {
             }
             if typed.count == 1, let value = typed.first, !value.isEmpty, value.utf8.count <= 4000 {
                 textResult = (goal, value, nil)
+                clipboardResult = nil
             }
         }
     }
@@ -312,6 +323,10 @@ final class VoiceComputer {
         output?["element_method"] = elementMethod
         elementMethod = nil
         recordIssue(failed: failed)
+        if !failed, clipboardResult?.id == goal, let metadata = clipboardResult?.metadata(on: .general) {
+            output?["clipboard_result"] = metadata
+        }
+        capturedClipboard = nil
         companion.finish(text, error: failed)
         ink.handle(.clear(id: nil))
     }
@@ -319,8 +334,12 @@ final class VoiceComputer {
     func stop(_ reason: String, interrupt: Bool = false) {
         requestedFocus = nil
         copiedText = nil
+        capturedClipboard = nil
         copyStart = nil
-        if !interrupt { textResult = nil }
+        if !interrupt {
+            textResult = nil
+            clipboardResult = nil
+        }
         controls = nil
         target = nil
         frameGate.reset()
@@ -411,12 +430,13 @@ final class VoiceComputer {
         activePID = frame.frontPID
         if let copy = copyStart {
             copyStart = nil
-            let pasteboard = NSPasteboard.general
-            let count = pasteboard.changeCount
-            if copy.pid == activePID, count != copy.count, !agent.rejectedBeforeExecution,
-               !agent.executor.pendingOutcome, let value = pasteboard.string(forType: .string),
-               count == pasteboard.changeCount, !value.isEmpty, value.utf8.count <= 4000 {
-                copiedText = (value, count)
+            if copy.goal == goal, copy.pid == activePID, !agent.rejectedBeforeExecution, agent.lastIssue == nil,
+               !agent.executor.pendingOutcome, agent.lineOutcomes.last == "dispatched",
+               let value = ClipboardReceipt.capture(.general, after: copy.count, id: copy.goal) {
+                switch value {
+                case .object(let result): capturedClipboard = result
+                case .text(let text, let count): copiedText = (text, count)
+                }
             }
         }
         observationID = frame.observationID
@@ -431,6 +451,9 @@ final class VoiceComputer {
                   "system": DiveKit.Agent.systemPrompt()]
         output?["element_method"] = elementMethod
         elementMethod = nil
+        if let metadata = capturedClipboard?.metadata(on: .general) {
+            output?["clipboard_result"] = metadata
+        }
         recordIssue(failed: false)
         if direct {
             output?["stream"] = vision.isSample(frame)
@@ -557,17 +580,43 @@ final class VoiceComputer {
                 }
             }
         }
-        if let pasteResult {
-            guard lines == ["press cmd+v"], let textResult, pasteResult == textResult.id,
-                  let count = textResult.count, count == NSPasteboard.general.changeCount,
-                  focus?.kind == "text_area", let now = await VoiceFocus.read(pid: activePID),
-                  focus?.element == now.element, taskAuthorized, approvedGoal == self.approvedGoal,
-                  count == NSPasteboard.general.changeCount else { return .deny(.paste_changed) }
+        if pasteResult == nil, (capturedClipboard != nil || clipboardResult != nil), ClipboardReceipt.containsPaste(lines) {
+            return .deny(.paste_changed)
         }
-        if collectingText, direct, let pid = activePID, sourceRequest.contains("复制") || sourceRequest.contains("拷贝"),
-           let last = lines.last, case .success(.press(let keys, 1)) = CommandParser.parse(last),
-           Set(keys) == ["cmd", "c"] {
-            copyStart = (NSPasteboard.general.changeCount, pid)
+        if let pasteResult {
+            guard lines == ["press cmd+v"], taskAuthorized, approvedGoal == self.approvedGoal else {
+                return .deny(.paste_changed)
+            }
+            let pasteboard = NSPasteboard.general
+            let count = pasteboard.changeCount
+            if let textResult, pasteResult == textResult.id {
+                guard let textCount = textResult.count, textCount == count,
+                      focus?.kind == "text_area", let now = await VoiceFocus.read(pid: activePID),
+                      focus?.element == now.element, taskAuthorized,
+                      approvedGoal == self.approvedGoal, textCount == pasteboard.changeCount else {
+                    return .deny(.paste_changed)
+                }
+            } else if let clipboardResult = capturedClipboard ?? clipboardResult, pasteResult == clipboardResult.id {
+                guard clipboardResult.count == count, let currentFocus = focus,
+                      ClipboardReceipt.acceptsFocus(kind: currentFocus.kind, role: currentFocus.role),
+                      let now = await VoiceFocus.read(pid: activePID),
+                      currentFocus.element == now.element, currentFocus.kind == now.kind, currentFocus.role == now.role,
+                      taskAuthorized,
+                      approvedGoal == self.approvedGoal, count == pasteboard.changeCount else {
+                    return .deny(.paste_changed)
+                }
+                if let reason = changed(frame) { return .deny(reason) }
+            } else {
+                return .deny(.paste_changed)
+            }
+        }
+        if collectingText, direct, let pid = activePID,
+           binding?.isCopyMenuItem == true || ClipboardReceipt.endsWithCopy(lines) {
+            textResult = nil
+            clipboardResult = nil
+            copiedText = nil
+            capturedClipboard = nil
+            copyStart = (NSPasteboard.general.changeCount, pid, approvedGoal)
         }
         if actions > 0 {
             captureAfter = ProcessInfo.processInfo.systemUptime

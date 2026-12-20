@@ -430,6 +430,9 @@ def decide_commands(http, event, task, timeout, before_scroll):
     apps = re.findall(r"^Frontmost app: (.+)\.$", event["context"], re.M)
     frontmost = apps[-1] if apps else ""
     context = event["context"]
+    if task.get("clipboard_available"):
+        context += ("\nMac 已持有本次授权下复制的对象，类型见 clipboard_available。"
+                    "仅在本轮明确要求粘贴且目标已聚焦时，单独调用 press cmd+v，不输入路径或替代文本。")
     if "focus" in event:
         context += f'\nFocused control: {event["focus"]}.'
         if "changes" in event:
@@ -451,6 +454,10 @@ def decide_commands(http, event, task, timeout, before_scroll):
             "消息发送成功必须同时看到目标会话标题和新发出的匹配正文，没有失败或发送中标志。"
             "收件人重名、没有找到或无法确认发送结果时，state 分别为 ambiguous、missing、unconfirmed。"
         )
+        if task.get("copied_kind"):
+            request[0]["content"] += (
+                "Mac 已回读到本次复制产生的新对象，类型见 copied_kind。仅证明已复制该类型，"
+                "仍要核对用户指定的来源与目标，不能据此确认粘贴成功。")
         if frontmost.casefold() in CHAT_APPS:
             request[0]["content"] += (
                 "若已明确打开个人单聊，额外返回 single_chat=true 和 chat_title，完整抄录当前单聊顶部标题，"
@@ -862,8 +869,8 @@ def stream_action(stream, request, event, entered):
         return None
     if text.startswith("done ") or re.fullmatch(r"wait \d{1,4}", text):
         return "observe"
-    if stream.mode == "navigate":
-        if re.fullmatch(r"open [\w -]{2,80}", text) and text[5:].casefold() in stream.transcript.casefold():
+    if stream is None or stream.mode == "navigate":
+        if stream and re.fullmatch(r"open [\w -]{2,80}", text) and text[5:].casefold() in stream.transcript.casefold():
             return "open"
         if re.fullmatch(r"scroll \d{1,4}, *\d{1,4} (up|down|left|right)( \d{1,2})?", text):
             return "scroll"
@@ -874,8 +881,8 @@ def stream_action(stream, request, event, entered):
     if "element" not in request:
         return None
     if re.fullmatch(r"click \d{1,4}, *\d{1,4}", text):
-        return "focus" if stream.mode == "edit" else "click"
-    if (not entered and stream.literal and text == "type " + stream.literal
+        return "focus" if stream and stream.mode == "edit" else "click"
+    if (stream and not entered and stream.literal and text == "type " + stream.literal
             and "\\" not in stream.literal and not event.get("has_selection")
             and (event.get("focus") == "search" if stream.mode == "navigate"
                  else event.get("focus") in ("text_field", "text_area"))):
@@ -891,6 +898,62 @@ def wait_for_stream(turn, signal, deadline):
     return not turn.cancelled.is_set() and time.monotonic() < deadline
 
 
+def settle_step(turn, pending_step, request, event, journal, *, late=False):
+    """Consume only evidence. Never ask the planner for another action here."""
+    status = event["status"]
+    receipt = desktop_receipt(event)
+    rejected = event.get("rejected_before_execution") is True
+    # Legacy hosts only sent the rejection bit. A structured receipt
+    # must independently prove rejection before releasing any dedupe key.
+    structured = any(key in event for key in ("reason", "retryable", "dispatched", "stage"))
+    if (event.get("element_method") == "uncertain" or receipt.get("reason") == "outcome_unknown"
+            or (status == "decide" and rejected and structured and not receipt.get("retryable"))
+            or (status == "requires_final" and structured and
+                (event.get("dispatched") is not False or event.get("retryable") is not True))):
+        journal.event("computer_rejection_conflict", **receipt)
+        raise TaskBlocked("outcome_unknown")
+    if pending_step:
+        # A late or polled output may belong to another step. Legacy replies
+        # without IDs are only attributable on a direct, uninterrupted exchange.
+        strict = (late or request["command"] == "poll") and status != "working"
+        if event.get("step_id", None if strict else pending_step) != pending_step:
+            raise TaskBlocked("outcome_unknown")
+    acted = False
+    if pending_step and status != "working":
+        outcomes = event.get("line_outcomes", [])
+        if (not isinstance(outcomes, list) or len(outcomes) > 8 or any(
+                x not in ("observe", "dispatched", "unknown", "skipped") for x in outcomes)):
+            raise TaskBlocked("outcome_unknown")
+        if (rejected or status == "requires_final" or event.get("dispatched") is False) and any(
+                x in ("dispatched", "unknown") for x in outcomes):
+            raise TaskBlocked("outcome_unknown")
+        if status == "requires_final" and turn.stream and "stream_action" in request:
+            action_receipts.release(turn, pending_step)
+        elif rejected:
+            if not receipt.get("retryable"):
+                raise TaskBlocked("outcome_unknown")
+            action_receipts.release(turn, pending_step)
+        else:
+            turn.dispatched = receipt.get("dispatched", event.get("dispatched"))
+            if type(turn.dispatched) is not bool:
+                turn.dispatched = None
+            turn.dispatch_stage = receipt.get("stage", "execution")
+            acted = status == "decide" and not receipt and turn.dispatched is not False
+        journal.event("dive_action_receipt", goal=turn.operation, step_id=pending_step, late=late,
+                      dispatched=turn.dispatched, stage=turn.dispatch_stage,
+                      retryable=turn.retryable, lines=outcomes, reason=receipt.get("reason"))
+        turn.awaiting_receipt = False
+        if late and turn.dispatched is not None:
+            turn.pending_action = None
+        if late and not (status == "decide" and (turn.retryable or
+                (turn.dispatched is True and "dispatched" in outcomes and not receipt))):
+            raise TaskBlocked("outcome_unknown")
+        if "unknown" in outcomes or (status == "decide" and turn.dispatch_stage == "execution"
+                                     and receipt.get("reason") == "action_failed"):
+            raise TaskBlocked("outcome_unknown")
+    return receipt, rejected, acted
+
+
 def run(calls, http, call, turn, context, mode, *, deadline=None, preview_app=None):
     if deadline is None:
         deadline = time.monotonic() + 90
@@ -900,6 +963,8 @@ def run(calls, http, call, turn, context, mode, *, deadline=None, preview_app=No
         k: context[k] for k in ("now", "sources", "current_topics", "user_profile", "interaction_preferences")
         if k in context}}
     task.update(turn.delivery)
+    if turn.clipboard_result and not turn.delivery:
+        task["clipboard_available"] = turn.clipboard_result["kind"]
     if turn.content_source and not turn.delivery:
         task["content_source"] = turn.content_source
         if turn.literal:
@@ -930,6 +995,9 @@ def run(calls, http, call, turn, context, mode, *, deadline=None, preview_app=No
     verifying = False
     probe = None
     typed = None
+    # Reuse the Mac's StreamAction checks even after EOS for a fresh
+    # navigation requested on a previously unverified surface.
+    current_view = turn.current_view_only
     try:
         while not turn.cancelled.is_set() and time.monotonic() < deadline:
             if turn.live and not turn.ready.is_set():
@@ -947,7 +1015,12 @@ def run(calls, http, call, turn, context, mode, *, deadline=None, preview_app=No
                             raise TaskBlocked("输入内容和用户原话不符。")
                 if typed and any(line.strip() == typed for line in command.splitlines()):
                     raise TaskBlocked("duplicate_stream_input")
-                if turn.stream and not turn.stream.confirmed.is_set():
+                if current_view:
+                    method = stream_action(None, request, event, False)
+                    if method not in ("observe", "scroll", "click", "navigate") or command == "press cmd+t":
+                        raise TaskBlocked("当前操作需要重新确认目标。")
+                    request["stream_action"] = method
+                elif turn.stream and not turn.stream.confirmed.is_set():
                     method = stream_action(turn.stream, request, event, entered)
                     if method and not turn.stream.confirmed.is_set():
                         request["stream_action"] = method
@@ -970,7 +1043,7 @@ def run(calls, http, call, turn, context, mode, *, deadline=None, preview_app=No
                     raise TaskBlocked("repeat_after_interrupt")
                 if turn.stalled_batches >= 60:
                     raise TaskBlocked("no_progress")
-            if "stream_action" in request and not turn.stream.current.is_set():
+            if "stream_action" in request and turn.stream and not turn.stream.current.is_set():
                 request.pop("stream_action")
                 continue
             if turn.operations_only and phase == "step":
@@ -999,7 +1072,7 @@ def run(calls, http, call, turn, context, mode, *, deadline=None, preview_app=No
                 if any(line.startswith(("type ", "text ", "press return", "press enter", "press cmd+v"))
                        for line in command.splitlines()):
                     turn.input_sent = True
-            if "stream_action" in request:
+            if "stream_action" in request and turn.stream:
                 if request["stream_action"] == "type":
                     # A lost reply is not permission to submit this text again.
                     typed = request["text"]
@@ -1028,51 +1101,17 @@ def run(calls, http, call, turn, context, mode, *, deadline=None, preview_app=No
                 request = dict(base, command="poll")
                 turn.cancelled.wait(0.25)
                 continue
-            if turn.cancelled.is_set():
+            late = turn.cancelled.is_set()
+            if late and not pending_step:
                 return
             status = event["status"]
-            receipt = desktop_receipt(event)
-            rejected = event.get("rejected_before_execution") is True
-            # Legacy hosts only sent the rejection bit. A structured receipt
-            # must independently prove rejection before releasing any dedupe key.
-            structured = any(key in event for key in ("reason", "retryable", "dispatched", "stage"))
-            if (event.get("element_method") == "uncertain" or receipt.get("reason") == "outcome_unknown"
-                    or (status == "decide" and rejected and structured and not receipt.get("retryable"))
-                    or (status == "requires_final" and structured and
-                        (event.get("dispatched") is not False or event.get("retryable") is not True))):
-                journal.event("computer_rejection_conflict", **receipt)
-                raise TaskBlocked("outcome_unknown")
-            if pending_step and event.get("step_id", pending_step) != pending_step:
-                raise TaskBlocked("outcome_unknown")
-            acted = False
-            if pending_step and status != "working":
-                outcomes = event.get("line_outcomes", [])
-                if (not isinstance(outcomes, list) or len(outcomes) > 8 or any(
-                        x not in ("observe", "dispatched", "unknown", "skipped") for x in outcomes)):
-                    raise TaskBlocked("outcome_unknown")
-                if (rejected or status == "requires_final" or event.get("dispatched") is False) and any(
-                        x in ("dispatched", "unknown") for x in outcomes):
-                    raise TaskBlocked("outcome_unknown")
-                if status == "requires_final" and turn.stream and "stream_action" in request:
-                    action_receipts.release(turn, pending_step)
-                elif rejected:
-                    if not receipt.get("retryable"):
-                        raise TaskBlocked("outcome_unknown")
-                    action_receipts.release(turn, pending_step)
-                else:
-                    turn.dispatched = receipt.get("dispatched", event.get("dispatched"))
-                    if type(turn.dispatched) is not bool:
-                        turn.dispatched = None
-                    turn.dispatch_stage = receipt.get("stage", "execution")
-                    acted = status == "decide" and not receipt and turn.dispatched is not False
-                journal.event("dive_action_receipt", goal=turn.operation, step_id=pending_step,
-                              dispatched=turn.dispatched, stage=turn.dispatch_stage,
-                              retryable=turn.retryable, lines=outcomes, reason=receipt.get("reason"))
+            receipt, rejected, acted = settle_step(turn, pending_step, request, event, journal, late=late)
+            if not turn.awaiting_receipt:
                 pending_step = None
-                turn.awaiting_receipt = False
-                if "unknown" in outcomes or (status == "decide" and turn.dispatch_stage == "execution"
-                                             and receipt.get("reason") == "action_failed"):
-                    raise TaskBlocked("outcome_unknown")
+            if turn.cancelled.is_set():
+                return
+            if status == "requires_final" and current_view:
+                raise TaskBlocked("未能确认当前控件，已停止。")
             if status == "requires_final" and turn.stream and "stream_action" in request:
                 # Mac explicitly refused before execution. Discard the old
                 # command, and use a fresh frame after confirmation.
@@ -1150,6 +1189,14 @@ def run(calls, http, call, turn, context, mode, *, deadline=None, preview_app=No
                 continue
             if status != "decide":
                 raise ValueError("Missing computer observation")
+            if turn.operations_only and not turn.delivery:
+                source = event.get("clipboard_result")
+                if (isinstance(source, dict) and source.get("id") == turn.operation
+                        and source.get("kind") in ("image", "files")):
+                    turn.clipboard_result = dict(id=turn.operation, kind=source["kind"])
+                    task["copied_kind"] = task["clipboard_available"] = source["kind"]
+                else:
+                    task.pop("copied_kind", None)
             if (turn.operations_only and submitted_frame and event.get("previous_frame") == submitted_frame
                     and not event.get("rejected_before_execution") and freefall.progressed(event)):
                 turn.stalled_batches = 0
@@ -1370,8 +1417,11 @@ def run(calls, http, call, turn, context, mode, *, deadline=None, preview_app=No
                     raise RepeatedAction("我正在重复同一个操作，先停下了。请帮我确认当前页面。")
             submitted_frame = event["frame"]
             request = bound_step(base, event, text, journal, element if text == bound_text else None)
-            if text == "press cmd+v" and task.get("paste_result"):
-                request["paste_result"] = task["paste_result"]
+            if text == "press cmd+v":
+                if task.get("paste_result"):
+                    request["paste_result"] = task["paste_result"]
+                elif turn.clipboard_result and not turn.delivery:
+                    request["paste_result"] = turn.clipboard_result["id"]
         if not turn.cancelled.is_set():
             yield "这次操作时间到了，我先停下了。"
     except TaskBlocked as error:

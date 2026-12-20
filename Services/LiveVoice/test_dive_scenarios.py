@@ -391,6 +391,152 @@ class DiveScenarioTests(unittest.IsolatedAsyncioTestCase):
             CallTasks.operation_keys(dict(plan, body="第二段"), "写入")))
         self.assertEqual(CallTasks.operation_keys(plan, "写入"), CallTasks.operation_keys(plan, "确定"))
 
+    async def test_non_text_paste_uses_only_mac_grant_reference(self):
+        s = self.scenario
+        source = s.calls.mac.side_effect
+        def exchange(path, body):
+            reply = source(path, body)
+            if path == "/desktop/status":
+                reply["clipboard_result"] = dict(id="mac-reference", kind="image")
+            return reply
+        s.calls.mac.side_effect = exchange
+        s.decision("粘贴对象", dict(goal="粘贴对象", relation="new", stream="wait",
+                                   _clipboard={"id": "from-model"}))
+        s.override_desktop_command("粘贴对象", "press cmd+v")
+        await s.say("粘贴对象")
+        await s.mac.wait_command("step", 1)
+        self.assertEqual(s.mac.commands("step")[0]["paste_result"], "mac-reference")
+        self.assertNotIn("mac-reference", str(s.journal.events))
+
+    async def run_revision(self, result, *, poll=False):
+        s = self.scenario
+        s.decision("查看列表", dict(goal="查看列表", relation="new"))
+        s.decision("改成预览", dict(goal="预览", relation="update", stream="navigate"))
+        s.override_desktop_command("查看列表", "click 30,40")
+        release = threading.Event()
+        source = s.calls.mac.side_effect
+
+        def exchange(path, body):
+            response = source(path, body)
+            if body.get("command") == "step":
+                release.wait(3)
+                if poll:
+                    return dict(status="working")
+            elif body.get("command") != "poll":
+                return response
+            step_id = s.mac.commands("step")[0]["step_id"]
+            return dict(dict(status="decide", step_id=step_id, frame="fresh",
+                             dispatched=True, line_outcomes=["dispatched"]), **result)
+
+        s.calls.mac.side_effect = exchange
+        try:
+            await s.say("查看列表")
+            await s.mac.wait_command("step", 1)
+            await s.say("改成预览")
+            await s.wait_final_processed(2)
+        finally:
+            release.set()
+
+    async def test_explicit_stop_never_waits_for_or_restarts_a_late_step(self):
+        s = self.scenario
+        s.decision("展开项目", dict(goal="展开项目", relation="new"))
+        s.override_desktop_command("展开项目", "click 30,40")
+        release = threading.Event()
+        source = s.calls.mac.side_effect
+        def exchange(path, body):
+            response = source(path, body)
+            if body.get("command") == "step":
+                release.wait(3)
+                return dict(status="decide", frame="fresh", step_id=body["step_id"],
+                            dispatched=True, line_outcomes=["dispatched"])
+            return response
+        s.calls.mac.side_effect = exchange
+        try:
+            await s.say("展开项目")
+            await s.mac.wait_command("step", 1)
+            await s.say("停一下")
+            await s.mac.wait_command("interrupt", 1, timeout=1)
+        finally:
+            release.set()
+        await s.journal.wait_count(lambda e: e["event"] == "dive_action_receipt" and e["late"], 1)
+        self.assertEqual(len(s.mac.commands("step")), 1)
+        self.assertFalse(s.mac.commands("steer"))
+        self.assertFalse(s.mac.commands("poll"))
+
+    async def test_update_drains_exact_receipt_then_only_steers_latest_plan(self):
+        await self.run_revision({})
+        s = self.scenario
+        await s.mac.wait_command("steer", 1)
+        self.assertEqual(len(s.mac.commands("step")), 1)
+        self.assertIn("预览", s.mac.commands("steer")[0]["text"])
+        self.assertFalse(s.mac.commands("interrupt"))
+        receipts = [e for e in s.journal.events if e["event"] == "dive_action_receipt"]
+        self.assertEqual(len(receipts), 1)
+        self.assertTrue(receipts[0]["late"] and receipts[0]["dispatched"])
+
+    async def test_working_step_polled_before_steer(self):
+        await self.run_revision({}, poll=True)
+        s = self.scenario
+        await s.mac.wait_command("steer", 1)
+        self.assertEqual([r["command"] for r in s.mac.requests[:4]], ["start", "step", "poll", "steer"])
+        self.assertEqual(len(s.mac.commands("step")), 1)
+
+    async def test_wrong_step_after_update_never_continues(self):
+        await self.run_revision(dict(step_id="another-step"), poll=True)
+        s = self.scenario
+        await s.wait_tasks("interrupted", 1)
+        self.assertEqual(s.tasks.goal.receipt.reason, "outcome_unknown")
+        self.assertFalse(s.mac.commands("steer"))
+        self.assertEqual(len(s.mac.commands("step")), 1)
+
+    async def test_revision_releases_only_confirmed_preflight(self):
+        await self.run_revision(dict(dispatched=False, stage="preflight", line_outcomes=[],
+            rejected_before_execution=True, retryable=True, reason="frame_changed"))
+        s = self.scenario
+        await s.mac.wait_command("steer", 1)
+        self.assertFalse(s.tasks.goal.plan["early_actions"])
+        self.assertEqual(len(s.mac.commands("step")), 1)
+
+    async def unverified_follow_up(self, ready, command):
+        s = self.scenario
+        s.decision("查阅资料", dict(goal="查阅资料", relation="new"))
+        s.decision("下一页", dict(goal="翻到下一页", relation="continue", stream="navigate"))
+        source = s.calls.mac.side_effect
+        def exchange(path, body):
+            reply = source(path, body)
+            if body.get("command") == "start" and body.get("text") == "查阅资料":
+                return dict(status="finished")
+            return reply
+        s.calls.mac.side_effect = exchange
+        s.override_desktop_command("翻到下一页", command)
+        await s.say("查阅资料")
+        await s.wait_tasks("unverified", 1)
+        first = s.tasks.goal
+        with patch("computer_agent.model", return_value={"content": json.dumps({"ready": ready})}):
+            await s.say("下一页")
+            await s.wait_final_processed(2)
+            self.assertNotEqual(first.id, s.tasks.goal.id)
+            await asyncio.wait_for(asyncio.shield(s.tasks.goal.worker), 3)
+        self.assertEqual(sum(c.args[0] == "/desktop/observe" for c in s.calls.mac.call_args_list), 1)
+        self.assertEqual(first.state, "unverified")
+        return s
+
+    async def test_fresh_observation_allows_navigation_after_unverified(self):
+        s = await self.unverified_follow_up(True, "press pagedown")
+        steps = s.mac.commands("step")
+        self.assertEqual([(r["text"], r["stream_action"]) for r in steps], [("press pagedown", "navigate")])
+        self.assertNotIn("查阅资料", s.mac.commands("start")[-1]["text"])
+
+    async def test_unconfirmed_screen_cannot_start_a_follow_up(self):
+        s = await self.unverified_follow_up(False, "press pagedown")
+        self.assertEqual(len(s.mac.commands("start")), 1)
+        self.assertFalse(s.mac.commands("step"))
+        self.assertEqual(s.tasks.goal.receipt.reason, "unconfirmed_page")
+
+    async def test_current_view_follow_up_cannot_become_a_write(self):
+        s = await self.unverified_follow_up(True, "type unexpected")
+        self.assertFalse(s.mac.commands("step"))
+
     async def test_failed_goal_then_append_starts_independent_target(self):
         s = self.scenario
         s.mac.fail_markers.add("B站")

@@ -5,6 +5,7 @@ test build and a temporary Chrome profile. No personal screen is sent to a model
 """
 import argparse
 import asyncio
+import base64
 from contextlib import asynccontextmanager
 import hashlib
 import json
@@ -24,6 +25,7 @@ sys.path[:0] = [str(ROOT / "Services/LiveVoice"), str(ROOT / "Apps/MacApp/Access
 os.environ.setdefault("LOGURU_LEVEL", "WARNING")
 
 from desktop_control import native_request, socket_path
+from sessions import HTTP
 from test_dive_scenarios import DiveScenario
 
 
@@ -91,6 +93,10 @@ async def desktop(app, *, page_down=False):
                     grant = await phone("allow_computer_direct")
                     if grant["status"] != "shared_direct":
                         raise RuntimeError(f"Test desktop grant failed ({grant['status']})")
+                    # The share overlay can briefly become frontmost on startup.
+                    # Return to the isolated tab before producing any ASR event.
+                    await page.bring_to_front()
+                    await page.wait_for_function("document.hasFocus()", timeout=3000)
                     loop = asyncio.get_running_loop()
 
                     def exchange(path, body):
@@ -195,6 +201,61 @@ class Smoke(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(s.journal.count(lambda e: e["event"] == "dive_repeat_blocked"), 1)
             self.assertEqual(s.journal.count(lambda e: e["event"] == "dive_action_receipt"), 1)
             print("Generic repeated PageDown produced one key event and a verified page movement")
+
+    async def test_page_navigation_after_unverified_goal(self):
+        if not options.app:
+            self.skipTest("Pass --app to exercise the real Mac")
+        s = self.s
+        # Only the old, inconclusive receipt is simulated.
+        async def classify(request):
+            current = json.loads(request[-1]["content"])["current"]
+            if current == "打开阅读器":
+                return dict(action="computer", goal=current, relation="new")
+            return dict(action="computer", goal="在当前阅读器中向下翻一页", relation="continue",
+                        stream="navigate", effect="scroll")
+        s.dive.predict = classify
+        s.dive.http = HTTP
+
+        async with desktop(options.app, page_down=True) as (browser, exchange):
+            page = browser.pages[0]
+            loop = asyncio.get_running_loop()
+            await page.evaluate("""() => {
+              document.body.innerHTML = '<h1>阅读器 / Reader</h1><p>Page 1 of 8</p>' +
+                '<p>Sample document with more content below. Page Down to continue.</p>'.repeat(60);
+            }""")
+
+            async def read_fixture():
+                if not page.url.startswith("data:text/html,") or not await page.evaluate("document.hasFocus()"):
+                    raise RuntimeError("Test page lost focus")
+                # Only this locally generated web page is available to the verifier.
+                return base64.b64encode(await page.screenshot(type="jpeg")).decode()
+
+            def route(path, body):
+                if path == "/desktop/observe":
+                    image = asyncio.run_coroutine_threadsafe(read_fixture(), loop).result(3)
+                    return dict(status="ok", scope="display", jpeg=image)
+                if body.get("command") == "start" and body.get("text") == "打开阅读器":
+                    return dict(status="finished")
+                return exchange(path, body)
+
+            s.calls.mac.side_effect = route
+            await s.say("打开阅读器")
+            await s.wait_tasks("unverified", 1)
+
+            def planner(http, event, task, timeout, **kwargs):
+                if "Before finishing" in event["context"]:
+                    check = page.evaluate("window.pageKeys === 1 && window.scrollY > 0")
+                    task["verified"] = asyncio.run_coroutine_threadsafe(check, loop).result(2)
+                    return "done 检查翻页"
+                return "press pagedown"
+
+            s.command_patch.target.commands.side_effect = planner
+            await s.say("下一页")
+            await s.journal.wait_count(lambda e: e["event"] == "call_task" and e["state"] == "verified",
+                                       1, timeout=14)
+            self.assertEqual(await page.evaluate("window.pageKeys"), 1)
+            self.assertGreater(await page.evaluate("window.scrollY"), 0)
+            print("Unverified predecessor, fresh Qwen screen check, one physical PageDown")
 
     async def test_new_tab_before_eos(self):
         if not options.app:

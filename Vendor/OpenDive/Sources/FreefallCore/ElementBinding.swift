@@ -80,6 +80,13 @@ public struct ElementBinding: @unchecked Sendable {
         }.value
     }
 
+    /// A bound menu item is checked again by isCurrent() before AXPress.
+    /// The name stays local; a changed pasteboard is still required.
+    public var isCopyMenuItem: Bool {
+        snapshot.role == "AXMenuItem" && snapshot.name.trimmingCharacters(in: .whitespaces)
+            .range(of: #"^(?:复制|複製|拷贝|拷貝|copy\b)"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
     public var requestsFocus: Bool { point != nil && AXNode.textRoles.contains(snapshot.role) }
 
     public func matchesFocus(_ element: AXUIElement) -> Bool {

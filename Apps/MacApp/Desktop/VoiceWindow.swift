@@ -100,6 +100,7 @@ final class VoiceWindow {
                                         "stream_actions": computer?.direct == true]
             if let goal = computer?.interruptedGoal { reply["interrupted_goal"] = goal }
             if let source = computer?.availableText { reply["text_result"] = source }
+            if let source = computer?.availableClipboard { reply["clipboard_result"] = source }
             return reply
         }
         let current = try lease()
@@ -458,6 +459,7 @@ private struct WindowMark: @unchecked Sendable {
 struct VoiceFocus: @unchecked Sendable {
     let element: AXUIElement
     let kind: String
+    let role: String
 
     static func read(pid: pid_t?) async -> VoiceFocus? {
         await Task.detached(priority: .userInitiated) { inspect(pid) }.value
@@ -492,7 +494,7 @@ struct VoiceFocus: @unchecked Sendable {
         } else {
             kind = "other"
         }
-        return VoiceFocus(element: node, kind: kind)
+        return VoiceFocus(element: node, kind: kind, role: role)
     }
 }
 

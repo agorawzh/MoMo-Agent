@@ -207,6 +207,19 @@ def window_request(data, call, action, **args):
         return {"status": "unavailable"}
 
 
+def clipboard_reference(source):
+    """Allow only a live Mac-issued reference. Never forward pasteboard data."""
+    if not isinstance(source, dict) or source.get("kind") not in ("image", "files"):
+        return None
+    identity = source.get("id")
+    if not isinstance(identity, str):
+        return None
+    try:
+        return {"id": str(uuid.UUID(identity)), "kind": source["kind"]}
+    except ValueError:
+        return None
+
+
 def window_access(data, call, context=None):
     grant = window_request(data, call, "status")
     if grant.get("status") != "shared":
@@ -228,6 +241,8 @@ def window_access(data, call, context=None):
             context["stream_actions"] = grant.get("stream_actions") is True
             if isinstance(grant.get("text_result"), dict):
                 context["text_result"] = grant["text_result"]
+            if reference := clipboard_reference(grant.get("clipboard_result")):
+                context["clipboard_result"] = reference
             if isinstance(grant.get("interrupted_goal"), str):
                 context["interrupted_goal"] = grant["interrupted_goal"]
     return ("shared", grant["revision"]) if paired else ("revoked", None)
@@ -242,6 +257,12 @@ def frame_reply(data, call, body, result):
     revision = body.get("revision")
     if not revision or window_status(data, call) != revision:
         return {"status": "private"}
+    if "clipboard_result" in result:
+        result = dict(result)
+        source = clipboard_reference(result.pop("clipboard_result"))
+        if (source and source["id"] == body.get("goal")
+                and result.get("status") in ("decide", "finished")):
+            result["clipboard_result"] = source
     jpeg = result.get("jpeg")
     digest = body.get("known_jpeg")
     if jpeg and digest and hashlib.sha256(jpeg.encode()).hexdigest() == digest:
@@ -293,6 +314,8 @@ def desktop_status(data, call, app=None):
     result = {"direct": True, "revision": revision}
     if scope.get("stream_actions"):
         result["stream_actions"] = True
+    if reference := clipboard_reference(scope.get("clipboard_result")):
+        result["clipboard_result"] = reference
     installed = installed_app(app)
     if installed:
         result.update(app=app, installed=installed)
@@ -333,8 +356,9 @@ def computer_step(data, call, body):
             text = "open " + installed
         reference["stream_action"] = method
     if "paste_result" in body:
-        if (command != "step" or text != "press cmd+v"
-                or (scope.get("text_result") or {}).get("id") != body["paste_result"]):
+        source = clipboard_reference(scope.get("clipboard_result")) or scope.get("text_result") or {}
+        if (command != "step" or not scope.get("live_steering") or text != "press cmd+v"
+                or not isinstance(body["paste_result"], str) or source.get("id") != body["paste_result"]):
             return {"status": "stale"}
         reference["paste_result"] = str(uuid.UUID(body["paste_result"]))
     if "element" in body:
