@@ -183,9 +183,9 @@ class CallTasks(FrameProcessor):
         if self.dive:
             self.hold_final()
             # A failed operation has no authority over another utterance.
-            # Only a verified result or a repeat with a fresh-page check can be continued.
+            # An unverified result can only ground a separately checked navigation.
             previous = self.goal
-            if previous and previous.state not in ("running", "verified") and not (
+            if previous and previous.state not in ("running", "verified", "unverified") and not (
                     previous.state == "interrupted" and previous.receipt and previous.receipt.reason == "repeat"):
                 self.goal = None
         self.scope = (turn, epoch)
@@ -484,8 +484,13 @@ class CallTasks(FrameProcessor):
                     snapshot.outcome = "cannot_continue"
                     return False
                 follow_up = True
-                if goal.state == "interrupted":
+                if goal.state in ("interrupted", "unverified"):
                     plan["recover"] = goal.summary()
+                    if goal.state == "unverified":
+                        # A separate command on the visible surface gets its own
+                        # deadline and identity, never the old plan or its rights.
+                        plan["current_view_only"] = True
+                        follow_up = False
                 choice = "START"
             if follow_up and (time.monotonic() >= goal.deadline or goal.stalled_batches >= 60):
                 snapshot.outcome = "expired"

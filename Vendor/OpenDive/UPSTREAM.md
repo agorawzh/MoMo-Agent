@@ -24,6 +24,8 @@ MoMo Agent 的 Mac 桌面操作基于 [OpenDive 31e39f9f](https://github.com/zic
 
 ## 适配边界
 
+- 2026-12-20 [Dive 剪贴板与回执恢复](../../docs/implementation/dive-receipt-recovery.md)在本地新增 ClipboardReceipt，使用 macOS 剪贴板和统一类型标识符识别图像及文件。FreefallCore 的 ElementBinding 提供复制菜单项判定。上游版本保持不变。
+
 - 2026-12-20 [Dive 动作回执与核验](../../docs/implementation/dive-action-receipts.md)在 Agent 与 Executor 暴露批次各行的状态码，宿主将步骤 ID 与帧票据分开。网关适配 Freefall 67d37571 的 step_done、noul 回答校验和并行核验流程。
 
 - 2026-12-20 [语音边界与内容处理](../../docs/implementation/dive-speech-semantics.md) 复用 Executor 的浏览器清单。StreamAction 只在 Mac 确认前台浏览器、非安全输入且单次按键时允许提前 Cmd+T。

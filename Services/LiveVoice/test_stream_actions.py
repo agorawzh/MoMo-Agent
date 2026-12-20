@@ -22,9 +22,12 @@ class StreamBridgeTests(unittest.TestCase):
                             revision="grant", stream_action="open", text="open 示例")
         self.direct = True
         self.supported = True
+        self.clipboard = None
         def access(data, call, scope):
             scope.update(computer_control=True, live_steering=self.direct,
                          stream_actions=self.direct and self.supported)
+            if self.direct and self.clipboard:
+                scope["clipboard_result"] = self.clipboard
             return "shared", "grant"
         self.enterContext(patch("mac_bridge.window_access", side_effect=access))
         self.native = self.enterContext(patch("mac_bridge.window_request", return_value=dict(status="working")))
@@ -37,6 +40,33 @@ class StreamBridgeTests(unittest.TestCase):
             self.assertNotIn("stream_actions", mac_bridge.desktop_status(None, "call"))
             self.assertEqual(mac_bridge.computer_step(None, "call", self.request)["status"], "stale")
         self.native.assert_not_called()
+
+    def test_clipboard_metadata_is_bound_to_one_direct_paste(self):
+        source = str(uuid.uuid4())
+        paste = dict(self.request, text="press cmd+v", paste_result=source)
+        paste.pop("stream_action")
+        for kind in ("files", "image"):
+            self.clipboard = dict(id=source, kind=kind, files=["private"], value="secret")
+            self.assertEqual(mac_bridge.desktop_status(None, "call")["clipboard_result"],
+                             {"id": source, "kind": kind})
+            mac_bridge.computer_step(None, "call", paste)
+            self.assertEqual(self.native.call_args.kwargs["paste_result"], source)
+            self.native.reset_mock()
+            for change in [dict(text="press cmd+v\\npress return"), dict(paste_result=str(uuid.uuid4())),
+                           dict(stream_action="type"), dict(revision="old")]:
+                self.assertNotEqual(mac_bridge.computer_step(None, "call", dict(paste, **change))["status"], "working")
+            self.native.assert_not_called()
+        self.clipboard = None
+        self.assertEqual(mac_bridge.computer_step(None, "call", paste)["status"], "stale")
+        self.native.assert_not_called()
+
+    def test_frame_drops_clipboard_payload_and_rejects_mismatched_sources(self):
+        source = dict(id=self.request["goal"], kind="image", path="sensitive", raw="bytes")
+        reply = dict(status="decide", clipboard_result=source)
+        clean = mac_bridge.frame_reply(None, "call", self.request, reply)
+        self.assertEqual(clean["clipboard_result"], dict(id=self.request["goal"], kind="image"))
+        for invalid in (dict(reply, status="failed"), dict(reply, clipboard_result=dict(source, id=str(uuid.uuid4())))):
+            self.assertNotIn("clipboard_result", mac_bridge.frame_reply(None, "call", self.request, invalid))
 
     def test_step_identity_is_forwarded_separately_from_frame(self):
         step = str(uuid.uuid4())

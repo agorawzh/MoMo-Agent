@@ -167,13 +167,19 @@ class ComputerAgentTests(unittest.TestCase):
 
     def test_lost_type_receipt_recovers_by_poll_and_verifies_once(self):
         turn = self.dictation_turn()
-        self.calls.mac.side_effect = [
-            self.editor("a", "text_area"),
-            OSError("lost type reply"),
-            self.editor("b", "text_area", element_method="ax_insert"),
-            dict(status="decide", frame="c", context="Before finishing", jpeg="img", focus="text_area"),
-            dict(status="finished"),
-        ]
+        replies = iter([self.editor("a", "text_area"),
+                        dict(status="decide", frame="c", context="Before finishing", jpeg="img", focus="text_area"),
+                        dict(status="finished")])
+
+        def exchange(path, request):
+            if request["command"] == "step" and request["text"].startswith("type "):
+                raise OSError("lost type reply")
+            if request["command"] == "poll":
+                return self.editor("b", "text_area", element_method="ax_insert", dispatched=True,
+                                   step_id=turn.step_id, line_outcomes=["dispatched"])
+            return next(replies)
+
+        self.calls.mac.side_effect = exchange
         with patch("computer_agent.model", side_effect=[self.editor_reply(""), self.editor_reply("今天完成联调")]):
             list(computer_agent.run(self.calls, None, self.call, turn, {}, "start"))
         requests = [c.args[1] for c in self.calls.mac.call_args_list]

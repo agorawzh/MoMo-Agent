@@ -78,6 +78,8 @@ class Turn:
     wrote_body: bool = False
     editor_before: str = ""
     operations_only: bool = False
+    current_view_only: bool = False
+    clipboard_result: dict | None = None
     stream: StreamWindow | None = None
     # Reservations live for the whole spoken request, across plan revisions.
     early_actions: dict = field(default_factory=dict)
