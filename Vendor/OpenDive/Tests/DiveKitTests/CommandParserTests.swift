@@ -17,6 +17,34 @@ final class CommandParserTests: XCTestCase {
         XCTAssertEqual(parse("type hello\\nworld"), .type("hello\nworld"))
         XCTAssertEqual(parse("url train times"), .url("train times"))
     }
+    func testApplicationQuotesAreSyntaxOnlyForOpen() {
+        for command in [#"open "Example Studio""#, "open -a 'Example Studio'", "open “Example Studio”",
+                        "open ‘Example Studio’", "open Example Studio"] {
+            XCTAssertEqual(parse(command), .open("Example Studio"))
+        }
+        XCTAssertEqual(parse("open Editor's Desk"), .open("Editor's Desk"))
+        XCTAssertEqual(parse(#"type "Example Studio""#), .type(#""Example Studio""#))
+        for command in ["open ''", "open -a", "open “Studio", "open Studio”", "open ”Studio", "open 'A\npress return'"] {
+            XCTAssertNotNil(error(command))
+        }
+    }
+
+    func testEarlyResolutionUsesUniqueNamesAndBundleAliases() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let roots = ["one", "two"].map { root.appendingPathComponent($0).path }
+        let name = "Example Studio"
+        let q = AppLauncher.normalize(name)
+        for (index, path) in roots.enumerated() {
+            try FileManager.default.createDirectory(atPath: path + "/" + name + ".app", withIntermediateDirectories: true)
+            let url = AppLauncher.resolveName(q, in: roots, exactOnly: true)
+            XCTAssertEqual(url?.lastPathComponent, index == 0 ? name + ".app" : nil)
+        }
+        XCTAssertNil(AppLauncher.resolveName("exam", in: roots, exactOnly: true))
+        XCTAssertNotNil(AppLauncher.resolveName("exam", in: roots, exactOnly: false))
+        XCTAssertNil(AppLauncher.resolve(".app"))
+        XCTAssertEqual(try XCTUnwrap(AppLauncher.resolve("访达", exactOnly: true)), AppLauncher.resolve("Finder"))
+    }
     func testKeys() {
         XCTAssertEqual(parse("press cmd+l"), .press(keys: ["cmd", "l"], count: 1))
         XCTAssertEqual(parse("press up 3"), .press(keys: ["up"], count: 3))

@@ -2,6 +2,18 @@ import XCTest
 @testable import DiveKit
 
 final class DesktopGuardTests: XCTestCase {
+    @MainActor func testApplicationBindingCannotBeRetargetedOrSkipAuthorization() async throws {
+        let app = try XCTUnwrap(AppLauncher.Target("Finder", exactOnly: true))
+        let executor = Executor()
+        executor.taskAuthorization = { false }
+        let observed = frame(22)
+        let changed = await executor.run(["open Different"], on: observed, step: 1, application: app)
+        XCTAssertTrue(changed.report.contains("Invalid application binding"))
+        let revoked = await executor.run(["open Finder"], on: observed, step: 2, application: app)
+        XCTAssertTrue(revoked.report.contains("authorization expired"))
+        XCTAssertTrue(executor.confirmed.isEmpty)
+    }
+
     private func frame(_ id: UInt32) -> Frame {
         Frame(jpeg: Data(), pixelSize: .zero, bounds: CGRect(x: -800, y: 0, width: 800, height: 600), displayID: id)
     }

@@ -62,9 +62,9 @@ class Dive:
         self.draft = None
         self.held_draft = None
 
-    async def grant(self, app=None, snapshot=None):
+    async def grant(self, snapshot=None):
         try:
-            status = await asyncio.to_thread(self.calls.mac, "/desktop/status", dict(id=self.call, app=app))
+            status = await asyncio.to_thread(self.calls.mac, "/desktop/status", dict(id=self.call))
             revision = status.get("revision")
             if status.get("direct") is True and isinstance(revision, str) and revision:
                 if snapshot and snapshot.grant_revision is None:

@@ -170,6 +170,8 @@ final class VoiceComputer {
     private var requestedFocus: ElementBinding?
     private var elementMethod: String?
     private var streamedSearch: (field: AXUIElement, text: String)?
+    private var streamApplication: AppLauncher.Target?
+    private var openedEarly: URL?
     private var submittingSearch = false
     private var copyStart: (count: Int, pid: pid_t, goal: String)?
     private var copiedText: (value: String, count: Int)?
@@ -296,6 +298,7 @@ final class VoiceComputer {
             if agent.reachedExecutor {
                 output?["line_outcomes"] = agent.lineOutcomes
                 if agent.lineOutcomes.contains("dispatched") { output?["dispatched"] = true }
+                if let streamApplication, agent.lineOutcomes == ["dispatched"] { openedEarly = streamApplication.url }
             }
         }
         guard let issue = agent.lastIssue ?? (failed ? .agent_failed : nil) else { return }
@@ -521,7 +524,7 @@ final class VoiceComputer {
         if verifying {
             guard lines.count == 1, case .success(.done)? = CommandParser.parse(lines[0]) else { return .deny(.verification_only) }
         }
-        func correctCommand() async -> DiveKit.Agent.BatchCheck {
+        func correctCommand(_ issue: DiveKit.Agent.Issue = .invalid_command) async -> DiveKit.Agent.BatchCheck {
             // Only an unexecuted, unbound command can be replanned. The agent
             // limits refreshes and rechecks the observation ticket after await.
             guard target == nil, pasteResult == nil, !submittingSearch else { return .deny(.invalid_command) }
@@ -529,14 +532,24 @@ final class VoiceComputer {
                 return .deny(.capture_failed)
             }
             if let reason = changed(current) { return .deny(reason) }
-            return .refresh(current, .invalid_command)
+            return .refresh(current, issue)
         }
         var actions = 0
         var typing = false
+        var application: AppLauncher.Target?
         for line in lines {
             guard case .success(let command)? = CommandParser.parse(line) else { return await correctCommand() }
             if command.touchesDesktop { actions += 1 }
             switch command {
+            case .open(let name) where direct && lines.count == 1:
+                guard let app = streamApplication ?? AppLauncher.Target(name, exactOnly: false) else {
+                    return await correctCommand(.app_not_found)
+                }
+                // A final can use the bundle name after a spoken alias was already activated.
+                if app.url == openedEarly, NSWorkspace.shared.frontmostApplication?.bundleURL == app.url {
+                    return await correctCommand(.app_already_active)
+                }
+                application = app
             case .type: typing = true
             case .ignored: return await correctCommand()
             case .done:
@@ -658,6 +671,7 @@ final class VoiceComputer {
             if binding.requestsFocus { requestedFocus = binding }
             return .bound(binding)
         }
+        if let application { return .application(application) }
         return .allow
     }
 
@@ -734,6 +748,8 @@ final class VoiceComputer {
             resumable = false
             goal = id
             currentStep = nil
+            streamApplication = nil
+            openedEarly = nil
             elementMethod = nil
             beginSource(text)
             pasteResult = nil
@@ -775,6 +791,7 @@ final class VoiceComputer {
                     stepID = nil
                 }
                 submittingSearch = false
+                streamApplication = nil
                 if let method = request["stream_action"] as? String {
                     guard direct, request["paste_result"] == nil, !commands.contains(where: \.isNewline),
                           case .success(let command)? = CommandParser.parse(commands) else { return ["status": "stale"] }
@@ -784,6 +801,12 @@ final class VoiceComputer {
                                                searchMatches: streamedSearch != nil && streamedSearch?.field == focus?.element,
                                                frontBundle: activePID.flatMap { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier })
                     else { return ["status": "requires_final"] }
+                    if case .open(let name) = command {
+                        guard let app = AppLauncher.Target(name, exactOnly: true) else {
+                            return ["status": "requires_final"]
+                        }
+                        streamApplication = app
+                    }
                     submittingSearch = method == "search"
                     if case .type(let text) = command, let focus, focus.kind == "search" {
                         streamedSearch = (focus.element, text)
@@ -820,6 +843,7 @@ final class VoiceComputer {
                 observationID = nil
                 output = nil
                 currentStep = nil
+                streamApplication = nil
                 checkpoint.correct(text)
                 agent.steer(text)
             case "poll": break

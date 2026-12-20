@@ -70,6 +70,8 @@ class ReceiptTests(unittest.TestCase):
                                  ("type Delta", "text Delta"),
                                  ("press return", "key enter"),
                                  ("open Example", "open Example"),
+                                 ("open Example Studio", 'open "Example Studio"'),
+                                 ("open Example Studio", "open -a ‘Example Studio’"),
                                  ("drag 50,50 200,300", "drag 50,50 200,300")]:
             with self.subTest(first=first):
                 self.drive([first, next_step])
@@ -80,6 +82,39 @@ class ReceiptTests(unittest.TestCase):
         self.drive(["type private-content\ntext private-content"])
         self.assertFalse(self.actions)
         self.assertFalse(self.turn.early_actions)
+
+    def test_open_replan_requires_proof_and_is_bounded(self):
+        def reject(body, n):
+            return dict(status="decide", frame=f"fresh{n}", jpeg="new", context="view",
+                        system="test", rejected_before_execution=True, reason="app_not_found",
+                        dispatched=False, stage="preflight", retryable=True, step_id=body["step_id"])
+        self.drive(['open "Example Studio"', "open Studio", "open Third"], reply=reject)
+        self.assertEqual([x["text"] for x in self.actions], ["open Example Studio", "open Studio"])
+        self.assertEqual(self.actions[1]["frame"], "fresh1")
+        for command, changes in [("open Studio", {"step_id": None}), ("type private", {}),
+                                 ("open Studio", {"dispatched": True}), ("open Studio", {"stage": "execution"})]:
+            self.drive([command], reply=lambda body, n: dict(reject(body, n), **changes))
+            self.assertEqual(len(self.actions), 1)
+            self.assertEqual(self.turn.stop_reason, "outcome_unknown")
+
+    def test_already_active_alias_continues_without_a_second_launch(self):
+        def reject(body, n):
+            if n == 1:
+                return dict(status="decide", frame="active", jpeg="new", context="view",
+                            system="test", rejected_before_execution=True, reason="app_already_active",
+                            dispatched=False, stage="preflight", retryable=True, step_id=body["step_id"])
+        self.drive(['open "Example Studio"', "press cmd+t", "done ok"], reply=reject)
+        self.assertEqual([x["text"] for x in self.actions], ["open Example Studio", "press cmd+t"])
+        self.assertTrue(self.turn.verified)
+
+    def test_delayed_app_rejection_checks_the_original_step(self):
+        turn = desktop_loop.Turn("op", live=True, operations_only=True, goal="open")
+        step = computer_agent.action_receipts.reserve(turn, dict(text="open Studio"), {})
+        reply = dict(status="decide", step_id=step, rejected_before_execution=True, dispatched=False,
+                     reason="app_not_found", retryable=True, stage="preflight", line_outcomes=[])
+        computer_agent.settle_step(turn, step, dict(command="poll"), reply, Mock(), late=True)
+        self.assertTrue(turn.retryable)
+        self.assertFalse(turn.early_actions)
 
     def test_explicit_count_consumes_actions_then_read_only_verification(self):
         for effect, cmd in [("click", "click 1,2"), ("scroll", "scroll 400,311 down 4"),

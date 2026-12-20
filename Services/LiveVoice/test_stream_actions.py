@@ -70,22 +70,23 @@ class StreamBridgeTests(unittest.TestCase):
 
     def test_step_identity_is_forwarded_separately_from_frame(self):
         step = str(uuid.uuid4())
-        with patch("mac_bridge.installed_app", return_value="Example"):
-            mac_bridge.computer_step(None, "call", dict(self.request, step_id=step))
+        mac_bridge.computer_step(None, "call", dict(self.request, step_id=step))
         self.assertEqual(self.native.call_args.kwargs["step_id"], step)
         self.assertEqual(self.native.call_args.kwargs["frame"], self.request["frame"])
         self.assertNotEqual(step, self.request["frame"])
 
-    def test_app_requires_installed_match_and_matching_revision(self):
-        with patch("mac_bridge.installed_app", return_value=None):
-            self.assertEqual(mac_bridge.computer_step(None, "call", self.request)["status"], "requires_final")
-        with patch("mac_bridge.installed_app", return_value="Example"):
-            for change in (dict(revision="old"), dict(text="open 示例\npress return"), dict(stream_action="submit")):
-                self.assertNotEqual(mac_bridge.computer_step(None, "call", dict(self.request, **change))["status"], "working")
-            self.native.assert_not_called()
-            self.assertEqual(mac_bridge.computer_step(None, "call", self.request)["status"], "working")
-            self.assertEqual(self.native.call_args.kwargs["text"], "open Example")
-            self.assertEqual(self.native.call_args.kwargs["stream_action"], "open")
+    def test_open_passes_through_to_opendive_only_under_a_matching_grant(self):
+        for change in (dict(revision="old"), dict(text="open 示例\npress return"), dict(stream_action="submit")):
+            self.assertNotEqual(mac_bridge.computer_step(None, "call", dict(self.request, **change))["status"], "working")
+        self.native.assert_not_called()
+        with patch("mac_bridge.subprocess.run", side_effect=AssertionError("unexpected Spotlight lookup")):
+            for name in ("谷歌浏览器", "Chrome", "Outlook", "示例", "Example Studio"):
+                request = dict(self.request, text="open " + name)
+                self.assertEqual(mac_bridge.computer_step(None, "call", request)["status"], "working")
+                self.assertEqual(self.native.call_args.kwargs["text"], request["text"])
+                self.assertEqual(self.native.call_args.kwargs["stream_action"], "open")
+        self.native.return_value = dict(status="requires_final")
+        self.assertEqual(mac_bridge.computer_step(None, "call", self.request)["status"], "requires_final")
 
 
 @unittest.skipUnless(test_dive, PIPECAT_MISSING)

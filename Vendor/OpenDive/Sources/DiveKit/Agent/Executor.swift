@@ -218,10 +218,18 @@ public enum InkEvent: Sendable {
         }
     }
 
-    public func run(_ lines: [String], on frame: Frame, step: Int, binding: ElementBinding? = nil) async -> BatchResult {
+    public func run(_ lines: [String], on frame: Frame, step: Int, binding: ElementBinding? = nil,
+                    application: AppLauncher.Target? = nil) async -> BatchResult {
         let request = UUID()
         defer { if reviewID == request { reviewID = nil } }
         var batch = BatchResult()
+        if let application {
+            guard lines.count == 1, binding == nil,
+                  case .success(.open(application.name))? = CommandParser.parse(lines[0]) else {
+                batch.results.append(.init(line: "(open)", ok: false, note: "Invalid application binding."))
+                return batch
+            }
+        }
         if binding != nil && (lines.count != 1 || taskAuthorization?() != true || input.holdsAnything) {
             batch.results.append(.init(line: "(element)", ok: false, note: "Invalid element batch."))
             return batch
@@ -351,7 +359,7 @@ public enum InkEvent: Sendable {
                         if !chord.isEmpty, ActionRisk.riskyShortcut(input.heldKeyNames + chord), taskAuthorization?() != true {
                             throw InputError("Shortcut requires confirm before one press. Ask the user before proceeding.")
                         }
-                        note = try await execute(command, frame: frame, batch: &batch, binding: binding)
+                        note = try await execute(command, frame: frame, batch: &batch, binding: binding, application: application)
                     }
                     try Task.checkCancellation()
                     batch.results.append(.init(line: line, ok: true, note: note))
@@ -440,7 +448,7 @@ public enum InkEvent: Sendable {
 
     /// A stale control never becomes a free coordinate or a keystroke.
     private func execute(_ command: Command, frame: Frame, batch: inout BatchResult,
-                         binding: ElementBinding?) async throws -> String? {
+                         binding: ElementBinding?, application: AppLauncher.Target?) async throws -> String? {
         if let binding {
             let text: String?
             switch command {
@@ -482,6 +490,7 @@ public enum InkEvent: Sendable {
         switch command {
         case .open(let name):
             focus = nil
+            if let application { return try await AppLauncher.open(application.url) }
             return try await AppLauncher.open(name)
         case .url(let address):
             guard let owner = input.frontPID(),

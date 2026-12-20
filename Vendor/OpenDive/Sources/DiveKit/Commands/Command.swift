@@ -136,7 +136,20 @@ public enum CommandParser {
 
         switch name {
         case "open":
-            return rest.isEmpty ? fail("Use open APP with the application name.") : .success(.open(rest))
+            var app = rest
+            if app.hasPrefix("-a ") { app = String(app.dropFirst(3)).trimmingCharacters(in: .whitespaces) }
+            let quotes: [Character: Character] = ["\"": "\"", "'": "'", "“": "”", "‘": "’"]
+            if let first = app.first, let end = quotes[first] {
+                guard app.count > 2, app.last == end else { return fail("Unmatched application quotes.") }
+                app = String(app.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+            } else if let first = app.first, let last = app.last,
+                      quotes.values.contains(first) || quotes.values.contains(last) || quotes[last] != nil {
+                return fail("Unmatched application quotes.")
+            }
+            guard !app.isEmpty, app != "-a", !app.contains(where: \.isNewline) else {
+                return fail("Use open APP with the application name.")
+            }
+            return .success(.open(app))
         case "url", "goto", "navigate":
             return rest.isEmpty ? fail("Use url ADDRESS.") : .success(.url(rest))
 

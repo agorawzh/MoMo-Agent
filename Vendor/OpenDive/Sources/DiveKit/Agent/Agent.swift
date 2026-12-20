@@ -109,10 +109,10 @@ struct StepBudget {
         case authorization, invalid_command, invalid_batch, verification_only, display_changed
         case foreground_changed, capture_failed, frame_changed, binding_changed, target_changed
         case secure_input, focus_changed, search_changed, paste_changed, stale_frame, step_limit
-        case outcome_unknown, action_failed, agent_failed
+        case outcome_unknown, action_failed, agent_failed, app_not_found, app_already_active
     }
     public enum BatchCheck {
-        case allow, deny(Issue), refresh(Frame, Issue), bound(ElementBinding)
+        case allow, deny(Issue), refresh(Frame, Issue), bound(ElementBinding), application(AppLauncher.Target)
     }
     public private(set) var lastIssue: Issue?
     public private(set) var reachedExecutor = false
@@ -662,6 +662,7 @@ struct StepBudget {
                         return fail(gen, "操作指令无效或共享授权已结束")
                     }
                     var binding: ElementBinding?
+                    var application: AppLauncher.Target?
                     if let authorizeBatch {
                         let check = await authorizeBatch(current, lines)
                         guard isCurrent(gen), !Task.isCancelled, isAuthorized() else { return }
@@ -683,6 +684,7 @@ struct StepBudget {
                             live.respond(id: id, output: "Previous batch rejected before execution (\(reason.rawValue)). Re-evaluate the current screen. Use one valid command.\n" + describe(fresh), frame: fresh.jpeg)
                             continue
                         case .bound(let control): binding = control
+                        case .application(let app): application = app
                         case .allow: break
                         }
                         refreshes = 0
@@ -692,8 +694,8 @@ struct StepBudget {
                     reachedExecutor = true
                     let number = step
                     log.event("dispatch", ["step": step, "ageMs": Int((ProcessInfo.processInfo.systemUptime - current.capturedAt) * 1000)])
-                    let action = Task { [binding] in
-                        await executor.run(lines, on: current, step: number, binding: binding)
+                    let action = Task { [binding, application] in
+                        await executor.run(lines, on: current, step: number, binding: binding, application: application)
                     }
                     state.batch = action
                     batch = await action.value

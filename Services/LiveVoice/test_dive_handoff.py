@@ -100,6 +100,7 @@ class DiveHandoffTests(unittest.IsolatedAsyncioTestCase):
 
         await s.wait_final_processed(1)
         await s.wait_tasks("running", 2)
+        await s.mac.wait_command("steer", 1)
         _, _, admitted = self.post_boundary_requests(s)
         self.assertEqual(len(admitted), 1)
         self.assertIn("打开备忘录", admitted[0]["text"])
@@ -124,6 +125,7 @@ class DiveHandoffTests(unittest.IsolatedAsyncioTestCase):
 
         await s.wait_final_processed(1)
         await s.wait_tasks("running", 2)
+        await s.mac.wait_command("start", 2)
         starts, steers, admitted = self.post_boundary_requests(s)
         self.assertEqual(len(admitted), 1, (starts, steers))
         self.assertIn("打开 Safari", admitted[0]["text"])
