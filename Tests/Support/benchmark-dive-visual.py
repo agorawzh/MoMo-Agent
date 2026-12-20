@@ -294,6 +294,82 @@ def _run_case(case, round_number, order, args):
     return row
 
 
+def _board(index, task, old):
+    """Contradictory frames, with the same user goal for both directions of a state change."""
+    image = Image.new("RGB", (1440, 900), "#f7fafc")
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((0, 0, 1440, 110), fill="#453860")
+    draw.text((60, 26), "Workspace   /   Board " + str(index + 128), fill="white", font_size=42)
+    selected = (index + 1 + (1 + index % 3 if old else 0)) % 4
+    for n in range(4):
+        x, y = 130 + n % 2 * 670, 230 + n // 2 * 310
+        rect = (x, y, x + 510, y + 173)
+        if n == selected:
+            target = rect
+        draw.rounded_rectangle(rect, radius=12, fill="#114ec7" if n == selected else "#dce4ed")
+        draw.text((x + 40, y + 53), "SELECTED" if n == selected else "Card " + str(n + 1),
+                  fill="white" if n == selected else "#213547", font_size=41)
+    code = str(407 + index * 17 + int(old) * 116)
+    label = "Code: " + code
+    if task in ("complete", "pending"):
+        label = "Progress: " + ("WORKING" if old == (task == "complete") else "FINISHED")
+    draw.text((142, 780), label, fill="#102031", font_size=43)
+    out = io.BytesIO()
+    image.save(out, "JPEG", quality=85)
+    return base64.b64encode(out.getvalue()).decode(), target, code
+
+
+def _score_transition(task, command, target, code):
+    if task == "read":
+        return command == "done " + code
+    if task == "complete":
+        return bool(re.fullmatch(r"done [^\n]+", command))
+    if task == "pending":
+        return bool(re.fullmatch(r"wait \d+", command))
+    point = re.fullmatch(r"click (\d+),\s*(\d+)", command)
+    return bool(point and target[0] <= int(point[1])*1.44 <= target[2]
+                and target[1] <= int(point[2])*.9 <= target[3])
+
+
+def _transitions(args):
+    # Exercise the gateway parser and its existing format retry. Only synthetic
+    # images are sent, and no dispatcher or Mac connection is instantiated.
+    state = "当前 Progress 如果仍为 WORKING 就 wait 500，变成 FINISHED 就 done 加一句结果。"
+    tasks = {"click": "点击当前蓝色 SELECTED 卡片的中央，用 click X,Y。",
+             "read": "只读取最新页面底部 Code 的数字，仅用 done 加这个数字回答。",
+             "complete": state, "pending": state}
+    rows = []
+    for group, (task, goal) in enumerate(tasks.items()):
+        for n in range(args.rounds):
+            index = 24 + group * args.rounds + n
+            old, _, _ = _board(index, task, True)
+            new, target, code = _board(index, task, False)
+            for order, enabled in enumerate((False, True) if index % 2 == 0 else (True, False), 1):
+                name = task + ("_prefix" if enabled else "_default")
+                row = dict(case=name, pair=task, round=n + 1, order=order, simulated=not args.live)
+                rows.append(row)
+                if not args.live:
+                    continue
+                before = _metrics(args.metrics_url, args.timeout)
+                if not before or None in before["queue"].values() or _queue_busy(before):
+                    row["excluded"] = "busy_or_missing_metrics"
+                    continue
+                ref = uuid.uuid4().hex
+                event = dict(jpeg=new, system=SYSTEM, context="Frontmost app: Workspace.", focus="other",
+                             previous=dict(jpeg=old, image_uuid=ref), upload_uuid=uuid.uuid4().hex,
+                             _pair_prefix=enabled)
+                computer_agent.warm_image(HTTP, SYSTEM, old, ref)
+                start = time.perf_counter()
+                try:
+                    command = computer_agent.commands(HTTP, event, dict(goal=goal), args.timeout)
+                except (OSError, ValueError, TypeError, KeyError, IndexError):
+                    command = ""
+                row["formal_ms"] = round(1000 * (time.perf_counter() - start), 2)
+                row["parse"] = dict(arguments_valid=bool(command), done_only=command.startswith("done "),
+                                    correct=_score_transition(task, command, target, code))
+    return rows
+
+
 def _aggregate(rows):
     summary = []
     excluded = {(r["round"], r["pair"]) for r in rows if r.get("excluded")}
@@ -317,6 +393,8 @@ def _aggregate(rows):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true", help="call the fixed 127.0.0.1:17864 service")
+    parser.add_argument("--transitions", action="store_true",
+                        help="score changed targets, readback and opposite state changes with gateway retries")
     parser.add_argument("--rounds", type=int, default=1)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--jsonl", action="store_true")
@@ -332,10 +410,10 @@ def main(argv=None):
         parser.error("--live only permits http://127.0.0.1:17864/v1/chat/completions and /metrics")
     cases = _cases()
     pairs = {}
-    for case in cases:
+    for case in ([] if args.transitions else cases):
         pairs.setdefault(case["pair"], []).append(case)
     rng = random.Random(args.seed)
-    rows = []
+    rows = _transitions(args) if args.transitions else []
     first = {name: rng.randrange(2) for name in pairs}
     for round_number in range(1, args.rounds + 1):
         for pair_name, pair_cases in pairs.items():

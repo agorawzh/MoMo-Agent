@@ -2,6 +2,29 @@
 
 ## 范围与决策
 
+### 双帧灰度更新（2026-12-20）
+
+保留首图的位置，在两图之间标明图序，在第二张图后再说明按当前画面判断进度和位置。仅影响启用双帧前缀的请求。授权、正式提交、重复保护、核验及回退路径不变。下面的初始评估记录保留了当时的结果。
+
+第一次加入状态转换题时，按 `done 加结果` 的严格要求，原布局通过 5/6，第一版前缀通过 0/6。复测发现裸 `done` 和不规范格式都会失分。OpenDive 能识别裸 `done`，不能由此推断所有失败都源于误读。保留严格判分。新提示的两轮配对回放均使用自部署 Qwen4 和生产规划解析器，耗时包含已有格式重试，不含旧图预热和 Mac 执行。
+
+| 每组各 6 对 | 点击新位置 | 最新数字 | 完成后请求核验 | 未完成继续等 | 正式规划 P50 | P95 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 首组原布局 | 5 | 6 | 5 | 6 | 573 ms | 1740 ms |
+| 首组双帧前缀 | 5 | 6 | 5 | 6 | 478 ms | 910 ms |
+| 新样本原布局 | 6 | 6 | 5 | 1 | 578 ms | 1251 ms |
+| 新样本双帧前缀 | 5 | 6 | 6 | 5 | 505 ms | 1050 ms |
+
+新样本更换了位置、颜色、数字和状态词，两个转换方向使用同一句指令。用下列命令复测，去掉 `--live` 即为离线。只检查返回的点击坐标是否落在当前目标、数字是否精确匹配、完成时是否带结果、未完成时是否给出等待指令。未调用桌面执行器，未判断总结内容和等待时长是否精确。小样本不足以保证点击可靠性。真实灰度关注 `vision_inference` 中 `phase=plan`、`pair_prefix=true` 与 `images=2`，同时核对回退、验证结果和实际动作回执。
+
+```sh
+uv run --no-project --python 3.12 --with-requirements Services/LiveVoice/requirements-replay.txt python3 -B Tests/Support/benchmark-dive-visual.py --transitions --live --rounds 6 --timeout 5
+```
+
+本地网关灰度包以 `3741c640` 为基线，只取 #65 的 `Services/LiveVoice` 差异及本次该目录的差异。未引入 #64。文件清单摘要前缀为 `440a14c1`。开关只应用于该实例上后续符合条件的 Dive 请求，AX 前缀和完成探针保持关闭。移除本次 systemd 覆盖配置并在无通话时重启可回到原版本。
+
+### 初始评估
+
 两项实验在网关独立配置，均默认关闭。保留既有单帧预热。此次不调整 vLLM、视觉完成判断、流式派发、任务语义、授权或执行次数。先验证正确性，再看从语音到动作的收益。
 
 [NaivePilot 的介绍](https://aigemscout.com/products/naivepilot)无法确认其使用 Qwen4。这里借鉴 [open-skydive 的稳定上下文顺序](https://github.com/lancelin111/open-skydive/tree/408c2edda2af1c897cdf46df2769512d479c841c/cloud/skydive_cloud)，复用现有 OpenDive 观察凭据、Freefall 控件表和 vLLM Automatic Prefix Caching。未引入新的执行器或 GPU 缓存服务。

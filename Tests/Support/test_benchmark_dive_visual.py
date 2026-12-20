@@ -72,7 +72,8 @@ class BenchmarkVisualTests(unittest.TestCase):
         self.assertTrue(old["image_url"]["url"].endswith(BENCH._jpeg(18)))
         self.assertTrue(live["image_url"]["url"].endswith(BENCH._jpeg(17)))
         self.assertNotEqual(old["uuid"], live["uuid"])
-        self.assertIn("最新", reminder["text"])
+        self.assertIn("图 2 是当前画面", reminder["text"])
+        self.assertIn("仅以第二张图判断", task["text"])
         self.assertNotIn(BENCH.TASK, wait["text"])
         self.assertIn(BENCH.TASK, task["text"])
         warm, formal = BENCH._requests(cases["ax64_prefix"], 17)
@@ -141,6 +142,25 @@ class BenchmarkVisualTests(unittest.TestCase):
         self.assertTrue(result["dry_run"])
         self.assertEqual(len(result["rows"]), 10)
         self.assertEqual(len(result["summary"]), 10)
+
+    def test_transition_scoring_rejects_the_old_target_and_old_state(self):
+        old, old_box, old_code = BENCH._board(24, "click", True)
+        new, box, code = BENCH._board(24, "click", False)
+        self.assertNotEqual(old, new)
+        def click(rect):
+            return f"click {round((rect[0]+rect[2])/2.88)},{round((rect[1]+rect[3])/1.8)}"
+        self.assertFalse(BENCH._score_transition("click", click(old_box), box, code))
+        self.assertTrue(BENCH._score_transition("click", click(box), box, code))
+        self.assertFalse(BENCH._score_transition("read", "done " + old_code, box, code))
+        self.assertFalse(BENCH._score_transition("pending", "done 已结束", box, code))
+        self.assertFalse(BENCH._score_transition("complete", "wait 500", box, code))
+        self.assertFalse(BENCH._score_transition("complete", "done", box, code))
+        output = StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(BENCH.main(["--transitions"]), 0)
+        rows = json.loads(output.getvalue())["rows"]
+        self.assertEqual(len(rows), 8)
+        self.assertTrue(all(r["simulated"] for r in rows))
 
 
 if __name__ == "__main__":

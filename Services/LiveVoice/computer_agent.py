@@ -307,7 +307,9 @@ def _vision_content(image, text, previous_image, pair_prefix, ax_prefix):
             # Keep the previous single-frame request's image in the same token
             # position. Always provide the new frame as the sole action target.
             parts.extend([previous_image, {"type": "text", "text":
-                "上一张是操作前截图，仅对照变化。下一张是操作后最新截图，坐标和动作仅以最新图为准："}])
+                "图 1 是历史画面，仅供比较。图 2 是当前画面："}])
+            text = ("以上第二张图是当前桌面。仅以第二张图判断目标是否已达成、是否需要操作及操作位置。"
+                    "第一张图只用于对照变化。\n" + text)
         else:
             parts.extend([{"type": "text", "text": "操作前截图，仅对照变化："},
                           previous_image, {"type": "text", "text": "操作后最新截图，坐标和动作仅以此图为准："}])
