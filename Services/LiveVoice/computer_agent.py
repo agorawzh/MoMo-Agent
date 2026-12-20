@@ -1038,7 +1038,10 @@ def settle_step(turn, pending_step, request, event, journal, *, late=False):
                 turn.dispatched = None
             turn.dispatch_stage = receipt.get("stage", "execution")
             acted = status == "decide" and not receipt and turn.dispatched is not False
+        focused = (acted and turn.dispatched is True
+                   and action_receipts.record_focus(turn, pending_step, event))
         journal.event("dive_action_receipt", goal=turn.operation, step_id=pending_step, late=late,
+                      auxiliary_focus=focused,
                       dispatched=turn.dispatched, stage=turn.dispatch_stage,
                       retryable=turn.retryable, lines=outcomes, reason=receipt.get("reason"))
         turn.awaiting_receipt = False
@@ -1392,6 +1395,7 @@ def run(calls, http, call, turn, context, mode, *, deadline=None, preview_app=No
                                                 if k in event})
             if (turn.operations_only and not verifying and not turn.delivery and not turn.scroll_count
                     and action_receipts.at_limit(turn)):
+                journal.event("dive_effect_limit", effect=turn.effect, limit=turn.effect_limit)
                 text = "done 已达到指定动作次数，请仅核实执行结果。"
             elif (event.get("comparison") and receipt.get("reason") == "frame_changed" and steps > 1
                     and not turn.delivery and not turn.scroll_count and not verifying):

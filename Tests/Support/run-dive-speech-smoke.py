@@ -37,7 +37,7 @@ def identifier():
 
 
 @asynccontextmanager
-async def desktop(app, *, page_down=False, accessibility=False, form=False):
+async def desktop(app, *, page_down=False, accessibility=False, form=False, search=False):
     from playwright.async_api import async_playwright
 
     app = app.resolve(strict=True)
@@ -139,7 +139,13 @@ async def desktop(app, *, page_down=False, accessibility=False, form=False):
                             raise ValueError("Outside test scope")
                         if body["command"] == "step" and not body["text"].startswith("done "):
                             expected = "press pagedown" if page_down else "press cmd+t"
-                            if form:
+                            if search and body["text"] == "press return":
+                                check = page.evaluate("""document.hasFocus() &&
+                                    document.activeElement === document.querySelector('#query') &&
+                                    document.activeElement.value === 'Cedar' && window.submits === 0""")
+                                if not asyncio.run_coroutine_threadsafe(check, loop).result(2):
+                                    raise ValueError("Search is outside the isolated fixture")
+                            elif form:
                                 if body["text"] != "wait 250" and (
                                         not field or body.get("element") != field or
                                         not (body["text"].startswith("click ") or body["text"] == "type Cedar")):
@@ -279,6 +285,64 @@ class Smoke(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await page.locator("input").first.input_value(), "Other")
             self.assertEqual(await page.locator("input").last.input_value(), "Cedar")
             self.assertEqual(await page.evaluate("window.writes"), 1)
+
+    async def test_search_continues_after_ax_focus_once(self):
+        if not options.app:
+            self.skipTest("Pass --app to exercise the real Mac")
+        async with desktop(options.app, form=True, search=True) as (browser, exchange):
+            page = browser.pages[0]
+            await page.set_content("""
+                <input id="owner" aria-label="Owner" value="Other"><input id="query" aria-label="Project"><output></output>
+                <script>
+                window.writes = window.submits = 0;
+                const input = document.querySelector('#query');
+                input.oninput = () => window.writes++;
+                input.onkeydown = e => {
+                    if (e.key !== 'Enter') return;
+                    e.preventDefault();
+                    window.submits++;
+                    document.querySelector('output').textContent = input.value;
+                };
+                </script>""")
+            await page.locator("#owner").click()
+            await page.wait_for_function("document.hasFocus() && document.activeElement.id === 'owner'")
+            await page.wait_for_timeout(600)
+            s = self.s
+            s.calls.mac.side_effect = exchange
+            loop = asyncio.get_running_loop()
+
+            async def classify(request):
+                # Inject the misleading one-click budget seen in the offline reproduction.
+                return dict(goal="查找 Cedar", stream="navigate", relation="new",
+                            literal="Cedar", effect="click", count=1)
+
+            def planner(http, event, task, timeout, **kwargs):
+                state = page.evaluate("""[document.activeElement.id, window.writes,
+                    window.submits, document.querySelector('output').textContent]""")
+                focused, writes, submits, result = asyncio.run_coroutine_threadsafe(state, loop).result(2)
+                if "Before finishing" in event["context"]:
+                    task["verified"] = writes == submits == 1 and result == "Cedar"
+                    return "done 核验结果"
+                if submits:
+                    return "done 核验结果"
+                if writes:
+                    return "press return"
+                field = freefall.named_field(event, "Project")
+                if not field:
+                    return "wait 250"
+                return f'type #{field} "Cedar"' if focused == "query" else f"focus #{field}"
+
+            s.dive.predict = classify
+            s.command_patch.target.commands.side_effect = planner
+            await s.say("查找 Cedar")
+            await s.wait_tasks("running", 1)
+            await s.journal.wait_count(lambda e: e["event"] == "call_task" and e["state"] != "running",
+                                       1, timeout=12)
+            self.assertEqual(s.tasks.goal.state, "verified", str(s.journal.events))
+            self.assertEqual(s.journal.count(lambda e: e.get("auxiliary_focus") is True), 1)
+            self.assertEqual(await page.locator("#owner").input_value(), "Other")
+            self.assertEqual(await page.evaluate("[window.writes,window.submits]"), [1, 1])
+            print("AX focus, one text input, one Enter and a verified local result")
 
     async def test_generic_planner_repeating_page_down_only_moves_once(self):
         if not options.app:

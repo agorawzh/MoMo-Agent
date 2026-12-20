@@ -64,6 +64,24 @@ def count(turn, family):
     return sum(len(ids) for (kind, _), ids in turn.early_actions.items() if kind == family)
 
 
+def record_focus(turn, step, event):
+    """Classify the effect from the Mac's acknowledgement, never from proposed coordinates."""
+    if (turn.effect_limit != 1 or event.get("element_method") != "ax_focus" or event.get("step_id") != step
+            or event.get("focus_matched") is not True or event.get("line_outcomes") != ["dispatched"]
+            or event.get("focus") not in ("search", "text_field", "text_area")):
+        return False
+    # A single AX focus is preparation. Retain its fingerprint across steer
+    # and poll so a duplicate cannot be dispatched under another frame ID.
+    for key, ids in list(turn.early_actions.items()):
+        if key[0] == "click" and step in ids:
+            ids.remove(step)
+            if not ids:
+                del turn.early_actions[key]
+            turn.early_actions.setdefault(("focus", key[1]), []).append(step)
+            return True
+    return False
+
+
 def at_limit(turn):
     return (turn.effect and not turn.until and count(turn, turn.effect) >= turn.effect_limit)
 
@@ -81,6 +99,8 @@ def reserve(turn, request, event):
         if key is None:
             continue
         family, _ = key
+        if family == "click" and ("focus", key[1]) in turn.early_actions:
+            raise DuplicateEffect("effect_consumed")
         if family == "scroll" and turn.until:
             # An open-ended search may make progress across several pages.
             # Never grant a second scroll in one batch or from stale evidence.
@@ -88,7 +108,10 @@ def reserve(turn, request, event):
                     event.get("previous") and freefall.progressed(event))):
                 raise DuplicateEffect("no_scroll_progress")
         elif family == turn.effect:
-            if count(turn, family) + sum(n for (kind, _), n in claims.items() if kind == family) >= turn.effect_limit:
+            # A focus receipt can allow planning the next *different* action.
+            # It never increases the physical click allowance of a counted task.
+            used = count(turn, family) + (count(turn, "focus") if family == "click" else 0)
+            if used + sum(n for (kind, _), n in claims.items() if kind == family) >= turn.effect_limit:
                 raise DuplicateEffect("effect_consumed")
         elif key in turn.early_actions or claims[key]:
             raise DuplicateEffect("effect_consumed")

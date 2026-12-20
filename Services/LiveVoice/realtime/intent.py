@@ -87,6 +87,7 @@ class Snapshot:
     grant_revision: str | None = None
     revision: int = 0
     prior_revision: int | None = None
+    handoff_goal: str | None = None
     history: tuple = ()
     before_eos: bool = False
     eos: bool = False
