@@ -2,6 +2,8 @@
 
 2026-12-19 · [实时通话施工方案](../plan/pipecat-live-voice.md) · [语音试用入口](pipecat-ten-audio.md)
 
+2026-12-20 更新。文字旁路已改由网关直接转发到 H800，见 [JEV 网关直连及回退](dive-p0-continuity.md)。以下 Mac 中转与旧端口为实验记录。
+
 ## H800 旁路复测（2026-12-19 中午）
 
 Mac 经一段 SSH 转发访问 H800 的独立回环实例，模型为 `perplexity-ai/pplx-decider-v1.2`，使用官方参考实现与 bfloat16。此次测试没有改动原 CPU 服务、线上网关路由或通话开关。下文“首次联调”中的端口与耗时保留作历史记录。
