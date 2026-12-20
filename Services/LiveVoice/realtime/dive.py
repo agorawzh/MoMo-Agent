@@ -104,6 +104,12 @@ class Dive:
             return goal.summary()
         return ""
 
+    def pending_for(self, snapshot, revision):
+        if (self.pending and self.pending_revision == revision and snapshot.prior == self.pending[-160:]
+                and time.monotonic() - self.pending_since < 30):
+            return self.pending
+        return ""
+
     def content_action(self, snapshot, goal):
         """Interpret data only after Qwen, without letting a draft own the call."""
         decision = snapshot.plan or {}
@@ -313,7 +319,7 @@ class Dive:
             # These decisions have no validated goal field.
             decision = {**decision, "goal": snapshot.text}
         count = decision.get("count", 1)
-        if type(count) is not int or not 1 <= count <= 5:
+        if type(count) is not int or count < 1:
             return None
         if delivery.get("deliver") and not re.search(r"发给|发送|发一?条|发消息", snapshot.text):
             return None
@@ -327,27 +333,32 @@ class Dive:
         app = None
         source = decision.get("source")
         literal = decision.get("literal")
-        exact_edit = source == "literal" and decision.get("stream") == "edit" and not delivery
+        edit = decision.get("stream") == "edit" and not delivery
+        exact_edit = edit and source in (None, "literal")
         field = decision.get("field")
+        pending = self.pending_for(snapshot, decision["_grant"])
         if "field" in decision:
-            # A field value is data, never a new plan or a continuation of a send.
-            # Both the label and the value must have independent spoken evidence.
+            # A pending question can supply a label, never an old value or send.
+            # Keep the two spans separate even when the value contains the label.
             if (not snapshot.final or not exact_edit or action not in ("computer", "steer")
                     or any(k in decision for k in ("recipient", "message", "deliver", "open_app"))
                     or not isinstance(field, str) or not 1 <= len(field.strip()) <= 80
                     or not isinstance(literal, str) or not literal or literal != literal.strip()
-                    or literal not in snapshot.text or field not in snapshot.text.replace(literal, "", 1)
+                    or literal not in snapshot.text
                     or any(ord(ch) < 32 for ch in field + literal) or "\\" in literal
                     or len(("type " + literal).encode()) > 4096):
                 snapshot.outcome = "unconfirmed_field"
                 return None
-            return dict(text=snapshot.text, revision=decision["_grant"], action="computer", app=None,
-                        delivery={}, field=field, body=literal, source="quoted", count=1)
-        evidence = snapshot.text
-        if self.pending and self.pending_revision == decision["_grant"] and snapshot.prior == self.pending[-160:]:
-            evidence = self.pending + evidence
+            request = snapshot.text
+            if field not in request.replace(literal, "", 1):
+                if field not in pending:
+                    snapshot.outcome = "unconfirmed_field"
+                    return None
+                request = pending + "\n" + request
+            return dict(text=request, revision=decision["_grant"], action="computer", app=None,
+                        delivery={}, field=field, literal=literal, source="literal", count=1)
         if exact_edit and (not isinstance(literal, str) or not literal.strip()
-                           or any(ord(c) < 32 for c in literal) or literal not in evidence):
+                           or any(ord(c) < 32 for c in literal) or literal not in snapshot.text):
             return None
         if not snapshot.final:
             mode = decision.get("stream", "navigate" if action in ("up", "down", "find") else None)
@@ -376,12 +387,15 @@ class Dive:
                 and len(until.strip()) >= 3 and until in snapshot.text
                 and re.search(r"直到|直至|找到|翻到.*为止|\buntil\b", until, re.I)):
             until = ""
-        digits = str(count) + "零一二三四五"[count] + ("两" if count == 2 else "")
-        if count > 1 and (delivery or until):
-            return None
-        if count > 1 and not re.search(
-                rf"(?<![\d十百千万])[{digits}]\s*(?:次|页|遍|下|格|行|步|times|pages)", snapshot.text, re.I):
-            return None
+        if count > 1:
+            # The user supplies the count. Never infer repetitions from a
+            # larger number, a scroll distance, or an external delivery.
+            numbers = {"一": 1, "两": 2, "二": 2, "三": 3, "四": 4, "五": 5,
+                       "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+            spoken = re.findall(r"(?<![\d.零一二两三四五六七八九十百千万-])(\d+|[一二两三四五六七八九十])"
+                                r"\s*(?:次|页|遍|下|格|行|步|times|pages)", snapshot.text, re.I)
+            if delivery or until or not any((int(n) if n.isdecimal() else numbers[n]) == count for n in spoken):
+                return None
         switch = decision.get("switch_target")
         navigation = (decision.get("stream") == "navigate" and action in ("computer", "steer")
                       and not delivery and source in (None, "literal") and effect not in ("type", "press", "drag"))
@@ -393,6 +407,28 @@ class Dive:
                     clipboard=decision.get("_clipboard") if not delivery else None,
                     literal=literal if exact_edit else None,
                     app=app, stream=stream, delivery=delivery, action=action, count=count)
+
+    def resolve_follow_up(self, snapshot, plan, choice, last_revision, not_dispatched):
+        """Classify a reference when there is no running tool to steer."""
+        pending = self.pending_for(snapshot, plan["revision"]) and not plan["delivery"]
+        navigation = plan.get("navigation") and not plan.get("until")
+        if not pending:
+            if last_revision is not None and last_revision != plan["revision"]:
+                snapshot.outcome = "grant_changed"
+                return None
+            if snapshot.final and navigation and (plan["independent"] or not_dispatched):
+                # Start from the user's new request and a fresh observation.
+                # Never replay a model-combined predecessor or its clipboard.
+                plan.update(text=snapshot.text, clipboard=None)
+            elif not plan.get("field"):
+                if choice == "APPEND":
+                    return choice
+                if not navigation or (snapshot.final and snapshot.plan.get("literal")):
+                    snapshot.outcome = "missing_active_goal"
+                    return None
+        if plan["action"] == "steer":
+            plan["action"] = "computer"
+        return "START"
 
     @staticmethod
     def can_continue(goal, snapshot, plan):
@@ -518,7 +554,6 @@ class Dive:
             turn.activated = activated
             turn.dictation = plan.get("body")
             turn.field_name = plan.get("field")
-            turn.stalled_batches = goal.stalled_batches
             turn.interrupted_command = goal.interrupted_command
             if not turn.until and plan["action"] in ("up", "down"):
                 turn.scroll_direction = plan["action"]
@@ -548,7 +583,6 @@ class Dive:
                     raise
             finally:
                 goal.invalidate = None
-            goal.stalled_batches = turn.stalled_batches
             activated = turn.activated
             if goal.plan is not plan and turn.cancelled.is_set():
                 await self.settle_revision(turn, goal.deadline)

@@ -10,6 +10,7 @@ from urllib.error import HTTPError
 import callback
 import computer_agent
 import desktop_loop
+import desktop_targets
 import mac_bridge
 from PIL import Image
 
@@ -114,25 +115,25 @@ class ComputerAgentTests(unittest.TestCase):
         def field(title, n):
             return dict(n=n, role="AXTextField", title=title, x=10, y=n*60, w=180, h=30)
         turn = desktop_loop.Turn("op", live=True, operations_only=True, field_name="Project",
-                                 content_source="quoted", dictation="Cedar", goal="Set Project")
+                                 content_source="literal", literal="Cedar", goal="Set Project")
         table = dict(table="a", frame_seq=0, frame=[1000, 1000], focused=1,
                      elements=[field("Owner", 1), field("Project", 2)])
         event = dict(status="decide", frame="a", focus="text_field", ax=table, has_selection=False,
                      jpeg="image", context="screen")
-        self.assertEqual(computer_agent.dictation_step(None, event, turn, 3), "focus #2")
+        self.assertEqual(computer_agent.field_step(None, event, turn, 3), "focus #2")
         table.update(focused=2)
         with self.assertRaises(computer_agent.TaskBlocked):
-            computer_agent.dictation_step(None, event, turn, 3)
+            computer_agent.field_step(None, event, turn, 3)
         event.update(focus_matched=True)
         table["elements"].append(field("Project", 3))
         with self.assertRaises(computer_agent.TaskBlocked):
-            computer_agent.dictation_step(None, event, turn, 3)
+            computer_agent.field_step(None, event, turn, 3)
         table["elements"].pop()
         with patch("computer_agent.model", return_value=self.editor_reply("Existing")):
             with self.assertRaises(computer_agent.TaskBlocked):
-                computer_agent.dictation_step(None, event, turn, 3)
+                computer_agent.field_step(None, event, turn, 3)
         with patch("computer_agent.model", return_value=self.editor_reply("Cedar")):
-            self.assertTrue(computer_agent.dictation_step(None, event, turn, 3).startswith("done "))
+            self.assertTrue(computer_agent.field_step(None, event, turn, 3).startswith("done "))
         self.assertFalse(turn.verified)
 
     def test_quoted_value_in_a_form_is_data_only_and_requires_current_binding(self):
@@ -145,7 +146,46 @@ class ComputerAgentTests(unittest.TestCase):
         event["ax"]["focused"] = 14
         with patch("computer_agent.model", return_value=self.editor_reply("")):
             self.assertEqual(computer_agent.dictation_step(None, event, turn, 2), "type 打开 Safari。")
-        self.assertTrue(turn.wrote_body)
+        self.assertFalse(turn.wrote_body)  # Planning an insert is not a Mac receipt.
+
+    def test_named_field_rebinds_once_then_inserts_only_after_confirmed_focus(self):
+        def view(token, n, focused=False, **kw):
+            field = dict(n=n, role="AXTextField", title="Project", x=80, y=80, w=200, h=32)
+            return dict(status="decide", frame=token, context="form", focus="text_field",
+                        jpeg="image", has_selection=False, ax=dict(table=token, frame_seq=1,
+                        frame=[1000, 1000], focused=n if focused else 0, elements=[field]), **kw)
+
+        for recover in (False, True):
+            turn = desktop_loop.Turn("op", live=True, operations_only=True, field_name="Project",
+                                     literal="Cedar", goal="Set Project")
+            turn.ready.set()
+            steps = []
+            def exchange(path, body):
+                if body["command"] == "start":
+                    return view("a", 1)
+                if body["command"] == "interrupt":
+                    return dict(status="cancelled")
+                steps.append(body)
+                if len(steps) == 1 or not recover:
+                    return view(str(len(steps)), 2, rejected_before_execution=True, dispatched=False,
+                                reason="binding_changed", stage="preflight", retryable=True, step_id=body["step_id"])
+                if len(steps) < 4:
+                    self.assertFalse(turn.wrote_body)
+                    return view(str(len(steps)), 3, True, dispatched=True, step_id=body["step_id"],
+                                focus_matched=True, line_outcomes=["dispatched"],
+                                element_method="ax_focus" if len(steps) == 2 else "ax_insert")
+                self.assertTrue(turn.wrote_body)
+                if len(steps) == 4:
+                    return dict(status="decide", frame="verify", context="Before finishing", jpeg="v")
+                return dict(status="finished")
+
+            self.calls.mac.side_effect = exchange
+            with patch("computer_agent.model", side_effect=[self.editor_reply(""), self.editor_reply("Cedar")]):
+                list(computer_agent.run(self.calls, None, self.call, turn, {}, "start"))
+            self.assertEqual([(s["text"], s.get("element")) for s in steps[:2]],
+                             [("click 180,96", 1), ("click 130,96", 2)])
+            self.assertEqual([s["element"] for s in steps if s["text"].startswith("type ")], [3] if recover else [])
+            self.assertEqual(turn.verified, recover)
 
     def test_focus_then_rebind_new_frame_before_exactly_one_edit(self):
         turn = desktop_loop.Turn("op", live=True, operations_only=True, dictation="测试", goal="已选文档")
@@ -323,15 +363,15 @@ class ComputerAgentTests(unittest.TestCase):
         pieces = {"a2": "白兵", "a3": "", "a4": ""}
         targets = {"pieces": pieces, "board": {"turn": "white"}, "points": points}
         task = {"goal": "把第一排第一个小兵往前走两个。"}
-        self.assertEqual(computer_agent.pawn_command(targets, task), "drag 100,700 100,500")
-        self.assertEqual(computer_agent.pawn_command(targets, task), "wait 500")
+        self.assertEqual(desktop_targets.pawn_command(targets, task), "drag 100,700 100,500")
+        self.assertEqual(desktop_targets.pawn_command(targets, task), "wait 500")
         with self.assertRaises(computer_agent.TaskBlocked):
-            computer_agent.pawn_command(targets, task)
+            desktop_targets.pawn_command(targets, task)
         pieces.update(a2="", a4="白兵")
-        self.assertTrue(computer_agent.pawn_command(targets, task).startswith("done "))
+        self.assertTrue(desktop_targets.pawn_command(targets, task).startswith("done "))
         self.assertTrue(task["verified"])
         with self.assertRaises(computer_agent.TaskBlocked):
-            computer_agent.pawn_command(targets, {"goal": "把第一排小兵往前移一步。"})
+            desktop_targets.pawn_command(targets, {"goal": "把第一排小兵往前移一步。"})
 
     @patch("computer_agent.model")
     def test_delivery_uses_freefall_field_then_types_only_after_focus(self, model):
@@ -423,11 +463,11 @@ class ComputerAgentTests(unittest.TestCase):
     def test_contact_search_rechecks_focus_before_typing(self):
         event = dict(context="Frontmost app: 企业微信.", focus="text_area")
         goal = "在企业微信中搜索联系人小陈"
-        self.assertEqual(computer_agent.correct_contact_focus("type 小陈", goal, event, []), "press cmd+f")
+        self.assertEqual(desktop_targets.correct_contact_focus("type 小陈", goal, event, []), "press cmd+f")
         with self.assertRaises(computer_agent.TaskBlocked):
-            computer_agent.correct_contact_focus("type 小陈", goal, event, ["press cmd+f"])
+            desktop_targets.correct_contact_focus("type 小陈", goal, event, ["press cmd+f"])
         event["focus"] = "search"
-        self.assertEqual(computer_agent.correct_contact_focus("type 小陈", goal, event, ["press cmd+f"]), "type 小陈")
+        self.assertEqual(desktop_targets.correct_contact_focus("type 小陈", goal, event, ["press cmd+f"]), "type 小陈")
 
     @patch("computer_agent.model")
     def test_warm_and_first_decision_share_the_tool_prefix_and_retry_evicted_image(self, model):

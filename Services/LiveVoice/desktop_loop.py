@@ -10,6 +10,10 @@ import time
 from review_tool import model
 
 
+class TaskBlocked(Exception):
+    """A known obstacle the caller can resolve without replaying the task."""
+
+
 @dataclass(frozen=True)
 class ContactCandidate:
     revision: str
@@ -98,7 +102,6 @@ class Turn:
     field_name: str | None = None
     literal: str | None = None
     activated: str | None = None
-    stalled_batches: int = 0
     stop_reason: str = ""
     interrupted_command: str = ""
     input_sent: bool = False

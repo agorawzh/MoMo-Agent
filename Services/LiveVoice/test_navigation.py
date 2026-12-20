@@ -7,12 +7,11 @@ import uuid
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-import computer_agent
 
 if find_spec("pipecat") is None:
     raise unittest.SkipTest("Install requirements-replay.txt to run Pipecat tests")
 
-from realtime.navigation import Navigation, URL
+from realtime.navigation import Navigation, URL, bilibili_page
 
 
 def frame(app="Safari", *, verify=False, **fields):
@@ -31,7 +30,7 @@ class NavigationTests(unittest.IsolatedAsyncioTestCase):
         self.calls = Mock()
         self.snapshot = SimpleNamespace(origin=(1, 1), id=str(uuid.uuid4()))
         self.navigation = Navigation(self.calls, None, "call", self.snapshot)
-        classifier = patch("computer_agent.bilibili_page")
+        classifier = patch("realtime.navigation.bilibili_page")
         self.page = classifier.start()
         self.addCleanup(classifier.stop)
 
@@ -163,5 +162,5 @@ class VerificationTests(unittest.TestCase):
             ("url https://example.org", False, "unverified"),
         ]:
             model.return_value = {"content": json.dumps(dict(state=state, verified=verified))}
-            self.assertEqual(computer_agent.bilibili_page(None, "jpeg"), expected)
+            self.assertEqual(bilibili_page(None, "jpeg"), expected)
             self.assertNotIn("tools", model.call_args.kwargs)
