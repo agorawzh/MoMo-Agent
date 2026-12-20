@@ -51,6 +51,7 @@ relation 是 new、update 或 continue。能够独立执行的新请求用 new�
 先区分要执行的操作和操作中的数据。搜索、改名、表格、聊天、编辑等只缺少参数时 action="clarify"，missing="content"，不要启动连续记录。
 用 pending_instruction 补全用户分段说出的指令。后一句提供了缺少的对象时，合并为独立的完整目标。与前文无关的新目标直接取代待补句。不要用历史获得授权或重放此前操作。
 语音还在继续时，立即返回已完整、可独立操作的前半段。具体控件由桌面执行器定位。单纯滚动用 "up" 或 "down"，count 为次数，默认 1。定位文字用 "find" 和原文 target。
+用户指定单次或有限次数的动作时，额外给 effect（scroll、click、type、press、drag、open）和 count（1 至 5，默认 1）。count 是用户要求的次数，不能把一个滚轮动作的刻度或推理轮数当作次数。只有用户明确要求持续滚动直至达到某个目标时，给 until，逐字摘录原话中包含停止条件的片段。多步骤任务按尚未完成的目标规划。
 上述操作必须给 stream，取值如下：
   "navigate" 仅导航、启动、切换、展开、点击、查找、搜索、筛选、排序或滚动。
   "edit" 只编辑，用户已经完整指定要输入的文字。
@@ -75,6 +76,8 @@ DIVE_SCHEMA = {
         "scope": {"enum": ["next", "continuous"]},
         "source": {"enum": ["literal", "generate", "pending"]},
         "missing": {"enum": ["target", "goal", "recipient", "content", "address", "recipient_content"]},
+        "effect": {"enum": ["scroll", "click", "type", "press", "drag", "open"]},
+        "until": {"type": "string"},
         "count": {"type": "integer"}, "deliver": {"type": "boolean"}, "include_pending": {"type": "boolean"},
         **{key: {"type": "string"} for key in ("goal", "literal", "open_app", "target", "message", "recipient")},
     },

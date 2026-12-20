@@ -53,7 +53,8 @@ class ComputerAgentTests(unittest.TestCase):
     def test_run_never_replays_input_when_rejection_evidence_conflicts(self):
         allowed = dict(stage="preflight", reason="focus_changed", retryable=True, dispatched=False)
         for proof, count in [
-            ({}, 2), (allowed, 2), (dict(allowed, reason="authorization", retryable=False), 1),
+            # A legacy rejection bit without dispatch evidence cannot release input.
+            ({}, 1), (allowed, 2), (dict(allowed, reason="authorization", retryable=False), 1),
             (dict(allowed, reason="outcome_unknown", stage="execution", dispatched=True), 1),
             (dict(allowed, retryable=False), 1), (dict(allowed, dispatched=True), 1),
         ]:

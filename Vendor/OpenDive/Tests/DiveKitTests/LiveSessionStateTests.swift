@@ -2,6 +2,18 @@ import XCTest
 @testable import DiveKit
 
 final class LiveSessionStateTests: XCTestCase {
+    func testReceiptPreservesEarlierDispatchAndOmitsCommandBodies() {
+        var batch = BatchResult()
+        batch.results = [
+            .init(line: "type private text", ok: true, note: nil),
+            .init(line: "press return", ok: false, note: "focus changed"),
+            .init(line: "click 100,200", ok: false, note: "skipped"),
+        ]
+        XCTAssertEqual(batch.outcomes, ["dispatched", "unknown", "skipped"])
+        batch.results = [.init(line: "done check", ok: true, note: nil)]
+        XCTAssertEqual(batch.outcomes, ["observe"])
+    }
+
     func testStepBudgetExtendsOnlyForSuccessfulActionsWithNewEvidence() {
         let bounds = CGRect(x: 0, y: 0, width: 100, height: 100)
         func frame(_ n: Int) -> Frame {

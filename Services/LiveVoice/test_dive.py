@@ -524,8 +524,8 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
             old = self.tasks.goal
             await old.worker
         self.assertEqual(old.receipt.reason, "repeat")
-        self.assertEqual(self.commands(), ["start", "step", "step", "interrupt"])
-        self.assertEqual(old.stalled_batches, 2)
+        self.assertEqual(self.commands(), ["start", "step", "interrupt"])
+        self.assertEqual(old.stalled_batches, 1)
         with patch("computer_agent.model", return_value=dict(content='{"ready":true}')), \
              patch("computer_agent.commands", return_value="open Browser"):
             await self.say("在这个页面找纪录片", "APPEND", "computer", 2, relation="continue", goal="在当前页面找纪录片")
@@ -533,7 +533,7 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(old.id, self.tasks.goal.id)
         self.assertEqual(old.task_id, self.tasks.goal.task_id)
         self.assertEqual(old.deadline, self.tasks.goal.deadline)
-        self.assertEqual(self.commands(), ["start", "step", "step", "interrupt", "start", "interrupt"])
+        self.assertEqual(self.commands(), ["start", "step", "interrupt", "start", "interrupt"])
         self.assertEqual(sum(c.args[0] == "/desktop/observe" for c in self.calls.mac.call_args_list), 1)
 
     async def test_unknown_or_expired_operation_cannot_restart_on_append(self):

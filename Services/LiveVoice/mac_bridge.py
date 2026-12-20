@@ -316,6 +316,10 @@ def computer_step(data, call, body):
     frame = str(uuid.UUID(body["frame"])) if command == "step" else ""
     observation = body.get("observation", "") if command == "start" and scope.get("live_steering") else ""
     reference = {}
+    if "step_id" in body:
+        if command != "step" or not isinstance(body["step_id"], str):
+            return {"status": "stale"}
+        reference["step_id"] = str(uuid.UUID(body["step_id"]))
     if "stream_action" in body:
         method = body["stream_action"]
         if (command != "step" or not scope.get("stream_actions") or "paste_result" in body

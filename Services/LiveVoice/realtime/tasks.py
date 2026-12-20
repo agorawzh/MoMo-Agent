@@ -1,5 +1,6 @@
 """Per-call task state. All transitions run on the Pipecat event loop."""
 import asyncio
+import hashlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
 import time
@@ -23,6 +24,15 @@ class Receipt:
     state: str
     message: str
     reason: str = ""
+    stage: str | None = None
+    dispatched: bool | None = None
+    step_id: str | None = None
+    retryable: bool = False
+
+    def evidence(self):
+        """Machine fields safe for both the Pipecat callback and the next decision."""
+        return dict(reason=self.reason, stage=self.stage, dispatched=self.dispatched,
+                    step_id=self.step_id, retryable=self.retryable)
 
 
 @dataclass
@@ -90,7 +100,7 @@ class CallTasks(FrameProcessor):
         self.retiring = set()
         # Local to this call and grant. Pipecat call IDs change across turns.
         self.uncertain = set()
-        self.early_actions = set()
+        self.early_actions = {}
         self.waiting = None
         self.waiting_timer = None
         self.consuming = None
@@ -181,7 +191,7 @@ class CallTasks(FrameProcessor):
         self.scope = (turn, epoch)
         # Each speech epoch shares one receipt set across ASR revisions,
         # desktop steers and a completed prefix followed by a new tool call.
-        self.early_actions = set()
+        self.early_actions = {}
         self.final_seen = False
         self.latest = self.proposal = None
         self.reported = self.sealed = self.related = False
@@ -236,6 +246,9 @@ class CallTasks(FrameProcessor):
     def record(self, goal):
         self.journal.event("call_task", goal=goal.id, task_id=goal.task_id, revision=goal.revision,
                            reason=goal.receipt.reason if goal.receipt else None,
+                           step_id=goal.receipt.step_id if goal.receipt else None,
+                           stage=goal.receipt.stage if goal.receipt else None,
+                           dispatched=goal.receipt.dispatched if goal.receipt else None,
                            turn=goal.origin[0], speech_epoch=goal.origin[1], state=goal.state)
 
     async def revalidate(self, snapshot):
@@ -384,7 +397,11 @@ class CallTasks(FrameProcessor):
             if self.operation_keys(plan, snapshot.text) & self.uncertain:
                 snapshot.outcome = "outcome_unknown"
                 if goal and goal.provisional:
-                    self.stop("unconfirmed")
+                    if snapshot.final and goal.origin == self.scope and goal.state != "running":
+                        # Retire the provisional window without granting another action.
+                        goal.plan["stream"] = None
+                    else:
+                        self.stop("unconfirmed")
                 return False
             if goal and goal.provisional:
                 stream = goal.provisional
@@ -401,6 +418,7 @@ class CallTasks(FrameProcessor):
                 if (stream.scope == self.scope and (same_target or same_speech)
                         and (not stream.literal or stream.literal in snapshot.text)
                         and goal.plan["count"] == plan.get("count") and not plan["delivery"]
+                        and goal.plan.get("until") == plan.get("until")
                         and (goal.plan["action"] == plan["action"]
                              or {goal.plan["action"], plan["action"]} == {"computer", "steer"})
                         and (snapshot.final or (stream.literal == plan["stream"].literal
@@ -490,6 +508,10 @@ class CallTasks(FrameProcessor):
                 if not changed:
                     goal.revision += 1
                 changed = True
+                # A steer can enter through a new speech epoch while an earlier
+                # desktop exchange is still returning. Retain its reservations.
+                if self.dive:
+                    plan["early_actions"] = goal.plan["early_actions"]
                 goal.plan = plan
                 if goal.invalidate:
                     goal.invalidate()
@@ -555,6 +577,10 @@ class CallTasks(FrameProcessor):
     @staticmethod
     def operation_keys(plan, speech):
         text = plan["text"].split("\n本轮原话：", 1)[0].removeprefix("任务：")
+        if plan.get("body"):
+            # A generic commit utterance does not identify the material written.
+            body = hashlib.sha256(plan["body"].encode()).hexdigest()
+            return {(plan["revision"], text, body)}
         return {(plan["revision"], key) for phrase in (text, speech)
                 if (key := phrase.strip(" ，。！？,.!?").casefold())}
 
@@ -565,8 +591,10 @@ class CallTasks(FrameProcessor):
             goal.receipt = receipt
             goal.state = receipt.state
             if self.dive:
-                if receipt.reason in ("outcome_unknown", "unknown", "contact_lost", "deadline",
-                                      "function_call_timed_out", "function_call_failed"):
+                if (receipt.reason in ("outcome_unknown", "unknown", "contact_lost", "deadline",
+                                       "function_call_timed_out", "function_call_failed")
+                        or (receipt.state in ("unverified", "failed", "interrupted")
+                            and (receipt.dispatched is not False or goal.plan.get("early_actions")))):
                     self.uncertain.update(self.operation_keys(goal.plan, goal.request))
                     for speech in goal.updates.values():
                         self.uncertain.update(self.operation_keys(goal.plan, speech))

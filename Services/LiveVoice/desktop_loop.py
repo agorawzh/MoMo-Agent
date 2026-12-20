@@ -1,5 +1,7 @@
 """Qwen adapter for the OpenDive observation/action/verification loop in a live call."""
 from dataclasses import dataclass, field
+from collections.abc import Callable
+from concurrent.futures import Future
 import json
 import re
 import threading
@@ -77,7 +79,18 @@ class Turn:
     editor_before: str = ""
     operations_only: bool = False
     stream: StreamWindow | None = None
-    early_actions: set[tuple[str, str]] = field(default_factory=set)
+    # Reservations live for the whole spoken request, across plan revisions.
+    early_actions: dict = field(default_factory=dict)
+    effect: str | None = None
+    effect_limit: int = 1
+    until: str = ""
+    step_id: str | None = None
+    dispatch_stage: str | None = None
+    dispatched: bool | None = None
+    retryable: bool = False
+    awaiting_receipt: bool = False
+    check_effect: Callable[[str, dict], Future] | None = None
+    verify_early: bool = False
     pending_action: tuple[str, str] | None = None
     content_source: str | None = None
     literal: str | None = None

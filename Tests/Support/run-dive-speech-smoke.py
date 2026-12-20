@@ -32,7 +32,7 @@ def identifier():
 
 
 @asynccontextmanager
-async def desktop(app):
+async def desktop(app, *, page_down=False):
     from playwright.async_api import async_playwright
 
     app = app.resolve(strict=True)
@@ -62,7 +62,7 @@ async def desktop(app):
 
         try:
             subprocess.run(["open", "-g", "-n", str(app), "--args", "--data-dir", str(data),
-                            "--repository", temp], check=True)
+                            "--repository", temp, "-ApplePersistenceIgnoreState", "YES"], check=True)
             async with asyncio.timeout(15):
                 while not Path(socket_path(data)).exists():
                     await asyncio.sleep(.1)
@@ -74,6 +74,13 @@ async def desktop(app):
                 try:
                     page = chrome.pages[0]
                     await page.goto("data:text/html,<title>Dive smoke</title><button>MoMo Agent</button>")
+                    if page_down:
+                        await page.evaluate("""() => {
+                          document.body.style.height = "8000px";
+                          document.body.style.background = "linear-gradient(white, darkblue)";
+                          window.pageKeys = 0;
+                          window.onkeydown = e => { if (e.key === 'PageDown') window.pageKeys++; };
+                        }""")
                     await page.bring_to_front()
                     await page.locator("button").click()
                     await asyncio.sleep(.6)
@@ -83,7 +90,7 @@ async def desktop(app):
                     await phone("preview_display")
                     grant = await phone("allow_computer_direct")
                     if grant["status"] != "shared_direct":
-                        raise RuntimeError("Test build needs the existing screen and AX grants")
+                        raise RuntimeError(f"Test desktop grant failed ({grant['status']})")
                     loop = asyncio.get_running_loop()
 
                     def exchange(path, body):
@@ -94,7 +101,8 @@ async def desktop(app):
                         if path != "/desktop/computer" or body.get("revision") != revision:
                             raise ValueError("Outside test scope")
                         if body["command"] == "step" and not body["text"].startswith("done "):
-                            if body["text"] != "press cmd+t" or body.get("stream_action") != "navigate":
+                            expected = "press pagedown" if page_down else "press cmd+t"
+                            if body["text"] != expected or (not page_down and body.get("stream_action") != "navigate"):
                                 raise ValueError("Unexpected fixture action")
                             focused = asyncio.run_coroutine_threadsafe(page.evaluate("document.hasFocus()"), loop)
                             if not focused.result(2):
@@ -158,6 +166,36 @@ class Smoke(unittest.IsolatedAsyncioTestCase):
         self.assertIn("日历", starts[0]["text"])
         self.assertNotIn("Safari", starts[0]["text"])
 
+    async def test_generic_planner_repeating_page_down_only_moves_once(self):
+        if not options.app:
+            self.skipTest("Pass --app to exercise the real Mac")
+        async with desktop(options.app, page_down=True) as (browser, exchange):
+            s = self.s
+            page = browser.pages[0]
+            s.calls.mac.side_effect = exchange
+            # Force the generic route that used to bypass the scroll counter.
+            async def classify(request):
+                return dict(action="computer", goal="向下翻一页", relation="new", stream="navigate")
+            s.dive.predict = classify
+            loop = asyncio.get_running_loop()
+
+            def planner(http, event, task, timeout, **kwargs):
+                if "Before finishing" in event["context"]:
+                    check = page.evaluate("window.pageKeys === 1 && window.scrollY > 0")
+                    task["verified"] = asyncio.run_coroutine_threadsafe(check, loop).result(2)
+                    return "done 检查翻页"
+                return "press pagedown"
+
+            s.command_patch.target.commands.side_effect = planner
+            await s.say("向下翻一页")
+            await s.journal.wait_count(lambda e: e["event"] == "call_task" and e["state"] == "verified",
+                                       1, timeout=12)
+            self.assertEqual(await page.evaluate("window.pageKeys"), 1)
+            self.assertGreater(await page.evaluate("window.scrollY"), 0)
+            self.assertEqual(s.journal.count(lambda e: e["event"] == "dive_repeat_blocked"), 1)
+            self.assertEqual(s.journal.count(lambda e: e["event"] == "dive_action_receipt"), 1)
+            print("Generic repeated PageDown produced one key event and a verified page movement")
+
     async def test_new_tab_before_eos(self):
         if not options.app:
             self.skipTest("Pass --app to exercise the real Mac")
@@ -187,6 +225,11 @@ class Smoke(unittest.IsolatedAsyncioTestCase):
             await s.wait_final_processed(1)
             await s.wait_tasks("verified", 1)
             self.assertEqual(len(browser.pages), 2)
+            receipts = [e for e in s.journal.events if e["event"] == "dive_action_receipt"]
+            self.assertEqual(len(receipts), 1)
+            self.assertEqual(receipts[0]["lines"], ["dispatched"])
+            self.assertTrue(receipts[0]["dispatched"])
+            self.assertEqual(s.tasks.goal.receipt.step_id, receipts[0]["step_id"])
             self.assertEqual(s.journal.count(lambda r: r["event"] == "dive_stream_step" and
                                             r["action"] == "navigate"), 1)
             print(f"Chrome opened exactly one new tab before final and EOS in {elapsed} ms")

@@ -18,6 +18,15 @@ public struct BatchResult: Sendable {
     // Explicit waits at the end of a batch already give the UI time to update.
     var lastActionAt: TimeInterval?
     public var displayPreview: CGDirectDisplayID?
+    // An execution error alone cannot establish that no input was posted.
+    var outcomes: [String] {
+        results.map { result in
+            if !result.ok { return result.note == "skipped" ? "skipped" : "unknown" }
+            guard case .success(let command)? = CommandParser.parse(result.line) else { return "unknown" }
+            return command.touchesDesktop ? "dispatched" : "observe"
+        }
+    }
+
     public var failed: Bool { results.contains { !$0.ok } }
     public var report: String { results.map(\.description).joined(separator: "\n") }
 }

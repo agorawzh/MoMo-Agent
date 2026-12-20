@@ -74,6 +74,11 @@ class TenEngine:
             if dive_enabled or url:
                 intent = IntentShadow(http, url, self.calls.journal(call_id))
                 dive = Dive(self.calls, HTTP, call_id) if dive_enabled else None
+                probe_mode = self.calls.env.get("MOMO_DIVE_STEP_DONE", "off")
+                if dive and url and probe_mode in ("shadow", "verify"):
+                    from .step_done import step_done
+                    dive.step_done = lambda goal, event: step_done(http, url, goal, event)
+                    dive.verify_early = probe_mode == "verify"
                 tasks = CallTasks(intent, Dive.resolve, dive.execute if dive else None, dive=dive)
             pipeline = VoicePipeline(http, ws, self.config, rtc["uid"], None if dive_enabled else context,
                                      tasks=tasks)

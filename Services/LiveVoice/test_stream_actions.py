@@ -38,6 +38,14 @@ class StreamBridgeTests(unittest.TestCase):
             self.assertEqual(mac_bridge.computer_step(None, "call", self.request)["status"], "stale")
         self.native.assert_not_called()
 
+    def test_step_identity_is_forwarded_separately_from_frame(self):
+        step = str(uuid.uuid4())
+        with patch("mac_bridge.installed_app", return_value="Example"):
+            mac_bridge.computer_step(None, "call", dict(self.request, step_id=step))
+        self.assertEqual(self.native.call_args.kwargs["step_id"], step)
+        self.assertEqual(self.native.call_args.kwargs["frame"], self.request["frame"])
+        self.assertNotEqual(step, self.request["frame"])
+
     def test_app_requires_installed_match_and_matching_revision(self):
         with patch("mac_bridge.installed_app", return_value=None):
             self.assertEqual(mac_bridge.computer_step(None, "call", self.request)["status"], "requires_final")
