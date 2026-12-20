@@ -3,8 +3,10 @@ import argparse
 import asyncio
 from contextlib import AsyncExitStack
 import json
+import math
 import os
 from pathlib import Path
+import random
 from statistics import median
 import sys
 import time
@@ -110,6 +112,29 @@ def reuse_navigation(s):
     s.intent.interpret = predict
 
 
+JEV_MODES = ("off", "legacy", "parallel-bare", "parallel")
+
+
+def jev_metrics(events):
+    """Match only current, independently measured decisions. Do not pair cached promotions."""
+    key = lambda e: (e["turn"], e["speech_epoch"], e["revision"], e["final"])
+    qwen = {key(e): e for e in events if e["event"] == "intent_shadow" and
+            e["source"] == "qwen" and not e["stale"]}
+    probes = [e for e in events if e["event"] == "jev_shadow"]
+    fresh = [e for e in probes if not e["stale"] and not e["error"]]
+    valid = [e for e in fresh if key(e) in qwen]
+    return dict(requests=sum(e["choice"] != "skipped" for e in probes),
+                skipped=sum(e["choice"] == "skipped" for e in probes),
+                stale=sum(e["stale"] and e["choice"] != "skipped" for e in probes),
+                errors=sum(bool(e["error"]) for e in probes), fresh=len(fresh),
+                probes=probes,
+                elapsed=[e["elapsed_ms"] for e in probes if not e["error"] and e["choice"] != "skipped"],
+                qwen=[e["elapsed_ms"] for e in qwen.values()],
+                compared=[[e["choice"], qwen[key(e)]["choice"]] for e in valid],
+                lead=[qwen[key(e)]["elapsed_ms"] - e["elapsed_ms"] for e in valid],
+                agree=sum(e["choice"] == qwen[key(e)]["choice"] for e in valid))
+
+
 async def trace(http, name, mode, windows, *, readback):
     async with Fixture() as fixture:
         s = DiveScenario(fixture)
@@ -117,6 +142,13 @@ async def trace(http, name, mode, windows, *, readback):
         fixture.push_async_callback(s.tasks.tools._client.close)
         s.intent.http = http
         s.intent.url = "http://127.0.0.1:28043/v1/decide"
+        # Preserve earlier benchmark modes. The comparison runs on the gateway
+        # with the deployed JEV forward, never with a real Mac transport.
+        s.intent.jev_mode = "legacy"
+        if mode in JEV_MODES:
+            s.intent.url = "http://127.0.0.1:18043/v1/decide"
+            s.intent.jev_mode = "parallel" if mode == "parallel-bare" else mode
+            s.intent.include_context = mode == "parallel"
         s.intent.decide = IntentShadow.decide.__get__(s.intent)
         if mode.startswith("directive-"):
             inference = s.tasks.tools.run_inference
@@ -162,7 +194,15 @@ async def trace(http, name, mode, windows, *, readback):
             await asyncio.wait_for(asyncio.shield(s.intent.worker), 12)
         if s.tasks.goal and s.tasks.goal.worker and not s.tasks.goal.worker.done():
             await asyncio.wait({s.tasks.goal.worker}, timeout=1)
-        return dict(name=name, mode=mode, final_ms=boundary, events=events,
+        metrics = {}
+        if mode in JEV_MODES:
+            # Only the measuring harness drains the observer, after dispatch.
+            if s.intent.shadow:
+                await s.intent.shadow
+            actions = [ms for ms, cmd, text, _ in events
+                       if cmd == "step" and not text.startswith(("done ", "wait "))]
+            metrics = dict(jev=jev_metrics(s.journal.events), action_ms=actions)
+        return dict(name=name, mode=mode, final_ms=boundary, events=events, **metrics,
                     reused=any(e["event"] == "reuse_navigation" for e in s.journal.events),
                     state=s.tasks.goal.state if s.tasks.goal else None,
                     decisions=[e.get("reason") for e in s.journal.events if e["event"] == "dive_decision"],
@@ -190,6 +230,26 @@ def report(results, expected):
         print(mode, "total", len(rows), "correct", good, "correct early", early,
               "extra/wrong", extra, "miss", len(rows) - good - extra,
               "median ms for correct requests", median(times) if times else "-")
+        if mode in JEV_MODES:
+            def timings(field):
+                values = sorted(t for row in rows for t in row["jev"][field])
+                return (len(values), median(values), values[math.ceil(.95 * len(values))-1]) if values else ()
+            totals = {k: sum(row["jev"][k] for row in rows)
+                      for k in ("requests", "skipped", "stale", "errors", "fresh", "agree")}
+            totals["steps"] = sum(len(row["action_ms"]) for row in rows)
+            totals["early_steps"] = sum(t < row["final_ms"] for row in rows for t in row["action_ms"])
+            print(mode, totals, "n/p50/p95", "jev", timings("elapsed"), "qwen", timings("qwen"),
+                  "lead", timings("lead"))
+            # Include only matched runs, report disagreement instead of treating
+            # changed task outcomes as comparable speed gains.
+            baseline = {(r["run"], r["name"]): r for r in results if r["mode"] == "off"}
+            def signature(row):
+                return [(cmd, text) for _, cmd, text, _ in row["events"]]
+            paired = [(baseline[r["run"], r["name"]], r) for r in rows]
+            same = [(a, b) for a, b in paired if signature(a) == signature(b)]
+            deltas = [b["action_ms"][0] - a["action_ms"][0] for a, b in same if a["action_ms"]]
+            print("same commands vs off", len(same), "/", len(paired), "paired first action n/median delta ms",
+                  len(deltas), median(deltas) if deltas else "-")
 
 
 async def replay_scope(case):
@@ -219,7 +279,14 @@ async def main():
     parser.add_argument("--reuse", action="store_true", help="Exploratory paired repeat vs reuse")
     parser.add_argument("--scopes", type=Path, help="Replay content histories as separate turns, Qwen only")
     parser.add_argument("--combined", action="store_true", help="Compare a speech-act prompt with and without reuse")
+    parser.add_argument("--jev-compare", action="store_true",
+                        help="Compare Qwen only, legacy and parallel JEV with and without task context")
+    parser.add_argument("--seed", type=int, default=20261220)
     args = parser.parse_args()
+    if args.rounds < 1:
+        parser.error("--rounds must be positive")
+    if args.jev_compare and (not args.holdout or args.reuse or args.combined or args.scopes):
+        parser.error("--jev-compare requires --holdout and no other experiment")
     if args.combined and (not args.holdout or args.reuse):
         parser.error("--combined requires --holdout without --reuse")
     if args.scopes:
@@ -243,11 +310,16 @@ async def main():
         modes = ["repeat", "reuse"]
     if args.combined:
         modes = ["directive-stream", "directive-reuse"]
+    if args.jev_compare:
+        modes = JEV_MODES
+        random_order = random.Random(args.seed)
     results = []
     async with aiohttp.ClientSession() as http:
         with args.output.open("x") as out:
             for run in range(args.rounds):
                 for i, (name, windows) in enumerate(traces.items()):
+                    if args.jev_compare:
+                        modes = random_order.sample(JEV_MODES, len(JEV_MODES))
                     for offset in range(len(modes)):
                         mode = modes[(i + offset + run) % len(modes)]
                         result = await trace(http, name, mode, windows, readback=bool(args.holdout))

@@ -9,7 +9,7 @@ import uuid
 from pipecat.frames.frames import CancelFrame, EndFrame, InterimTranscriptionFrame, TranscriptionFrame
 from pipecat.processors.frame_processor import FrameProcessor
 from voice_decision import emergency_stop
-from .intent import has_content
+from .intent import TaskContext, has_content
 
 
 @dataclass(frozen=True)
@@ -90,6 +90,7 @@ class CallTasks(FrameProcessor):
             self.intent.streaming = True
             self.intent.interpret = lambda snapshot: dive.interpret(snapshot, self.goal)
             self.intent.revalidate = self.revalidate
+            self.intent.read_context = self.jev_context
         self.budget = budget
         self.goal = self.scope = self.proposal = self.latest = None
         self.final_seen = False
@@ -101,10 +102,25 @@ class CallTasks(FrameProcessor):
         # Local to this call and grant. Pipecat call IDs change across turns.
         self.uncertain = set()
         self.last_revision = None
+        self.last_outcome = ("", "", None)
         self.early_actions = {}
         self.waiting = None
         self.waiting_timer = None
         self.consuming = None
+
+    def jev_context(self):
+        """Project machine facts only, synchronously on the Pipecat loop."""
+        if self.closed or self.sealed or self.latest is None:
+            return None
+        goal = self.goal
+        action = (goal.plan or {}).get("action") if goal else None
+        outcome, stage, sent = self.last_outcome
+        return TaskContext(
+            identity=goal.id if goal else "", revision=goal.revision if goal else 0,
+            status=goal.state if goal else "idle",
+            action=action if action in ("computer", "steer", "up", "down", "find", "dictation") else "",
+            pending=bool(self.waiting or self.dive.pending), collecting=bool(self.dive.collecting),
+            uncertain=bool(self.uncertain), outcome=outcome, stage=stage, dispatched=sent)
 
     def disposition(self, snapshot, state):
         snapshot.disposition = state
@@ -276,6 +292,7 @@ class CallTasks(FrameProcessor):
             self.finish_waiting(reason)
             if reason in ("cancelled", "closed", "revoked"):
                 self.dive.clear()
+                self.last_outcome = ("", "", None)
             elif self.dive.draft:
                 self.dive.draft.frozen = True
         goal = self.goal
@@ -625,6 +642,10 @@ class CallTasks(FrameProcessor):
             goal.receipt = receipt
             goal.state = receipt.state
             if self.dive:
+                # Never retain an answer, operation arguments or a step ID for JEV.
+                self.last_outcome = (goal.state,
+                                     receipt.stage if receipt.stage in ("preflight", "execution", "agent") else "",
+                                     receipt.dispatched if type(receipt.dispatched) is bool else None)
                 if (receipt.reason in ("outcome_unknown", "unknown", "contact_lost", "deadline",
                                        "function_call_timed_out", "function_call_failed")
                         or (receipt.state in ("unverified", "failed", "interrupted")

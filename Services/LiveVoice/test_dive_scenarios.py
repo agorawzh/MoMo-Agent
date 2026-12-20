@@ -297,6 +297,29 @@ class DiveScenarioTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(s.mac.commands("start")), 1)
         self.assertFalse(s.mac.commands("steer"))
 
+    async def test_independent_shadow_never_starts_or_cancels_a_pipecat_tool(self):
+        s = self.scenario
+        s.intent.jev_mode = "parallel"
+        s.decision("只是举例", dict(action="ignore"), jev=("START", 1.0))
+        await s.say("只是举例")
+        await s.wait_final_processed(1)
+        self.assertFalse(s.mac.commands("start"))
+        s.mac.hold_markers.add("查看资料")
+        s.decision("查看资料", dict(goal="查看资料", relation="new"), jev=("CANCEL", 1.0))
+        await s.say("查看资料")
+        await s.mac.wait_command("start", 1)
+        s.decision("只是讨论", dict(action="ignore"), jev=("CANCEL", 1.0))
+        await s.say("只是讨论")
+        await s.wait_final_processed(3)
+        await s.intent.shadow
+        self.assertEqual(s.tasks.goal.state, "running")
+        self.assertEqual(len(s.mac.commands("start")), 1)
+        self.assertFalse(s.mac.commands("interrupt"))
+        self.assertFalse(s.mac.commands("steer"))
+        await s.say("停一下")
+        await s.mac.wait_command("interrupt", 1)
+        self.assertEqual(s.intent.decide.await_count, 3)
+
     async def test_orphaned_edit_cannot_be_promoted_to_a_new_write(self):
         s = self.scenario
         s.mac.fail_markers.add("草稿")
