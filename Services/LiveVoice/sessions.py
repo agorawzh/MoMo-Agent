@@ -20,6 +20,7 @@ from diagnostics import CallJournal
 from desktop_loop import BrowseTurns
 from computer_agent import warm_image
 import review_tool
+import vision_cache
 
 HTTP = build_opener(ProxyHandler({}))
 TTS_SAMPLE_RATE_HZ = 16_000
@@ -170,6 +171,12 @@ class Calls:
         self.frame_lock = threading.Lock()
         self.prepared = {}
         self.warming = threading.BoundedSemaphore(2)
+        self.visual_pair_prefix = env.get("MOMO_DIVE_PAIR_PREFIX") == "1"
+        # Opt in only with a measured block size for this serving instance.
+        size = env.get("MOMO_DIVE_KV_BLOCK_TOKENS", "")
+        self.ax_block = (int(size) if env.get("MOMO_DIVE_AX_PREFIX") == "1" and
+                         isinstance(size, str) and size.isdecimal() and len(size) <= 6 else 0)
+        self.image_calibration = None
         self.invite_changed = threading.Condition()
         self.path = Path(state) / "calls.sqlite"
         with closing(self.db()) as db:
@@ -296,20 +303,57 @@ class Calls:
     def _warm_frame(self, call, entry, system):
         started = time.monotonic()
         image_id = uuid.uuid4().hex
+        journal = self.journal(call)
+        shape = None
+        prefix = ""
+        selection = "off"
         try:
             with self.frame_lock:
                 if self.prepared.get(call) is not entry:
                     return
-            warm_image(HTTP, system, entry["jpeg"], image_id)
+                calibration = self.image_calibration
+            if self.ax_block and entry.get("ax_geometry"):
+                shape = vision_cache.image_shape(entry["jpeg"])
+                selection = "calibrate"
+                if shape and calibration and (system, shape) == calibration[:2]:
+                    # Optional lookup runs on this bounded worker, never in mac(start).
+                    geometry = self._mac_request("/desktop/preobserve", {
+                        "id": call, "revision": entry["revision"], "ax_for": entry["observation"]
+                    }, timeout=.45)
+                    with self.frame_lock:
+                        if self.prepared.get(call) is not entry:
+                            return
+                    if (not isinstance(geometry, dict) or geometry.get("status") not in ("ok", "unavailable")
+                            or (geometry["status"] == "ok" and geometry.get("frame") != entry["observation"])):
+                        journal.event("vision_fallback", reason="stale_observation")
+                        return
+                    selection = "geometry_unavailable"
+                    if geometry.get("reason") in ("focus", "controls", "overlay"):
+                        selection = geometry["reason"] + "_unavailable"
+                    if geometry["status"] == "ok":
+                        candidate = vision_cache.ax_prefix(geometry)
+                        selection = "no_extra_block" if candidate else "ineligible"
+                        if vision_cache.adds_block(HTTP, candidate, calibration[2], self.ax_block):
+                            prefix = candidate
+                            selection = "geometry"
+            with self.frame_lock:
+                if self.prepared.get(call) is not entry:
+                    return
+            usage = warm_image(HTTP, system, entry["jpeg"], image_id, ax_prefix=prefix, journal=journal)
             with self.frame_lock:
                 if self.prepared.get(call) is not entry:
                     return
                 entry["image_uuid"] = image_id
-        except (OSError, IncompleteRead, ValueError, KeyError, TypeError, IndexError):
+                if prefix:
+                    entry["ax_prefix"] = prefix
+                elif shape and usage and usage.get("prompt_tokens"):
+                    self.image_calibration = (system, shape, usage["prompt_tokens"])
+        except (OSError, IncompleteRead, ValueError, KeyError, TypeError, IndexError) as exc:
+            journal.event("vision_fallback", reason="warm_failed", error=type(exc).__name__)
             image_id = None
         finally:
             self.warming.release()
-        self.journal(call).event("frame_warm", ready=bool(image_id),
+        journal.event("frame_warm", ready=bool(image_id), selection=selection,
                                  milliseconds=round((time.monotonic() - started) * 1000))
 
     def prepare_frame(self, call, body):
@@ -325,7 +369,8 @@ class Calls:
         ticket = object()
         started = time.monotonic()
         with self.frame_lock, closing(self.db()) as db:
-            if not db.execute("SELECT 1 FROM calls WHERE id=? AND state='active'", (call,)).fetchone():
+            active = db.execute("SELECT engine FROM calls WHERE id=? AND state='active'", (call,)).fetchone()
+            if not active:
                 raise CallError(410, "call_ended")
             old = self.prepared.get(call)
             if old and old["revision"] == revision and ("jpeg" not in old or old.get("refreshing")):
@@ -353,8 +398,16 @@ class Calls:
             entry = self.prepared.get(call)
             if not entry or entry["ticket"] is not ticket:
                 return {"status": "discarded"}
-            if entry.get("digest") != digest:
+            # Byte-identical image references can survive a VAD refresh.
+            # Geometry, unlike the image itself, belongs to one observation.
+            same_geometry_source = (reply.get("ax_geometry") is True
+                                    and entry.get("system") == reply.get("system")
+                                    and entry.get("observation") == reply.get("observation"))
+            if entry.get("digest") != digest or (entry.get("ax_prefix") and not same_geometry_source):
                 entry.pop("image_uuid", None)
+                entry.pop("ax_prefix", None)
+            entry.update(system=reply.get("system"),
+                         ax_geometry=active["engine"] == "pipecat" and reply.get("ax_geometry") is True)
             entry.update(jpeg=jpeg, digest=digest, at=time.monotonic(), refreshing=False,
                          observation=reply.get("observation"))
         if entry["observation"] and reply.get("system") and not entry.get("image_uuid") and self.warming.acquire(False):
@@ -395,14 +448,22 @@ class Calls:
                     if hit:
                         result["jpeg"] = entry["jpeg"]
                         if computer_frame and entry.get("image_uuid"):
-                            result["image_uuid"] = entry["image_uuid"]
+                            prefix = entry.get("ax_prefix")
+                            if (not prefix or (result.get("prepared") is True
+                                    and result.get("system") == entry.get("system")
+                                    and vision_cache.ax_prefix(result) == prefix)):
+                                result["image_uuid"] = entry["image_uuid"]
+                                if prefix:
+                                    result["_ax_prefix"] = prefix
                 self.journal(call).event("frame_handoff", hit=hit, prepared=result.get("prepared") is True,
-                                         warmed="image_uuid" in result, age_ms=round((time.monotonic() - entry["at"]) * 1000))
+                                         warmed="image_uuid" in result, ax_warmed=bool(entry.get("ax_prefix")),
+                                         ax_matched="_ax_prefix" in result,
+                                         age_ms=round((time.monotonic() - entry["at"]) * 1000))
             return result
         finally:
             self.clear_frame(call, claim["revision"], claim["ticket"])
 
-    def _mac_request(self, path, body):
+    def _mac_request(self, path, body, *, timeout=5):
         req = Request(
             "http://127.0.0.1:" + self.env["MOMO_MAC_CONTEXT_PORT"] + path,
             data=json.dumps(body).encode(),
@@ -411,8 +472,12 @@ class Calls:
                 "Authorization": "Bearer " + self.env["MOMO_MAC_CONTEXT_KEY"],
             },
         )
-        with HTTP.open(req, timeout=5) as res:
-            return json.load(res)
+        with HTTP.open(req, timeout=timeout) as res:
+            result = json.load(res)
+        if isinstance(result, dict) and path == "/desktop/computer":
+            for key in ("_ax_prefix", "_pair_prefix", "_vision_journal", "image_uuid", "upload_uuid"):
+                result.pop(key, None)
+        return result
 
     @staticmethod
     def channel(call_id):

@@ -276,7 +276,13 @@ def preobserve(data, call, body):
     access, revision = window_access(data, call, scope)
     if access != "shared" or not scope.get("live_steering") or not revision or revision != body.get("revision"):
         return {"status": "private"}
-    result = window_request(data, call, "preobserve", revision=revision)
+    if "ax_for" in body:
+        observation = body["ax_for"]
+        if not isinstance(observation, str) or not re.fullmatch(r"[0-9a-fA-F]{8}", observation):
+            return {"status": "stale"}
+        result = window_request(data, call, "preobserve_ax", revision=revision, observation=observation)
+    else:
+        result = window_request(data, call, "preobserve", revision=revision)
     return frame_reply(data, call, body, result)
 
 

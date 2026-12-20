@@ -26,6 +26,7 @@ os.environ.setdefault("LOGURU_LEVEL", "WARNING")
 
 from desktop_control import native_request, socket_path
 from sessions import HTTP
+import vision_cache
 from test_dive_scenarios import DiveScenario
 
 
@@ -34,7 +35,7 @@ def identifier():
 
 
 @asynccontextmanager
-async def desktop(app, *, page_down=False):
+async def desktop(app, *, page_down=False, accessibility=False):
     from playwright.async_api import async_playwright
 
     app = app.resolve(strict=True)
@@ -70,9 +71,16 @@ async def desktop(app, *, page_down=False):
                     await asyncio.sleep(.1)
             await asyncio.sleep(2)
             async with async_playwright() as pw:
+                flags = ["--no-first-run", "--no-default-browser-check"]
+                if accessibility:
+                    flags.append("--force-renderer-accessibility")
                 chrome = await pw.chromium.launch_persistent_context(str(root / "Chrome"), headless=False,
                     executable_path="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-                    args=["--no-first-run", "--no-default-browser-check"])
+                    # Chrome startup warning bars can be AX dialogs. Geometry warmup
+                    # intentionally refuses overlays on the active window.
+                    ignore_default_args=["--enable-automation"] if accessibility else None,
+                    chromium_sandbox=accessibility,
+                    args=flags)
                 try:
                     page = chrome.pages[0]
                     await page.goto("data:text/html,<title>Dive smoke</title><button>MoMo Agent</button>")
@@ -95,15 +103,35 @@ async def desktop(app, *, page_down=False):
                         raise RuntimeError(f"Test desktop grant failed ({grant['status']})")
                     # The share overlay can briefly become frontmost on startup.
                     # Return to the isolated tab before producing any ASR event.
+                    await asyncio.sleep(.6)
                     await page.bring_to_front()
                     await page.wait_for_function("document.hasFocus()", timeout=3000)
                     loop = asyncio.get_running_loop()
 
+                    prepared_digest = None
+
                     def exchange(path, body):
+                        nonlocal prepared_digest
                         if path == "/desktop/status":
                             state = asyncio.run(voice("status"))
                             return dict(direct=state.get("steering") is True, revision=state.get("revision"),
                                         stream_actions=state.get("stream_actions"))
+                        if path == "/desktop/preobserve":
+                            if "ax_for" in body:
+                                return asyncio.run(voice("preobserve_ax", observation=body["ax_for"]))
+                            snapshot = asyncio.run(voice("preobserve"))
+                            if snapshot.get("jpeg"):
+                                prepared_digest = hashlib.sha256(snapshot["jpeg"].encode()).digest()
+                            return {k: snapshot.get(k) for k in ("status", "observation", "ax_geometry")}
+                        if path == "/desktop/computer" and accessibility:
+                            if body["command"] != "start":
+                                raise ValueError("Read-only observation only")
+                            current = asyncio.run(voice("computer", command="start", goal=identifier(),
+                                                        text="查看当前页面", observation=body["observation"]))
+                            current_digest = hashlib.sha256(current.get("jpeg", "").encode()).digest()
+                            return dict(status=current.get("status"), prepared=current.get("prepared"),
+                                        same_image=prepared_digest == current_digest,
+                                        prefix=vision_cache.ax_prefix(current))
                         if path != "/desktop/computer" or body.get("revision") != revision:
                             raise ValueError("Outside test scope")
                         if body["command"] == "step" and not body["text"].startswith("done "):
@@ -171,6 +199,44 @@ class Smoke(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(starts), 1)
         self.assertIn("日历", starts[0]["text"])
         self.assertNotIn("Safari", starts[0]["text"])
+
+    async def test_read_only_geometry_matches_native_observation(self):
+        if not options.app:
+            self.skipTest("Pass --app to exercise the real Mac")
+        async with desktop(options.app, accessibility=True) as (browser, exchange):
+            page = browser.pages[0]
+            await page.evaluate("""() => {
+                const field = document.createElement("input");
+                document.body.prepend(field);
+                field.focus();
+                for (let i=0; i<64; i++) {
+                    const control = document.createElement('button');
+                    control.textContent = 'test label ' + i;
+                    document.body.append(control);
+                }
+            }""")
+            await page.wait_for_function("document.hasFocus()")
+            await page.wait_for_function("document.activeElement.tagName === 'INPUT'")
+            ready = await asyncio.to_thread(exchange, "/desktop/preobserve", {})
+            self.assertEqual(ready["status"], "ok")
+            self.assertTrue(ready["ax_geometry"])
+            token = ready["observation"]
+            stale = await asyncio.to_thread(exchange, "/desktop/preobserve", {"ax_for": "wrong"})
+            self.assertEqual(stale.get("status"), "stale")
+            geometry = await asyncio.to_thread(exchange, "/desktop/preobserve", {"ax_for": token})
+            self.assertEqual(geometry.get("status"), "ok", geometry.get("reason"))
+            self.assertEqual(geometry["frame"], token)
+            self.assertNotIn("jpeg", geometry)
+            for item in geometry["ax"]["elements"]:
+                self.assertFalse(set(item) - {"n", "role", "x", "y", "w", "h", "enabled"})
+            prefix = vision_cache.ax_prefix(geometry)
+            self.assertTrue(prefix)
+            self.assertTrue(await page.evaluate("document.hasFocus()"))
+            live = await asyncio.to_thread(exchange, "/desktop/computer", dict(command="start", observation=token))
+            self.assertEqual(live["status"], "decide")
+            self.assertTrue(live["prepared"] and live["same_image"])
+            self.assertEqual(prefix, live["prefix"])
+            print("Read-only Mac geometry, controls:", len(geometry["ax"]["elements"]))
 
     async def test_generic_planner_repeating_page_down_only_moves_once(self):
         if not options.app:

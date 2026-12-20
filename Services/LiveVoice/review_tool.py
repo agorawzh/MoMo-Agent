@@ -187,7 +187,7 @@ def execute(calls, call, body):
         return result
 
 
-def model(http, messages, *, timeout=30, **options):
+def model(http, messages, *, timeout=30, usage_out=None, **options):
     from urllib.request import Request
 
     body = {
@@ -205,7 +205,16 @@ def model(http, messages, *, timeout=30, **options):
         headers={"Content-Type": "application/json"},
     )
     with http.open(req, timeout=timeout) as res:
-        return json.load(res)["choices"][0]["message"]
+        result = json.load(res)
+    if usage_out is not None and isinstance(result, dict) and isinstance(result.get("usage"), dict):
+        usage = result["usage"]
+        details = usage.get("prompt_tokens_details")
+        for name, value in (("prompt_tokens", usage.get("prompt_tokens")),
+                            ("completion_tokens", usage.get("completion_tokens")),
+                            ("cached_tokens", details.get("cached_tokens") if isinstance(details, dict) else None)):
+            if type(value) is int and value >= 0:
+                usage_out[name] = value
+    return result["choices"][0]["message"]
 
 
 def analyze(http, body):
