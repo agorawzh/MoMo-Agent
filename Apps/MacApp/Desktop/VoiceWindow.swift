@@ -121,12 +121,19 @@ final class VoiceWindow {
                 }
                 return ["status": "cancelled"]
             }
-            if action == "preobserve", let computer, computer.direct, wholeDisplay, canNavigate {
+            if action == "preobserve" || action == "preobserve_ax",
+               let computer, computer.direct, wholeDisplay, canNavigate {
                 guard available, current["epoch"] as? Int == epoch, pending == nil, WindowText.unlocked else {
                     return denied
                 }
                 prepareWebContent()
-                let response = await computer.prepareObservation()
+                let response: [String: Any]
+                if action == "preobserve_ax" {
+                    guard let observation = request["observation"] as? String else { return denied }
+                    response = await computer.prepareGeometry(for: observation)
+                } else {
+                    response = await computer.prepareObservation()
+                }
                 guard call == id, revision == token, self.computer === computer, .now < expires,
                       WindowText.unlocked else { return denied }
                 return response

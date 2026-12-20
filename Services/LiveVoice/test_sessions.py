@@ -59,6 +59,33 @@ class VoiceCallTests(unittest.TestCase):
         self.calls.env.update(MOMO_PIPECAT_DIVE="1", MOMO_JEV_URL="fixture")
         return engine
 
+    def test_convai_does_not_request_speculative_ax(self):
+        body = self.prime()
+        self.calls.ax_block = 2112
+        self.calls.mac.return_value = dict(status="ok", jpeg="image", ax_geometry=True,
+                                           system="sys", observation="ABCD1234")
+        with patch.object(self.calls.warming, "acquire", return_value=False):
+            self.calls.prepare_frame(self.call, body)
+        self.assertFalse(self.calls.prepared[self.call]["ax_geometry"])
+
+    def test_vad_refresh_reuses_pixels_but_invalidates_frame_bound_geometry(self):
+        body = self.prime()
+        with closing(self.calls.db()) as db:
+            db.execute("UPDATE calls SET engine='pipecat' WHERE id=?", (self.call,))
+        self.calls.mac.return_value = dict(status="ok", jpeg="fixture-image", ax_geometry=True,
+                                           system="sys", observation="ABCD1234")
+        self.calls.prepared[self.call].update(image_uuid="image", observation="old")
+        self.calls.prepare_frame(self.call, body)
+        current = self.calls.prepared[self.call]
+        self.assertEqual(current["image_uuid"], "image")
+        self.assertTrue(current["ax_geometry"])
+        current["ax_prefix"] = "geometry"
+        self.calls.mac.return_value["observation"] = "1234ABCD"
+        with patch.object(self.calls.warming, "acquire", return_value=False):
+            self.calls.prepare_frame(self.call, body)
+        self.assertNotIn("image_uuid", self.calls.prepared[self.call])
+        self.assertNotIn("ax_prefix", self.calls.prepared[self.call])
+
     @patch("sessions.HTTP.open")
     def test_prepared_image_only_fills_a_new_authorized_receipt(self, opened):
         body = self.prime()

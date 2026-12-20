@@ -416,7 +416,39 @@ final class VoiceComputer {
               !frame.jpeg.isEmpty, frame.jpeg.count < 1_500_000 else { return ["status": "unavailable"] }
         return ["status": "ok", "jpeg": frame.jpeg.base64EncodedString(),
                 "observation": frame.observationID, "system": DiveKit.Agent.systemPrompt(),
-                "reused": previous == frame.observationID]
+                "reused": previous == frame.observationID, "ax_geometry": true]
+    }
+
+    /// Optional speculative read. Never replace the live controls or issue an
+    /// input binding from this table. A real start can supersede it at any await.
+    func prepareGeometry(for token: String) async -> [String: Any] {
+        let stale = ["status": "stale"]
+        guard observing, direct, authorized, let frame = agent.currentFrame,
+              token == frame.observationID, let pid = frame.frontPID,
+              frame.displayID == ScreenCapture.displayUnderPointer(),
+              pid == NSWorkspace.shared.frontmostApplication?.processIdentifier else { return stale }
+        async let focused = VoiceFocus.read(pid: pid)
+        let table = await FreefallCore.Observation.read(pid: pid, token: token, bounds: frame.bounds)
+        let focus = await focused
+        guard observing, authorized,
+              agent.currentFrame?.observationID == token,
+              frame.displayID == ScreenCapture.displayUnderPointer(),
+              pid == NSWorkspace.shared.frontmostApplication?.processIdentifier else { return stale }
+        guard let focus, focus.kind != "secure" else { return ["status": "unavailable", "reason": "focus"] }
+        guard let table else { return ["status": "unavailable", "reason": "controls"] }
+        var rows = [[String: Any]]()
+        for n in 1...64 {
+            guard let item = table.control(n) else { continue }
+            guard item.layer == nil else { return ["status": "unavailable", "reason": "overlay"] }
+            rows.append(["n": n, "role": item.role, "x": item.x, "y": item.y,
+                         "w": item.w, "h": item.h, "enabled": item.enabled ?? true])
+        }
+        let geometry: [String: Any] = [
+            "table": token, "frame_seq": 0, "frame": [1000, 1000], "elements": rows,
+            "truncated": table.truncated, "focused": table.focused ?? 0
+        ]
+        return ["status": "ok", "frame": token, "focus": focus.kind, "ax": geometry,
+                "has_selection": (table.selection?.length ?? 0) > 0]
     }
 
     fileprivate func observe(_ jpeg: Data, context: String) {
