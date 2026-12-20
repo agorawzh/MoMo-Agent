@@ -116,6 +116,8 @@ struct StepBudget {
     }
     public private(set) var lastIssue: Issue?
     public private(set) var reachedExecutor = false
+    /// One entry per submitted line. No user text leaves the executor here.
+    public private(set) var lineOutcomes: [String] = []
 
     public var isAuthorized: () -> Bool = { true }
     public var authorizeBatch: ((Frame, [String]) async -> BatchCheck)?
@@ -474,6 +476,7 @@ struct StepBudget {
         var refreshes = 0
         lastIssue = nil
         reachedExecutor = false
+        lineOutcomes = []
         rejectedBeforeExecution = false
         var step = 0, nudges = 0, connected = false, invalidFrames = 0
         var budget = StepBudget()
@@ -605,6 +608,7 @@ struct StepBudget {
             case .toolCall(let id, let commands, let observationID):
                 lastIssue = nil
                 reachedExecutor = false
+                lineOutcomes = []
                 guard !state.cancelled.contains(id) else { continue }
                 if state.awaitingSpeech {
                     let pause = "Paused for new speech. Do not retry. Wait for the user."
@@ -695,6 +699,7 @@ struct StepBudget {
                     batch = await action.value
                     state.batch = nil
                     guard isCurrent(gen), !Task.isCancelled else { return }
+                    lineOutcomes = batch.outcomes
                     if batch.failed { lastIssue = .action_failed }
                     if batch.uncertainElementAction {
                         lastIssue = .outcome_unknown

@@ -34,6 +34,8 @@ class Dive:
         self.journal = calls.journal(call)
         self.context = LLMContext()
         self.predict = None
+        self.step_done = None
+        self.verify_early = False
         self.draft = None
         self.held_draft = None
         self.pending = ""
@@ -72,10 +74,18 @@ class Dive:
             return None
         return {}
 
+    async def observe_effect(self, goal, event):
+        started = time.monotonic()
+        target = goal.split("\n本轮原话：", 1)[0].removeprefix("任务：")
+        probability = await self.step_done(target, event)
+        self.journal.event("dive_step_done", mode="verify" if self.verify_early else "shadow",
+                           probability=probability, milliseconds=round((time.monotonic() - started) * 1000))
+        return probability
+
     def remember_result(self, goal):
         # Only machine outcomes enter the model context, never Mac answers or command bodies.
         self.context.add_message({"role": "assistant", "content": json.dumps(
-            {"desktop_result": goal.state, "reason": goal.receipt.reason}, ensure_ascii=False)})
+            {"desktop_result": goal.state, **goal.receipt.evidence()}, ensure_ascii=False)})
         self.context.set_messages(self.context.get_messages()[-10:])
 
     @property
@@ -285,7 +295,8 @@ class Dive:
         if action in ("up", "down", "find"):
             # These decisions have no validated goal field.
             decision = {**decision, "goal": snapshot.text}
-        if action in ("up", "down") and not 1 <= decision.get("count", 1) <= 5:
+        count = decision.get("count", 1)
+        if type(count) is not int or not 1 <= count <= 5:
             return None
         if delivery.get("deliver") and not re.search(r"发给|发送|发一?条|发消息", snapshot.text):
             return None
@@ -325,9 +336,23 @@ class Dive:
             target = f"任务：{target}\n本轮原话：{snapshot.text}"
         if len(target.encode()) > 4096:
             return None
-        return dict(text=target, revision=decision["_grant"], source=source,
+        effect = "scroll" if action in ("up", "down") else decision.get("effect")
+        if effect not in (None, "scroll", "click", "type", "press", "drag", "open"):
+            return None
+        until = decision.get("until")
+        if not (effect in (None, "scroll") and snapshot.final and isinstance(until, str)
+                and len(until.strip()) >= 3 and until in snapshot.text
+                and re.search(r"直到|直至|找到|翻到.*为止|\buntil\b", until, re.I)):
+            until = ""
+        digits = str(count) + "零一二三四五"[count] + ("两" if count == 2 else "")
+        if count > 1 and (delivery or until):
+            return None
+        if count > 1 and not re.search(
+                rf"(?<![\d十百千万])[{digits}]\s*(?:次|页|遍|下|格|行|步|times|pages)", snapshot.text, re.I):
+            return None
+        return dict(text=target, revision=decision["_grant"], source=source, effect=effect, until=until,
                     literal=literal if exact_edit else None,
-                    app=app, stream=stream, delivery=delivery, action=action, count=decision.get("count", 1))
+                    app=app, stream=stream, delivery=delivery, action=action, count=count)
 
     @staticmethod
     def can_continue(goal, snapshot, plan):
@@ -407,13 +432,21 @@ class Dive:
             turn.operations_only = True
             turn.stream = plan.get("stream")
             turn.early_actions = plan["early_actions"]
+            turn.effect = plan.get("effect")
+            turn.effect_limit = plan.get("count", 1)
+            turn.until = plan.get("until", "")
+            if self.step_done:
+                loop = asyncio.get_running_loop()
+                turn.check_effect = lambda goal, event: asyncio.run_coroutine_threadsafe(
+                    self.observe_effect(goal, event), loop)
+                turn.verify_early = self.verify_early
             turn.content_source = plan.get("source")
             turn.literal = plan.get("literal")
             turn.activated = activated
             turn.dictation = plan.get("body")
             turn.stalled_batches = goal.stalled_batches
             turn.interrupted_command = goal.interrupted_command
-            if plan["action"] in ("up", "down"):
+            if not turn.until and plan["action"] in ("up", "down"):
                 turn.scroll_direction = plan["action"]
                 turn.scroll_count = plan["count"]
             turn.ready.set()
@@ -443,9 +476,9 @@ class Dive:
             goal.stalled_batches = turn.stalled_batches
             activated = turn.activated
             if goal.plan is not plan and turn.cancelled.is_set():
-                if turn.pending_action:
+                if turn.pending_action or turn.awaiting_receipt:
                     await asyncio.to_thread(desktop_loop.cancel, self.calls, self.call, turn)
-                    return Receipt("interrupted", "", "outcome_unknown")
+                    return Receipt("interrupted", "", "outcome_unknown", turn.dispatch_stage, None, turn.step_id)
                 if (turn.delivery.get("submitted") or turn.wrote_body or goal.plan["revision"] != turn.revision
                         or (turn.stream and turn.stream.mode == "edit" and turn.input_sent)):
                     await asyncio.to_thread(desktop_loop.cancel, self.calls, self.call, turn)
@@ -460,4 +493,5 @@ class Dive:
                 goal.interrupted_command = turn.interrupted_command
             elif status == "interrupted" and turn.input_sent:
                 reason = "unknown" if reason != "outcome_unknown" else reason
-            return Receipt(status, turn.answer if turn.verified else "", reason)
+            return Receipt(status, turn.answer if turn.verified else "", reason,
+                           turn.dispatch_stage, turn.dispatched, turn.step_id, turn.retryable)

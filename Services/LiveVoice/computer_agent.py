@@ -1,5 +1,6 @@
 """Model transport for OpenDive tasks. The Mac owns screen capture, execution and completion."""
 import base64
+import concurrent.futures
 import hashlib
 from io import BytesIO
 import json
@@ -14,6 +15,7 @@ from urllib.error import HTTPError
 
 from PIL import Image, ImageDraw
 
+import action_receipts
 import freefall
 from desktop_loop import ContactCandidate
 from review_tool import model
@@ -469,8 +471,19 @@ def decide_commands(http, event, task, timeout, before_scroll):
             )
             request[1]["content"].insert(0, {"type": "image_url", "image_url": {
                 "url": "data:image/jpeg;base64," + before_scroll}})
-        response = model(http, request, response_format={"type": "json_object"}, timeout=timeout, max_tokens=160)
-        check = json.loads(response["content"])
+        for attempt in range(2):
+            try:
+                response = model(http, request, response_format={"type": "json_object"},
+                                 timeout=timeout, max_tokens=160 if not attempt else 256)
+                check = json.loads(response["content"])
+                if not isinstance(check, dict):
+                    raise ValueError("Invalid verification response")
+                break
+            except (ValueError, TypeError, KeyError):
+                timeout = deadline - time.monotonic()
+                if attempt or timeout < 1:
+                    return "done 核验结果不可用，尚未确认。"
+                request[0]["content"] += "只输出一个 JSON 对象，answer 限一句。"
         if check.get("verified") is not True:
             return {
                 "loading": "done 页面仍在加载，还不能确认结果。",
@@ -607,11 +620,21 @@ def decide_commands(http, event, task, timeout, before_scroll):
         response = model(http, request, tools=[TOOL], tool_choice="required", parallel_tool_calls=False,
                          timeout=timeout, max_tokens=480)
         return parse_commands(response, event["context"])
-    except (ValueError, TypeError, KeyError, IndexError):
+    except (ValueError, TypeError, KeyError, IndexError) as error:
         # No command has reached the Mac. Re-read the same frame once.
         remaining = deadline - time.monotonic()
         if remaining < 1:
             raise
+        if isinstance(error, json.JSONDecodeError):
+            # A malformed tool envelope can recur deterministically. Reuse the
+            # tool's schema directly on the same frame, with no executable tool.
+            request[0]["content"] += "\n仅输出含 commands 的 JSON 对象，commands 只写一条命令。"
+            fmt = {"type": "json_schema", "json_schema": {
+                "name": "computer", "strict": True, "schema": TOOL["function"]["parameters"]}}
+            response = model(http, request, response_format=fmt, timeout=remaining, max_tokens=300)
+            if not response.get("tool_calls"):
+                response = {"tool_calls": [{"function": {"name": "computer", "arguments": response["content"]}}]}
+            return parse_commands(response, event["context"])
         request[0]["content"] += "\n上次结果无法解析。只调用一次 computer，commands 只写一条命令。"
         response = model(http, request, tools=[TOOL], tool_choice="required", timeout=remaining,
                          max_tokens=300, parallel_tool_calls=False)
@@ -883,7 +906,9 @@ def run(calls, http, call, turn, context, mode, *, deadline=None, preview_app=No
             task["literal"] = turn.literal
     before_scroll = None
     if turn.scroll_count:
-        task.update(scroll_direction=turn.scroll_direction, remaining_scrolls=turn.scroll_count)
+        turn.effect, turn.effect_limit = "scroll", turn.scroll_count
+        task.update(scroll_direction=turn.scroll_direction, remaining_scrolls=max(
+            0, turn.scroll_count - action_receipts.count(turn, "scroll")))
     recent = []
     steps = 0
     base = {"id": call, "goal": turn.operation, "revision": turn.revision}
@@ -901,7 +926,9 @@ def run(calls, http, call, turn, context, mode, *, deadline=None, preview_app=No
     refreshed_controls = False
     preview_sent = False
     entered = False
-    streamed_steps = turn.early_actions
+    pending_step = None
+    verifying = False
+    probe = None
     typed = None
     try:
         while not turn.cancelled.is_set() and time.monotonic() < deadline:
@@ -918,20 +945,11 @@ def run(calls, http, call, turn, context, mode, *, deadline=None, preview_app=No
                         if (re.match(r"(?i)^\s*(type|text)\s", line) and line != "type " + turn.literal
                                 or line.casefold().strip() == "press cmd+v"):
                             raise TaskBlocked("输入内容和用户原话不符。")
-                for line in command.splitlines():
-                    if any((method, line.strip()) in streamed_steps for method in
-                           ("open", "type", "search", "navigate", "click", "focus")):
-                        raise TaskBlocked("duplicate_stream_step")
                 if typed and any(line.strip() == typed for line in command.splitlines()):
                     raise TaskBlocked("duplicate_stream_input")
                 if turn.stream and not turn.stream.confirmed.is_set():
                     method = stream_action(turn.stream, request, event, entered)
                     if method and not turn.stream.confirmed.is_set():
-                        if method in ("type", "search", "click", "focus", "open", "navigate"):
-                            key = (method, command)
-                            if key in streamed_steps:
-                                raise TaskBlocked("duplicate_stream_step")
-                            streamed_steps.add(key)
                         request["stream_action"] = method
                     elif not method:
                         if not wait_for_stream(turn, turn.stream.confirmed, deadline):
@@ -952,14 +970,36 @@ def run(calls, http, call, turn, context, mode, *, deadline=None, preview_app=No
                     raise TaskBlocked("repeat_after_interrupt")
                 if turn.stalled_batches >= 60:
                     raise TaskBlocked("no_progress")
+            if "stream_action" in request and not turn.stream.current.is_set():
+                request.pop("stream_action")
+                continue
+            if turn.operations_only and phase == "step":
+                if turn.cancelled.is_set():
+                    return
+                try:
+                    pending_step = action_receipts.reserve(turn, request, event)
+                except action_receipts.DuplicateEffect as duplicate:
+                    journal.event("dive_repeat_blocked", reason=str(duplicate), step_id=turn.step_id)
+                    if (turn.dispatched is True and str(duplicate) == "effect_consumed"
+                            and not verifying and not turn.delivery and not turn.dictation):
+                        # OpenDive will capture a new verification frame. Discard
+                        # the proposal and all its element / paste credentials.
+                        request = dict(base, command="step", frame=request["frame"],
+                                       text="done 已派发，请检查实际结果。")
+                        continue
+                    turn.interrupted_command = request["text"]
+                    raise RepeatedAction("已拦截重复操作，请核对结果。") from duplicate
+                if pending_step:
+                    if (not before_scroll and not turn.until and turn.effect == "scroll"
+                            and action_receipts.count(turn, "scroll")):
+                        before_scroll = event.get("jpeg")
+                    journal.event("dive_action_planned", goal=turn.operation, step_id=pending_step,
+                                  lines=len(command.splitlines()))
                 turn.stalled_batches += 1
                 if any(line.startswith(("type ", "text ", "press return", "press enter", "press cmd+v"))
                        for line in command.splitlines()):
                     turn.input_sent = True
             if "stream_action" in request:
-                if turn.cancelled.is_set() or not turn.stream.current.is_set():
-                    streamed_steps.discard((request.pop("stream_action"), request["text"]))
-                    continue
                 if request["stream_action"] == "type":
                     # A lost reply is not permission to submit this text again.
                     typed = request["text"]
@@ -1002,10 +1042,40 @@ def run(calls, http, call, turn, context, mode, *, deadline=None, preview_app=No
                         (event.get("dispatched") is not False or event.get("retryable") is not True))):
                 journal.event("computer_rejection_conflict", **receipt)
                 raise TaskBlocked("outcome_unknown")
+            if pending_step and event.get("step_id", pending_step) != pending_step:
+                raise TaskBlocked("outcome_unknown")
+            acted = False
+            if pending_step and status != "working":
+                outcomes = event.get("line_outcomes", [])
+                if (not isinstance(outcomes, list) or len(outcomes) > 8 or any(
+                        x not in ("observe", "dispatched", "unknown", "skipped") for x in outcomes)):
+                    raise TaskBlocked("outcome_unknown")
+                if (rejected or status == "requires_final" or event.get("dispatched") is False) and any(
+                        x in ("dispatched", "unknown") for x in outcomes):
+                    raise TaskBlocked("outcome_unknown")
+                if status == "requires_final" and turn.stream and "stream_action" in request:
+                    action_receipts.release(turn, pending_step)
+                elif rejected:
+                    if not receipt.get("retryable"):
+                        raise TaskBlocked("outcome_unknown")
+                    action_receipts.release(turn, pending_step)
+                else:
+                    turn.dispatched = receipt.get("dispatched", event.get("dispatched"))
+                    if type(turn.dispatched) is not bool:
+                        turn.dispatched = None
+                    turn.dispatch_stage = receipt.get("stage", "execution")
+                    acted = status == "decide" and not receipt and turn.dispatched is not False
+                journal.event("dive_action_receipt", goal=turn.operation, step_id=pending_step,
+                              dispatched=turn.dispatched, stage=turn.dispatch_stage,
+                              retryable=turn.retryable, lines=outcomes, reason=receipt.get("reason"))
+                pending_step = None
+                turn.awaiting_receipt = False
+                if "unknown" in outcomes or (status == "decide" and turn.dispatch_stage == "execution"
+                                             and receipt.get("reason") == "action_failed"):
+                    raise TaskBlocked("outcome_unknown")
             if status == "requires_final" and turn.stream and "stream_action" in request:
                 # Mac explicitly refused before execution. Discard the old
                 # command, and use a fresh frame after confirmation.
-                streamed_steps.discard((request["stream_action"], request["text"]))
                 turn.pending_action = None
                 if request["stream_action"] == "type":
                     typed = None
@@ -1016,7 +1086,6 @@ def run(calls, http, call, turn, context, mode, *, deadline=None, preview_app=No
                 request = dict(base, command="steer", text=goal)
                 continue
             if rejected and turn.pending_action:
-                streamed_steps.discard(turn.pending_action)
                 if turn.pending_action[0] == "type":
                     typed = None
                 if turn.pending_action[0] == "open":
@@ -1040,9 +1109,15 @@ def run(calls, http, call, turn, context, mode, *, deadline=None, preview_app=No
             if status == "decide" and submitted_frame and event.get("frame") == submitted_frame:
                 raise ValueError("Mac did not advance past submitted frame")
             if status in ("finished", "failed", "stopped", "no_task", "busy", "private", "stale"):
+                if turn.operations_only and not turn.step_id and receipt:
+                    turn.dispatch_stage = receipt.get("stage")
+                    turn.dispatched = receipt.get("dispatched")
+                    turn.retryable = receipt.get("retryable", False)
                 terminal = True
                 if status != "finished":
                     turn.stop_reason = receipt.get("reason", status)
+                elif turn.operations_only and task.get("verified") is not True:
+                    turn.stop_reason = "verification_unavailable"
                 turn.verified = status == "finished" and task.get("verified") is True
                 turn.status = "unverified" if status == "finished" and task.get("verified") is False else status
                 if turn.status == "finished":
@@ -1107,8 +1182,8 @@ def run(calls, http, call, turn, context, mode, *, deadline=None, preview_app=No
                 submitted_frame = event["frame"]
                 request = bound_step(base, event, text, journal, element)
                 continue
+            verifying = "Before finishing, look carefully at this new screenshot" in event.get("context", "")
             if turn.live and "focus" in event:
-                verifying = "Before finishing, look carefully at this new screenshot" in event["context"]
                 if not event.get("image_uuid") and not verifying:
                     event["upload_uuid"] = uuid.uuid4().hex
                 if previous and previous["jpeg"] != event["jpeg"]:
@@ -1145,16 +1220,28 @@ def run(calls, http, call, turn, context, mode, *, deadline=None, preview_app=No
             phase = "model"
             decision_end = min(deadline, time.monotonic() + 12)
             turn.deciding.set()
-            if (event.get("comparison") and receipt.get("reason") == "frame_changed" and steps > 1
+            # Freefall Brain._early_done overlaps verification with planning.
+            # A high score requests OpenDive's read-only confirmation, never
+            # grants success or permission to dispatch an action a second time.
+            if (acted and turn.check_effect and not verifying and not turn.delivery
+                    and event.get("focus") != "secure" and not turn.cancelled.is_set()):
+                probe = turn.check_effect(goal, {k: event[k] for k in ("status", "frame", "jpeg", "ax", "context")
+                                                if k in event})
+            if (turn.operations_only and not verifying and not turn.delivery and not turn.scroll_count
+                    and action_receipts.at_limit(turn)):
+                text = "done 已达到指定动作次数，请仅核实执行结果。"
+            elif (event.get("comparison") and receipt.get("reason") == "frame_changed" and steps > 1
                     and not turn.delivery and not turn.scroll_count and not verifying):
                 # A changing target can be a completed action (e.g. autoplay).
                 # Probe the postcondition before planning another toggle. Only
                 # OpenDive's subsequent verification can finish the task.
-                probe = dict(event, context=event["context"] + "\nBefore finishing, look carefully at this new screenshot")
+                check_frame = dict(event, context=event["context"] + "\nBefore finishing, look carefully at this new screenshot")
                 check = task.copy()
-                text = commands(http, probe, check, min(5, remaining))
+                text = commands(http, check_frame, check, min(5, remaining))
                 if check.get("verified") is not True:
                     text = commands(http, event, task, max(.1, decision_end - time.monotonic()))
+            elif verifying and before_scroll and not turn.scroll_count:
+                text = commands(http, event, task, min(12, remaining), before_scroll=before_scroll)
             elif turn.scroll_count:
                 before_scroll = before_scroll or event["jpeg"]
                 text = commands(http, event, task, min(12, remaining), before_scroll=before_scroll)
@@ -1165,6 +1252,20 @@ def run(calls, http, call, turn, context, mode, *, deadline=None, preview_app=No
                     task["remaining_scrolls"] -= 1
             else:
                 text = commands(http, event, task, min(12, remaining))
+            if probe:
+                if (turn.verify_early and not turn.scroll_count and turn.effect_limit == 1
+                        and not text.startswith("done ") and not turn.cancelled.is_set()):
+                    try:
+                        score = probe.result(timeout=max(0, min(.68, decision_end - time.monotonic())))
+                    except (concurrent.futures.CancelledError, TimeoutError):
+                        score = None
+                        probe.cancel()
+                    if score is None and turn.until:
+                        text = "done 无法判断是否到达目标，请仅核实当前结果。"
+                    elif score is not None and score >= .8:
+                        text = "done 请核实当前画面是否已满足用户目标。"
+                        journal.event("dive_early_check", step_id=turn.step_id)
+                probe = None
             turn.deciding.clear()
             if turn.cancelled.is_set():
                 return
@@ -1297,6 +1398,8 @@ def run(calls, http, call, turn, context, mode, *, deadline=None, preview_app=No
             yield ("与 Mac 的连接中断了，还没确认操作结果。" if recovering
                    else "这次操作没能核实，我先停下了。")
     finally:
+        if probe:
+            probe.cancel()
         if not terminal and not turn.cancelled.is_set():
             try:
                 stopped = calls.mac("/desktop/computer", dict(base, command=abort))

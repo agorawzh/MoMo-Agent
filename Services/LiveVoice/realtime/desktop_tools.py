@@ -86,5 +86,5 @@ class DesktopTools(OpenAILLMService):
                 except TimeoutError:
                     pass
         self.owner.settle(goal, receipt)
-        await params.result_callback({"status": receipt.state, "reason": receipt.reason},
+        await params.result_callback({"status": receipt.state, **receipt.evidence()},
                                      properties=FunctionCallResultProperties(run_llm=False))

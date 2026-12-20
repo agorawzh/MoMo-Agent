@@ -1,0 +1,119 @@
+"""Associate OpenDive tool calls with the effects of one spoken request.
+
+Reservations are kept on the existing speech scope. Never record raw input
+or screen labels in the journal. A fresh frame alone grants no extra action.
+"""
+from collections import Counter
+import hashlib
+import re
+import uuid
+
+import freefall
+
+
+class DuplicateEffect(ValueError):
+    pass
+
+
+def _identity(line, event, element):
+    # Match CommandParser's list prefixes and compact scrolling notation.
+    line = re.sub(r"^(?:[-*>] |\d+[.)]\s+)", "", line.strip())
+    line = re.sub(r"^scroll(?=[-+\d])", "scroll ", line, flags=re.I)
+    line = re.sub(r"^(\w+):", r"\1 ", line)
+    words = line.split(maxsplit=1)
+    if not words:
+        return None
+    verb = words[0].lower()
+    args = words[1] if len(words) > 1 else ""
+    if verb in ("wait", "sleep", "done", "confirm", "display", "say", "move", "release"):
+        return None
+    if verb in ("press", "key", "hotkey"):
+        verb = "press"
+        keys = args.lower().split()
+        if not keys or keys[1:] not in ([], ["1"], ["x1"]):
+            raise DuplicateEffect("unbounded_key_repeat")
+        args = keys[0]
+        if args in ("pagedown", "pageup", "pgdown", "pgdn", "pgup"):
+            verb = "scroll"
+        if args == "enter":
+            args = "return"
+    if verb == "scroll":
+        # Wheel notches, coordinates and page keys are not additional requests.
+        return "scroll", ""
+    if verb in ("click", "tap", "doubleclick", "rightclick", "middleclick"):
+        # A native double click is one gesture. Do not accept extra repetitions
+        # hidden in a normal click line.
+        if re.search(r"(?:^|\s)x?[23]x?$", re.sub(r"\d+,\s*\d+", "", args), re.I):
+            raise DuplicateEffect("unbounded_click_repeat")
+        verb = "click"
+        table = freefall.current_table(event) if element is not None else None
+        control = table.get(element) if table else None
+        if control and (name := freefall.element_name(control)):
+            args = (control["role"], name, control.get("ancestor"))
+        else:
+            point = re.search(r"(\d+)\s*,\s*(\d+)", args)
+            args = tuple(map(int, point.groups())) if point else "pointer"
+    elif verb in ("type", "text"):
+        verb = "type"
+    else:
+        args = " ".join(args.casefold().split())
+    return verb, hashlib.sha256(str(args).encode()).digest()
+
+
+def count(turn, family):
+    return sum(len(ids) for (kind, _), ids in turn.early_actions.items() if kind == family)
+
+
+def at_limit(turn):
+    return (turn.effect and not turn.until and count(turn, turn.effect) >= turn.effect_limit)
+
+
+def reserve(turn, request, event):
+    """Validate the entire batch before reserving any line of it."""
+    claims = Counter()
+    text = request["text"]
+    if not any(c in text for c in "\r\n"):
+        text = text.replace("\\n", "\n")
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        key = _identity(line, event, request.get("element"))
+        if key is None:
+            continue
+        family, _ = key
+        if family == "scroll" and turn.until:
+            # An open-ended search may make progress across several pages.
+            # Never grant a second scroll in one batch or from stale evidence.
+            if claims[key] or (key in turn.early_actions and not (
+                    event.get("previous") and freefall.progressed(event))):
+                raise DuplicateEffect("no_scroll_progress")
+        elif family == turn.effect:
+            if count(turn, family) + sum(n for (kind, _), n in claims.items() if kind == family) >= turn.effect_limit:
+                raise DuplicateEffect("effect_consumed")
+        elif key in turn.early_actions or claims[key]:
+            raise DuplicateEffect("effect_consumed")
+        claims[key] += 1
+    if not claims:
+        return None
+    step = str(uuid.uuid4())
+    request["step_id"] = step
+    for key, amount in claims.items():
+        turn.early_actions.setdefault(key, []).extend([step] * amount)
+    turn.awaiting_receipt = True
+    turn.step_id = step
+    turn.dispatched = None
+    turn.dispatch_stage = "execution"
+    turn.retryable = False
+    return step
+
+
+def release(turn, step):
+    """Only for a proven rejection before execution."""
+    for key, ids in list(turn.early_actions.items()):
+        if step in ids:
+            ids[:] = [value for value in ids if value != step]
+            if not ids:
+                del turn.early_actions[key]
+    turn.dispatched = False
+    turn.dispatch_stage = "preflight"
+    turn.retryable = True

@@ -324,6 +324,73 @@ class DiveScenarioTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(s.mac.commands("start")), 2)
         self.assertIn("打开日历", s.mac.commands("start")[-1]["text"])
 
+    async def test_shadow_probe_cannot_delay_or_authorize_the_desktop(self):
+        s = self.scenario
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def probe(goal, event):
+            entered.set()
+            await release.wait()
+            return .99
+        s.dive.step_done = probe
+        s.decision("新建页面", {"goal": "新建页面", "relation": "new"})
+        original = s.calls.mac.side_effect
+        def exchange(path, body):
+            result = original(path, body)
+            if body.get("text") == "press cmd+t":
+                return dict(status="decide", frame="after", jpeg="test", context="view",
+                            dispatched=True, line_outcomes=["dispatched"], step_id=body["step_id"])
+            return result
+        s.calls.mac.side_effect = exchange
+        def planner(http, event, task, timeout, **kwargs):
+            if event["frame"] != "after":
+                return "press cmd+t"
+            task["verified"] = True
+            return "done ok"
+        s.command_patch.target.commands.side_effect = planner
+        try:
+            await s.say("新建页面")
+            await asyncio.wait_for(entered.wait(), 2)
+            await s.wait_tasks("verified", 1)
+            self.assertEqual([x["text"] for x in s.mac.commands("step")], ["press cmd+t", "done ok"])
+            self.assertTrue(s.tasks.goal.receipt.dispatched)
+            self.assertEqual(s.tasks.goal.receipt.step_id, s.mac.commands("step")[0]["step_id"])
+        finally:
+            release.set()
+        await s.journal.wait_count(lambda e: e["event"] == "dive_step_done", 1)
+
+    async def test_unverified_cannot_replay_same_request_but_new_work_is_allowed(self):
+        s = self.scenario
+        original = s.calls.mac.side_effect
+        def no_proof(path, body):
+            reply = original(path, body)
+            if body.get("command") == "start" and "详情" in body["text"]:
+                return dict(status="finished")
+            return reply
+        s.calls.mac.side_effect = no_proof
+        for text in ("展开详情", "展开详情。", "打开文档"):
+            s.decision(text, dict(goal=text, relation="new"))
+        await s.say("展开详情")
+        await s.wait_tasks("unverified", 1)
+        await s.say("展开详情。")
+        await s.wait_final_processed(2)
+        await s.say("打开文档")
+        await s.wait_tasks("verified", 1)
+        self.assertEqual([r["text"] for r in s.mac.commands("start")], ["展开详情", "打开文档"])
+
+    async def test_verified_new_speech_may_repeat_the_exact_request(self):
+        s = self.scenario
+        s.decision("下一页", dict(goal="下一页", relation="new"))
+        for index in (1, 2):
+            await s.say("下一页")
+            await s.wait_tasks("verified", index)
+        self.assertEqual(len({r["goal"] for r in s.mac.commands("start")}), 2)
+
+    def test_different_protected_edits_do_not_share_a_commit_key(self):
+        plan = dict(revision="r", text="同一编辑区", body="第一段")
+        self.assertTrue(CallTasks.operation_keys(plan, "写入").isdisjoint(
+            CallTasks.operation_keys(dict(plan, body="第二段"), "写入")))
+        self.assertEqual(CallTasks.operation_keys(plan, "写入"), CallTasks.operation_keys(plan, "确定"))
+
     async def test_failed_goal_then_append_starts_independent_target(self):
         s = self.scenario
         s.mac.fail_markers.add("B站")

@@ -139,6 +139,7 @@ final class VoiceComputer {
     private var admitted = Set<String>()
     private var transport: CallTransport?
     private var observationID: String?
+    private var currentStep: String?
     private var verifying = false
     private let checkpoint: TaskCheckpoint
     private struct TaskReview {
@@ -279,6 +280,13 @@ final class VoiceComputer {
     }
 
     private func recordIssue(failed: Bool) {
+        if let currentStep {
+            output?["step_id"] = currentStep
+            if agent.reachedExecutor {
+                output?["line_outcomes"] = agent.lineOutcomes
+                if agent.lineOutcomes.contains("dispatched") { output?["dispatched"] = true }
+            }
+        }
         guard let issue = agent.lastIssue ?? (failed ? .agent_failed : nil) else { return }
         output?["reason"] = issue.rawValue
         output?["stage"] = issue == .agent_failed ? "agent" : agent.reachedExecutor ? "execution" : "preflight"
@@ -303,7 +311,7 @@ final class VoiceComputer {
         output = ["status": failed ? "failed" : "finished", "answer": String(text.prefix(600))]
         output?["element_method"] = elementMethod
         elementMethod = nil
-        if failed { recordIssue(failed: true) }
+        recordIssue(failed: failed)
         companion.finish(text, error: failed)
         ink.handle(.clear(id: nil))
     }
@@ -644,6 +652,7 @@ final class VoiceComputer {
             if kind == "resume" && !sameSession && saved == nil { return ["status": "no_task"] }
             resumable = false
             goal = id
+            currentStep = nil
             elementMethod = nil
             beginSource(text)
             pasteResult = nil
@@ -669,6 +678,20 @@ final class VoiceComputer {
                 guard taskAuthorized, let token = request["frame"] as? String, token == output?["frame"] as? String,
                       let commands = request["text"] as? String, let observationID, let transport else {
                     return ["status": "stale"]
+                }
+                // A fresh frame grants observation rights only. A redelivered
+                // step still belongs to the original OpenDive tool call.
+                let stepID: String?
+                if let supplied = request["step_id"] {
+                    guard let value = supplied as? String, let uuid = UUID(uuidString: value)
+                    else { return ["status": "stale"] }
+                    stepID = uuid.uuidString.lowercased()
+                    guard !admitted.contains("step:" + value.lowercased()) else {
+                        return ["status": "stale", "reason": "outcome_unknown", "stage": "execution",
+                                "step_id": value.lowercased(), "retryable": false]
+                    }
+                } else {
+                    stepID = nil
                 }
                 submittingSearch = false
                 if let method = request["stream_action"] as? String {
@@ -701,7 +724,9 @@ final class VoiceComputer {
                 }
                 output = nil
                 self.observationID = nil
-                transport.submit(commands, token: token, observation: observationID)
+                currentStep = stepID
+                if let stepID { admitted.insert("step:" + stepID) }
+                transport.submit(commands, token: stepID ?? token, observation: observationID)
             case "steer":
                 guard direct, taskAuthorized, agent.running, !agent.executor.pendingOutcome,
                       let text = request["text"] as? String, !text.isEmpty else { return ["status": "busy"] }
@@ -713,6 +738,7 @@ final class VoiceComputer {
                 target = nil
                 observationID = nil
                 output = nil
+                currentStep = nil
                 checkpoint.correct(text)
                 agent.steer(text)
             case "poll": break
