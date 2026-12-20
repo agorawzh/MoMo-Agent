@@ -1,5 +1,7 @@
 # MoMo Agent · JEV 流式意图旁路
 
+独立采样开关、任务状态边界与建议回放结果见 [JEV 独立采样和调度建议回放](dive-jev-parallel.md)。默认沿用原旁路。
+
 2026-12-19 · [实时通话施工方案](../plan/pipecat-live-voice.md) · [语音试用入口](pipecat-ten-audio.md)
 
 2026-12-20 更新。文字旁路已改由网关直接转发到 H800，见 [JEV 网关直连及回退](dive-p0-continuity.md)。以下 Mac 中转与旧端口为实验记录。

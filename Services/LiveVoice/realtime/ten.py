@@ -72,7 +72,9 @@ class TenEngine:
 
             tasks = None
             if dive_enabled or url:
-                intent = IntentShadow(http, url, self.calls.journal(call_id))
+                intent = IntentShadow(http, url, self.calls.journal(call_id),
+                                      jev_mode=self.calls.env.get("MOMO_DIVE_JEV_MODE", "legacy"),
+                                      jev_context=self.calls.env.get("MOMO_DIVE_JEV_CONTEXT", "1") == "1")
                 dive = Dive(self.calls, HTTP, call_id) if dive_enabled else None
                 probe_mode = self.calls.env.get("MOMO_DIVE_STEP_DONE", "off")
                 if dive and url and probe_mode in ("shadow", "verify"):

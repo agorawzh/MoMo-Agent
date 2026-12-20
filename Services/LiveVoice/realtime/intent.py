@@ -39,6 +39,27 @@ def has_content(text):
     return any(not ch.isspace() and not unicodedata.category(ch).startswith("P") for ch in text)
 
 
+@dataclass(frozen=True)
+class TaskContext:
+    """Read-only evidence from CallTasks. Identity is local to stale checks."""
+    identity: str = ""
+    revision: int = 0
+    status: str = "idle"
+    action: str = ""
+    pending: bool = False
+    collecting: bool = False
+    uncertain: bool = False
+    outcome: str = ""
+    stage: str = ""
+    dispatched: bool | None = None
+
+    def state(self):
+        return dict(task={"status": self.status, "revision": self.revision, "action": self.action},
+                    pending_instruction=self.pending, collecting=self.collecting,
+                    last_result={"status": self.outcome, "stage": self.stage, "dispatched": self.dispatched,
+                                 "uncertain": self.uncertain})
+
+
 @dataclass
 class Snapshot:
     turn: int
@@ -69,6 +90,7 @@ class Snapshot:
     history: tuple = ()
     before_eos: bool = False
     eos: bool = False
+    jev_context: TaskContext | None = None
 
     @property
     def semantic(self):
@@ -94,7 +116,7 @@ def parse_choice(response):
 class IntentShadow:
     """Coalesce partials. One older inference may drain across a speech boundary."""
 
-    def __init__(self, http, url, journal, *, on_update=None):
+    def __init__(self, http, url, journal, *, on_update=None, jev_mode="legacy", jev_context=True):
         self.http = http
         self.url = url
         self.journal = journal
@@ -110,6 +132,10 @@ class IntentShadow:
         self.processing = None
         self.streaming = False
         self.shadow = None
+        self.jev_mode = jev_mode if jev_mode in ("off", "legacy", "parallel") else "legacy"
+        self.include_context = jev_context
+        self.read_context = None
+        self.jev_pending = None
 
     def begin(self, turn, epoch, *, prior=None):
         if self.scope == (turn, epoch):
@@ -118,6 +144,7 @@ class IntentShadow:
         if prior is not None or self.interpret:
             self.previous = prior or ""
         self.latest = self.pending = None
+        self.jev_pending = None
 
     def observe(self, event):
         if self.closed or self.scope != (event["turn_id"], event["speech_epoch"]):
@@ -144,6 +171,7 @@ class IntentShadow:
         valid = bool(text) and not stop and len(text) <= 512 and event.get("alignment_valid") is not False
         if valid and previous and not previous.local_reason and text == previous.text and previous.valid:
             # Same partial promoted to final: retain the in-flight decision.
+            old_boundary = (previous.final, previous.before_eos, previous.eos)
             previous.window = event["window_id"]
             previous.final = final
             previous.before_eos = bool(event.get("before_eos"))
@@ -152,6 +180,11 @@ class IntentShadow:
                 self.journal.event("intent_final", turn=previous.turn, revision=self.revision)
             if self.on_update:
                 self.on_update(previous, None)
+            # Upgrade only a waiting sample. Never retry a submitted request
+            # (including a failure) just because identical text became final.
+            if (self.jev_pending and self.jev_pending.revision == previous.revision
+                    and old_boundary != (previous.final, previous.before_eos, previous.eos)):
+                self.queue_jev(previous)
             if final and self.interpret and previous.partial_started:
                 # One promotion per snapshot. If inference is still running,
                 # finish that pair before deciding which half needs another try.
@@ -165,6 +198,7 @@ class IntentShadow:
                             eos=final or bool(event.get("semantic_eos")))
         self.latest = snapshot
         self.pending = None
+        self.jev_pending = None
         if self.on_update:
             self.on_update(snapshot, None)
         if snapshot.local_reason and not stop:
@@ -173,6 +207,7 @@ class IntentShadow:
         if not valid:
             self.log(snapshot, self.revision, "CANCEL" if stop else "WAIT", "local")
             return
+        self.queue_jev(snapshot)
         self.schedule(snapshot)
 
     def schedule(self, snapshot):
@@ -195,6 +230,8 @@ class IntentShadow:
         state = {"已有请求": snapshot.prior, "用户当前说": snapshot.command or snapshot.semantic}
         if self.streaming:
             state.update(snapshot.boundary)
+        if snapshot.jev_context is not None and self.include_context:
+            state.update(snapshot.jev_context.state())
         payload = {"state": state, "questions": questions}
         timeout = aiohttp.ClientTimeout(total=2 if self.interpret else 15, sock_connect=2)
         async with self.http.post(self.url, json=payload, timeout=timeout, allow_redirects=False) as response:
@@ -212,16 +249,71 @@ class IntentShadow:
         except (aiohttp.ClientError, ValueError, KeyError, TypeError):
             snapshot.jev_error = "jev_invalid"
 
-    async def observe_jev(self, snapshot):
-        """One bounded diagnostic probe. No window can change a desktop decision."""
-        started = time.monotonic()
-        try:
-            choice, confidence = await self.decide(snapshot)
-        except (aiohttp.ClientError, OSError, KeyError, TypeError, ValueError, IndexError):
-            choice, confidence = "unavailable", None
-        self.journal.event("jev_shadow", turn=snapshot.turn, revision=snapshot.revision,
-                           choice=choice, confidence=confidence,
-                           milliseconds=round((time.monotonic() - started) * 1000))
+    def queue_jev(self, snapshot, *, legacy=False):
+        """One independent reader plus one replaceable slot, never a dispatch queue."""
+        if (not self.url or not self.interpret or self.closed or snapshot.local_reason
+                or self.jev_mode != ("legacy" if legacy else "parallel")):
+            return
+        active = self.shadow is not None and not self.shadow.done()
+        if legacy and active:
+            return
+        context = self.read_context() if self.read_context else TaskContext()
+        if context is None:
+            return
+        # Promotion mutates the original Snapshot. Never share that reference,
+        # its history, grant, draft or the model's executable plan with JEV.
+        self.jev_pending = Snapshot(snapshot.turn, snapshot.epoch, snapshot.window, snapshot.text,
+                                    snapshot.prior, snapshot.received, snapshot.final, snapshot.valid,
+                                    revision=snapshot.revision, before_eos=snapshot.before_eos,
+                                    eos=snapshot.eos, deadline=snapshot.deadline,
+                                    jev_context=None if legacy else context)
+        if not active:
+            self.shadow = asyncio.create_task(self.observe_jev())
+
+    def stale_reason(self, probe):
+        latest = self.latest
+        if self.closed or self.scope != (probe.turn, probe.epoch):
+            return "scope"
+        if not latest or latest.revision != probe.revision or latest.local_reason:
+            return "revision"
+        if (probe.final, probe.before_eos, probe.eos) != (latest.final, latest.before_eos, latest.eos):
+            return "boundary"
+        if probe.deadline is not None and time.monotonic() >= probe.deadline:
+            return "expired"
+        if self.read_context:
+            context = self.read_context()
+            if context is None or (probe.jev_context is not None and context != probe.jev_context):
+                return "task"
+        return None
+
+    async def observe_jev(self):
+        while not self.closed and self.jev_pending is not None:
+            probe, self.jev_pending = self.jev_pending, None
+            started = time.monotonic()
+            reason = self.stale_reason(probe)
+            error = None
+            choice, confidence = "skipped", None
+            if not reason:
+                try:
+                    async with asyncio.timeout(2):
+                        choice, confidence = await self.decide(probe)
+                    if (choice not in QUESTIONS["intent"]["criteria"] or type(confidence) not in (int, float)
+                            or not 0 <= confidence <= 1):
+                        raise ValueError("invalid intent")
+                except (aiohttp.ClientError, OSError, KeyError, TypeError, ValueError, IndexError) as exc:
+                    choice, confidence, error = "unavailable", None, type(exc).__name__
+                reason = self.stale_reason(probe)
+            if self.closed:
+                return
+            now = time.monotonic()
+            self.journal.event("jev_shadow", turn=probe.turn, speech_epoch=probe.epoch, window=probe.window,
+                               revision=probe.revision, final=probe.final, mode=self.jev_mode,
+                               context=bool(probe.jev_context and self.include_context),
+                               choice=choice, confidence=confidence, error=error,
+                               stale=bool(reason), stale_reason=reason,
+                               queue_ms=round((started - probe.received) * 1000),
+                               milliseconds=round((now - started) * 1000),
+                               elapsed_ms=round((now - probe.received) * 1000))
 
     @staticmethod
     def relation(plan):
@@ -274,8 +366,8 @@ class IntentShadow:
                 continue
             snapshot.partial_started = not snapshot.final
             if self.interpret:
-                if self.url and (self.shadow is None or self.shadow.done()):
-                    self.shadow = asyncio.create_task(self.observe_jev(snapshot))
+                if self.jev_mode == "legacy":
+                    self.queue_jev(snapshot, legacy=True)
                 snapshot.plan = await self.interpret(snapshot)
                 snapshot.choice = choice = self.relation(snapshot.plan)
                 source = "qwen"
@@ -317,6 +409,7 @@ class IntentShadow:
         self.on_update = None
         self.interpret = None
         self.revalidate = None
+        self.read_context = self.jev_pending = None
         self.pending = self.latest = None
         self.previous = ""
         workers = [task for task in (self.worker, self.draining, self.shadow) if task]
