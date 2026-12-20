@@ -525,7 +525,7 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
             await old.worker
         self.assertEqual(old.receipt.reason, "repeat")
         self.assertEqual(self.commands(), ["start", "step", "interrupt"])
-        self.assertEqual(old.stalled_batches, 1)
+        self.assertEqual(sum("step_id" in r for r in self.requests), 1)
         with patch("computer_agent.model", return_value=dict(content='{"ready":true}')), \
              patch("computer_agent.commands", return_value="open Browser"):
             await self.say("在这个页面找纪录片", "APPEND", "computer", 2, relation="continue", goal="在当前页面找纪录片")

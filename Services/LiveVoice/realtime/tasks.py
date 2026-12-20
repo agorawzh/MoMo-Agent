@@ -43,7 +43,6 @@ class Goal:
     deadline: float
     id: str = field(default_factory=lambda: str(uuid.uuid4()))
     task_id: str = field(default_factory=lambda: str(uuid.uuid4()))
-    stalled_batches: int = 0
     interrupted_command: str = ""
     revision: int = 1
     state: str = "running"
@@ -442,6 +441,9 @@ class CallTasks(FrameProcessor):
                     return False
                 if choice in ("WAIT", "CHAT"):
                     snapshot.outcome = "incomplete" if choice == "WAIT" else "ignored"
+                    if snapshot.final and choice == "CHAT":
+                        self.dive.pending = ""
+                        self.dive.pending_revision = None
                 elif not decision.get("_grant"):
                     snapshot.outcome = "grant_missing"
                 else:
@@ -524,30 +526,11 @@ class CallTasks(FrameProcessor):
                     choice = "START"
                 else:
                     self.finish_waiting("replaced")
-            # Completing a fragment or replacing a finished navigation is
-            # a fresh operation. Never replay a write as a continuation.
-            if (self.dive.pending and choice in ("APPEND", "STEER") and not plan["delivery"]
-                    and snapshot.prior == self.dive.pending[-160:]
-                    and plan["revision"] == self.dive.pending_revision
-                    and (not goal or goal.state != "running")):
-                choice = "START"
-                if plan["action"] == "steer":
-                    plan["action"] = "computer"
-            if plan.get("field") and (not goal or goal.state != "running"):
-                # A new, verbatim edit gets its own observation and no rights
-                # from the previous task. Do not carry a write across grants.
-                if choice in ("APPEND", "STEER") and self.last_revision != plan["revision"]:
-                    snapshot.outcome = "grant_changed"
+            if (not goal or goal.state != "running") and choice in ("APPEND", "STEER"):
+                choice = self.dive.resolve_follow_up(snapshot, plan, choice, self.last_revision,
+                                                      not goal and self.last_outcome[1:] == ("preflight", False))
+                if not choice:
                     return False
-                choice = "START"
-            if choice == "STEER" and (not goal or goal.state != "running"):
-                # Only a self-contained navigation may replace an abandoned prefix.
-                if (snapshot.plan.get("stream") != "navigate" or plan["delivery"] or
-                        (snapshot.final and snapshot.plan.get("literal"))):
-                    snapshot.outcome = "missing_active_goal"
-                    return False
-                choice = "START"
-                plan["action"] = "computer"
             if plan["action"] == "dictation":
                 if goal and goal.state == "running":
                     snapshot.outcome = "busy"
@@ -597,7 +580,7 @@ class CallTasks(FrameProcessor):
                         plan["current_view_only"] = True
                         follow_up = False
                 choice = "START"
-            if follow_up and (time.monotonic() >= goal.deadline or goal.stalled_batches >= 60):
+            if follow_up and time.monotonic() >= goal.deadline:
                 snapshot.outcome = "expired"
                 return False
         if choice in ("WAIT", "CHAT"):
@@ -660,7 +643,6 @@ class CallTasks(FrameProcessor):
         if follow_up:
             self.goal.task_id = goal.task_id
             self.goal.revision = goal.revision + 1
-            self.goal.stalled_batches = goal.stalled_batches
             if plan.get("recover"):
                 self.goal.interrupted_command = goal.interrupted_command
         self.record(self.goal)
@@ -687,12 +669,16 @@ class CallTasks(FrameProcessor):
     @staticmethod
     def operation_keys(plan, speech):
         text = plan["text"].split("\n本轮原话：", 1)[0].removeprefix("任务：")
-        if plan.get("body"):
+        if plan.get("field") or plan.get("body"):
             # A generic commit utterance does not identify the material written.
-            body = hashlib.sha256(plan["body"].encode()).hexdigest()
+            body = hashlib.sha256((plan.get("body") or plan["literal"]).encode()).hexdigest()
             return {(plan["revision"], plan.get("field", text).strip().casefold(), body)}
-        return {(plan["revision"], key) for phrase in (text, speech)
+        keys = {(plan["revision"], key) for phrase in (text, speech)
                 if (key := phrase.strip(" ，。！？,.!?").casefold())}
+        if plan.get("literal"):
+            # An unbound write can be paraphrased while its text stays identical.
+            keys.add((plan["revision"], "literal", hashlib.sha256(plan["literal"].encode()).digest()))
+        return keys
 
     def settle(self, goal, receipt):
         if self.dive and not goal.worker.done():

@@ -60,6 +60,25 @@ class DesktopToolTests(unittest.IsolatedAsyncioTestCase):
                 if final:
                     self.assertNotIn("old private text", str(infer.call_args.args[0].get_messages()))
 
+    async def test_recipient_assignment_is_not_a_delivery(self):
+        payload = dict(memory={"speech": {"semantic_eos": True}}, history=["old private text"],
+                       current="收件人是测试邮箱")
+        messages = [dict(role="user", content=json.dumps(payload))]
+        choice = dict(goal="填写收件人", recipient="测试邮箱")
+        for label, value, allowed in [("收件人", "测试邮箱", True), ("签名", "测试邮箱", False),
+                                      ("收件人", "别的邮箱", False)]:
+            with patch.object(self.tools, "run_inference", side_effect=[
+                    json.dumps(choice), json.dumps(dict(field=label, literal=value))]) as infer:
+                result = await self.tools.predict(messages)
+                self.assertEqual(result.get("field"), label if allowed else None)
+                self.assertNotIn("old private text", str(infer.call_args.args[0].get_messages()))
+                if allowed:
+                    self.assertNotIn("recipient", result)
+                    self.assertEqual(result["literal"], value)
+        with patch.object(self.tools, "run_inference", return_value=json.dumps(dict(choice, deliver=True))) as infer:
+            self.assertTrue((await self.tools.predict(messages))["deliver"])
+            infer.assert_awaited_once()
+
     async def submit(self, seconds):
         goal = self.tasks.goal = Goal("desktop", (1, 1), "fixture", time.monotonic() + seconds,
                                       plan=dict(text="fixture", revision="grant", action="computer", delivery={}))
