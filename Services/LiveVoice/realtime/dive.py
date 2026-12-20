@@ -23,7 +23,7 @@ def named_app(text, decision):
     """The model identifies the name. The Mac resolves the actual installation."""
     app = decision.get("open_app")
     if (isinstance(app, str) and re.fullmatch(r"[\w -]{2,48}", app)
-            and app.casefold() in text.casefold() and app.casefold() in decision["goal"].casefold()):
+            and app.casefold() in text.casefold() and app.casefold() in decision.get("goal", "").casefold()):
         return app
     return None
 
@@ -127,7 +127,7 @@ class Dive:
         # promote them to a desktop operation, including in a partial.
         if draft and draft.scope == "next" and not draft.parts:
             action, literal = "content", None
-        elif quoted:
+        elif quoted and not decision.get("field"):
             action, literal = "collect", quoted[2]
         elif dictation.explicit_next(text):
             action, literal = "collect", None
@@ -220,7 +220,8 @@ class Dive:
             if isinstance(error, HTTPError):
                 transient = 500 <= error.code < 600
             snapshot.model_error = "qwen_unavailable" if transient else "qwen_invalid"
-            self.journal.event("dive_decision_error", reason=type(error).__name__)
+            self.journal.event("dive_decision_error", reason=type(error).__name__,
+                               turn=snapshot.turn, final=snapshot.final, stage="decision")
             return {}
 
     async def interpret(self, snapshot, goal):
@@ -262,6 +263,19 @@ class Dive:
             if self.pending and self.pending_revision != revision and not snapshot.command:
                 snapshot.grant_error = "grant_changed"
                 return {}
+            if (snapshot.final and decision.get("field") and running and goal.plan.get("field")
+                    and goal.origin != (snapshot.turn, snapshot.epoch) and goal.state == "running"):
+                # Let the previous, already-bound field finish its readback.
+                # Pipecat owns the worker. A new utterance must not cancel its write.
+                remaining = min(3.0, min(goal.deadline, snapshot.deadline or goal.deadline) - time.monotonic())
+                done, _ = await asyncio.wait({goal.worker}, timeout=max(0, remaining))
+                if not done:
+                    snapshot.local_reason = "busy"
+                    return {}
+                status = await self.grant()
+                if not status or status.get("revision") != revision:
+                    snapshot.grant_error = "grant_changed"
+                    return {}
             if status.get("direct") is True and isinstance(revision, str) and revision:
                 decision["_grant"] = revision
                 decision["_stream"] = status.get("stream_actions") is True
@@ -270,7 +284,8 @@ class Dive:
             return decision
         except ERRORS as error:
             snapshot.model_error = "qwen_invalid"
-            self.journal.event("dive_decision_error", reason=type(error).__name__)
+            self.journal.event("dive_decision_error", reason=type(error).__name__,
+                               turn=snapshot.turn, final=snapshot.final, stage="grant")
             return {}
 
     def plan(self, snapshot, choice):
@@ -313,6 +328,21 @@ class Dive:
         source = decision.get("source")
         literal = decision.get("literal")
         exact_edit = source == "literal" and decision.get("stream") == "edit" and not delivery
+        field = decision.get("field")
+        if "field" in decision:
+            # A field value is data, never a new plan or a continuation of a send.
+            # Both the label and the value must have independent spoken evidence.
+            if (not snapshot.final or not exact_edit or action not in ("computer", "steer")
+                    or any(k in decision for k in ("recipient", "message", "deliver", "open_app"))
+                    or not isinstance(field, str) or not 1 <= len(field.strip()) <= 80
+                    or not isinstance(literal, str) or not literal or literal != literal.strip()
+                    or literal not in snapshot.text or field not in snapshot.text.replace(literal, "", 1)
+                    or any(ord(ch) < 32 for ch in field + literal) or "\\" in literal
+                    or len(("type " + literal).encode()) > 4096):
+                snapshot.outcome = "unconfirmed_field"
+                return None
+            return dict(text=snapshot.text, revision=decision["_grant"], action="computer", app=None,
+                        delivery={}, field=field, body=literal, source="quoted", count=1)
         evidence = snapshot.text
         if self.pending and self.pending_revision == decision["_grant"] and snapshot.prior == self.pending[-160:]:
             evidence = self.pending + evidence
@@ -352,7 +382,14 @@ class Dive:
         if count > 1 and not re.search(
                 rf"(?<![\d十百千万])[{digits}]\s*(?:次|页|遍|下|格|行|步|times|pages)", snapshot.text, re.I):
             return None
+        switch = decision.get("switch_target")
+        navigation = (decision.get("stream") == "navigate" and action in ("computer", "steer")
+                      and not delivery and source in (None, "literal") and effect not in ("type", "press", "drag"))
+        independent = bool(named_app(snapshot.text, decision) or
+                           (isinstance(switch, str) and switch.strip() and switch in snapshot.text
+                            and switch in target.split("\n本轮原话：", 1)[0] and switch != literal))
         return dict(text=target, revision=decision["_grant"], source=source, effect=effect, until=until,
+                    navigation=navigation, independent=independent,
                     clipboard=decision.get("_clipboard") if not delivery else None,
                     literal=literal if exact_edit else None,
                     app=app, stream=stream, delivery=delivery, action=action, count=count)
@@ -480,6 +517,7 @@ class Dive:
             turn.literal = plan.get("literal")
             turn.activated = activated
             turn.dictation = plan.get("body")
+            turn.field_name = plan.get("field")
             turn.stalled_batches = goal.stalled_batches
             turn.interrupted_command = goal.interrupted_command
             if not turn.until and plan["action"] in ("up", "down"):

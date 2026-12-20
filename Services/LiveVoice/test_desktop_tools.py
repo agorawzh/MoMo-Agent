@@ -1,5 +1,6 @@
 """Exercise the real Pipecat tool runner, replacing only HTTP and desktop side effects."""
 import asyncio
+import json
 import time
 import unittest
 from importlib.util import find_spec
@@ -44,6 +45,20 @@ class DesktopToolTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(kind):
                     await self.tools.predict([{"role": "user", "content": "测试"}])
                 self.assertEqual(send.await_count, 1)
+
+    async def test_field_value_confirmation_uses_only_current_speech(self):
+        choice = dict(goal="填写字段", field="标题", source="generate", stream="edit")
+        for final, value, accepted in [(True, "春季报告", True), (False, "春季报告", False),
+                                       (True, "虚构内容", False), (True, "", False)]:
+            payload = dict(memory={"speech": {"semantic_eos": final}}, history=["old private text"],
+                           current="把春季报告填到标题里")
+            with patch.object(self.tools, "run_inference",
+                              side_effect=[json.dumps(choice), json.dumps({"literal": value})]) as infer:
+                result = await self.tools.predict([dict(role="user", content=json.dumps(payload))])
+                self.assertEqual(result.get("literal"), value if accepted else None)
+                self.assertEqual(infer.await_count, 2 if final else 1)
+                if final:
+                    self.assertNotIn("old private text", str(infer.call_args.args[0].get_messages()))
 
     async def submit(self, seconds):
         goal = self.tasks.goal = Goal("desktop", (1, 1), "fixture", time.monotonic() + seconds,

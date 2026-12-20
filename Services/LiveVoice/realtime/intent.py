@@ -239,6 +239,13 @@ class IntentShadow:
     async def promote(self, snapshot):
         if not await self.revalidate(snapshot) or self.latest is not snapshot:
             return "cached"
+        if (not snapshot.dispatched and (snapshot.plan or {}).get("field")
+                and not snapshot.model_error and not snapshot.local_reason):
+            # A partial field suggestion cannot authorize a write. Even an
+            # identical final must check the completed value and previous edit.
+            snapshot.plan = await self.interpret(snapshot)
+            snapshot.choice = self.relation(snapshot.plan)
+            return "field_final"
         if (not snapshot.dispatched and snapshot.model_error == "qwen_unavailable"
                 and not snapshot.local_reason and time.monotonic() < snapshot.deadline):
             snapshot.plan = await self.interpret(snapshot)

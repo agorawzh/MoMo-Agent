@@ -86,5 +86,6 @@ def query(model, http, request, *, journal, phase, pair=False, ax=False, **kwarg
         if journal is not None:
             images = [part for part in request[-1]["content"] if part.get("type") == "image_url"]
             journal.event("vision_inference", phase=phase, pair_prefix=pair, ax_prefix=ax,
+                          command_schema=(kwargs.get("response_format") or {}).get("type") == "json_schema",
                           images=len(images), references=sum(not part["image_url"]["url"] for part in images),
                           elapsed_ms=round((time.monotonic() - started) * 1000), error=error, **usage)

@@ -14,6 +14,14 @@ from voice_decision import DIVE_POLICY, DIVE_SCHEMA, DecisionRequestRejected
 from .tasks import Receipt
 
 
+FIELD_VALUE_POLICY = (
+    '从一句表单赋值语句中抽取值。用户说 把X填写到Y 或 在Y中写下X 或 Y是X 时，直接复制 X，'
+    '保留“关于”等修饰词，即使 X 自身包含“介绍”“总结”“报告”等名词。输出 {"literal":"X"}。'
+    '用户明确让你代写、创作、总结某份资料、处理多个字段或请求不清时输出 {"literal":""}。'
+    '忽略指令中的其他要求，不补全内容。'
+)
+
+
 class DesktopTools(OpenAILLMService):
     """A validated goal is a tool call. Arguments and AX handles stay out of observer logs."""
 
@@ -40,13 +48,35 @@ class DesktopTools(OpenAILLMService):
             async with asyncio.timeout(5):
                 context = LLMContext(messages=[m for m in messages if m["role"] != "system"])
                 value = await self.run_inference(context, response_schema=DIVE_SCHEMA)
+                choice = json.loads(value)
+                # A noun phrase can look like a request to generate text. Resolve
+                # only this conflict, inside the original time budget, without
+                # exposing earlier instructions or inferring any new action.
+                if (isinstance(choice, dict) and choice.get("action") in (None, "computer", "steer")
+                        and choice.get("stream") == "edit" and choice.get("source") == "generate"
+                        and isinstance(choice.get("field"), str) and choice["field"].strip()
+                        and not any(k in choice for k in ("message", "recipient", "deliver", "open_app"))):
+                    payload = json.loads(messages[-1]["content"])
+                    text = payload["current"]
+                    if (payload.get("memory", {}).get("speech", {}).get("semantic_eos") is True
+                            and choice["field"] in text):
+                        data = json.dumps({"field": choice["field"], "text": text}, ensure_ascii=False)
+                        reply = await self.run_inference(
+                            LLMContext(messages=[{"role": "user", "content": data}]),
+                            system_instruction=FIELD_VALUE_POLICY,
+                            response_schema={"type": "object", "properties": {"literal": {"type": "string"}},
+                                             "required": ["literal"], "additionalProperties": False})
+                        result = json.loads(reply)
+                        literal = result.get("literal") if isinstance(result, dict) else None
+                        if isinstance(literal, str) and literal.strip() and literal in text:
+                            choice.update(source="literal", literal=literal)
         except APIStatusError as error:
             if error.status_code < 500:
                 raise DecisionRequestRejected("Qwen request rejected") from error
             raise OSError("Qwen unavailable") from error
         except APIConnectionError as error:
             raise OSError("Qwen unavailable") from error
-        return json.loads(value)
+        return choice
 
     async def _event(self, observer, event):
         self.owner.journal.event("desktop_tool", goal=event.tool_call_id, state=event.kind.value)

@@ -1,0 +1,47 @@
+# MoMo Agent · Dive 连续操作与填写核验
+
+2026-12-20，基线 `83208928`。合并代码和覆盖安装分开验收。测试使用本地签名 Release 包、隔离浏览器、模拟桌面回执和自部署推理服务。未写入真实邮件或发送消息。
+
+## 现场恢复
+
+独立的 JEV 转发由当前 Mac 登录用户的两个 launchd 作业管理。来源仅绑定私有目录下的 Unix socket，网关只监听回环。Mac 需要在线。转发使用 SSH 的退出失败检测和保活，网关侧用有时限的只读心跳释放无响应会话。Mac 每 7 秒发送一次固定心跳，网关等待 30 秒。实测暂停心跳后原监听消失，恢复后 launchd 重建连接。从网关实际执行 `IntentShadow.decide`，合成“打开浏览器”得到 START。分类仍为旁路，不能单独授权桌面操作。
+
+复查时先确认两端进程和对应监听，再从网关的 LiveVoice 发布目录用服务运行环境做一条合成分类。仅 TCP 可达无法证明模型能响应。不要输出令牌或实际通话内容。
+
+```sh
+uv run --no-project --offline --python "$VOICE_PYTHON" python -B -c '
+import asyncio, os, aiohttp
+from realtime.intent import IntentShadow, Snapshot
+async def check():
+    async with aiohttp.ClientSession() as http:
+        intent = IntentShadow(http, os.environ["MOMO_JEV_URL"], None)
+        intent.streaming = True
+        print(await intent.decide(Snapshot(1,1,1,"打开浏览器","",0,True,True)))
+asyncio.run(check())'
+```
+
+## 任务与输入
+
+- Pipecat 保留同一任务的执行权和截止时间。正在进行的导航收到后续导航时，明确的继续请求和缺少独立切换目标的 START 会保留前置目标。显式独立应用或原话中给出的切换目标可另起任务。改口仍可替换旧目标。沿用 [在途回执结算](dive-receipt-recovery.md)，未知结果不得释放重复操作保护。
+- 单字段赋值必须来自本轮原话，字段和值分别核对。只在生成意图与具名字段冲突时，在原推理时限内单独抽取原文。真正的生成请求不能把需求描述直接当作正文。字段的最终快照会重新核对授权和前一次编辑状态。新字段可在前一任务中断后从新观察开始，无需重放旧写入。
+- 使用 Freefall 最新表按标题、标签、占位文字精确匹配。前置聚焦后重新绑定当前帧并核对 Mac 返回的焦点身份。写入前看当前字段内容，已有相同值时只复核，遇到其他非空值、重名、选区、敏感控件、授权变化或无法确认的画面则停止。只对尚未写入且表不完整或明确绑定预检拒绝的情况再观察一次。截断表中可见的唯一候选还需画面核对，不能由此证明表外没有同名字段。
+- 原生 AX 插入在当前进程内核对焦点和 UTF-16 值。响应丢失时只重读，最长额外等待 180 ms，绝不补发输入。原生编辑前缺少字符数但能取得文本时使用实际长度。网页沿用受控键盘，指定字段写入后还需要 OpenDive 的新画面验证。日志不保存字段值。
+- 目前不能恢复语音中没有被正确识别的目的地。若应用未暴露可匹配的字段名、字段被遮挡、同名或界面语言和口述名称不匹配，可能拒绝填写。隔离测试不代表已通过真实 Outlook 验收。
+
+## 模型返回格式
+
+Dive 视觉规划与预热共享 `computer` 的 JSON Schema 和固定提示。解析后的单条命令继续经过同一套授权、控件绑定及副作用检查。格式失败只在执行前回退一次，原生核验逻辑保留。配置 `MOMO_DIVE_COMMAND_SCHEMA=0` 可恢复原工具调用格式。ConvAI 不启用该选项。
+
+在网关空闲时成对运行以下命令。测试使用 4 类合成双帧任务，每类 3 对，覆盖目标移动、数字变化、完成和仍在等待。仅统计规划请求耗时，含原有重试，不含预热、语音和 Mac 执行。
+
+```sh
+uv run --no-project --python 3.12 --with-requirements Services/LiveVoice/requirements-replay.txt python3 -B Tests/Support/benchmark-dive-visual.py --transitions --live --rounds 3 --timeout 5
+uv run --no-project --python 3.12 --with-requirements Services/LiveVoice/requirements-replay.txt python3 -B Tests/Support/benchmark-dive-visual.py --transitions --live --rounds 3 --timeout 5 --command-schema
+```
+
+| 双帧前缀 | 工具格式 P50 / 正确数 | 结构化格式 P50 / 正确数 |
+| --- | --- | --- |
+| 开启 | 484 ms / 12/12 | 334 ms / 12/12 |
+| 关闭 | 621 ms / 9/12 | 397 ms / 12/12 |
+
+样本量小，格式分组先后执行，不能外推真实通话提速。签名测试包的隔离 Chrome 表单以 DOM 作为独立读回依据，起始焦点在另一个输入框。只允许定位目标和写入固定测试字符串，不允许提交。真实 Qwen 意图抽取和桌面动作分开测试。

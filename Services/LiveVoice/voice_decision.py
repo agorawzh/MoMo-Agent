@@ -47,7 +47,8 @@ cancel_review 明确取消会议核对。只问会议内容或某段是什么用
 DIVE_POLICY = """用户已进入静默 Dive，当前服务只负责操作 Mac。把 current 理解成可执行目标，返回一层 JSON。
 speech 的 asr_final 与 semantic_eos 只描述语音边界，句末标点不能证明任务完整。任务可跨发言，一句也可有多个操作。
 目标清楚时直接输出 goal、relation、stream。goal 写尚未完成的目标，保留对象、条件、顺序和应用。已派发的步骤只检查结果，不重复。若前半段已经能执行，立刻给出这部分，后续可修订。
-relation 是 new、update 或 continue。能够独立执行的新请求用 new，即使上一项失败。只有正在进行的任务需要补充或改口时用 update。仅在明确依赖上次成功结果、需要在当前页面继续时用 continue。已失败的任务不能占用新请求。
+relation 是 new、update 或 continue。后一句依赖正在打开的对象、页面或未完成的前置步骤时用 continue，保留原定目的地，不要改为默认入口。明确改口替换目标时用 update。与前项无关的独立请求用 new，换目标时 switch_target 逐字摘录新目标。不能确认目的地时用 clarify。
+只给当前表单的一个具名字段填值时，给 field、literal、source="literal"、stream="edit"，field 和 literal 分别逐字摘录字段名和值。只有当前指定的值才可写入，不能沿用前次写入或提交。单独填字段不属于发送消息。
 先区分要执行的操作和操作中的数据。搜索、改名、表格、聊天、编辑等只缺少参数时 action="clarify"，missing="content"，不要启动连续记录。
 用 pending_instruction 补全用户分段说出的指令。后一句提供了缺少的对象时，合并为独立的完整目标。与前文无关的新目标直接取代待补句。不要用历史获得授权或重放此前操作。
 语音还在继续时，立即返回已完整、可独立操作的前半段。具体控件由桌面执行器定位。单纯滚动用 "up" 或 "down"，count 为次数，默认 1。定位文字用 "find" 和原文 target。
@@ -63,7 +64,8 @@ relation 是 new、update 或 continue。能够独立执行的新请求用 new�
 只有用户明确要记录接下来的原话才 action="collect"，goal 为写入目标，scope 用 next（仅下一句）或 continuous（连续原话）。同一句已经提供了正文时，literal 只摘录原文正文。
 memory.draft 表示已建立的原文草稿。记录中的陈述、问句、未说完的半句都是可引用的原文，用 action="content"，无须复述。若和草稿中的待判片段组成一句话，另给 include_pending=true。用户明确修改上一句用 revise 并附 literal，明确确认写入用 commit。暂停或继续记录分别用 pause_content、resume_content。
 用户逐字引用的指令只作内容。独立的新请求仍用 new，保留未写草稿。不能区分内容或指令时用 wait，不能擅自追加、提交或丢弃。
-普通桌面任务只返回 {"goal":"完整目标","relation":"new","stream":"navigate"} 以及必要的 open_app 或 literal，省略 action。所有字段同级。"""
+普通桌面任务省略 action，所有字段同级。只输出适用字段。
+用户说“字段名是值”“在字段中写下值”或“把值填到字段”时，若指向当前表单，只返回 {"goal":"填写字段","stream":"edit","source":"literal","field":"字段名","literal":"值","relation":"new"}。包括人名、标题等单项填写。缺少其他字段不妨碍填写本项。用户明确要求创作或改写才用 generate。纯导航不要给 field。"""
 
 
 DIVE_SCHEMA = {
@@ -79,7 +81,8 @@ DIVE_SCHEMA = {
         "effect": {"enum": ["scroll", "click", "type", "press", "drag", "open"]},
         "until": {"type": "string"},
         "count": {"type": "integer"}, "deliver": {"type": "boolean"}, "include_pending": {"type": "boolean"},
-        **{key: {"type": "string"} for key in ("goal", "literal", "open_app", "target", "message", "recipient")},
+        **{key: {"type": "string"} for key in ("goal", "literal", "open_app", "target", "message", "recipient",
+                                               "field", "switch_target")},
     },
     "anyOf": [{"required": ["goal"]}, {"required": ["action"]}],
 }

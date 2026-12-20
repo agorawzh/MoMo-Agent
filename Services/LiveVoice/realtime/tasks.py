@@ -100,6 +100,7 @@ class CallTasks(FrameProcessor):
         self.retiring = set()
         # Local to this call and grant. Pipecat call IDs change across turns.
         self.uncertain = set()
+        self.last_revision = None
         self.early_actions = {}
         self.waiting = None
         self.waiting_timer = None
@@ -185,6 +186,8 @@ class CallTasks(FrameProcessor):
             # A failed operation has no authority over another utterance.
             # An unverified result can only ground a separately checked navigation.
             previous = self.goal
+            if previous and previous.plan:
+                self.last_revision = previous.plan["revision"]
             if previous and previous.state not in ("running", "verified", "unverified") and not (
                     previous.state == "interrupted" and previous.receipt and previous.receipt.reason == "repeat"):
                 self.goal = None
@@ -379,6 +382,10 @@ class CallTasks(FrameProcessor):
             plan = self.dive.plan(snapshot, choice)
             if not plan:
                 decision = snapshot.plan or {}
+                if snapshot.outcome == "unconfirmed_field":
+                    if snapshot.final and goal and goal.provisional:
+                        self.stop("unconfirmed")
+                    return False
                 if choice in ("WAIT", "CHAT"):
                     snapshot.outcome = "incomplete" if choice == "WAIT" else "ignored"
                 elif not decision.get("_grant"):
@@ -415,7 +422,7 @@ class CallTasks(FrameProcessor):
                 # click again. Never normalize the literal input itself.
                 same_speech = stream.transcript.rstrip(" ，。！？,.!?") == snapshot.text.rstrip(" ，。！？,.!?")
                 same_target = goal.plan["text"].rstrip(" 。.") == target.rstrip(" 。.")
-                if (stream.scope == self.scope and (same_target or same_speech)
+                if (not plan.get("field") and stream.scope == self.scope and (same_target or same_speech)
                         and (not stream.literal or stream.literal in snapshot.text)
                         and goal.plan["count"] == plan.get("count") and not plan["delivery"]
                         and goal.plan.get("until") == plan.get("until")
@@ -456,6 +463,13 @@ class CallTasks(FrameProcessor):
                 choice = "START"
                 if plan["action"] == "steer":
                     plan["action"] = "computer"
+            if plan.get("field") and (not goal or goal.state != "running"):
+                # A new, verbatim edit gets its own observation and no rights
+                # from the previous task. Do not carry a write across grants.
+                if choice in ("APPEND", "STEER") and self.last_revision != plan["revision"]:
+                    snapshot.outcome = "grant_changed"
+                    return False
+                choice = "START"
             if choice == "STEER" and (not goal or goal.state != "running"):
                 # Only a self-contained navigation may replace an abandoned prefix.
                 if (snapshot.plan.get("stream") != "navigate" or plan["delivery"] or
@@ -471,12 +485,27 @@ class CallTasks(FrameProcessor):
                 follow_up = bool(goal and goal.state == "verified" and goal.plan["revision"] == plan["revision"])
                 choice = "START"
             if goal and goal.state == "running":
-                if goal.plan["action"] == "dictation":
-                    snapshot.outcome = "busy"
-                    return False
                 if goal.plan["revision"] != plan["revision"]:
                     self.stop("revoked")
                     return False
+                if goal.plan["action"] == "dictation" or goal.plan.get("field"):
+                    snapshot.outcome = "busy"
+                    return False
+                if plan.get("field") and goal.plan.get("navigation"):
+                    # The field belongs to the current surface. Drain any
+                    # navigation receipt before accepting a fresh field table.
+                    choice = "APPEND"
+                if (goal.plan.get("navigation") and plan.get("navigation") and goal.origin != self.scope
+                        and (choice == "APPEND" or (choice == "START" and not plan["independent"]))):
+                    # Keep the active Pipecat call alive so settle_revision can
+                    # consume an in-flight receipt before OpenDive steers.
+                    previous = (goal.plan.get("prerequisite", "") if goal.plan.get("segment") == self.scope
+                                else goal.summary())
+                    plan.update(prerequisite=previous, segment=self.scope)
+                    if previous and previous not in plan["text"]:
+                        plan["text"] = ("先核对前置导航（已执行的动作不可重放）：" + previous
+                                        + "\n当前目标：" + plan["text"])
+                    choice = "APPEND"
                 if plan["action"] == "steer" or goal.origin == self.scope or goal.provisional:
                     choice = "STEER"
             elif choice in ("APPEND", "STEER"):
@@ -585,7 +614,7 @@ class CallTasks(FrameProcessor):
         if plan.get("body"):
             # A generic commit utterance does not identify the material written.
             body = hashlib.sha256(plan["body"].encode()).hexdigest()
-            return {(plan["revision"], text, body)}
+            return {(plan["revision"], plan.get("field", text).strip().casefold(), body)}
         return {(plan["revision"], key) for phrase in (text, speech)
                 if (key := phrase.strip(" ，。！？,.!?").casefold())}
 

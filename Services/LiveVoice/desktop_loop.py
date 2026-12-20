@@ -95,6 +95,7 @@ class Turn:
     verify_early: bool = False
     pending_action: tuple[str, str] | None = None
     content_source: str | None = None
+    field_name: str | None = None
     literal: str | None = None
     activated: str | None = None
     stalled_batches: int = 0
