@@ -75,12 +75,16 @@ final class LiveSessionStateTests: XCTestCase {
 
     @MainActor func testDoneRequiresConsecutiveClaimsPerTask() async {
         let state = LiveSessionState()
+        XCTAssertFalse(state.verifying)
         XCTAssertFalse(state.verified(done: true))
+        XCTAssertTrue(state.verifying)
         XCTAssertFalse(state.verified(done: false))
         XCTAssertFalse(state.verified(done: true))
         state.interrupt()
+        XCTAssertFalse(state.verifying)
         XCTAssertFalse(state.verified(done: true))
         XCTAssertTrue(state.verified(done: true))
+        XCTAssertFalse(state.verifying)
         XCTAssertFalse(state.verified(done: true))
     }
 

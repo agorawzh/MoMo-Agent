@@ -37,7 +37,8 @@ public final class Observation: @unchecked Sendable {
             let walk = AXSearch.collect(of: app, mapping: mapping)
             let focused = AXNode.application(pid: pid).focused
             let (items, truncated, fieldsComplete) = ElementReader.targets(
-                walk.entries, request: request, limit: 64, incomplete: walk.incomplete, overlay: walk.overlay
+                walk.entries, request: request, limit: ElementOrdering.defaultLimit,
+                incomplete: walk.incomplete, overlay: walk.overlay
             ) { node in
                 focused.map { CFEqual($0.element, node.element) } ?? false
             }

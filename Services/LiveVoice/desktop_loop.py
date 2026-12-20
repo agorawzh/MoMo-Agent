@@ -9,6 +9,8 @@ import time
 
 from review_tool import model
 
+APP_NAME = re.compile(r"[\w][\w .+&'-]{0,79}")
+
 
 class TaskBlocked(Exception):
     """A known obstacle the caller can resolve without replaying the task."""
@@ -87,6 +89,8 @@ class Turn:
     stream: StreamWindow | None = None
     # Reservations live for the whole spoken request, across plan revisions.
     early_actions: dict = field(default_factory=dict)
+    write_targets: dict = field(default_factory=dict)
+    unresolved_writes: dict = field(default_factory=dict)
     effect: str | None = None
     effect_limit: int = 1
     until: str = ""
@@ -100,6 +104,7 @@ class Turn:
     pending_action: tuple[str, str] | None = None
     content_source: str | None = None
     field_name: str | None = None
+    replace_selected: bool = False
     literal: str | None = None
     activated: str | None = None
     stop_reason: str = ""

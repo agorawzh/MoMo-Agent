@@ -336,7 +336,7 @@ def computer_step(data, call, body):
         reference["paste_result"] = str(uuid.UUID(body["paste_result"]))
     if "element" in body:
         if not (command == "step" and scope.get("live_steering") and type(body["element"]) is int
-                and 1 <= body["element"] <= 64):
+                and 1 <= body["element"] <= 150):
             return {"status": "stale"}
         reference["element"] = body["element"]
     result = window_request(data, call, "computer", revision=revision, goal=goal,

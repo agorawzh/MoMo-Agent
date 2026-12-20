@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import CryptoKit
 import DiveKit
+import FreefallCore
 import ScreenCaptureKit
 
 /// A live call can share one window or the display under the pointer.
@@ -467,6 +468,8 @@ struct VoiceFocus: @unchecked Sendable {
     let element: AXUIElement
     let kind: String
     let role: String
+    let document: URL?
+    let fullySelected: Bool
 
     static func read(pid: pid_t?) async -> VoiceFocus? {
         await Task.detached(priority: .userInitiated) { inspect(pid) }.value
@@ -501,7 +504,26 @@ struct VoiceFocus: @unchecked Sendable {
         } else {
             kind = "other"
         }
-        return VoiceFocus(element: node, kind: kind, role: role)
+        // A window title, PID or frame number cannot identify a document.
+        // Only a file-backed AX document can establish a distinct destination.
+        var document: URL?
+        if kind == "text_field" || kind == "text_area",
+           let rawWindow = WindowText.attribute(node, kAXWindowAttribute),
+           CFGetTypeID(rawWindow) == AXUIElementGetTypeID() {
+            let window = rawWindow as! AXUIElement
+            AXUIElementSetMessagingTimeout(window, 0.04)
+            if let value = WindowText.attribute(window, kAXDocumentAttribute) as? String,
+               let url = URL(string: value), url.isFileURL, !url.path.isEmpty {
+                document = url.standardizedFileURL
+            }
+        }
+        var fullySelected = false
+        if kind == "text_field" || kind == "text_area",
+           let count = WindowText.attribute(node, kAXNumberOfCharactersAttribute) as? Int, count > 0,
+           let selection = AXNode(node).selectedRange {
+            fullySelected = selection.location == 0 && selection.length == count
+        }
+        return VoiceFocus(element: node, kind: kind, role: role, document: document, fullySelected: fullySelected)
     }
 }
 

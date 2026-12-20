@@ -214,11 +214,24 @@ class DiveRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(s.mac.commands("start"))
 
     def test_repetition_is_grounded_in_the_whole_spoken_number(self):
-        for word, count, ok in [("六", 6, True), ("10", 10, True), ("12", 2, False),
+        for word, count, ok in [("六", 6, True), ("10", 10, True), ("12", 2, False), ("十二", 12, True),
+                                ("二十一", 21, True), ("九十九", 99, True), ("一百二十", 20, False),
                                 ("十六", 6, False), ("两", 2, True), ("-2", 2, False)]:
             snap = SimpleNamespace(text=f"往下翻{word}页", plan=dict(action="down", count=count,
                                    _grant="a"), prior="", final=True, command=None)
             self.assertEqual(self.scenario.dive.plan(snap, "START") is not None, ok, word)
+
+    def test_model_flag_alone_cannot_authorize_overwriting_a_field(self):
+        for text, value, allowed in [
+            ("在标题里填入春季计划", "春季计划", False),
+            ("标题中写入替换记录", "替换记录", False),
+            ("标题不要替换成春季计划", "春季计划", False),
+            ("把标题中全选的内容替换为春季计划", "春季计划", True),
+        ]:
+            snap = SimpleNamespace(text=text, plan=dict(action="computer", goal=text, field="标题",
+                                   literal=value, stream="edit", source="literal", replace_selected=True,
+                                   _grant="a"), prior="", final=True, command=None)
+            self.assertIs(self.scenario.dive.plan(snap, "START")["replace_selected"], allowed)
 
 
 if __name__ == "__main__":

@@ -15,6 +15,23 @@ class DuplicateEffect(ValueError):
     pass
 
 
+class UnresolvedWrite(ValueError):
+    """The Mac has not established a different destination for this value."""
+
+
+def write_key(value):
+    return hashlib.sha256(value.encode()).digest()
+
+
+def edit_target(event):
+    # Frame IDs and control ordinals change on every observation. Only use a
+    # document identity issued by the Mac for this authorization.
+    value = event.get("edit_target")
+    if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value):
+        return value
+    return None
+
+
 def _identity(line, event, element):
     # Match CommandParser's list prefixes and compact scrolling notation.
     line = re.sub(r"^(?:[-*>] |\d+[.)]\s+)", "", line.strip())
@@ -54,7 +71,7 @@ def _identity(line, event, element):
             point = re.search(r"(\d+)\s*,\s*(\d+)", args)
             args = tuple(map(int, point.groups())) if point else "pointer"
     elif verb in ("type", "text"):
-        verb = "type"
+        return "type", write_key(args)
     else:
         args = " ".join(args.casefold().split())
     return verb, hashlib.sha256(str(args).encode()).digest()
@@ -116,10 +133,22 @@ def reserve(turn, request, event):
         elif key in turn.early_actions or claims[key]:
             raise DuplicateEffect("effect_consumed")
         claims[key] += 1
+    writes = {digest for kind, digest in claims if kind == "type"}
+    if writes:
+        target = edit_target(event)
+        values = set(writes)
+        if turn.literal or turn.dictation:
+            values.add(write_key(turn.literal or turn.dictation))
+        for value in values:
+            previous = turn.unresolved_writes.get((turn.revision, value))
+            if previous and (not target or None in previous or target in previous):
+                raise UnresolvedWrite()
     if not claims:
         return None
     step = str(uuid.uuid4())
     request["step_id"] = step
+    if writes:
+        turn.write_targets[step] = {(turn.revision, key, target) for key in values}
     for key, amount in claims.items():
         turn.early_actions.setdefault(key, []).extend([step] * amount)
     turn.awaiting_receipt = True
@@ -132,6 +161,7 @@ def reserve(turn, request, event):
 
 def release(turn, step):
     """Only for a proven rejection before execution."""
+    turn.write_targets.pop(step, None)
     for key, ids in list(turn.early_actions.items()):
         if step in ids:
             ids[:] = [value for value in ids if value != step]

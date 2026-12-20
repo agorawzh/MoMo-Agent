@@ -15,6 +15,7 @@ import re
 from urllib.parse import urlsplit
 
 import aiohttp
+from freefall import MAX_ELEMENTS
 
 
 TIMEOUT_SECONDS = 0.65
@@ -108,7 +109,7 @@ def _safe_ax(event):
         if not isinstance(item, dict):
             continue
         number = item.get("n")
-        if type(number) is not int or not 1 <= number <= 64:
+        if type(number) is not int or not 1 <= number <= MAX_ELEMENTS:
             continue
         row = {
             "id": number,

@@ -9,7 +9,7 @@ import Foundation
     }
     private(set) var ticket = Ticket()
     private(set) var needsObservation = false
-    private var verifying = false
+    private(set) var verifying = false
     private var results: [String: String] = [:]
     private(set) var cancelled = Set<String>()
     var awaitingSpeech = false

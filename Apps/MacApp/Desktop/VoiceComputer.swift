@@ -163,6 +163,7 @@ final class VoiceComputer {
     private let vision = VoicePerception()
     private var captureAfter: TimeInterval = 0
     private var focus: VoiceFocus?
+    private var documentTokens: [URL: String] = [:]
     private var prior: (token: String, frame: Frame)?
     private var frameGate = FrameGate()
     private var controls: FreefallCore.Observation?
@@ -440,7 +441,7 @@ final class VoiceComputer {
         guard let focus, focus.kind != "secure" else { return ["status": "unavailable", "reason": "focus"] }
         guard let table else { return ["status": "unavailable", "reason": "controls"] }
         var rows = [[String: Any]]()
-        for n in 1...64 {
+        for n in 1...ElementOrdering.defaultLimit {
             guard let item = table.control(n) else { continue }
             guard item.layer == nil else { return ["status": "unavailable", "reason": "overlay"] }
             rows.append(["n": n, "role": item.role, "x": item.x, "y": item.y,
@@ -475,11 +476,13 @@ final class VoiceComputer {
             }
         }
         observationID = frame.observationID
-        verifying = context.contains("Before finishing, look carefully at this new screenshot")
+        verifying = agent.verifyingResult
         if !agent.rejectedBeforeExecution {
             checkpoint.observed(pending: agent.executor.pendingOutcome, actions: agent.executor.confirmed)
         }
         output = ["status": "decide", "frame": UUID().uuidString.lowercased(),
+                  "verifying": verifying, "little_change": agent.littleChange,
+                  "browser": StreamAction.isBrowser(activePID.flatMap { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier }),
                   "prepared": initialObservation == frame.observationID,
                   "jpeg": jpeg.base64EncodedString(), "context": context,
                   "rejected_before_execution": agent.rejectedBeforeExecution,
@@ -601,7 +604,10 @@ final class VoiceComputer {
                 let now = await VoiceFocus.read(pid: activePID)
                 if let reason = changed(current) { return .deny(reason) }
                 if now?.kind == "secure" { return .deny(.secure_input) }
-                if focus?.element != now?.element { return .refresh(current, .focus_changed) }
+                if focus?.element != now?.element || focus?.document != now?.document
+                    || focus?.fullySelected != now?.fullySelected {
+                    return .refresh(current, .focus_changed)
+                }
                 if submittingSearch {
                     guard let streamedSearch, now?.kind == "search", now?.element == streamedSearch.field,
                           AXNode(streamedSearch.field).value == streamedSearch.text else { return .deny(.search_changed) }
@@ -886,6 +892,15 @@ final class VoiceComputer {
             guard taskAuthorized, goal == id, token == output?["frame"] as? String,
                   pidAtCapture == NSWorkspace.shared.frontmostApplication?.processIdentifier else { return ["status": "stale"] }
             focus = snapshot
+            if output?["has_selection"] as? Bool == true {
+                output?["fully_selected"] = snapshot?.fullySelected == true
+            }
+            if let document = snapshot?.document {
+                if documentTokens[document] == nil {
+                    documentTokens[document] = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+                }
+                output?["edit_target"] = documentTokens[document]
+            }
             if let requestedFocus {
                 output?["focus_matched"] = snapshot.map { requestedFocus.matchesFocus($0.element) } ?? false
                 self.requestedFocus = nil

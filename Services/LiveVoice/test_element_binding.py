@@ -7,6 +7,20 @@ _MISSING = object()
 
 
 class ElementBindingTests(unittest.TestCase):
+    def test_large_table_handles_unrelated_and_overlapping_overlays(self):
+        field = self.element(150, "AXTextField", 200, 100, 300, 36, title="Title")
+        menu = self.element(1, "AXMenuItem", 600, 0, 100, 28, layer="menu")
+        event = self.event([field, menu], focused=150, focus_kind="text_field")
+        self.assertEqual(freefall.named_field(event, "Title"), 150)
+        self.assertEqual(freefall.bind_action("type abc", event), 150)
+        menu.update(x=220, y=101)
+        self.assertIsNone(freefall.named_field(event, "Title"))
+        menu.update(x=600, layer="dialog")
+        self.assertIsNone(freefall.named_field(event, "Title"))
+        field["n"] = 151
+        with self.assertRaises(ValueError):
+            freefall.current_table(event)
+
     @staticmethod
     def element(number, role, x, y, width, height, **extra):
         return dict(n=number, role=role, x=x, y=y, w=width, h=height, **extra)
