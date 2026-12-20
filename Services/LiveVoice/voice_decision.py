@@ -49,6 +49,7 @@ speech 的 asr_final 与 semantic_eos 只描述语音边界，句末标点不能
 目标清楚时直接输出 goal、relation、stream。goal 写尚未完成的目标，保留对象、条件、顺序和应用。已派发的步骤只检查结果，不重复。若前半段已经能执行，立刻给出这部分，后续可修订。
 relation 是 new、update 或 continue。后一句依赖正在打开的对象、页面或未完成的前置步骤时用 continue，保留原定目的地，不要改为默认入口。明确改口替换目标时用 update。与前项无关的独立请求用 new，换目标时 switch_target 逐字摘录新目标。不能确认目的地时用 clarify。
 填写表单的单项值（含人名或收件人）只给 goal、field、literal、source="literal"、stream="edit"。field 从当前话语或 pending_instruction 逐字摘录，literal 只从当前话语逐字摘录。单独填写不传 recipient、message、deliver。只有字段名还没有值时用 clarify，missing="content"，不能把标签当值。
+仅当用户明确要求替换当前字段已选中的全部文字时，额外给 replace_selected=true。只说填写、追加、选择或提供新内容不代表授权覆盖。
 先区分要执行的操作和操作中的数据。搜索、改名、表格、聊天、编辑等只缺少参数时 action="clarify"，missing="content"，不要启动连续记录。
 用 pending_instruction 补全用户分段说出的指令。后一句提供了缺少的对象时，合并为独立的完整目标。与前文无关的新目标直接取代待补句。不要用历史获得授权或重放此前操作。
 语音还在继续时，立即返回已完整、可独立操作的前半段。具体控件由桌面执行器定位。单纯滚动用 "up" 或 "down"，count 为次数，默认 1。定位文字用 "find" 和原文 target。
@@ -80,6 +81,7 @@ DIVE_SCHEMA = {
         "effect": {"enum": ["scroll", "click", "type", "press", "drag", "open"]},
         "until": {"type": "string"},
         "count": {"type": "integer"}, "deliver": {"type": "boolean"}, "include_pending": {"type": "boolean"},
+        "replace_selected": {"type": "boolean"},
         **{key: {"type": "string"} for key in ("goal", "literal", "open_app", "target", "message", "recipient",
                                                "field", "switch_target")},
     },
@@ -191,6 +193,8 @@ def validate_decision(choice, payload, messages, context, tasks, tools):
         choice = items[0]
     if not isinstance(choice, dict):
         raise ValueError("Expected a voice decision")
+    if tools.get("operations_only") and choice.get("deliver") is False and "recipient" not in choice and "message" not in choice:
+        choice.pop("deliver")
     if (tools.get("operations_only") and choice.get("action") in (None, "computer", "steer")
             and not choice.get("deliver") and not choice.get("message") and not choice.get("delivery")):
         # Field edits never enter the chat delivery path. Only use an explicit
@@ -233,7 +237,15 @@ def validate_decision(choice, payload, messages, context, tasks, tools):
         goal = choice.get("goal")
         if not isinstance(goal, str) or not goal.strip() or len(goal) > 800:
             raise ValueError("Invalid task goal")
-        if uncertain_address(payload["current"], goal, messages):
+        # Literal data in a non-address field is not evidence of an email
+        # address. Preserve the full check for any delivery or destination.
+        field = choice.get("field")
+        literal = choice.get("literal")
+        plain_field = (tools.get("operations_only") and choice.get("stream") == "edit"
+                       and isinstance(field, str) and isinstance(literal, str) and literal
+                       and not re.search(r"收件|抄送|邮箱|郵箱|地址|recipient|e-?mail|^(to|cc|bcc)$", field, re.I)
+                       and not any(k in choice for k in ("recipient", "message", "deliver")))
+        if not plain_field and uncertain_address(payload["current"], goal, messages):
             return {"action": "clarify", "missing": "address"}
         if action in ("computer", "steer") and "recipient" in choice:
             utterances = [m["content"] for m in payload["history"] if m["role"] == "user"]

@@ -22,10 +22,24 @@ ERRORS = (OSError, IncompleteRead, ValueError, KeyError, TypeError, IndexError)
 def named_app(text, decision):
     """The model identifies the name. The Mac resolves the actual installation."""
     app = decision.get("open_app")
-    if (isinstance(app, str) and re.fullmatch(r"[\w -]{2,48}", app)
+    if (isinstance(app, str) and desktop_loop.APP_NAME.fullmatch(app)
             and app.casefold() in text.casefold() and app.casefold() in decision.get("goal", "").casefold()):
         return app
     return None
+
+
+def spoken_count(text, count):
+    digits = "零一二三四五六七八九"
+    forms = [str(count)]
+    if count == 2:
+        forms.append("两")
+    if count < 10:
+        forms.append(digits[count])
+    elif count < 100:
+        tens, ones = divmod(count, 10)
+        forms.append(("" if tens == 1 else digits[tens]) + "十" + (digits[ones] if ones else ""))
+    return re.search(r"(?<![\d.零一二两三四五六七八九十百千万-])(?:" + "|".join(forms)
+                     + r")\s*(?:次|页|遍|下|格|行|步|times|pages)", text, re.I) is not None
 
 
 class Dive:
@@ -41,6 +55,7 @@ class Dive:
         self.pending = ""
         self.pending_since = 0
         self.pending_revision = None
+        self.unresolved_writes = {}
 
     @staticmethod
     def resolve(text):
@@ -52,6 +67,18 @@ class Dive:
         if re.fullmatch(r"(?:关闭|取消口述|停止口述|不写了|不要写了)[。！!]*", text):
             return True
         return bool(re.match(r"^(?:请|你|先|还是|那|嗯|，|\s)*(?:别(?:动|弄|开|做|发|再|继续)|不要|不用|取消|算了|停止操作)", text))
+
+    @classmethod
+    def replacement(cls, text):
+        """Separate an explicit correction from a stand-alone refusal."""
+        if not cls.veto(text):
+            return None
+        parts = re.split(r"[，,。；;]\s*(?:改成|改为|换成|而是)\s*", text, maxsplit=1)
+        if len(parts) == 1:
+            parts = re.split(r"^取消(?:上一步|上一个操作|刚才的操作)[，,。；;]\s*", text, maxsplit=1)
+        if len(parts) == 2 and parts[1].strip() and not cls.veto(parts[1].strip()):
+            return parts[1].strip()
+        return None
 
     def clear(self):
         self.context.set_messages([])
@@ -269,19 +296,6 @@ class Dive:
             if self.pending and self.pending_revision != revision and not snapshot.command:
                 snapshot.grant_error = "grant_changed"
                 return {}
-            if (snapshot.final and decision.get("field") and running and goal.plan.get("field")
-                    and goal.origin != (snapshot.turn, snapshot.epoch) and goal.state == "running"):
-                # Let the previous, already-bound field finish its readback.
-                # Pipecat owns the worker. A new utterance must not cancel its write.
-                remaining = min(3.0, min(goal.deadline, snapshot.deadline or goal.deadline) - time.monotonic())
-                done, _ = await asyncio.wait({goal.worker}, timeout=max(0, remaining))
-                if not done:
-                    snapshot.local_reason = "busy"
-                    return {}
-                status = await self.grant()
-                if not status or status.get("revision") != revision:
-                    snapshot.grant_error = "grant_changed"
-                    return {}
             if status.get("direct") is True and isinstance(revision, str) and revision:
                 decision["_grant"] = revision
                 decision["_stream"] = status.get("stream_actions") is True
@@ -327,12 +341,20 @@ class Dive:
         target = target.removeprefix("任务：").strip()
         if not target:
             return None
-        if re.search(r"朗读|念给我|播报|读给我|语音回答|出声回答", snapshot.text):
-            return None
         stream = None
         app = None
         source = decision.get("source")
         literal = decision.get("literal")
+        instruction = snapshot.text.replace(literal, "", 1) if isinstance(literal, str) and literal else snapshot.text
+        if re.match(r"^(?:请|帮我|给我|你|先|\s)*(?:朗读|念给我|播报|读给我|语音回答|出声回答)", instruction):
+            return None
+        replacement = self.replacement(snapshot.text)
+        if replacement:
+            # Only the new navigation can be authorized by a compound correction.
+            if (not snapshot.final or decision.get("stream") != "navigate" or delivery
+                    or "field" in decision or target.rstrip("。") not in replacement):
+                return None
+            target = replacement
         edit = decision.get("stream") == "edit" and not delivery
         exact_edit = edit and source in (None, "literal")
         field = decision.get("field")
@@ -355,7 +377,12 @@ class Dive:
                     snapshot.outcome = "unconfirmed_field"
                     return None
                 request = pending + "\n" + request
+            verb = instruction.replace(field, "", 1)
+            replace = (decision.get("replace_selected") is True and request == snapshot.text
+                       and re.search(r"替换|替換|覆盖|覆蓋|改成|改为|改為|\breplace\b", verb, re.I) is not None
+                       and not re.search(r"不要|不用|别|別|禁止|取消|如果|是否|怎么|怎麼|[?？]|\b(?:not|never)\b", verb, re.I))
             return dict(text=request, revision=decision["_grant"], action="computer", app=None,
+                        replace_selected=replace,
                         delivery={}, field=field, literal=literal, source="literal", count=1)
         if exact_edit and (not isinstance(literal, str) or not literal.strip()
                            or any(ord(c) < 32 for c in literal) or literal not in snapshot.text):
@@ -375,7 +402,7 @@ class Dive:
                                                received=snapshot.received)
             if action == "computer" and mode == "navigate":
                 app = named_app(snapshot.text, decision)
-        elif target != snapshot.text:
+        elif not replacement and target != snapshot.text:
             target = f"任务：{target}\n本轮原话：{snapshot.text}"
         if len(target.encode()) > 4096:
             return None
@@ -390,11 +417,7 @@ class Dive:
         if count > 1:
             # The user supplies the count. Never infer repetitions from a
             # larger number, a scroll distance, or an external delivery.
-            numbers = {"一": 1, "两": 2, "二": 2, "三": 3, "四": 4, "五": 5,
-                       "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
-            spoken = re.findall(r"(?<![\d.零一二两三四五六七八九十百千万-])(\d+|[一二两三四五六七八九十])"
-                                r"\s*(?:次|页|遍|下|格|行|步|times|pages)", snapshot.text, re.I)
-            if delivery or until or not any((int(n) if n.isdecimal() else numbers[n]) == count for n in spoken):
+            if delivery or until or not spoken_count(snapshot.text, count):
                 return None
         switch = decision.get("switch_target")
         navigation = (decision.get("stream") == "navigate" and action in ("computer", "steer")
@@ -419,7 +442,7 @@ class Dive:
             if snapshot.final and navigation and (plan["independent"] or not_dispatched):
                 # Start from the user's new request and a fresh observation.
                 # Never replay a model-combined predecessor or its clipboard.
-                plan.update(text=snapshot.text, clipboard=None)
+                plan.update(text=self.replacement(snapshot.text) or snapshot.text, clipboard=None)
             elif not plan.get("field"):
                 if choice == "APPEND":
                     return choice
@@ -541,6 +564,8 @@ class Dive:
             turn.clipboard_result = plan.get("clipboard")
             turn.stream = plan.get("stream")
             turn.early_actions = plan["early_actions"]
+            turn.write_targets = goal.write_targets
+            turn.unresolved_writes = {key: frozenset(targets) for key, targets in self.unresolved_writes.items()}
             turn.effect = plan.get("effect")
             turn.effect_limit = plan.get("count", 1)
             turn.until = plan.get("until", "")
@@ -554,6 +579,7 @@ class Dive:
             turn.activated = activated
             turn.dictation = plan.get("body")
             turn.field_name = plan.get("field")
+            turn.replace_selected = plan.get("replace_selected", False)
             turn.interrupted_command = goal.interrupted_command
             if not turn.until and plan["action"] in ("up", "down"):
                 turn.scroll_direction = plan["action"]

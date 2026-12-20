@@ -4,6 +4,13 @@ import XCTest
 @testable import DiveKit
 
 final class StreamActionTests: XCTestCase {
+    func testBrowserEvidenceUsesBundleIdentity() {
+        XCTAssertTrue(StreamAction.isBrowser("com.vivaldi.Vivaldi"))
+        XCTAssertTrue(StreamAction.isBrowser("com.openai.atlas"))
+        XCTAssertFalse(StreamAction.isBrowser("Google Chrome"))
+        XCTAssertFalse(StreamAction.isBrowser(nil))
+    }
+
     func testNewTabIsOnlyEarlyInAnObservedBrowser() throws {
         let command = try XCTUnwrap(CommandParser.parse("press cmd+t")).get()
         for (app, expected) in [("com.google.Chrome", true), ("com.apple.Safari", true), ("com.apple.Terminal", false)] {

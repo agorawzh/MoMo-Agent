@@ -4,6 +4,9 @@ import FreefallCore
 /// A streaming request cannot turn an arbitrary command into an approved input.
 /// The host must still validate the frame, lease and bound element before execution.
 public enum StreamAction {
+    public static func isBrowser(_ identifier: String?) -> Bool {
+        identifier.map(browsers.contains) == true
+    }
     static let browsers: Set<String> = [
         "com.apple.Safari", "com.apple.SafariTechnologyPreview", "com.google.Chrome", "org.mozilla.firefox",
         "com.microsoft.edgemac", "com.brave.Browser", "company.thebrowser.Browser", "com.vivaldi.Vivaldi",
@@ -19,7 +22,7 @@ public enum StreamAction {
             return control == nil
         case ("navigate", .press(let keys, 1)):
             if keys == ["cmd", "t"] {
-                return control == nil && focus != "secure" && frontBundle.map(browsers.contains) == true
+                return control == nil && focus != "secure" && isBrowser(frontBundle)
             }
             return control == nil && [["cmd", "f"], ["cmd", "l"], ["pageup"], ["pagedown"]].contains(keys)
         case ("search", .press(["return"], 1)):

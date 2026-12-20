@@ -126,6 +126,8 @@ struct StepBudget {
     public private(set) var rejectedBeforeExecution = false
     public var transportFactory: ((String, String) throws -> any LiveTransport)?
     private var session: LiveSessionState?
+    public var verifyingResult: Bool { session?.verifying == true }
+    public private(set) var littleChange = false
 
     private func interruptSession() {
         session?.interrupt()
@@ -606,6 +608,7 @@ struct StepBudget {
                 emit(gen, .said(speech))
 
             case .toolCall(let id, let commands, let observationID):
+                littleChange = false
                 lastIssue = nil
                 reachedExecutor = false
                 lineOutcomes = []
@@ -783,6 +786,7 @@ struct StepBudget {
                    let change = FrameDiff.change(current, next, region: FrameDiff.region(around: f.x, f.y)) {
                     log.event("change", ["step": step, "value": change])
                     if change < 1.5 {
+                        littleChange = true
                         effect = "\nNOTE: the screen around \(Int(f.x)),\(Int(f.y)) changed very little. Check the full screenshot and focus before deciding whether to wait or try another action."
                     }
                 }

@@ -178,7 +178,7 @@ def parse_table(data: dict) -> ElementTable:
             raise ValueError("invalid element")
         n, role = _int(e.get("n")), _clean_text(e.get("role"))
         box = [_int(e.get(k)) for k in ("x", "y", "w", "h")]
-        if n is None or not 1 <= n <= 64 or role is None or None in box or n in seen:
+        if n is None or not 1 <= n <= MAX_ELEMENTS or role is None or None in box or n in seen:
             raise ValueError("invalid element")
         seen.add(n)
         x, y, ew, eh = box
@@ -396,20 +396,61 @@ def current_table(event):
     return table
 
 
-def named_field(event, name):
-    """Only explicit, unambiguous AX field labels. Never infer a target from focus alone."""
+def named_field(event, name, choose=None):
+    """Use labelled AX fields only. A translated label still needs focus and visual verification."""
     table = current_table(event)
-    if not table or any(el.get("layer") for el in table.elements.values()):
+    if not table:
         return None
     def label(value):
         return unicodedata.normalize("NFKC", value).casefold().strip().rstrip(":").strip()
     wanted = label(name)
     if not wanted:
         return None
-    matches = [n for n, el in table.elements.items()
-               if el["role"] in TEXT_ROLES and el.get("enabled") is not False
-               and any(label(el.get(key, "")) == wanted for key in ("title", "label", "placeholder"))]
-    return matches[0] if len(matches) == 1 else None
+    overlays = [el for el in table.elements.values() if el.get("layer")]
+    def visible(el):
+        if el.get("layer"):
+            return True
+        return not any(o["layer"] in ("sheet", "dialog") or (
+            el["x"] < o["x"] + o["w"] and o["x"] < el["x"] + el["w"]
+            and el["y"] < o["y"] + o["h"] and o["y"] < el["y"] + el["h"]) for o in overlays)
+    candidates = {}
+    for n, el in table.elements.items():
+        if el["role"] not in TEXT_ROLES or el.get("enabled") is False or not visible(el):
+            continue
+        labels = {label(el.get(key, "")) for key in ("title", "label", "placeholder")} - {""}
+        if labels:
+            candidates[n] = labels
+    matches = [n for n, labels in candidates.items() if wanted in labels]
+    if matches or not candidates or not choose:
+        return matches[0] if len(matches) == 1 else None
+    n = choose(name, {i: sorted(labels) for i, labels in candidates.items()})
+    if type(n) is not int or n not in candidates or any(
+            labels & candidates[n] for i, labels in candidates.items() if i != n):
+        return None
+    return n
+
+
+def focus_point(table, number):
+    """Pick the widest unobstructed horizontal span, still subject to native hit-testing."""
+    field = table.get(number)
+    y = field["y"] + field["h"] // 2
+    left, right = max(0, field["x"]), min(table.width, field["x"] + field["w"])
+    obstacles = sorted((el["x"], el["x"] + el["w"]) for n, el in table.elements.items()
+                       if n != number and el["y"] <= y < el["y"] + el["h"]
+                       and (el["role"] in BUTTON_ROLES or el.get("layer")))
+    gaps = []
+    for start, end in obstacles:
+        if left < start:
+            gaps.append((left, min(right, start)))
+        left = max(left, end)
+        if left >= right:
+            break
+    if left < right:
+        gaps.append((left, right))
+    if not gaps:
+        raise IncompleteTarget("Field is covered")
+    start, end = max(gaps, key=lambda span: span[1] - span[0])
+    return f"click {(start + end) // 2},{y}"
 
 
 def unique_editor(event):

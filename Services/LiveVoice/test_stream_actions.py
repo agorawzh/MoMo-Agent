@@ -75,6 +75,15 @@ class StreamBridgeTests(unittest.TestCase):
         self.assertEqual(self.native.call_args.kwargs["frame"], self.request["frame"])
         self.assertNotEqual(step, self.request["frame"])
 
+    def test_full_native_element_range_preserves_frame_checks(self):
+        body = dict(self.request, stream_action="focus", text="click 80,20", element=150)
+        self.assertEqual(mac_bridge.computer_step(None, "call", body)["status"], "working")
+        self.assertEqual(self.native.call_args.kwargs["element"], 150)
+        self.native.reset_mock()
+        for invalid in [dict(element=151), dict(element=0), dict(element=True), dict(revision="stale")]:
+            self.assertNotEqual(mac_bridge.computer_step(None, "call", dict(body, **invalid))["status"], "working")
+        self.native.assert_not_called()
+
     def test_open_passes_through_to_opendive_only_under_a_matching_grant(self):
         for change in (dict(revision="old"), dict(text="open 示例\npress return"), dict(stream_action="submit")):
             self.assertNotEqual(mac_bridge.computer_step(None, "call", dict(self.request, **change))["status"], "working")

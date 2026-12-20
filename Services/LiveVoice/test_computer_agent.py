@@ -16,6 +16,41 @@ from PIL import Image
 
 
 class ComputerAgentTests(unittest.TestCase):
+    def test_structured_observation_overrides_legacy_prompt_phrases(self):
+        api = computer_agent
+        self.assertFalse(api.is_verifying(dict(verifying=False, context="Before finishing")))
+        self.assertTrue(api.is_verifying(dict(verifying=True, context="新截图")))
+        output = {"content": '{"commands":"replace 关键词"}'}
+        self.assertEqual(api.schema_commands(output, "Frontmost app: Vivaldi.", browser=True),
+                         "press cmd+a\ntype 关键词")
+        with self.assertRaises(ValueError):
+            api.schema_commands(output, "Frontmost app: Safari.", browser=False)
+
+    def test_translated_field_requires_ax_and_visual_confirmation(self):
+        turn = desktop_loop.Turn("op", field_name="主题", literal="春季计划")
+        event = self.editor("f", "text_area", has_selection=False)
+        event["ax"]["elements"][-1]["title"] = "Subject"
+        with patch("computer_agent.model", side_effect=[
+            {"content": '{"n":14}'}, self.editor_reply("")]):
+            self.assertEqual(computer_agent.field_step(None, event, turn, 3), "type 春季计划")
+        for n in (1, 14, 42):
+            with patch("computer_agent.model", side_effect=[
+                {"content": json.dumps({"n": n})}, {"content": '{"target":false,"text":""}'}]):
+                with self.assertRaises(computer_agent.TaskBlocked):
+                    computer_agent.field_step(None, event, turn, 3)
+
+    def test_only_explicit_whole_selection_allows_field_replacement(self):
+        turn = desktop_loop.Turn("op", field_name="标题", literal="春季计划", goal="把标题选中的全部文字改为春季计划")
+        event = self.editor("f", "text_area", has_selection=True)
+        event["ax"]["elements"][-1]["title"] = "标题"
+        with patch("computer_agent.model", return_value=self.editor_reply("旧标题")):
+            for explicit, full in [(False, True), (True, False), (True, None)]:
+                turn.replace_selected = explicit
+                with self.assertRaises(computer_agent.TaskBlocked):
+                    computer_agent.field_step(None, dict(event, fully_selected=full), turn, 2)
+            self.assertEqual(computer_agent.field_step(None, dict(event, fully_selected=True), turn, 2),
+                             "type 春季计划")
+
     def test_schema_open_normalizes_only_balanced_app_quotes(self):
         def parse(line):
             return computer_agent.schema_commands(dict(content=json.dumps({"commands": line})), "")
@@ -151,9 +186,12 @@ class ComputerAgentTests(unittest.TestCase):
     def test_named_field_rebinds_once_then_inserts_only_after_confirmed_focus(self):
         def view(token, n, focused=False, **kw):
             field = dict(n=n, role="AXTextField", title="Project", x=80, y=80, w=200, h=32)
+            elements = [field]
+            if n == 2:
+                elements.append(dict(n=4, role="AXButton", x=170, y=80, w=110, h=32))
             return dict(status="decide", frame=token, context="form", focus="text_field",
                         jpeg="image", has_selection=False, ax=dict(table=token, frame_seq=1,
-                        frame=[1000, 1000], focused=n if focused else 0, elements=[field]), **kw)
+                        frame=[1000, 1000], focused=n if focused else 0, elements=elements), **kw)
 
         for recover in (False, True):
             turn = desktop_loop.Turn("op", live=True, operations_only=True, field_name="Project",
@@ -183,7 +221,7 @@ class ComputerAgentTests(unittest.TestCase):
             with patch("computer_agent.model", side_effect=[self.editor_reply(""), self.editor_reply("Cedar")]):
                 list(computer_agent.run(self.calls, None, self.call, turn, {}, "start"))
             self.assertEqual([(s["text"], s.get("element")) for s in steps[:2]],
-                             [("click 180,96", 1), ("click 130,96", 2)])
+                             [("click 180,96", 1), ("click 125,96", 2)])
             self.assertEqual([s["element"] for s in steps if s["text"].startswith("type ")], [3] if recover else [])
             self.assertEqual(turn.verified, recover)
 

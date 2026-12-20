@@ -1,6 +1,5 @@
 """Per-call task state. All transitions run on the Pipecat event loop."""
 import asyncio
-import hashlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
 import time
@@ -8,6 +7,7 @@ import uuid
 
 from pipecat.frames.frames import CancelFrame, EndFrame, InterimTranscriptionFrame, TranscriptionFrame
 from pipecat.processors.frame_processor import FrameProcessor
+from action_receipts import write_key
 from voice_decision import emergency_stop
 from .intent import TaskContext, has_content
 
@@ -51,6 +51,7 @@ class Goal:
     worker: asyncio.Future | None = None
     plan: dict | None = None
     invalidate: Callable | None = None
+    write_targets: dict = field(default_factory=dict)
 
     @property
     def provisional(self):
@@ -87,7 +88,7 @@ class CallTasks(FrameProcessor):
         self.tools = None
         if dive:
             self.intent.streaming = True
-            self.intent.interpret = lambda snapshot: dive.interpret(snapshot, self.goal)
+            self.intent.interpret = self.interpret
             self.intent.revalidate = self.revalidate
             self.intent.read_context = self.jev_context
         self.budget = budget
@@ -119,7 +120,8 @@ class CallTasks(FrameProcessor):
             status=goal.state if goal else "idle",
             action=action if action in ("computer", "steer", "up", "down", "find", "dictation") else "",
             pending=bool(self.waiting or self.dive.pending), collecting=bool(self.dive.collecting),
-            uncertain=bool(self.uncertain), outcome=outcome, stage=stage, dispatched=sent)
+            uncertain=bool(self.uncertain or self.dive.unresolved_writes),
+            outcome=outcome, stage=stage, dispatched=sent)
 
     def disposition(self, snapshot, state):
         snapshot.disposition = state
@@ -246,7 +248,7 @@ class CallTasks(FrameProcessor):
             return
         self.final_seen = True
         text = event["sentence_text"].strip()
-        if emergency_stop(text) or (self.dive and self.dive.veto(text)):
+        if emergency_stop(text) or (self.dive and self.dive.veto(text) and not self.dive.replacement(text)):
             self.stop()
         elif self.dive and text and not has_content(text) and event["alignment_valid"]:
             # A stand-alone punctuation window is not an edit, a cancel
@@ -287,10 +289,40 @@ class CallTasks(FrameProcessor):
                            dispatched=goal.receipt.dispatched if goal.receipt else None,
                            turn=goal.origin[0], speech_epoch=goal.origin[1], state=goal.state)
 
+    async def wait_for_edit(self, snapshot, plan):
+        """Drain a protected Pipecat tool without interrupting its in-flight write."""
+        goal = self.goal
+        if (not snapshot.final or not goal or goal.state != "running" or not goal.plan
+                or not (goal.plan.get("field") or goal.plan["action"] == "dictation")
+                or goal.origin == (snapshot.turn, snapshot.epoch)
+                or plan.get("action") not in ("computer", "steer", "up", "down", "find")):
+            return False
+        if not goal.worker or goal.plan["revision"] != plan.get("_grant"):
+            snapshot.grant_error = "grant_changed"
+            return False
+        self.journal.event("dive_wait_for_edit", turn=snapshot.turn)
+        done, _ = await asyncio.wait({goal.worker}, timeout=max(0, snapshot.deadline - time.monotonic()))
+        if not done:
+            snapshot.local_reason = "expired"
+        elif self.closed or self.sealed or self.latest is not snapshot or self.goal is not goal:
+            snapshot.local_reason = "superseded"
+        return True
+
+    async def interpret(self, snapshot):
+        plan = await self.dive.interpret(snapshot, self.goal)
+        if await self.wait_for_edit(snapshot, plan) and not snapshot.local_reason:
+            status = await self.dive.grant()
+            if not status or status.get("revision") != plan.get("_grant"):
+                snapshot.grant_error = "grant_changed"
+        return plan
+
     async def revalidate(self, snapshot):
         """A terminal transcript may reuse understanding, never a stale grant."""
         if (self.closed or self.sealed or self.latest is not snapshot or snapshot.local_reason
                 or snapshot.grant_error or snapshot.choice == "CANCEL"):
+            return False
+        await self.wait_for_edit(snapshot, snapshot.plan or {})
+        if snapshot.local_reason or snapshot.grant_error:
             return False
         if time.monotonic() >= snapshot.deadline:
             snapshot.local_reason = "expired"
@@ -314,6 +346,8 @@ class CallTasks(FrameProcessor):
                 self.dive.draft.frozen = True
         goal = self.goal
         if goal and goal.state == "running":
+            if self.dive:
+                self.remember_writes(goal)
             self.related = True
             goal.state = reason
             self.record(goal)
@@ -355,7 +389,19 @@ class CallTasks(FrameProcessor):
                         snapshot.prior_revision = self.waiting.revision
                 if self.dive.veto(snapshot.text):
                     self.stop()
-                    return False
+                    if not snapshot.final:
+                        # The cancellation takes effect now. A later, complete
+                        # correction in this same utterance still gets a hearing.
+                        self.sealed = False
+                        snapshot.local_reason = "negated"
+                        return False
+                    if not self.dive.replacement(snapshot.text):
+                        return False
+                    self.sealed = False
+                    self.reported = False
+                    snapshot.history = ()
+                    snapshot.prior = ""
+                    snapshot.prior_revision = None
                 if not snapshot.valid and snapshot.final and self.dive.draft:
                     self.dive.draft.frozen = True
             goal = self.goal
@@ -669,16 +715,19 @@ class CallTasks(FrameProcessor):
     @staticmethod
     def operation_keys(plan, speech):
         text = plan["text"].split("\n本轮原话：", 1)[0].removeprefix("任务：")
-        if plan.get("field") or plan.get("body"):
-            # A generic commit utterance does not identify the material written.
-            body = hashlib.sha256((plan.get("body") or plan["literal"]).encode()).hexdigest()
-            return {(plan["revision"], plan.get("field", text).strip().casefold(), body)}
-        keys = {(plan["revision"], key) for phrase in (text, speech)
-                if (key := phrase.strip(" ，。！？,.!?").casefold())}
-        if plan.get("literal"):
-            # An unbound write can be paraphrased while its text stays identical.
-            keys.add((plan["revision"], "literal", hashlib.sha256(plan["literal"].encode()).digest()))
+        value = plan.get("body") or plan.get("literal")
+        keys = {(plan["revision"], "write", write_key(value))} if value else set()
+        if not plan.get("body"):
+            keys.update((plan["revision"], key) for phrase in (text, speech)
+                        if (key := phrase.strip(" ，。！？,.!?").casefold()))
         return keys
+
+    def remember_writes(self, goal):
+        for writes in tuple(goal.write_targets.values()):
+            for revision, digest, target in writes:
+                self.dive.unresolved_writes.setdefault((revision, digest), set()).add(target)
+                if target is None:
+                    self.uncertain.add((revision, "write", digest))
 
     def settle(self, goal, receipt):
         if self.dive and not goal.worker.done():
@@ -695,9 +744,13 @@ class CallTasks(FrameProcessor):
                                        "function_call_timed_out", "function_call_failed")
                         or (receipt.state in ("unverified", "failed", "interrupted")
                             and (receipt.dispatched is not False or goal.plan.get("early_actions")))):
-                    self.uncertain.update(self.operation_keys(goal.plan, goal.request))
-                    for speech in goal.updates.values():
-                        self.uncertain.update(self.operation_keys(goal.plan, speech))
+                    self.remember_writes(goal)
+                    # Identifiable edits may be observed again. The actual
+                    # write is checked at reservation against the new Mac target.
+                    if (not goal.write_targets or goal.plan.get("delivery")
+                            or not (goal.plan.get("literal") or goal.plan.get("body"))):
+                        for speech in (goal.request, *goal.updates.values()):
+                            self.uncertain.update(self.operation_keys(goal.plan, speech))
                 self.dive.remember_result(goal)
             self.record(goal)
         else:
