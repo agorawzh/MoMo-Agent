@@ -13,6 +13,7 @@ import uuid
 from PIL import Image
 
 import computer_agent as agent
+from desktop_loop import Turn
 import mac_bridge
 from sessions import Calls
 import vision_cache
@@ -37,6 +38,37 @@ def ok():
 
 
 class VisualTests(unittest.TestCase):
+    @patch("computer_agent.model")
+    def test_live_pair_requires_dive_and_a_changed_linked_frame(self, model):
+        for dive, enabled, changed, linked in [(False, True, True, True), (True, False, True, True),
+                                                (True, True, False, True), (True, True, True, False),
+                                                (True, True, True, True)]:
+            with self.subTest(dive=dive, enabled=enabled, changed=changed, linked=linked):
+                calls = Mock(visual_pair_prefix=enabled)
+                turn = Turn(str(uuid.uuid4()), revision=str(uuid.uuid4()), goal="查看下一页",
+                            computer=True, live=True, operations_only=dive)
+                turn.ready.set()
+                first = dict(status="decide", frame="a", jpeg="old", system="test",
+                             context="screen", focus="other")
+                second = dict(first, frame="b", jpeg="new" if changed else "old",
+                              previous_frame="a" if linked else "another",
+                              dispatched=True, line_outcomes=["dispatched"])
+                calls.mac.side_effect = [first, second, dict(status="finished", answer="ok")]
+                click = ok()
+                click["tool_calls"][0]["function"]["arguments"]["commands"] = "click 100,200"
+                model.reset_mock()
+                model.side_effect = [click, ok()]
+                list(agent.run(calls, None, str(uuid.uuid4()), turn, {}, "start"))
+                before, after = [c.args[1][-1]["content"] for c in model.call_args_list]
+                paired = changed and linked
+                self.assertEqual(sum(p["type"] == "image_url" for p in after), 1 + paired)
+                optimized = dive and enabled and paired
+                self.assertEqual("仅以第二张图判断" in after[-1]["text"], optimized)
+                if paired:
+                    self.assertEqual(after[0]["type"] == "image_url", optimized)
+                    self.assertEqual(after[0 if optimized else 1]["uuid"], before[0]["uuid"])
+                self.assertEqual(calls.mac.call_count, 3)
+
     def test_geometry_is_frame_bound_and_has_no_strings_from_controls(self):
         event = frame()
         prefix = vision_cache.ax_prefix(event)
@@ -84,7 +116,9 @@ class VisualTests(unittest.TestCase):
         agent.commands(None, event, {"goal": "goal"}, 4)
         first, fallback = [call.args[1][1]["content"] for call in model.call_args_list]
         self.assertEqual(first[0]["uuid"], "warm-id")
-        self.assertIn("最新", first[1]["text"])
+        self.assertIn("图 2 是当前画面", first[1]["text"])
+        self.assertIn("仅以第二张图判断", first[3]["text"])
+        self.assertNotIn("仅以第二张图判断", fallback[-1]["text"])
         self.assertTrue(first[2]["image_url"]["url"].endswith(",new"))
         self.assertIn("操作前", fallback[0]["text"])
         self.assertEqual([p["image_url"]["url"].split(",")[1] for p in fallback if p["type"] == "image_url"],
