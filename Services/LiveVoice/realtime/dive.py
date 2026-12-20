@@ -535,6 +535,7 @@ class Dive:
 
             goal.invalidate = invalidate
             self.journal.event("dive_dispatch", goal=goal.id, task_id=goal.task_id, revision=goal.revision,
+                               effect=turn.effect, limit=turn.effect_limit,
                                mode=mode, preview=turn.stream is not None, stream=turn.stream.mode if turn.stream else None)
             try:
                 if not await self.monitor(turn, worker):

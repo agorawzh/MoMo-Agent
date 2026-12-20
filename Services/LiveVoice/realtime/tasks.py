@@ -149,18 +149,33 @@ class CallTasks(FrameProcessor):
                 self.intent.pending = None
             self.intent.latest = self.latest = self.proposal = None
             self.stable = False
+        if (snapshot.handoff_goal and self.goal and self.goal.id == snapshot.handoff_goal
+                and self.goal.state == "running" and not self.sealed):
+            self.stop(state)
 
-    def hold_final(self):
+    def hold_final(self, navigation: Goal | None = None):
         """Keep an undecided final as context only. Never replay it as a command."""
         previous = self.latest
         if (self.sealed or not previous or not previous.final or not previous.valid
-                or previous.disposition or previous.dispatched or previous.local_reason):
+                or previous.disposition or previous.local_reason or previous.grant_error
+                or (previous.dispatched and not navigation)):
             return
         if self.waiting:
             self.finish_waiting("conflict")
             self.disposition(previous, "conflict")
             self.dive.clear()
             return
+        if navigation:
+            # A provisional tool can already own reservations. Freeze it in
+            # place so that only the existing receipt/steer path can proceed.
+            stream = navigation.provisional
+            if (not stream or stream.mode != "navigate" or stream.scope != (previous.turn, previous.epoch)
+                    or previous.command or previous.model_error or self.dive.collecting
+                    or (previous.grant_revision and previous.grant_revision != navigation.plan["revision"])):
+                return
+            stream.current.clear()
+            previous.handoff_goal = navigation.id
+            previous.deadline = min(previous.deadline, navigation.deadline)
         self.waiting = previous
         self.disposition(previous, "waiting")
         remaining = min(previous.deadline, previous.received + 30) - time.monotonic()
@@ -191,14 +206,17 @@ class CallTasks(FrameProcessor):
             return
         if self.dive and self.scope and (turn, epoch) < self.scope:
             return
-        if self.dive and self.goal and self.goal.provisional:
-            if self.goal.state == "running":
-                self.stop("unconfirmed")
-            # A previous speech epoch can no longer authorize or block an
-            # independent request. The worker keeps its cancelled local copy.
-            self.goal.plan["stream"] = None
         if self.dive:
-            self.hold_final()
+            provisional = self.goal if self.goal and self.goal.provisional else None
+            if provisional and provisional.state == "running":
+                self.hold_final(provisional)
+                if not self.waiting or self.waiting.handoff_goal != provisional.id:
+                    self.stop("unconfirmed")
+                    provisional.plan["stream"] = None
+            else:
+                if provisional:
+                    provisional.plan["stream"] = None
+                self.hold_final()
             # A failed operation has no authority over another utterance.
             # An unverified result can only ground a separately checked navigation.
             previous = self.goal
@@ -378,7 +396,21 @@ class CallTasks(FrameProcessor):
                 if not snapshot.final and prior.command:
                     snapshot.outcome = "awaiting_confirmation"
                     return False
-                if prior.grant_revision != (snapshot.plan or {}).get("_grant") or prior.grant_error:
+                grant = (snapshot.plan or {}).get("_grant")
+                if prior.handoff_goal:
+                    if (not goal or goal.id != prior.handoff_goal or goal.state != "running"
+                            or not goal.provisional or time.monotonic() >= prior.deadline):
+                        self.finish_waiting("cannot_continue")
+                        snapshot.outcome = "cannot_continue"
+                        return False
+                    # The previous final's own grant lookup may still be in
+                    # flight. The new lookup must match the active tool lease.
+                    if goal.plan["revision"] != grant:
+                        self.stop("revoked")
+                        snapshot.outcome = "grant_changed"
+                        return False
+                require_prior_grant = not prior.handoff_goal or prior.grant_revision is not None
+                if prior.grant_error or (require_prior_grant and prior.grant_revision != grant):
                     self.stop("revoked")
                     snapshot.outcome = "grant_changed"
                     return False
@@ -394,6 +426,11 @@ class CallTasks(FrameProcessor):
                     return False
                 choice = "START"
             if choice == "CHAT" and goal and (goal.origin == self.scope or goal.provisional):
+                if not snapshot.final and self.waiting and self.waiting.handoff_goal == goal.id:
+                    # A fragment of the next sentence is not a cancellation.
+                    # Keep the old worker frozen until we have a usable update.
+                    snapshot.outcome = "awaiting_confirmation"
+                    return False
                 self.stop("superseded")
                 return False
             plan = self.dive.plan(snapshot, choice)
@@ -461,9 +498,25 @@ class CallTasks(FrameProcessor):
                     self.reported = False
                     follow_up = True
                     choice = "START"
+            prerequisite = None
             if snapshot.prior_revision is not None:
                 prior = self.waiting
-                if choice in ("APPEND", "STEER") and not snapshot.command:
+                if prior.handoff_goal:
+                    if not snapshot.final and (not plan.get("navigation") or plan.get("independent")):
+                        snapshot.outcome = "awaiting_confirmation"
+                        return False
+                    if (choice == "APPEND" or (choice == "START" and plan.get("navigation")
+                                               and not plan.get("independent"))):
+                        if not plan.get("navigation") or plan["delivery"]:
+                            snapshot.outcome = "ambiguous_follow_up"
+                            if snapshot.final:
+                                self.stop("unconfirmed")
+                            return False
+                        prerequisite = prior.text
+                        choice = "APPEND"
+                    self.finish_waiting("merged" if prerequisite else "replaced")
+                    snapshot.prior_revision = None
+                elif choice in ("APPEND", "STEER") and not snapshot.command:
                     if prior.command or plan["delivery"] or (goal and goal.state == "running"):
                         snapshot.outcome = "ambiguous_follow_up"
                         return False
@@ -512,18 +565,24 @@ class CallTasks(FrameProcessor):
                     # The field belongs to the current surface. Drain any
                     # navigation receipt before accepting a fresh field table.
                     choice = "APPEND"
-                if (goal.plan.get("navigation") and plan.get("navigation") and goal.origin != self.scope
+                if ((prerequisite or goal.plan.get("navigation")) and plan.get("navigation") and goal.origin != self.scope
                         and (choice == "APPEND" or (choice == "START" and not plan["independent"]))):
                     # Keep the active Pipecat call alive so settle_revision can
                     # consume an in-flight receipt before OpenDive steers.
-                    previous = (goal.plan.get("prerequisite", "") if goal.plan.get("segment") == self.scope
-                                else goal.summary())
+                    previous = prerequisite or (goal.plan.get("prerequisite", "")
+                                                if goal.plan.get("segment") == self.scope else goal.summary())
                     plan.update(prerequisite=previous, segment=self.scope)
                     if previous and previous not in plan["text"]:
-                        plan["text"] = ("先核对前置导航（已执行的动作不可重放）：" + previous
-                                        + "\n当前目标：" + plan["text"])
+                        merged = ("先核对前置导航（只补缺失的导航，不重放已执行动作，不据此写入或提交）：" + previous
+                                  + "\n当前目标：" + plan["text"])
+                        if len(merged.encode()) > 4096:
+                            snapshot.outcome = "goal_too_long"
+                            self.stop("unconfirmed")
+                            return False
+                        plan["text"] = merged
                     choice = "APPEND"
-                if plan["action"] == "steer" or goal.origin == self.scope or goal.provisional:
+                if (plan["action"] == "steer" or goal.origin == self.scope
+                        or (goal.provisional and goal.provisional.scope == self.scope)):
                     choice = "STEER"
             elif choice in ("APPEND", "STEER"):
                 if not self.dive.can_continue(goal, snapshot, plan):

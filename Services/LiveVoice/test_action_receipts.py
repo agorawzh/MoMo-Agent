@@ -91,6 +91,53 @@ class ReceiptTests(unittest.TestCase):
                 self.assertEqual(len({a["step_id"] for a in self.actions}), 2)
                 self.assertTrue(all("step_id" not in s for s in self.steps[-2:]))
 
+    @staticmethod
+    def focused(body, n):
+        if n == 1:
+            return dict(status="decide", frame="1", previous_frame="0", jpeg="img1", context="screen",
+                        system="test", focus="text_field", element_method="ax_focus", focus_matched=True,
+                        dispatched=True, step_id=body["step_id"], line_outcomes=["dispatched"])
+
+    def test_focus_keeps_the_reservation_but_does_not_finish_the_goal(self):
+        commands = ["click 150,200", "type query", "press return", "done results"]
+        self.drive(commands, effect="click", reply=self.focused)
+        self.assertEqual([x["text"] for x in self.actions], commands[:-1])
+        self.assertTrue(self.turn.verified)
+        events = self.calls.journal.return_value.event.call_args_list
+        self.assertEqual(sum(bool(e.kwargs.get("auxiliary_focus")) for e in events), 1)
+        self.assertNotIn("query", str(events))
+
+    def test_focus_does_not_authorize_another_click_or_repeat(self):
+        for effect, command in [(None, "tap 150,200"), ("click", "click 150,200"), ("click", "click 400,250")]:
+            self.drive(["click 150,200", command], effect=effect, reply=self.focused)
+            self.assertEqual(len(self.actions), 1)
+        self.drive(["click 150,200", "done ok"], effect="click", reply=self.focused)
+        self.assertEqual(len(self.actions), 1)
+        self.assertTrue(self.turn.verified)
+
+    def test_unconfirmed_focus_and_non_focus_click_still_consume_limit(self):
+        for changes in (dict(element_method="ax_press"), dict(element_method="pointer"),
+                        dict(focus_matched=False), dict(focus_matched=None), dict(focus="secure"), dict(step_id=None)):
+            self.drive(["click 150,200", "type forbidden"], effect="click",
+                       reply=lambda body, n: dict(self.focused(body, n), **changes))
+            self.assertEqual(len(self.actions), 1)
+            self.assertEqual(self.plan.call_count, 1)
+
+    def test_legacy_focus_without_identity_proof_cannot_relax_limit(self):
+        def legacy(body, n):
+            frame = self.focused(body, n)
+            frame.pop("focus_matched")
+            return frame
+        self.drive(["click 150,200", "type forbidden"], effect="click", reply=legacy)
+        self.assertEqual(len(self.actions), 1)
+        self.assertEqual(self.plan.call_count, 1)
+
+    def test_focus_does_not_erase_counted_clicks(self):
+        self.drive(["click 150,200", "click 150,200", "click 150,200"],
+                   effect="click", count=2, reply=self.focused)
+        self.assertEqual(len(self.actions), 2)
+        self.assertEqual(self.plan.call_count, 2)
+
     def test_same_image_after_generic_scroll_cannot_be_verified(self):
         def no_movement(body, n):
             return dict(status="decide", frame="changed-token", jpeg="img0", context="view",
