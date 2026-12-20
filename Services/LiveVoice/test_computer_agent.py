@@ -15,6 +15,18 @@ from PIL import Image
 
 
 class ComputerAgentTests(unittest.TestCase):
+    def test_schema_open_normalizes_only_balanced_app_quotes(self):
+        def parse(line):
+            return computer_agent.schema_commands(dict(content=json.dumps({"commands": line})), "")
+        for command in ['open "Example Studio"', "open -a 'Example Studio'", "open “Example Studio”",
+                        "OPEN ‘Example Studio’", "open Example Studio"]:
+            self.assertEqual(parse(command), "open Example Studio")
+        for command in ['open ""', 'open "Example Studio', 'open Studio”', 'open ”Studio', 'open -a']:
+            with self.assertRaises(ValueError):
+                parse(command)
+        for command in ['type "Example Studio"', "open Editor's Desk"]:
+            self.assertEqual(parse(command), command)
+
     def test_uncertain_control_never_speaks_machine_codes(self):
         self.calls.mac.side_effect = [dict(status="failed", element_method="uncertain"), dict(status="cancelled")]
         heard = list(computer_agent.run(self.calls, None, self.call, self.turn, {}, "start"))

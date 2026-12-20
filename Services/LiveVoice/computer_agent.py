@@ -49,7 +49,7 @@ class RepeatedAction(TaskBlocked):
 MAC_REASONS = frozenset("""
     authorization invalid_command invalid_batch verification_only display_changed foreground_changed
     capture_failed frame_changed binding_changed target_changed secure_input focus_changed search_changed
-    paste_changed stale_frame step_limit outcome_unknown action_failed agent_failed
+    paste_changed stale_frame step_limit outcome_unknown action_failed agent_failed app_not_found app_already_active
 """.split())
 
 
@@ -62,7 +62,8 @@ def desktop_receipt(event):
     sent = event.get("dispatched")
     return dict(reason=reason, stage=stage if stage in ("preflight", "execution", "agent") else "agent",
                 dispatched=sent if type(sent) is bool else None,
-                retryable=reason in ("invalid_command", "frame_changed", "target_changed", "binding_changed", "focus_changed")
+                retryable=reason in ("invalid_command", "frame_changed", "target_changed", "binding_changed",
+                                     "focus_changed", "app_not_found", "app_already_active")
                           and stage == "preflight" and event.get("retryable") is True and sent is False and
                           event.get("rejected_before_execution") is True and event.get("status") == "decide")
 
@@ -747,8 +748,20 @@ def parse_commands(response, context=""):
                 or not value or len(value.splitlines()) != 1 or "\\" in value or len(value.encode()) > 4000):
             raise ValueError("Invalid browser replacement")
         return "press cmd+a\ntype " + value
-    # OpenDive uses application names directly. Some models emit macOS's open -a spelling.
-    return re.sub(r"(?im)^open\s+-a\s+([^\n]+)$", lambda m: "open " + m[1].strip().strip('"'), text.strip())
+    # Normalize before streaming checks and effect reservation, including for older Macs.
+    def application(match):
+        name = match[1].strip()
+        pairs = {'"': '"', "'": "'", "“": "”", "‘": "’"}
+        quotes = pairs.keys() | pairs.values()
+        if name and (name[0] in quotes or name[-1] in quotes):
+            if len(name) < 2 or pairs.get(name[0]) != name[-1]:
+                raise ValueError("Unmatched application quotes")
+            name = name[1:-1].strip()
+        if not name or name == "-a":
+            raise ValueError("Missing application name")
+        return "open " + name
+
+    return re.sub(r"(?im)^open[ \t]+(?:-a[ \t]+)?([^\r\n]+)", application, text.strip())
 
 
 def stream(calls, http, call, turn, context, mode):
@@ -1005,6 +1018,12 @@ def settle_step(turn, pending_step, request, event, journal, *, late=False):
     # Legacy hosts only sent the rejection bit. A structured receipt
     # must independently prove rejection before releasing any dedupe key.
     structured = any(key in event for key in ("reason", "retryable", "dispatched", "stage"))
+    if receipt.get("reason") in ("app_not_found", "app_already_active"):
+        # A poll carries no command text. Check the original reservation by step ID.
+        reserved = [kind for (kind, _), ids in turn.early_actions.items() for step in ids if step == pending_step]
+        if (not pending_step or event.get("step_id") != pending_step or not receipt["retryable"]
+                or reserved != ["open"]):
+            raise TaskBlocked("outcome_unknown")
     if (event.get("element_method") == "uncertain" or receipt.get("reason") == "outcome_unknown"
             or (status == "decide" and rejected and structured and not receipt.get("retryable"))
             or (status == "requires_final" and structured and
@@ -1043,7 +1062,8 @@ def settle_step(turn, pending_step, request, event, journal, *, late=False):
         journal.event("dive_action_receipt", goal=turn.operation, step_id=pending_step, late=late,
                       auxiliary_focus=focused,
                       dispatched=turn.dispatched, stage=turn.dispatch_stage,
-                      retryable=turn.retryable, lines=outcomes, reason=receipt.get("reason"))
+                      retryable=turn.retryable, lines=outcomes,
+                      reason="requires_final" if status == "requires_final" else receipt.get("reason"))
         turn.awaiting_receipt = False
         if late and turn.dispatched is not None:
             turn.pending_action = None
@@ -1092,6 +1112,7 @@ def run(calls, http, call, turn, context, mode, *, deadline=None, preview_app=No
     relocated = False
     refreshed_controls = False
     preview_sent = False
+    replanned_open = False
     entered = False
     pending_step = None
     verifying = False
@@ -1369,6 +1390,13 @@ def run(calls, http, call, turn, context, mode, *, deadline=None, preview_app=No
                     raise ValueError("Unexpected rejected batch")
                 task, recent, turn.delivery, turn.progress_text = checkpoint
                 journal.event("computer_reobserve", steps=steps, **receipt)
+                if receipt.get("reason") in ("app_not_found", "app_already_active"):
+                    if replanned_open:
+                        raise TaskBlocked("无法确认应用目标，已停止重复打开。")
+                    replanned_open = True
+                    event["context"] += ("\n目标应用已在前台，继续下一步或核实完成，禁止重复打开。"
+                                         if receipt["reason"] == "app_already_active" else
+                                         "\n未找到应用，核对原目标的应用名。无法确定时停止，不要打开其他应用。")
                 if receipt.get("retryable"):
                     event["context"] += "\n上一步尚未派发，原因 " + receipt["reason"] + "。按新画面重新规划一个有效操作。"
             # Freefall counts unchanged turns. Preserve the stricter guard for submissions and typing.

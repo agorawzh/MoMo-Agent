@@ -731,29 +731,20 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.tasks.closed)
         self.assertEqual(self.commands(), ["start", "interrupt"])
 
-    def test_localized_name_requires_exact_unambiguous_installation(self):
+    def test_early_app_name_requires_speech_evidence(self):
         decision = dict(goal="打开日历", open_app="日历")
         self.assertEqual(named_app("把日历调出来", decision), "日历")
         self.assertIsNone(named_app("打开浏览器", decision))
         self.assertIsNone(named_app("他说打开日历", dict(goal="转述")))
-        with patch("mac_bridge.sys.platform", "darwin"), patch("mac_bridge.subprocess.run") as query, \
-             patch.object(mac_bridge.Path, "is_dir", lambda path: path.name == "Calendar.app"):
-            query.return_value.stdout = "/System/Applications/Calendar.app\n"
-            self.assertEqual(mac_bridge.installed_app("日历"), "Calendar")
-            query.return_value.stdout += "/Applications/Other.app\n"
-            self.assertIsNone(mac_bridge.installed_app("日历"))
-            self.assertIsNone(mac_bridge.installed_app("../Calendar"))
 
     @patch("mac_bridge.window_access")
-    def test_exact_installed_app_only_under_direct_grant(self, access):
+    def test_desktop_status_only_reports_grant(self, access):
         def grant(data, call, scope):
             scope.update(live_steering=True)
             return "shared", "rev"
 
         access.side_effect = grant
-        with patch("mac_bridge.Path.is_dir", return_value=True):
-            self.assertEqual(mac_bridge.desktop_status(None, "call", "Safari")["app"], "Safari")
-            self.assertNotIn("app", mac_bridge.desktop_status(None, "call", "../Safari"))
+        self.assertEqual(mac_bridge.desktop_status(None, "call"), {"direct": True, "revision": "rev"})
         access.side_effect = None
         access.return_value = "private", None
-        self.assertEqual(mac_bridge.desktop_status(None, "call", "Safari"), {"direct": False})
+        self.assertEqual(mac_bridge.desktop_status(None, "call"), {"direct": False})
