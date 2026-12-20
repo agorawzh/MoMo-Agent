@@ -140,15 +140,21 @@ public struct ElementBinding: @unchecked Sendable {
                 guard point == nil, focused else { return .stale }
                 guard let selection else { return .stale }
                 guard node.isSettable(kAXSelectedTextAttribute), !node.inWebContent else { return .unsupported }
-                guard let count = node.attr(kAXNumberOfCharactersAttribute) as? Int, (0...32768).contains(count),
-                      let value = node.attr(kAXValueAttribute) as? String, value.utf16.count == count,
+                // AXNumberOfCharacters is optional. Missing extraction support
+                // can choose keyboard input only before attempting any write.
+                let count = node.attr(kAXNumberOfCharactersAttribute) as? Int
+                if let count, !(0...32768).contains(count) { return .stale }
+                guard let value = node.attr(kAXValueAttribute) as? String else { return .unsupported }
+                guard value.utf16.count <= 32768, count == nil || count == value.utf16.count,
                       let edit = AXEdit(value: value, selection: selection, inserting: text) else { return .stale }
+                guard !edit.expected.utf16.elementsEqual(value.utf16) else { return .stale }
                 return .ready(AXAction(method: "ax_insert", recheck: {
                     await valid() && node.value?.utf16.elementsEqual(value.utf16) == true
                 }, dispatch: {
                     node.set(kAXSelectedTextAttribute, text as CFString)
                 }, verify: {
-                    focused && !node.isSecure && node.value?.utf16.elementsEqual(edit.expected.utf16) == true
+                    owner.isActive && !owner.isTerminated && focused && !node.isSecure
+                        && node.value?.utf16.elementsEqual(edit.expected.utf16) == true
                 }))
             }
             guard point != nil else { return .stale }
@@ -210,11 +216,17 @@ package struct AXAction: @unchecked Sendable {
                 return await group.next() == true
             }
         }
-        guard dispatch() else { return false }
-        guard let verify else { return true }
+        let acknowledged = dispatch()
+        // A timed-out insert may already have changed the editor. Only
+        // exact post-write readback can resolve it. Never issue a second input.
+        guard acknowledged || method == "ax_insert" else { return false }
+        guard let verify else { return acknowledged }
         return await Task.detached(priority: .userInitiated) {
             if verify() { return true }
             try? await Task.sleep(for: .milliseconds(60))
+            if verify() { return true }
+            guard method == "ax_insert" else { return false }
+            try? await Task.sleep(for: .milliseconds(120))
             return verify()
         }.value
     }

@@ -39,6 +39,29 @@ def ok():
 
 class VisualTests(unittest.TestCase):
     @patch("computer_agent.model")
+    def test_schema_prefix_and_retry_still_use_single_command_parser(self, model):
+        requests = []
+        def capture(http, messages, **options):
+            requests.append((messages[0]["content"], options))
+            return {"content": '{"commands":"click 12,34"}'}
+        model.side_effect = capture
+        agent.warm_image(None, "sys", "image", "ref", schema=True)
+        event = dict(jpeg="image", image_uuid="ref", system="sys", context="screen", _command_schema=True)
+        self.assertEqual(agent.commands(None, event, dict(goal="test"), 5), "click 12,34")
+        self.assertEqual(requests[0][0], requests[1][0])
+        self.assertEqual(requests[0][1]["response_format"], requests[1][1]["response_format"])
+        self.assertNotIn("tools", requests[1][1])
+        for invalid in ('{"commands":"type one\\npress return"}', '{"commands":["type x"]}',
+                        '{"commands":"press return","extra":"x"}', 'null'):
+            with self.assertRaises(ValueError):
+                agent.schema_commands({"content": invalid}, "")
+        model.reset_mock()
+        model.side_effect = [dict(content="{}"), ok()]
+        self.assertEqual(agent.commands(None, event, dict(goal="test"), 5), "done test")
+        self.assertEqual(model.call_count, 2)
+        self.assertIn("tools", model.call_args.kwargs)
+
+    @patch("computer_agent.model")
     def test_live_pair_requires_dive_and_a_changed_linked_frame(self, model):
         for dive, enabled, changed, linked in [(False, True, True, True), (True, False, True, True),
                                                 (True, True, False, True), (True, True, True, False),

@@ -102,6 +102,20 @@ final class ElementExecutionTests: XCTestCase {
         }
     }
 
+    @MainActor func testInsertTimeoutCanOnlyBeResolvedByReadback() async {
+        var writes = 0, reads = 0
+        let action = AXAction(method: "ax_insert", recheck: { true },
+                              dispatch: { writes += 1; return false },
+                              verify: { reads += 1; return reads == 3 })
+        let confirmed = await action.run()
+        XCTAssertTrue(confirmed)
+        XCTAssertEqual(writes, 1)
+        XCTAssertEqual(reads, 3)
+        let unknown = AXAction(method: "ax_insert", recheck: { true }, dispatch: { false })
+        let result = await unknown.run()
+        XCTAssertFalse(result)
+    }
+
     @MainActor func testDelayedReadbackRetriesOnlyObservation() async throws {
         var writes = 0, reads = 0
         let executor = Executor()

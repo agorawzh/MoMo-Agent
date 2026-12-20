@@ -28,6 +28,8 @@ MoMo Agent 的 Mac 桌面操作基于 [OpenDive 31e39f9f](https://github.com/zic
 
 - 2026-12-20 [Dive 动作回执与核验](../../docs/implementation/dive-action-receipts.md)在 Agent 与 Executor 暴露批次各行的状态码，宿主将步骤 ID 与帧票据分开。网关适配 Freefall 67d37571 的 step_done、noul 回答校验和并行核验流程。
 
+- 2026-12-20 [连续操作与填写核验](../../docs/implementation/dive-p0-continuity.md) 更新 FreefallCore 的 ElementBinding 与 AXAction。插入回执不明确时仅核对原控件的精确结果，禁止补写。增加 ElementExecutionTests 回归。
+
 - 2026-12-20 [语音边界与内容处理](../../docs/implementation/dive-speech-semantics.md) 复用 Executor 的浏览器清单。StreamAction 只在 Mac 确认前台浏览器、非安全输入且单次按键时允许提前 Cmd+T。
 
 - 2026-12-20 修复系统级 AX 坐标查询同步回调 MoMo Agent 自身悬浮条时的线程隔离崩溃。FreefallCore 的系统命中测试、DiveKit 的窗口归属检查和宿主的网页滚动命中测试在 MainActor 运行。查询返回后重新核对前台进程、控件身份和授权。见 [悬浮条重叠验收](../../docs/implementation/dive-native-elements.md#悬浮条重叠验收)。

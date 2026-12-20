@@ -357,8 +357,8 @@ def _transitions(args):
                 ref = uuid.uuid4().hex
                 event = dict(jpeg=new, system=SYSTEM, context="Frontmost app: Workspace.", focus="other",
                              previous=dict(jpeg=old, image_uuid=ref), upload_uuid=uuid.uuid4().hex,
-                             _pair_prefix=enabled)
-                computer_agent.warm_image(HTTP, SYSTEM, old, ref)
+                             _pair_prefix=enabled, _command_schema=args.command_schema)
+                computer_agent.warm_image(HTTP, SYSTEM, old, ref, schema=args.command_schema)
                 start = time.perf_counter()
                 try:
                     command = computer_agent.commands(HTTP, event, dict(goal=goal), args.timeout)
@@ -395,6 +395,8 @@ def main(argv=None):
     parser.add_argument("--live", action="store_true", help="call the fixed 127.0.0.1:17864 service")
     parser.add_argument("--transitions", action="store_true",
                         help="score changed targets, readback and opposite state changes with gateway retries")
+    parser.add_argument("--command-schema", action="store_true",
+                        help="use the structured Dive planner for --transitions")
     parser.add_argument("--rounds", type=int, default=1)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--jsonl", action="store_true")
@@ -404,6 +406,8 @@ def main(argv=None):
     parser.add_argument("--timeout", type=float, default=10)
     parser.add_argument("--max-tokens", type=int, default=96)
     args = parser.parse_args(argv)
+    if args.command_schema and not args.transitions:
+        parser.error("--command-schema requires --transitions")
     if args.rounds < 1 or args.max_tokens < 1 or args.timeout <= 0:
         parser.error("--rounds, --max-tokens and --timeout must be positive")
     if args.live and (not _valid_live_url(args.endpoint) or not _valid_live_url(args.metrics_url, metrics=True)):

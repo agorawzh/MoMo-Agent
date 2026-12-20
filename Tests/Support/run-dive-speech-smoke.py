@@ -18,6 +18,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -27,6 +28,7 @@ os.environ.setdefault("LOGURU_LEVEL", "WARNING")
 from desktop_control import native_request, socket_path
 from sessions import HTTP
 import vision_cache
+import freefall
 from test_dive_scenarios import DiveScenario
 
 
@@ -35,7 +37,7 @@ def identifier():
 
 
 @asynccontextmanager
-async def desktop(app, *, page_down=False, accessibility=False):
+async def desktop(app, *, page_down=False, accessibility=False, form=False):
     from playwright.async_api import async_playwright
 
     app = app.resolve(strict=True)
@@ -72,14 +74,14 @@ async def desktop(app, *, page_down=False, accessibility=False):
             await asyncio.sleep(2)
             async with async_playwright() as pw:
                 flags = ["--no-first-run", "--no-default-browser-check"]
-                if accessibility:
+                if accessibility or form:
                     flags.append("--force-renderer-accessibility")
                 chrome = await pw.chromium.launch_persistent_context(str(root / "Chrome"), headless=False,
                     executable_path="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
                     # Chrome startup warning bars can be AX dialogs. Geometry warmup
                     # intentionally refuses overlays on the active window.
-                    ignore_default_args=["--enable-automation"] if accessibility else None,
-                    chromium_sandbox=accessibility,
+                    ignore_default_args=["--enable-automation"] if accessibility or form else None,
+                    chromium_sandbox=accessibility or form,
                     args=flags)
                 try:
                     page = chrome.pages[0]
@@ -109,9 +111,10 @@ async def desktop(app, *, page_down=False, accessibility=False):
                     loop = asyncio.get_running_loop()
 
                     prepared_digest = None
+                    field = None
 
                     def exchange(path, body):
-                        nonlocal prepared_digest
+                        nonlocal prepared_digest, field
                         if path == "/desktop/status":
                             state = asyncio.run(voice("status"))
                             return dict(direct=state.get("steering") is True, revision=state.get("revision"),
@@ -136,7 +139,12 @@ async def desktop(app, *, page_down=False, accessibility=False):
                             raise ValueError("Outside test scope")
                         if body["command"] == "step" and not body["text"].startswith("done "):
                             expected = "press pagedown" if page_down else "press cmd+t"
-                            if body["text"] != expected or (not page_down and body.get("stream_action") != "navigate"):
+                            if form:
+                                if body["text"] != "wait 250" and (
+                                        not field or body.get("element") != field or
+                                        not (body["text"].startswith("click ") or body["text"] == "type Cedar")):
+                                    raise ValueError("Only the synthetic field is authorized")
+                            elif body["text"] != expected or (not page_down and body.get("stream_action") != "navigate"):
                                 raise ValueError("Unexpected fixture action")
                             focused = asyncio.run_coroutine_threadsafe(page.evaluate("document.hasFocus()"), loop)
                             if not focused.result(2):
@@ -146,7 +154,10 @@ async def desktop(app, *, page_down=False, accessibility=False):
                         # The visual planner is replaced by one fixed test shortcut.
                         if "jpeg" in result:
                             result["jpeg"] = "fixture"
-                            result.pop("ax", None)
+                            if form:
+                                field = freefall.named_field(result, "Project")
+                            else:
+                                result.pop("ax", None)
                         return result
 
                     yield chrome, exchange
@@ -237,6 +248,37 @@ class Smoke(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(live["prepared"] and live["same_image"])
             self.assertEqual(prefix, live["prefix"])
             print("Read-only Mac geometry, controls:", len(geometry["ax"]["elements"]))
+
+    async def test_bound_form_edit_only_changes_the_named_field(self):
+        if not options.app:
+            self.skipTest("Pass --app to exercise the real Mac")
+        async with desktop(options.app, form=True) as (browser, exchange):
+            page = browser.pages[0]
+            await page.set_content('<input aria-label="Owner" value="Other"><input aria-label="Project">'
+                                   '<script>window.writes=0;document.oninput=()=>window.writes++</script>')
+            await page.locator("input").first.click()
+            await page.wait_for_function("document.hasFocus() && document.activeElement.tagName === 'INPUT'")
+            await page.wait_for_timeout(600)
+            s = self.s
+            s.calls.mac.side_effect = exchange
+            async def classify(request):
+                return dict(goal="填写 Project", relation="new", stream="edit", source="literal",
+                            field="Project", literal="Cedar")
+            s.dive.predict = classify
+            loop = asyncio.get_running_loop()
+            def readback(*args, **kwargs):
+                check = page.evaluate("document.activeElement.getAttribute('aria-label') === 'Project' "
+                                      "? document.activeElement.value : null")
+                value = asyncio.run_coroutine_threadsafe(check, loop).result(2)
+                return dict(content=json.dumps(dict(target=value is not None, text=value)))
+            with patch("computer_agent.model", side_effect=readback):
+                await s.say("把 Cedar 填到 Project")
+                await s.journal.wait_count(lambda e: e["event"] == "call_task" and e["state"] != "running",
+                                           1, timeout=12)
+            self.assertEqual(s.tasks.goal.state, "verified", str(s.journal.events))
+            self.assertEqual(await page.locator("input").first.input_value(), "Other")
+            self.assertEqual(await page.locator("input").last.input_value(), "Cedar")
+            self.assertEqual(await page.evaluate("window.writes"), 1)
 
     async def test_generic_planner_repeating_page_down_only_moves_once(self):
         if not options.app:

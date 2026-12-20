@@ -396,6 +396,22 @@ def current_table(event):
     return table
 
 
+def named_field(event, name):
+    """Only explicit, unambiguous AX field labels. Never infer a target from focus alone."""
+    table = current_table(event)
+    if not table or any(el.get("layer") for el in table.elements.values()):
+        return None
+    def label(value):
+        return unicodedata.normalize("NFKC", value).casefold().strip().rstrip(":").strip()
+    wanted = label(name)
+    if not wanted:
+        return None
+    matches = [n for n, el in table.elements.items()
+               if el["role"] in TEXT_ROLES and el.get("enabled") is not False
+               and any(label(el.get(key, "")) == wanted for key in ("title", "label", "placeholder"))]
+    return matches[0] if len(matches) == 1 else None
+
+
 def unique_editor(event):
     """A focus candidate, never evidence of the user's intended document."""
     table = current_table(event)

@@ -172,6 +172,7 @@ class Calls:
         self.prepared = {}
         self.warming = threading.BoundedSemaphore(2)
         self.visual_pair_prefix = env.get("MOMO_DIVE_PAIR_PREFIX") == "1"
+        self.visual_command_schema = env.get("MOMO_DIVE_COMMAND_SCHEMA", "1") == "1"
         # Opt in only with a measured block size for this serving instance.
         size = env.get("MOMO_DIVE_KV_BLOCK_TOKENS", "")
         self.ax_block = (int(size) if env.get("MOMO_DIVE_AX_PREFIX") == "1" and
@@ -339,7 +340,8 @@ class Calls:
             with self.frame_lock:
                 if self.prepared.get(call) is not entry:
                     return
-            usage = warm_image(HTTP, system, entry["jpeg"], image_id, ax_prefix=prefix, journal=journal)
+            usage = warm_image(HTTP, system, entry["jpeg"], image_id, ax_prefix=prefix, journal=journal,
+                               schema=entry.get("schema", False))
             with self.frame_lock:
                 if self.prepared.get(call) is not entry:
                     return
@@ -407,6 +409,7 @@ class Calls:
                 entry.pop("image_uuid", None)
                 entry.pop("ax_prefix", None)
             entry.update(system=reply.get("system"),
+                         schema=active["engine"] == "pipecat" and self.visual_command_schema,
                          ax_geometry=active["engine"] == "pipecat" and reply.get("ax_geometry") is True)
             entry.update(jpeg=jpeg, digest=digest, at=time.monotonic(), refreshing=False,
                          observation=reply.get("observation"))
@@ -475,7 +478,7 @@ class Calls:
         with HTTP.open(req, timeout=timeout) as res:
             result = json.load(res)
         if isinstance(result, dict) and path == "/desktop/computer":
-            for key in ("_ax_prefix", "_pair_prefix", "_vision_journal", "image_uuid", "upload_uuid"):
+            for key in ("_ax_prefix", "_pair_prefix", "_command_schema", "_vision_journal", "image_uuid", "upload_uuid"):
                 result.pop(key, None)
         return result
 

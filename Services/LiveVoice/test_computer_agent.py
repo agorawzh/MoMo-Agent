@@ -98,6 +98,31 @@ class ComputerAgentTests(unittest.TestCase):
                     ax=dict(table=frame, frame_seq=0, frame=[1000, 1000], elements=controls,
                             focused=number if focus == "text_area" else 0), **extra)
 
+    def test_named_edit_refuses_ambiguous_and_changed_fields_or_existing_text(self):
+        def field(title, n):
+            return dict(n=n, role="AXTextField", title=title, x=10, y=n*60, w=180, h=30)
+        turn = desktop_loop.Turn("op", live=True, operations_only=True, field_name="Project",
+                                 content_source="quoted", dictation="Cedar", goal="Set Project")
+        table = dict(table="a", frame_seq=0, frame=[1000, 1000], focused=1,
+                     elements=[field("Owner", 1), field("Project", 2)])
+        event = dict(status="decide", frame="a", focus="text_field", ax=table, has_selection=False,
+                     jpeg="image", context="screen")
+        self.assertEqual(computer_agent.dictation_step(None, event, turn, 3), "focus #2")
+        table.update(focused=2)
+        with self.assertRaises(computer_agent.TaskBlocked):
+            computer_agent.dictation_step(None, event, turn, 3)
+        event.update(focus_matched=True)
+        table["elements"].append(field("Project", 3))
+        with self.assertRaises(computer_agent.TaskBlocked):
+            computer_agent.dictation_step(None, event, turn, 3)
+        table["elements"].pop()
+        with patch("computer_agent.model", return_value=self.editor_reply("Existing")):
+            with self.assertRaises(computer_agent.TaskBlocked):
+                computer_agent.dictation_step(None, event, turn, 3)
+        with patch("computer_agent.model", return_value=self.editor_reply("Cedar")):
+            self.assertTrue(computer_agent.dictation_step(None, event, turn, 3).startswith("done "))
+        self.assertFalse(turn.verified)
+
     def test_quoted_value_in_a_form_is_data_only_and_requires_current_binding(self):
         turn = desktop_loop.Turn("op", live=True, operations_only=True, dictation="打开 Safari。",
                                  content_source="quoted", goal="在搜索框中输入")
