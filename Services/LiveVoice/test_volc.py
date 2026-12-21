@@ -113,6 +113,18 @@ class VolcTest(unittest.TestCase):
         self.turns.finish(1)
         self.assertEqual(self.snapshots()[-1]["sentence_text"], "甲乙")
 
+    def test_new_id_spans_cut_while_previous_ack_is_pending(self):
+        self.turns.audio(9010, 1000)
+        self.turns.start(1, 9100)
+        self.send("旧", True, duration=300)
+        self.turns.end(9450)
+        self.turns.start(2, 9390)
+        self.send("新", True, key="b", start=440)
+        self.turns.end(9990)
+        self.turns.finish(1)
+        self.turns.finish(2)
+        self.assertEqual([s["sentence_text"] for s in self.snapshots() if s["asr_final"]], ["旧", "新"])
+
     def test_clock_gap_and_malformed_frames(self):
         self.turns.start(1, 9100)
         self.turns.audio(9500, 500)

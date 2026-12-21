@@ -76,7 +76,12 @@ class VolcTurns:
                 previous = self.segments[-2]
                 # A fresh id can span the cut after the prior id was finalized.
                 # Never attach speech entirely before that cut to the new turn.
-                if right <= previous.end or (left < previous.end and not previous.sealed):
+                if right <= previous.end:
+                    return
+                if left < previous.end and not previous.parts:
+                    # No prior id to disambiguate this overlap. Do not authorize
+                    # a new command from an unmatched tail of the previous turn.
+                    self.emit("asr.ambiguous_window", turn_id=current.turn)
                     return
             segment = current
         if segment.sealed or segment.parts.get(key, {}).get("final"):
@@ -86,6 +91,9 @@ class VolcTurns:
             self.snapshot(segment, False)
 
     def finish(self, turn):
+        if type(turn) not in (int, str) or not str(turn).isdecimal():
+            self.emit("asr.invalid_event", name="asr_finalize_end")
+            return
         segment = next((s for s in reversed(self.segments) if str(s.turn) == str(turn)), None)
         if not segment or segment.end is None or segment.sealed or not segment.parts:
             return

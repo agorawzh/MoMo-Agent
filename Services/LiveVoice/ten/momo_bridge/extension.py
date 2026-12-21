@@ -83,6 +83,9 @@ class Bridge(AsyncExtension):
         name = data.get_name()
         payload, _ = data.get_property_to_json("")
         item = json.loads(payload)
+        if not isinstance(item, dict):
+            self.emit("asr.invalid_event", name=name)
+            return
         if self.volc and name == "asr_result":
             # The extension forwards the service's empty init response before RTC joins.
             if self.startup is not None:
@@ -142,13 +145,13 @@ class Bridge(AsyncExtension):
                 self.volc.end(item["timestamp"])
                 flush = Data.create("asr_finalize")
                 flush.set_property_from_json("", json.dumps(dict(finalize_id=str(self.turn))))
+                # The extension may have sent every definite result before EOS
+                # and send no further ack. Budget from EOS, including the flush.
+                self.finish_timer = asyncio.get_running_loop().call_later(1.2, self.volc.finish, self.turn)
                 if await env.send_data(flush):
+                    self.finish_timer.cancel()
                     self.emit("asr.error", code="finalize_failed")
                     self.writer.close()
-                else:
-                    # No finalize_end is sent if all definite utterances arrived
-                    # before EOS. Only seal those, within the gateway's 1.5 s budget.
-                    self.finish_timer = asyncio.get_running_loop().call_later(1.2, self.volc.finish, self.turn)
             return
         item.update(speech_epoch=self.turn, turn_id=self.turn)
         self.emit("speech.start" if self.speaking else "speech.end_confirmed",
