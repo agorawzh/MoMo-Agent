@@ -1,7 +1,7 @@
 """Bounded JEV inference. No task or execution state lives here."""
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 import time
 import unicodedata
@@ -143,6 +143,7 @@ class IntentShadow:
         self.revision = 0
         self.closed = False
         self.on_update = on_update
+        self.on_decision = None
         self.interpret = None
         self.revalidate = None
         self.draining = None
@@ -215,6 +216,21 @@ class IntentShadow:
         snapshot = Snapshot(*self.scope, event["window_id"], text, prior, now, final, valid,
                             revision=self.revision, before_eos=bool(event.get("before_eos")),
                             eos=final or bool(event.get("semantic_eos")))
+        self.submit(snapshot, stop)
+
+    def attach_context(self, text):
+        """Invalidate an unfinished inference if its preceding utterance just arrived."""
+        self.previous = text[-160:]
+        current = self.latest
+        if not current or current.prior == self.previous:
+            return
+        self.revision += 1
+        # Only the interpretation changes. Preserve the original grant, budget,
+        # speech clock and history. The old in-flight reply loses its identity.
+        self.submit(replace(current, prior=self.previous, revision=self.revision, plan=None, choice=None,
+                            partial_started=False, confidence=None, model_error=None, outcome=None))
+
+    def submit(self, snapshot, stop=False):
         self.latest = snapshot
         self.pending = None
         self.jev_pending = None
@@ -223,7 +239,7 @@ class IntentShadow:
         if snapshot.local_reason and not stop:
             self.log(snapshot, self.revision, "WAIT", "local")
             return
-        if not valid:
+        if not snapshot.valid:
             self.log(snapshot, self.revision, "CANCEL" if stop else "WAIT", "local")
             return
         self.queue_jev(snapshot)
@@ -396,6 +412,8 @@ class IntentShadow:
             if self.interpret and snapshot.final and snapshot.partial_started:
                 source = await self.promote(snapshot)
                 self.log(snapshot, revision, snapshot.choice or "WAIT", source, confidence=snapshot.confidence)
+                if self.on_decision:
+                    self.on_decision(snapshot)
                 continue
             snapshot.partial_started = not snapshot.final
             if self.interpret:
@@ -413,6 +431,8 @@ class IntentShadow:
                 continue
             self.log(snapshot, revision, choice, source, confidence=snapshot.confidence,
                      model_ms=model_ms)
+            if self.on_decision:
+                self.on_decision(snapshot)
 
     def log(self, snapshot, revision, choice, source, **fields):
         stale = self.closed or self.latest is not snapshot
@@ -440,6 +460,7 @@ class IntentShadow:
     async def close(self):
         self.closed = True
         self.on_update = None
+        self.on_decision = None
         self.interpret = None
         self.revalidate = None
         self.read_context = self.jev_pending = None

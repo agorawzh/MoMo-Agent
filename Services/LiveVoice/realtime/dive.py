@@ -450,6 +450,13 @@ class Dive:
         switch = decision.get("switch_target")
         navigation = (decision.get("stream") == "navigate" and action in ("computer", "steer")
                       and not delivery and source in (None, "literal") and effect not in ("type", "press", "drag"))
+        if navigation and (pending or snapshot.disposition == "waiting"):
+            spoken = " ".join(filter(None, (pending, snapshot.text)))
+            app = named_app(spoken, decision)
+            if pending and choice == "APPEND" and pending not in target:
+                target = pending + "\n" + target
+                if len(target.encode()) > 4096:
+                    return None
         independent = bool(named_app(snapshot.text, decision) or
                            (isinstance(switch, str) and switch.strip() and switch in snapshot.text
                             and switch in target.split("\n本轮原话：", 1)[0] and switch != literal))

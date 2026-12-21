@@ -1,7 +1,7 @@
 """Per-call task state. All transitions run on the Pipecat event loop."""
 import asyncio
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import time
 import uuid
 
@@ -9,7 +9,14 @@ from pipecat.frames.frames import CancelFrame, EndFrame, InterimTranscriptionFra
 from pipecat.processors.frame_processor import FrameProcessor
 from action_receipts import write_key
 from voice_decision import emergency_stop
-from .intent import TaskContext, has_content
+from .intent import Snapshot, TaskContext, has_content
+
+
+@dataclass(frozen=True)
+class SpeechPrefix:
+    snapshot: Snapshot
+    grant: str
+    expires: float
 
 
 @dataclass(frozen=True)
@@ -88,6 +95,7 @@ class CallTasks(FrameProcessor):
         self.tools = None
         if dive:
             self.intent.streaming = True
+            self.intent.on_decision = self.on_decision
             self.intent.interpret = self.interpret
             self.intent.revalidate = self.revalidate
             self.intent.read_context = self.jev_context
@@ -105,6 +113,7 @@ class CallTasks(FrameProcessor):
         self.last_outcome = ("", "", None)
         self.early_actions = {}
         self.waiting = None
+        self.waiting_check = None
         self.waiting_timer = None
         self.consuming = None
 
@@ -132,6 +141,11 @@ class CallTasks(FrameProcessor):
         if not self.waiting:
             return
         snapshot, self.waiting = self.waiting, None
+        check, self.waiting_check = self.waiting_check, None
+        if check and check is not asyncio.current_task() and not check.done():
+            check.cancel()
+            self.retiring.add(check)
+            check.add_done_callback(self.retiring.discard)
         self.waiting_timer.cancel()
         self.waiting_timer = None
         self.disposition(snapshot, state)
@@ -154,17 +168,69 @@ class CallTasks(FrameProcessor):
                 and self.goal.state == "running" and not self.sealed):
             self.stop(state)
 
+    def split_request(self, expires):
+        """An EOS followed by SOS is not itself a timeout. Keep the grant, never a partial action."""
+        previous = self.latest
+        if (self.sealed or not self.dive or self.dive.draft or self.waiting or self.dive.pending
+                or not previous or not previous.valid or previous.command or previous.local_reason
+                or previous.grant_error or time.monotonic() >= expires):
+            return None
+        active = self.goal if self.goal and self.goal.state == "running" else None
+        if active and (not active.provisional or not active.plan.get("navigation")):
+            return None
+        # A newer window may still be queued behind the preceding inference.
+        grant = previous.grant_revision
+        processing = self.intent.processing
+        if not grant and processing and (processing.turn, processing.epoch) == self.scope:
+            grant = processing.grant_revision
+        if active:
+            grant = grant or active.plan["revision"]
+            if grant != active.plan["revision"]:
+                return None
+            active.provisional.current.clear()
+            # Keep the admitted target frozen. Never mutate a snapshot still
+            # being read by the intent worker or lend it a new grant.
+            previous = replace(previous, handoff_goal=active.id, text=active.summary(),
+                               deadline=min(previous.deadline, active.deadline))
+            self.keep_waiting(previous)
+        return SpeechPrefix(previous, grant, expires) if grant else None
+
+    def attach_prefix(self, final, prefix):
+        previous, grant = prefix.snapshot, prefix.grant
+        text = final["sentence_text"].strip()
+        current = self.latest
+        if (self.closed or self.sealed or self.dive.draft or self.reported or self.final_seen
+                or (current and (current.dispatched or current.disposition or current.command
+                                 or current.final or current.local_reason or not current.valid or current.grant_error))
+                or time.monotonic() >= prefix.expires or not final["alignment_valid"]
+                or not has_content(text) or len(text) > 512):
+            return
+        if emergency_stop(text) or self.dive.veto(text):
+            if self.waiting is previous:
+                self.finish_waiting("cancelled")
+            return
+        if self.waiting is previous:
+            previous.text = text
+            previous.final = True
+        elif not self.waiting and not previous.dispatched:
+            self.dive.pending = text
+            self.dive.pending_revision = grant
+            self.dive.pending_since = previous.received
+        else:
+            return
+        self.intent.attach_context(text)
+        self.journal.event("dive_prefix", turn=previous.turn, successor=self.scope[0])
+
     def hold_final(self, navigation: Goal | None = None):
-        """Keep an undecided final as context only. Never replay it as a command."""
+        """Keep a committed utterance through an overlapping speech boundary."""
         previous = self.latest
         if (self.sealed or not previous or not previous.final or not previous.valid
                 or previous.disposition or previous.local_reason or previous.grant_error
                 or (previous.dispatched and not navigation)):
             return
         if self.waiting:
-            self.finish_waiting("conflict")
-            self.disposition(previous, "conflict")
-            self.dive.clear()
+            # A new speech boundary is not evidence of a contradictory instruction.
+            # Keep the outstanding request until a semantic decision consumes it.
             return
         if navigation:
             # A provisional tool can already own reservations. Freeze it in
@@ -177,10 +243,61 @@ class CallTasks(FrameProcessor):
             stream.current.clear()
             previous.handoff_goal = navigation.id
             previous.deadline = min(previous.deadline, navigation.deadline)
+        self.keep_waiting(previous)
+
+    def keep_waiting(self, previous):
         self.waiting = previous
         self.disposition(previous, "waiting")
         remaining = min(previous.deadline, previous.received + 30) - time.monotonic()
         self.waiting_timer = asyncio.get_running_loop().call_later(max(0, remaining), self.finish_waiting, "expired")
+
+    def on_decision(self, snapshot):
+        """A completed navigation can outlive speech, but never a correction or a revoked lease."""
+        pending = self.waiting
+        if (not pending or not pending.final or pending.dispatched or pending.handoff_goal
+                or pending.command or pending.model_error or pending.grant_error or not pending.plan
+                or self.closed or self.sealed or self.dive.draft or self.retiring
+                or (self.goal and self.goal.state == "running")):
+            return
+        if snapshot is not pending and snapshot is not self.latest:
+            return
+        current = self.latest
+        if current and (current.choice not in ("WAIT", "CHAT") or not current.valid or not current.text
+                        or current.local_reason or current.model_error or current.grant_error):
+            return
+        if (pending.choice not in ("START", "APPEND") or pending.plan.get("stream") != "navigate"
+                or pending.plan.get("delivery") or pending.plan.get("field")
+                or (self.waiting_check and not self.waiting_check.done())):
+            return
+        self.waiting_check = self.create_task(self.resume_navigation(pending, current))
+
+    async def resume_navigation(self, pending, current):
+        status = await self.dive.grant()
+        if (self.closed or self.sealed or self.waiting is not pending or self.latest is not current
+                or self.dive.draft or self.retiring or (self.goal and self.goal.state == "running")
+                or time.monotonic() >= min(pending.deadline, pending.received + 30)):
+            return
+        if (not status or status["revision"] != pending.grant_revision
+                or status["revision"] != pending.plan.get("_grant")):
+            self.finish_waiting("revoked")
+            return
+        plan = self.dive.plan(pending, pending.choice)
+        if (not plan or not plan.get("navigation") or plan.get("delivery") or plan.get("field")
+                or self.operation_keys(plan, pending.text) & self.uncertain):
+            return
+        proposal = self.resolve(pending.text)
+        if not proposal or not proposal.admissible:
+            return
+        self.finish_waiting("merged")
+        if current:
+            current.prior_revision = None
+        self.intent.previous = ""
+        self.dive.pending = ""
+        self.dive.pending_revision = None
+        plan["early_actions"] = {}
+        self.submit_goal(proposal, pending, plan, False)
+        pending.dispatched = True
+        self.disposition(pending, "dispatch")
 
     async def process_frame(self, frame, direction):
         await super().process_frame(frame, direction)
@@ -477,6 +594,19 @@ class CallTasks(FrameProcessor):
                     self.stop("revoked")
                     snapshot.outcome = "grant_changed"
                     return False
+                if prior.handoff_goal and choice in ("WAIT", "CHAT"):
+                    # A non-command cannot authorize a changed or unfinished prefix.
+                    # Resume only the same already-running navigation confirmed by ASR.
+                    stream = goal.provisional
+                    if (snapshot.final and prior.final and not prior.model_error
+                            and prior.text.rstrip("。") == stream.transcript.rstrip("。")):
+                        self.finish_waiting("merged")
+                        snapshot.prior_revision = None
+                        stream.confirm()
+                        snapshot.outcome = "confirmed"
+                    else:
+                        snapshot.outcome = "awaiting_confirmation"
+                    return False
             content = self.dive.content_action(snapshot, goal)
             if content:
                 if snapshot.final and snapshot.prior_revision is not None:
@@ -489,11 +619,6 @@ class CallTasks(FrameProcessor):
                     return False
                 choice = "START"
             if choice == "CHAT" and goal and (goal.origin == self.scope or goal.provisional):
-                if not snapshot.final and self.waiting and self.waiting.handoff_goal == goal.id:
-                    # A fragment of the next sentence is not a cancellation.
-                    # Keep the old worker frozen until we have a usable update.
-                    snapshot.outcome = "awaiting_confirmation"
-                    return False
                 self.stop("superseded")
                 return False
             plan = self.dive.plan(snapshot, choice, early_actions=self.early_actions)
@@ -591,7 +716,10 @@ class CallTasks(FrameProcessor):
                     choice = "START"
                 else:
                     self.finish_waiting("replaced")
-            if (not goal or goal.state != "running") and choice in ("APPEND", "STEER"):
+            continued = (choice == "APPEND" and goal and goal.state == "verified"
+                         and goal.plan.get("navigation") and plan.get("navigation")
+                         and goal.plan["revision"] == plan["revision"])
+            if not continued and (not goal or goal.state != "running") and choice in ("APPEND", "STEER"):
                 choice = self.dive.resolve_follow_up(snapshot, plan, choice, self.last_revision,
                                                       not goal and self.last_outcome[1:] == ("preflight", False))
                 if not choice:
@@ -703,8 +831,13 @@ class CallTasks(FrameProcessor):
                 self.dive.draft = None
             elif self.dive.draft:
                 self.dive.draft.frozen = True
-        deadline = goal.deadline if follow_up else time.monotonic() + self.budget
-        self.goal = Goal(proposal.key, self.scope, snapshot.text, deadline, plan=plan)
+        self.submit_goal(proposal, snapshot, plan, follow_up)
+        return True
+
+    def submit_goal(self, proposal, snapshot, plan, follow_up):
+        goal = self.goal
+        deadline = goal.deadline if follow_up else snapshot.deadline or time.monotonic() + self.budget
+        self.goal = Goal(proposal.key, (snapshot.turn, snapshot.epoch), snapshot.text, deadline, plan=plan)
         if follow_up:
             self.goal.task_id = goal.task_id
             self.goal.revision = goal.revision + 1
@@ -717,7 +850,6 @@ class CallTasks(FrameProcessor):
             self.create_task(self.tools.submit(self.goal))
         else:
             self.goal.worker = asyncio.create_task(self.run_step(self.goal))
-        return True
 
     async def run_step(self, goal):
         try:

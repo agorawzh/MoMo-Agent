@@ -294,10 +294,17 @@ class VoicePipeline:
                         self.final_timeout = None
                     self.tasks.begin(event["turn_id"], event["speech_epoch"])
                     return
+                prefix = None
                 if not self.turn.committed and (self.final_timeout or not self.turn.ended):
-                    self.missing_final()
+                    if self.final_timeout and self.turn.ended:
+                        prefix = self.tasks.split_request(self.final_timeout.when())
+                    if prefix:
+                        self.final_timeout.cancel()
+                        self.final_timeout = None
+                    else:
+                        self.missing_final()
                 if self.turn.ended and not self.turn.committed:
-                    self.late_turns[self.turn.turn_id] = (self.turn, self.speech_end)
+                    self.late_turns[self.turn.turn_id] = (self.turn, self.speech_end, event["turn_id"], prefix)
                     if len(self.late_turns) > 4:
                         self.late_turns.pop(next(iter(self.late_turns)))
             if self.tasks:
@@ -313,11 +320,14 @@ class VoicePipeline:
         if kind == "aligned_periodic_asr_result":
             snapshot = self.clock.snapshot(event["result"])
             if self.operations_only and snapshot["turn_id"] in self.late_turns:
-                # Restore history only. New speech has already revoked this turn's authority.
-                late, end = self.late_turns[snapshot["turn_id"]]
+                # Never dispatch a late transcript. An adjacent confirmed fragment
+                # can still supply context for the new turn's own decision.
+                late, end, successor, prefix = self.late_turns[snapshot["turn_id"]]
                 if snapshot["asr_final"] and late.accept(snapshot) and late.committed:
                     prior = late.committed_snapshot()
                     self.record("user", prior["sentence_text"], prior["speech_epoch_start_ms"], end)
+                    if prefix and self.turn.turn_id == successor:
+                        self.tasks.attach_prefix(prior, prefix)
                     del self.late_turns[late.turn_id]
                 return
             if not self.turn.accept(snapshot):
