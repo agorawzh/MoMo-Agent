@@ -99,6 +99,64 @@ class DiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((self.model.call_count, self.intent.decide.await_count), (1, 1))
         self.tasks.execute.assert_awaited_once()
 
+    async def test_text_readiness_conflict_rejects_a_quote_without_creating_a_task(self):
+        self.intent.jev_mode = "readiness"
+        self.intent.decide.return_value = ("NOT_READY", .15)
+        self.model.side_effect = [dict(content='{"goal":"打开日历","stream":"navigate"}'),
+                                  dict(content='{"direct":false}')]
+        self.feed("他说打开日历", final=False)
+        await self.intent.worker
+        self.assertEqual(self.model.call_count, 2)
+        self.assertFalse(self.requests)
+        self.assertFalse(self.dive.pending)
+        self.feed("他说打开日历", window=2)
+        await self.intent.worker
+        self.assertFalse(self.requests)
+
+    async def test_text_readiness_does_not_wait_for_a_late_vote(self):
+        self.intent.jev_mode = "readiness"
+        release = asyncio.Event()
+
+        async def slow(_):
+            await release.wait()
+            return "NOT_READY", .1
+
+        self.intent.decide.side_effect = slow
+        self.model.return_value = dict(content='{"goal":"打开日历","stream":"navigate"}')
+        self.feed("打开日历", final=False)
+        try:
+            await self.wait_for(["start"])
+        finally:
+            release.set()
+        await self.intent.shadow
+        self.assertEqual(self.model.call_count, 1)
+        self.assertEqual(self.commands(), ["start"])
+
+    async def test_text_readiness_rechecks_grant_after_a_disagreement(self):
+        self.intent.jev_mode = "readiness"
+        self.intent.decide.return_value = ("NOT_READY", .2)
+        self.model.return_value = dict(content='{"goal":"打开日历","stream":"navigate"}')
+
+        async def confirm(_):
+            self.revision = "grant-B"
+            return True
+
+        self.tasks.tools.review_directive = confirm
+        self.feed("打开日历")
+        await self.intent.worker
+        self.assertEqual(self.intent.latest.grant_error, "grant_changed")
+        self.assertFalse(self.requests)
+
+    async def test_text_ready_cannot_upgrade_a_wait(self):
+        self.intent.jev_mode = "readiness"
+        self.intent.decide.return_value = ("READY", .99)
+        self.model.return_value = dict(content='{"action":"clarify","missing":"target"}')
+        self.feed("帮我打开", final=False)
+        await self.intent.worker
+        await self.intent.shadow
+        self.assertEqual(self.intent.latest.choice, "WAIT")
+        self.assertFalse(self.requests)
+
     async def test_final_retries_only_failed_qwen(self):
         self.model.side_effect = [TimeoutError(), dict(content='{"action":"computer","goal":"打开日历"}')]
         await self.promote()

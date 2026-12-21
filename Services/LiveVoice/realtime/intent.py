@@ -25,6 +25,22 @@ QUESTIONS = {
     },
 }
 
+READINESS = {"can_start": {
+    "type": "noul",
+    "instructions": (
+        "在已开启的电脑控制模式中，用户当前说的话是否已经明确要求助手执行至少一个具体、可独立开始的桌面操作？"
+        "结合已有请求判断；完整前段可以先开始。缺少必要目标、仅口述内容、转述、举例、询问方法、假设、否定或要求停止时答否。"
+        "不要提前提交尚未确认的发送、购买、删除等操作。")
+}}
+
+
+def parse_readiness(response):
+    row = response["answers"]["can_start"]
+    score = row["noul"]
+    if row["type"] != "noul" or type(score) not in (int, float) or not 0 <= score <= 1:
+        raise ValueError("invalid readiness probability")
+    return ("READY" if score >= .7 else "NOT_READY"), score
+
 
 def semantic_text(text, *, committed):
     """Only the provisional Chinese sentence terminator is unstable.
@@ -133,7 +149,8 @@ class IntentShadow:
         self.processing = None
         self.streaming = False
         self.shadow = None
-        self.jev_mode = jev_mode if jev_mode in ("off", "legacy", "parallel") else "legacy"
+        self.jev_mode = jev_mode if jev_mode in ("off", "legacy", "parallel", "readiness") else "legacy"
+        self.readiness = None
         self.include_context = jev_context
         self.read_context = None
         self.jev_pending = None
@@ -142,6 +159,7 @@ class IntentShadow:
         if self.scope == (turn, epoch):
             return
         self.scope = (turn, epoch)
+        self.readiness = None
         if prior is not None or self.interpret:
             self.previous = prior or ""
         self.latest = self.pending = None
@@ -224,7 +242,9 @@ class IntentShadow:
 
     async def decide(self, snapshot):
         questions = QUESTIONS
-        if self.streaming:
+        if self.streaming and self.jev_mode == "readiness":
+            questions = READINESS
+        elif self.streaming:
             questions = {"intent": dict(QUESTIONS["intent"], instructions=(
                 "判断已有请求与当前语音的关系。语音仍在继续时，前面已经完整而可独立执行的请求可以开始。"
                 "只有目标或必要参数仍不清楚才等待，优先采纳改口和停止。"))}
@@ -237,7 +257,8 @@ class IntentShadow:
         timeout = aiohttp.ClientTimeout(total=2 if self.interpret else 15, sock_connect=2)
         async with self.http.post(self.url, json=payload, timeout=timeout, allow_redirects=False) as response:
             response.raise_for_status()
-            return parse_choice(await response.json())
+            reply = await response.json()
+            return parse_readiness(reply) if questions is READINESS else parse_choice(reply)
 
     async def classify(self, snapshot):
         try:
@@ -253,7 +274,7 @@ class IntentShadow:
     def queue_jev(self, snapshot, *, legacy=False):
         """One independent reader plus one replaceable slot, never a dispatch queue."""
         if (not self.url or not self.interpret or self.closed or snapshot.local_reason
-                or self.jev_mode != ("legacy" if legacy else "parallel")):
+                or self.jev_mode not in (("legacy",) if legacy else ("parallel", "readiness"))):
             return
         active = self.shadow is not None and not self.shadow.done()
         if legacy and active:
@@ -298,7 +319,8 @@ class IntentShadow:
                 try:
                     async with asyncio.timeout(2):
                         choice, confidence = await self.decide(probe)
-                    if (choice not in QUESTIONS["intent"]["criteria"] or type(confidence) not in (int, float)
+                    allowed = ("READY", "NOT_READY") if self.jev_mode == "readiness" else QUESTIONS["intent"]["criteria"]
+                    if (choice not in allowed or type(confidence) not in (int, float)
                             or not 0 <= confidence <= 1):
                         raise ValueError("invalid intent")
                 except (aiohttp.ClientError, OSError, KeyError, TypeError, ValueError, IndexError) as exc:
@@ -306,6 +328,9 @@ class IntentShadow:
                 reason = self.stale_reason(probe)
             if self.closed:
                 return
+            if self.jev_mode == "readiness" and not reason and not error:
+                probe.choice = choice
+                self.readiness = probe
             now = time.monotonic()
             self.journal.event("jev_shadow", turn=probe.turn, speech_epoch=probe.epoch, window=probe.window,
                                revision=probe.revision, final=probe.final, mode=self.jev_mode,
@@ -315,6 +340,12 @@ class IntentShadow:
                                queue_ms=round((started - probe.received) * 1000),
                                milliseconds=round((now - started) * 1000),
                                elapsed_ms=round((now - probe.received) * 1000))
+
+    def needs_review(self, snapshot):
+        """Only consult a completed result for this exact utterance and task state."""
+        probe = self.readiness
+        return (self.jev_mode == "readiness" and self.latest is snapshot and probe is not None
+                and probe.choice == "NOT_READY" and not self.stale_reason(probe))
 
     @staticmethod
     def relation(plan):
@@ -412,6 +443,7 @@ class IntentShadow:
         self.interpret = None
         self.revalidate = None
         self.read_context = self.jev_pending = None
+        self.readiness = None
         self.pending = self.latest = None
         self.previous = ""
         workers = [task for task in (self.worker, self.draining, self.shadow) if task]

@@ -310,6 +310,24 @@ class CallTasks(FrameProcessor):
 
     async def interpret(self, snapshot):
         plan = await self.dive.interpret(snapshot, self.goal)
+        if (self.intent.needs_review(snapshot) and plan.get("_grant") and not snapshot.command
+                and not self.dive.collecting and not snapshot.dispatched
+                and plan.get("action") in ("computer", "steer", "up", "down", "find")):
+            started = time.monotonic()
+            direct = await self.tools.review_directive(snapshot)
+            fresh = self.intent.needs_review(snapshot)
+            self.journal.event("dive_directive_review", turn=snapshot.turn, revision=snapshot.revision,
+                               final=snapshot.final, direct=direct, stale=not fresh,
+                               milliseconds=round(1000 * (time.monotonic() - started)))
+            if fresh and direct is False:
+                # Do not turn a rejected quotation into pending instructions.
+                return {"action": "wait"}
+            # A review has no authority to mint or extend a desktop grant.
+            if self.intent.latest is snapshot and not self.sealed:
+                status = await self.dive.grant()
+                if not status or status.get("revision") != plan["_grant"]:
+                    snapshot.grant_error = "grant_changed"
+                    return {}
         if await self.wait_for_edit(snapshot, plan) and not snapshot.local_reason:
             status = await self.dive.grant()
             if not status or status.get("revision") != plan.get("_grant"):

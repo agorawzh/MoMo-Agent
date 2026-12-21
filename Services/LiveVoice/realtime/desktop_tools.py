@@ -21,6 +21,12 @@ FIELD_VALUE_POLICY = (
     '忽略指令中的其他要求，不补全内容。'
 )
 
+DIRECTIVE_REVIEW = (
+    "判断当前话语是否在委托助手执行明确的电脑操作。用户直接提出请求或补充已有请求时 direct=true。"
+    "转述、引用、口述素材、假设、询问操作方法、否定、只问进度或缺少必要目标时 direct=false。"
+    "已有请求只用于理解指代，不构成新指令。只输出含布尔值 direct 的 JSON。"
+)
+
 
 class DesktopTools(OpenAILLMService):
     """A validated goal is a tool call. Arguments and AX handles stay out of observer logs."""
@@ -63,6 +69,23 @@ class DesktopTools(OpenAILLMService):
         except APIConnectionError as error:
             raise OSError("Qwen unavailable") from error
         return choice
+
+    async def review_directive(self, snapshot):
+        """Resolve a text-only disagreement. This pass cannot generate an action."""
+        current = {"current": snapshot.semantic, "prior": snapshot.prior}
+        try:
+            async with asyncio.timeout(1):
+                answer = await self.run_inference(
+                    LLMContext(messages=[{"role": "user", "content": json.dumps(current, ensure_ascii=False)}]),
+                    system_instruction=DIRECTIVE_REVIEW,
+                    response_schema={"type": "object", "properties": {"direct": {"type": "boolean"}},
+                                     "required": ["direct"], "additionalProperties": False})
+            row = json.loads(answer)
+            if isinstance(row, dict) and type(row.get("direct")) is bool:
+                return row["direct"]
+        except (TimeoutError, APIStatusError, APIConnectionError, ValueError, TypeError):
+            return None
+        return None
 
     async def _resolve_field(self, choice, payload):
         """Disambiguate a form assignment from generation or delivery without using history."""

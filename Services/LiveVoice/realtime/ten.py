@@ -71,12 +71,14 @@ class TenEngine:
                     return {"context_unavailable": True}
 
             tasks = None
+            probe_mode = "off"
             if dive_enabled or url:
                 intent = IntentShadow(http, url, self.calls.journal(call_id),
                                       jev_mode=self.calls.env.get("MOMO_DIVE_JEV_MODE", "legacy"),
                                       jev_context=self.calls.env.get("MOMO_DIVE_JEV_CONTEXT", "1") == "1")
                 dive = Dive(self.calls, HTTP, call_id) if dive_enabled else None
-                probe_mode = self.calls.env.get("MOMO_DIVE_STEP_DONE", "off")
+                if dive and url and intent.jev_mode != "readiness":
+                    probe_mode = self.calls.env.get("MOMO_DIVE_STEP_DONE", "off")
                 if dive and url and probe_mode in ("shadow", "verify"):
                     from .step_done import step_done
                     dive.step_done = lambda goal, event: step_done(http, url, goal, event)
@@ -85,6 +87,7 @@ class TenEngine:
             pipeline = VoicePipeline(http, ws, self.config, rtc["uid"], None if dive_enabled else context,
                                      tasks=tasks)
             self.calls.journal(call_id).event("pipecat_mode", mode="operations_only" if dive_enabled else "voice",
+                                              jev_mode=tasks.intent.jev_mode if tasks else "off", step_done=probe_mode,
                                               revision=self.calls.env.get("MOMO_VOICE_REVISION", "unknown"))
             self.sessions[room] = pipeline
             pipeline.background = asyncio.create_task(self._run(pipeline, call_id, http))
