@@ -12,6 +12,8 @@
 
 MoMo is an open-source personal agent that runs on your Mac. Record a conversation with your Apple Watch or Bluetooth earphones. MoMo remembers what you decided and follows up on commitments.
 
+**Hackday** · [Review guide and contribution history (中文)](./docs/hackday/REVIEW_GUIDE.md) · [One-page summary (PDF, 中文)](./docs/hackday/MoMo-Agent-Contributions.pdf)
+
 ## From lunch conversation to PR draft
 
 > “Five steps to sign up? Let’s keep just the email address and verification code.”
