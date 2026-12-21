@@ -26,12 +26,16 @@ class AudioClock:
         """Convert TEN's rolling audio_frame_timestamp window to segment offsets."""
         if result["audio_timestamp_basis"] != "audio_frame_timestamp":
             raise ValueError("unexpected TEN clock")
-        start = number(result["speech_start_ms"])
-        # EOS reuse can include padding from before the first frame.
+        # TEN includes pre-roll in both the speech onset and the rolling window.
+        # An utterance already in progress at RTC join can start before frame 0.
+        start = result["speech_start_ms"]
         left = result["window_start_ms"]
         end = number(result["window_end_ms"])
-        if type(left) is not int or end < max(left, start) or start < self.first_frame_ms:
+        if type(start) is not int or type(left) is not int or end < max(left, start):
             raise ValueError("invalid TEN window")
+        if start < self.first_frame_ms and end <= self.first_frame_ms:
+            raise ValueError("TEN window precedes RTC audio")
+        start = max(start, self.first_frame_ms)
         if type(result["asr_final"]) is not bool or type(result["alignment_valid"]) is not bool:
             raise ValueError("invalid transcription flags")
         if not isinstance(result["sentence_text"], str):

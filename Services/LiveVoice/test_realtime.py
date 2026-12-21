@@ -135,6 +135,33 @@ class IntentTests(unittest.IsolatedAsyncioTestCase):
 
 
 class PipelineTests(unittest.IsolatedAsyncioTestCase):
+    def test_ten_preroll_at_join_keeps_real_window_end_and_frame_timestamp(self):
+        for first, onset in ((0, -600), (1000, 400)):
+            clock = AudioClock(1800000000000, first)
+            turn = dict(turn_id=1, speech_epoch=1, audio_timestamp_basis="audio_frame_timestamp",
+                        speech_start_ms=onset, window_start_ms=first - 4180,
+                        sentence_text="测试", alignment_valid=True)
+            for index, final in enumerate((False, True)):
+                result = clock.snapshot(dict(turn, window_id=index, window_end_ms=first + 820,
+                                             asr_final=final, trigger="eos_reuse" if final else "periodic"))
+                self.assertEqual((result["speech_epoch_start_ms"], result["window_start_ms"],
+                                  result["window_end_ms"]), (0, 0, 820))
+                frame = clock.frame(result, "user")
+                self.assertIsInstance(frame, TranscriptionFrame if final else InterimTranscriptionFrame)
+                self.assertEqual(frame.timestamp, "2027-01-15T08:00:00.820+00:00")
+                self.assertEqual(frame.text, "测试")
+
+    def test_ten_preroll_does_not_relax_other_clock_checks(self):
+        clock = AudioClock(1800000000000, 1000)
+        sample = dict(turn_id=1, speech_epoch=1, window_id=0, audio_timestamp_basis="audio_frame_timestamp",
+                      speech_start_ms=400, window_start_ms=-3180, window_end_ms=1820,
+                      sentence_text="测试", asr_final=False, alignment_valid=True, trigger="periodic")
+        for invalid in (dict(speech_start_ms=False), dict(speech_start_ms=None), dict(speech_start_ms=-1.5),
+                        dict(window_end_ms=999), dict(window_end_ms=1000), dict(window_end_ms=-1), dict(window_start_ms=1821),
+                        dict(speech_start_ms=1821), dict(turn_id=-1), dict(audio_timestamp_basis="unix")):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                clock.snapshot(dict(sample, **invalid))
+
     def test_committed_epochs_keep_real_repetitions_and_reject_conflicting_final(self):
         from realtime.events import SpeechTurn
         turn = SpeechTurn(1)
