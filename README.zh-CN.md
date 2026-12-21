@@ -12,6 +12,8 @@
 
 MoMo 是一款运行在 Mac 上的开源个人助手。用 Apple Watch 或蓝牙耳机录下谈话，MoMo 会记住你们的决定，主动跟进你答应的事。
 
+**Hackday** · [代码评审指南与贡献记录](./docs/hackday/REVIEW_GUIDE.md) · [一页贡献说明（PDF）](./docs/hackday/MoMo-Agent-Contributions.pdf)
+
 ## 午饭时聊的需求，回到工位就有了 PR 草稿
 
 > 「注册要走五步，太长了。只留邮箱和验证码吧。」
