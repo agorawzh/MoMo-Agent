@@ -20,6 +20,9 @@ public enum StreamAction {
         switch (method, command) {
         case ("open", .open), ("scroll", .scroll), ("observe", .done), ("observe", .wait):
             return control == nil
+        case ("navigate", .url(let address)):
+            return control == nil && focus != "secure" && isBrowser(frontBundle)
+                && Executor.webAddress(address, streaming: true)
         case ("navigate", .press(let keys, 1)):
             if keys == ["cmd", "t"] {
                 return control == nil && focus != "secure" && isBrowser(frontBundle)

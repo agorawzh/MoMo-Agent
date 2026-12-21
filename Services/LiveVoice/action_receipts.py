@@ -72,6 +72,10 @@ def _identity(line, event, element):
             args = tuple(map(int, point.groups())) if point else "pointer"
     elif verb in ("type", "text"):
         return "type", write_key(args)
+    elif verb in ("url", "goto", "navigate"):
+        # OpenDive parses all three as .url. Browsers add the root slash.
+        verb = "url"
+        args = re.sub(r"^(https?://[^/?#]+)/*$", r"\1", args.casefold())
     else:
         args = " ".join(args.casefold().split())
     return verb, hashlib.sha256(str(args).encode()).digest()
@@ -79,6 +83,11 @@ def _identity(line, event, element):
 
 def count(turn, family):
     return sum(len(ids) for (kind, _), ids in turn.early_actions.items() if kind == family)
+
+
+def reserved_navigation(reservations, line):
+    """A verified prefix may have completed in a different Pipecat tool call."""
+    return _identity(line, {}, None) in reservations
 
 
 def record_focus(turn, step, event):

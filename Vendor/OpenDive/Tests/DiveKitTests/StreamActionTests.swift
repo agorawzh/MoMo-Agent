@@ -19,6 +19,34 @@ final class StreamActionTests: XCTestCase {
         }
         XCTAssertFalse(try permits("navigate", "press cmd+t"))
     }
+
+    func testSiteNavigationUsesTheObservedBrowserAndAnUnboundWebAddress() throws {
+        for line in ["url https://news.example.org", "goto http://example.net/",
+                     "navigate https://docs.example.org:8443/"] {
+            let command = try XCTUnwrap(CommandParser.parse(line)).get()
+            func allowed(_ app: String?, _ focus: String = "other", control: AXElementInfo? = nil) -> Bool {
+                StreamAction.permits("navigate", command: command, control: control, focus: focus,
+                                     selection: nil, searchMatches: false, frontBundle: app)
+            }
+            XCTAssertTrue(allowed("com.apple.Safari"))
+            XCTAssertTrue(allowed("com.google.Chrome"))
+            XCTAssertFalse(allowed("com.apple.Terminal"))
+            XCTAssertFalse(allowed(nil))
+            XCTAssertFalse(allowed("com.apple.Safari", "secure"))
+            XCTAssertFalse(allowed("com.apple.Safari", control:
+                AXElementInfo(role: "AXButton", title: "按钮", x: 0, y: 0, w: 80, h: 40)))
+        }
+    }
+
+    func testPreliminaryNavigationCannotSubmitDataOrLaunchOtherSchemes() {
+        for site in ["file:///tmp", "javascript:alert(1)", "https://", "https://a:b@example.org",
+                     "https://example.org/#secret", "https://example.org/?q=partial",
+                     "https://example.org/action", "https://example.org\\npress return"] {
+            XCTAssertFalse(StreamAction.permits("navigate", command: .url(site), control: nil, focus: "other",
+                                                selection: nil, searchMatches: false, frontBundle: "com.apple.Safari"), site)
+        }
+        XCTAssertTrue(Executor.webAddress("https://example.org/path?q=complete"))
+    }
     func permits(_ method: String, _ text: String, role: String? = nil, title: String? = nil,
                  focus: String? = nil, selected: Int = 0, matched: Bool = false) throws -> Bool {
         let parsed = try XCTUnwrap(CommandParser.parse(text)).get()

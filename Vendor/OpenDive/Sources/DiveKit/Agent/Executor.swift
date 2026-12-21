@@ -424,11 +424,15 @@ public enum InkEvent: Sendable {
         recordOutcome(pending: true)
     }
 
-    static func webAddress(_ address: String) -> Bool {
+    nonisolated static func webAddress(_ address: String, streaming: Bool = false) -> Bool {
         guard !address.contains(where: { $0.isWhitespace || $0.isNewline }),
               let parts = URLComponents(string: address),
               ["https", "http"].contains(parts.scheme?.lowercased() ?? ""),
               parts.user == nil, parts.password == nil, parts.host?.isEmpty == false else { return false }
+        if streaming {
+            return !address.contains("\\") && (parts.percentEncodedPath.isEmpty || parts.percentEncodedPath == "/")
+                && parts.query == nil && parts.fragment == nil && parts.port != 0
+        }
         return true
     }
 

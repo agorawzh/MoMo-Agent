@@ -6,9 +6,11 @@ from http.client import IncompleteRead
 import re
 import time
 from urllib.error import HTTPError
+from urllib.parse import urlsplit
 
 from pipecat.processors.aggregators.llm_context import LLMContext
 
+import action_receipts
 import computer_agent
 import desktop_loop
 import voice_decision
@@ -26,6 +28,26 @@ def named_app(text, decision):
             and app.casefold() in text.casefold() and app.casefold() in decision.get("goal", "").casefold()):
         return app
     return None
+
+
+def named_site(text, decision):
+    """Resolve only the site named in this utterance and in the current goal."""
+    name, url = decision.get("target"), decision.get("open_url")
+    if (not isinstance(name, str) or not isinstance(url, str) or not url.startswith("https://")
+            or not computer_agent.site_address(url) or len(url.encode()) > 4000):
+        return None
+    # Mixed-language ASR can add spaces between scripts. Never rewrite the URL.
+    name = "".join(name.split()).casefold()
+    if not name or not all(name in "".join(s.split()).casefold() for s in (text, decision.get("goal", ""))):
+        return None
+    if name == "".join(str(decision.get("open_app", "")).split()).casefold():
+        return None
+    # A spoken domain takes precedence over a model's proposed spelling.
+    if "." in name or "://" in name:
+        spoken = name if "://" in name else "https://" + name
+        if not computer_agent.site_address(spoken) or urlsplit(spoken).netloc != urlsplit(url).netloc.casefold():
+            return None
+    return url
 
 
 def spoken_count(text, count):
@@ -308,7 +330,7 @@ class Dive:
                                turn=snapshot.turn, final=snapshot.final, stage="grant")
             return {}
 
-    def plan(self, snapshot, choice):
+    def plan(self, snapshot, choice, *, early_actions=None):
         decision = snapshot.plan or {}
         action = decision.get("action")
         if choice not in ("START", "APPEND", "STEER") or not decision.get("_grant"):
@@ -400,8 +422,14 @@ class Dive:
                 literal = None
             stream = desktop_loop.StreamWindow((snapshot.turn, snapshot.epoch), mode, literal, snapshot.text,
                                                received=snapshot.received)
-            if action == "computer" and mode == "navigate":
+            if mode == "navigate" and action in ("computer", "steer"):
                 app = named_app(snapshot.text, decision)
+                # The remaining goal may omit the app already opened this turn.
+                requested = decision.get("open_app")
+                if not decision.get("effect") and (not requested or app or (
+                        isinstance(requested, str) and early_actions and
+                        action_receipts.reserved_navigation(early_actions, "open " + requested))):
+                    stream.site = named_site(snapshot.text, decision)
         elif not replacement and target != snapshot.text:
             target = f"任务：{target}\n本轮原话：{snapshot.text}"
         if len(target.encode()) > 4096:
