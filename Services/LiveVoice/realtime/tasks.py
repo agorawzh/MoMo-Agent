@@ -478,7 +478,7 @@ class CallTasks(FrameProcessor):
                     return False
                 self.stop("superseded")
                 return False
-            plan = self.dive.plan(snapshot, choice)
+            plan = self.dive.plan(snapshot, choice, early_actions=self.early_actions)
             if not plan:
                 decision = snapshot.plan or {}
                 if snapshot.outcome == "unconfirmed_field":
@@ -531,6 +531,7 @@ class CallTasks(FrameProcessor):
                         and (goal.plan["action"] == plan["action"]
                              or {goal.plan["action"], plan["action"]} == {"computer", "steer"})
                         and (snapshot.final or (stream.literal == plan["stream"].literal
+                                                and stream.site == plan["stream"].site
                                                 and stream.mode == plan["stream"].mode))):
                     if snapshot.final:
                         stream.confirm()

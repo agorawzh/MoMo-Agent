@@ -97,6 +97,23 @@ class StreamBridgeTests(unittest.TestCase):
         self.native.return_value = dict(status="requires_final")
         self.assertEqual(mac_bridge.computer_step(None, "call", self.request)["status"], "requires_final")
 
+    def test_bridge_forwards_url_navigation_only_to_direct_stream_hosts(self):
+        self.request.update(stream_action="navigate", text="url https://example.org")
+        self.assertEqual(mac_bridge.computer_step(None, "call", self.request)["status"], "working")
+        forwarded = self.native.call_args.kwargs
+        self.assertEqual(forwarded["stream_action"], "navigate")
+        self.assertEqual(forwarded["text"], "url https://example.org")
+        self.assertEqual(forwarded["frame"], self.request["frame"])
+
+        self.native.reset_mock()
+        multiline = dict(self.request, text="url https://example.org\npress return")
+        self.assertEqual(mac_bridge.computer_step(None, "call", multiline)["status"], "stale")
+        self.native.assert_not_called()
+
+        self.supported = False
+        self.assertEqual(mac_bridge.computer_step(None, "call", self.request)["status"], "stale")
+        self.native.assert_not_called()
+
 
 @unittest.skipUnless(test_dive, PIPECAT_MISSING)
 class StreamActionTests(unittest.IsolatedAsyncioTestCase):
@@ -281,6 +298,42 @@ class StreamActionTests(unittest.IsolatedAsyncioTestCase):
             await self.stream("搜索天气", goal="搜索天气", stream="navigate", literal="天气")
             await d.wait_for(["start", "step", "step"])
         self.assertEqual([req["stream_action"] for req in d.requests if req["command"] == "step"], ["type", "search"])
+
+    async def test_verified_prefix_advances_directly_to_named_site_on_the_next_window(self):
+        d = self.fixture
+        self.desktop(self.frame("desktop"), dict(self.frame("app"), browser=True),
+                     dict(status="finished"), dict(self.frame("new"), browser=True),
+                     dict(status="working"))
+
+        def verify(_http, _event, task, _timeout):
+            task["verified"] = True
+            return "done 应用已在前台"
+
+        with patch.object(computer_agent, "commands", side_effect=verify) as visual:
+            await self.stream("打开 Safari", goal="打开 Safari", stream="navigate", open_app="Safari")
+            await asyncio.wait_for(d.tasks.goal.worker, 2)
+            self.assertEqual(d.tasks.goal.state, "verified")
+            await self.stream("打开 Safari，然后打开示例 站", window=2, goal="打开示例站",
+                              stream="navigate", open_app="Safari", target="示例站", open_url="https://example.org")
+            await d.wait_for(["start", "step", "step", "start", "step"])
+            self.assertEqual(visual.call_count, 1)
+        self.assertEqual([(r["text"], r["frame"]) for r in d.requests if r.get("stream_action") in ("open", "navigate")],
+                         [("open Safari", "desktop"), ("url https://example.org", "new")])
+
+    async def test_site_hint_needs_spoken_target_and_fresh_browser_evidence(self):
+        from realtime.dive import named_site
+        choice = dict(target="文档站", goal="打开文档站", open_url="https://docs.example.org")
+        self.assertIsNone(named_site("打开浏览器", choice))
+        self.assertIsNone(named_site("打开文档站", dict(choice, goal="打开浏览器")))
+        self.assertIsNone(named_site("打开文档站", dict(choice, open_url="https://docs.example.org/?q=draft")))
+        self.assertIsNone(named_site("打开文档站", dict(choice, open_app="文档站")))
+        self.assertIsNone(named_site("打开 example.org", dict(choice, target="example.org", goal="打开 example.org",
+                                                           open_url="https://example.org.other.net")))
+        self.desktop(dict(self.frame("app"), browser=False), dict(status="working"))
+        with patch.object(computer_agent, "commands", return_value="wait 100"):
+            await self.stream("打开文档站", stream="navigate", **choice)
+            await self.fixture.wait_for(["start", "step"])
+        self.assertEqual(self.fixture.requests[1]["text"], "wait 100")
 
     async def test_exact_edit_reaches_mac_without_requiring_final(self):
         d = self.fixture

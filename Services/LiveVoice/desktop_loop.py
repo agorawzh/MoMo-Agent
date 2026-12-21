@@ -43,6 +43,7 @@ class StreamWindow:
     received: float = field(default_factory=time.monotonic)
     current: threading.Event = field(default_factory=threading.Event)
     confirmed: threading.Event = field(default_factory=threading.Event)
+    site: str | None = None
 
     def __post_init__(self):
         self.current.set()

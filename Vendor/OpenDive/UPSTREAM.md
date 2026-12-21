@@ -24,6 +24,8 @@ MoMo Agent 的 Mac 桌面操作基于 [OpenDive 31e39f9f](https://github.com/zic
 
 ## 适配边界
 
+- 2026-12-21 [连续导航](../../docs/implementation/dive-stream-actions.md) 让 StreamAction 的 navigate 复用 Executor 的 Web 地址检查，在已识别的前台浏览器中支持单步首页导航。保留原生焦点、授权和输入检查，上游版本不变。
+
 - 2026-12-21 [Dive 写入回执和纠正](../../docs/implementation/dive-target-recovery.md) 在 LiveSessionState 只读公开既有核验状态，Agent 暴露核验及局部变化标志，StreamAction 共享浏览器能力判断。FreefallCore.Observation 使用 ElementOrdering.defaultLimit。上游提交不变。
 
 - 2026-12-20 [Dive 流式动作](../../docs/implementation/dive-stream-actions.md) 将应用名解析统一到 AppLauncher。CommandParser 识别应用名外引号，Agent 与 Executor 传递本机解析的应用目标，执行前核对命令、画面与授权。上游版本不变。

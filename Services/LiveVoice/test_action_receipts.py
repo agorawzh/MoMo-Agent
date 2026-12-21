@@ -72,6 +72,8 @@ class ReceiptTests(unittest.TestCase):
                                  ("open Example", "open Example"),
                                  ("open Example Studio", 'open "Example Studio"'),
                                  ("open Example Studio", "open -a ‘Example Studio’"),
+                                 ("url https://example.org", "goto https://example.org/"),
+                                 ("navigate https://example.org/", "url https://EXAMPLE.org"),
                                  ("drag 50,50 200,300", "drag 50,50 200,300")]:
             with self.subTest(first=first):
                 self.drive([first, next_step])

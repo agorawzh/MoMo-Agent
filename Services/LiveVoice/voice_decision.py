@@ -59,6 +59,7 @@ relation 是 new、update 或 continue。后一句依赖正在打开的对象、
   "edit" 只编辑，用户已经完整指定要输入的文字。
   "wait" 信息不完整、持续口述、涉及发送、删除、购买、授权、提交或其他外部影响。
 启动或切换点名的应用必须额外提供 open_app，仅逐字摘录应用名称，不能猜测。搜索或输入必须提供 literal，只摘录原话中实际要键入的内容。
+在浏览器中下一步是打开用户点名的网站时，target 逐字摘录站名，open_url 给出确定的 HTTPS 首页地址。不要猜测域名，搜索词、路径和参数不写入 open_url。目标不明确或仅在当前页面操作时省略 open_url。
 消息任务另给 recipient、message、deliver，姓名和正文必须来自原话，只有用户明确要求发送才可 deliver=true。操作与发送不能混淆。
 要求停止时 action="pause"。打开或显示指定内容（例如查看日程）是有效操作。纯闲聊、进度询问、假设、引用或否定指令用 action="ignore"。缺少必需信息用 "clarify"，missing 为 target、goal、recipient 或 content。
 内容来源 source 用 literal（本句明确给出的值）或 generate（要求你创作、整理或改写，goal 写明生成要求）。例如“写一个简短的小故事”是 generate，不能把“一个简短的小故事”当原文，也不能虚构标题。用户还没提供参数时用 wait。
@@ -82,7 +83,7 @@ DIVE_SCHEMA = {
         "until": {"type": "string"},
         "count": {"type": "integer"}, "deliver": {"type": "boolean"}, "include_pending": {"type": "boolean"},
         "replace_selected": {"type": "boolean"},
-        **{key: {"type": "string"} for key in ("goal", "literal", "open_app", "target", "message", "recipient",
+        **{key: {"type": "string"} for key in ("goal", "literal", "open_app", "open_url", "target", "message", "recipient",
                                                "field", "switch_target")},
     },
     "anyOf": [{"required": ["goal"]}, {"required": ["action"]}],
