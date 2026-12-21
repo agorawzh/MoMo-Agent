@@ -10,6 +10,7 @@ import time
 import aiohttp
 
 from ten_runtime import AsyncExtension, AudioFrame, AudioFrameDataFmt, CmdResult, Data, StatusCode
+from .volc import VolcTurns
 
 
 class Bridge(AsyncExtension):
@@ -24,19 +25,33 @@ class Bridge(AsyncExtension):
         self.speaking = False
         self.recent = deque(maxlen=650)
         self.checks = set()
+        self.volc = None
+        self.startup = None
+        self.finish_timer = None
         if not self.peer:
-            self.asr_url, _ = await env.get_property_string("asr_url")
-            self.aligner_url, _ = await env.get_property_string("aligner_url")
+            provider, _ = await env.get_property_string("provider")
+            if provider == "volcengine":
+                self.volc = VolcTurns(self.emit)
+                self.startup = []
+            else:
+                self.asr_url, _ = await env.get_property_string("asr_url")
+                self.aligner_url, _ = await env.get_property_string("aligner_url")
 
     def emit(self, event, **fields):
+        if self.startup is not None:
+            self.startup.append((event, fields))
+            return
         self.seq += 1
         self.writer.write(json.dumps(dict(event=event, seq=self.seq, **fields)).encode() + b"\n")
 
     async def on_start(self, env):
         self.output = asyncio.create_task(self.receive(env))
-        self.emit("ready")
+        if not self.volc:
+            self.emit("ready")
 
     async def on_stop(self, env):
+        if self.finish_timer:
+            self.finish_timer.cancel()
         self.output.cancel()
         for check in self.checks:
             check.cancel()
@@ -56,7 +71,9 @@ class Bridge(AsyncExtension):
                       sample_rate=frame.get_sample_rate(), channels=frame.get_number_of_channels(),
                       samples=frame.get_samples_per_channel())
         self.samples += frame.get_samples_per_channel()
-        if not self.peer:
+        if self.volc:
+            self.volc.audio(frame.get_timestamp(), frame.get_samples_per_channel() * 1000 // frame.get_sample_rate())
+        elif not self.peer:
             self.recent.append((frame.get_timestamp(), bytes(frame.get_buf())))
         if self.peer and self.samples % 1600 == 0:
             data = memoryview(frame.get_buf()).cast("h")
@@ -66,6 +83,26 @@ class Bridge(AsyncExtension):
         name = data.get_name()
         payload, _ = data.get_property_to_json("")
         item = json.loads(payload)
+        if not isinstance(item, dict):
+            self.emit("asr.invalid_event", name=name)
+            return
+        if self.volc and name == "asr_result":
+            # The extension forwards the service's empty init response before RTC joins.
+            if self.startup is not None:
+                pending, self.startup = self.startup, None
+                self.emit("ready", asr_provider="volcengine")
+                for event, fields in pending:
+                    self.emit(event, **fields)
+            self.volc.result(item)
+            return
+        if self.volc and name == "asr_finalize_end":
+            self.volc.finish(item.get("finalize_id"))
+            return
+        if self.volc and name == "error":
+            self.startup = None
+            self.emit("asr.error", code=item.get("code"))
+            self.writer.close()
+            return
         if name == "aligned_periodic_asr_result":
             fields = ("speech_epoch", "turn_id", "window_id", "audio_timestamp_basis", "speech_start_ms",
                       "window_start_ms", "window_end_ms", "sentence_text", "asr_final", "alignment_valid", "trigger")
@@ -98,6 +135,24 @@ class Bridge(AsyncExtension):
             return
         else:
             self.speaking = False
+        if self.volc:
+            if self.speaking:
+                if self.finish_timer:
+                    self.finish_timer.cancel()
+                    self.volc.finish(self.turn - 1)
+                self.volc.start(self.turn, item["timestamp"])
+            else:
+                self.volc.end(item["timestamp"])
+                flush = Data.create("asr_finalize")
+                flush.set_property_from_json("", json.dumps(dict(finalize_id=str(self.turn))))
+                # The extension may have sent every definite result before EOS
+                # and send no further ack. Budget from EOS, including the flush.
+                self.finish_timer = asyncio.get_running_loop().call_later(1.2, self.volc.finish, self.turn)
+                if await env.send_data(flush):
+                    self.finish_timer.cancel()
+                    self.emit("asr.error", code="finalize_failed")
+                    self.writer.close()
+            return
         item.update(speech_epoch=self.turn, turn_id=self.turn)
         self.emit("speech.start" if self.speaking else "speech.end_confirmed",
                   speech_epoch=self.turn, turn_id=self.turn, timestamp=item["timestamp"])

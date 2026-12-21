@@ -12,7 +12,12 @@ import tempfile
 from aiohttp import web, WSMsgType
 
 
-def graph(source, rtc, peer=False):
+VOLC_ASR = "bytedance_llm_based_asr"
+
+
+def graph(source, rtc, peer=False, provider="qwen"):
+    if provider not in ("qwen", "volcengine"):
+        raise ValueError("Unknown TEN ASR provider")
     original = next(item for item in source["ten"]["predefined_graphs"]
                     if item["name"] == "voice_assistant_intent")["graph"]
     names = {"agora_rtc", "streamid_adapter"}
@@ -42,23 +47,45 @@ def graph(source, rtc, peer=False):
     if peer:
         route("streamid_adapter", "audio_frame", "pcm_frame", "momo_bridge")
     else:
-        asr = nodes["aligned_periodic_asr"]["property"]
-        nodes["momo_bridge"]["property"] = {key: asr[key] for key in ("asr_url", "aligner_url")}
-        route("streamid_adapter", "audio_frame", "pcm_frame", "momo_bridge", "aligned_periodic_asr", "agora_sos_eos")
+        if provider == "volcengine":
+            nodes.pop("aligned_periodic_asr", None)
+            recognizer = VOLC_ASR
+            nodes[recognizer] = dict(
+                name=recognizer, type="extension", addon=recognizer, extension_group="default",
+                property=dict(dump=False, params=dict(
+                    auth_method="api_key", api_key="${env:MOMO_VOLC_API_KEY}",
+                    resource_id="volc.seedasr.sauc.duration",
+                    api_url="wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async",
+                    audio=dict(format="pcm", codec="raw", rate=16000, bits=16, channel=1),
+                    segment_duration_ms=200, enable_utterance_grouping=False,
+                    request=dict(model_name="bigmodel", enable_nonstream=True, result_type="single",
+                                 show_utterances=True, enable_itn=True, enable_punc=True, enable_ddc=False,
+                                 end_window_size=500))))
+            nodes["momo_bridge"]["property"] = dict(provider=provider)
+            route("momo_bridge", "data", "asr_finalize", recognizer)
+            for name in ("asr_result", "asr_finalize_end", "error"):
+                route(recognizer, "data", name, "momo_bridge")
+        else:
+            recognizer = "aligned_periodic_asr"
+            asr = nodes[recognizer]["property"]
+            asr["dump"] = False
+            nodes["momo_bridge"]["property"] = {key: asr[key] for key in ("asr_url", "aligner_url")}
+            nodes["momo_bridge"]["property"]["provider"] = provider
+            route(recognizer, "data", "aligned_periodic_asr_result", "momo_bridge")
+        route("streamid_adapter", "audio_frame", "pcm_frame", "momo_bridge", recognizer, "agora_sos_eos")
         route("agora_sos_eos", "cmd", "mmeos_eval", "mmeos")
         route("agora_sos_eos", "cmd", "llm_sos", "agora_semantic_interruption")
         route("agora_sos_eos", "audio_frame", "pcm_frame", "mmeos")
         for name in ("sos", "eos"):
             route("agora_sos_eos", "data", name, "momo_bridge")
-            route("momo_bridge", "data", name, "aligned_periodic_asr")
-        route("aligned_periodic_asr", "data", "aligned_periodic_asr_result", "momo_bridge")
+            if provider == "qwen":
+                route("momo_bridge", "data", name, recognizer)
         sos = nodes["agora_sos_eos"]["property"]
         sos["start_of_speech"]["mode"] = "semantic"
         sos["end_of_speech"]["mode"] = "semantic"
         sos["mmeos"]["enable"] = True
         nodes["mmeos"]["property"]["enable"] = True
         sos["dump"] = False
-        nodes["aligned_periodic_asr"]["property"]["dump"] = False
     config = dict(name="momo_streaming_asr", auto_start=True,
                   graph=dict(nodes=list(nodes.values()), connections=list(routes.values())))
     return {"ten": {"predefined_graphs": [config]}}
@@ -76,7 +103,11 @@ async def serve(request):
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", rtc["channel"]):
             raise ValueError("invalid room")
         peer = os.environ.get("MOMO_TEST_PEER") == "1"
-        config = graph(json.loads(Path("property-agroa-fd.json").read_text()), rtc, peer)
+        provider = os.environ.get("MOMO_TEN_ASR", "qwen")
+        config = graph(json.loads(Path("property-agroa-fd.json").read_text()), rtc, peer, provider)
+        child_env = dict(os.environ, MOMO_UID=str(rtc["uid"]))
+        if not peer and provider == "volcengine":
+            child_env["MOMO_VOLC_API_KEY"] = read_key()
         parent, child = socket.socketpair()
         with tempfile.NamedTemporaryFile("w", suffix=".json") as file, parent:
             json.dump(config, file)
@@ -84,7 +115,7 @@ async def serve(request):
             with child:
                 proc = await asyncio.create_subprocess_exec(
                     "bin/start", "--property", file.name, pass_fds=(child.fileno(),),
-                    env=dict(os.environ, MOMO_SOCKET=str(child.fileno()), MOMO_UID=str(rtc["uid"])),
+                    env=dict(child_env, MOMO_SOCKET=str(child.fileno())),
                     stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
                 )
             reader, writer = await asyncio.open_connection(sock=parent)
@@ -125,7 +156,16 @@ async def serve(request):
         return ws
 
 
+def read_key():
+    key = Path(os.environ["MOMO_VOLC_KEY_FILE"]).read_text().strip()
+    if not key or any(c.isspace() for c in key):
+        raise ValueError("Invalid ASR credential file")
+    return key
+
+
 if __name__ == "__main__":
+    if os.environ.get("MOMO_TEN_ASR") == "volcengine":
+        read_key()
     app = web.Application()
     app["busy"] = asyncio.Lock()
     app.router.add_get("/session", serve)
