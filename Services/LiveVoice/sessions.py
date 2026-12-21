@@ -239,7 +239,9 @@ class Calls:
     def window_proof(self, call_id):
         return hmac.new(self.callback_key(call_id).encode(), b"voice-window", hashlib.sha256).hexdigest()
 
-    def window_credentials(self, call_id):
+    def window_credentials(self, call_id, engine):
+        if engine != "pipecat":
+            return {}
         # Retries of the same admission return the same proof. Only its digest goes to the Mac.
         proof = self.window_proof(call_id)
         try:
@@ -374,6 +376,8 @@ class Calls:
             active = db.execute("SELECT engine FROM calls WHERE id=? AND state='active'", (call,)).fetchone()
             if not active:
                 raise CallError(410, "call_ended")
+            if active["engine"] != "pipecat":
+                raise CallError(403, "invalid_window_proof")
             old = self.prepared.get(call)
             if old and old["revision"] == revision and ("jpeg" not in old or old.get("refreshing")):
                 return {"status": "busy"}
@@ -409,8 +413,8 @@ class Calls:
                 entry.pop("image_uuid", None)
                 entry.pop("ax_prefix", None)
             entry.update(system=reply.get("system"),
-                         schema=active["engine"] == "pipecat" and self.visual_command_schema,
-                         ax_geometry=active["engine"] == "pipecat" and reply.get("ax_geometry") is True)
+                         schema=self.visual_command_schema,
+                         ax_geometry=reply.get("ax_geometry") is True)
             entry.update(jpeg=jpeg, digest=digest, at=time.monotonic(), refreshing=False,
                          observation=reply.get("observation"))
         if entry["observation"] and reply.get("system") and not entry.get("image_uuid") and self.warming.acquire(False):
@@ -547,7 +551,7 @@ class Calls:
     def dive_available(self):
         return "pipecat" in self.engines and self.env.get("MOMO_PIPECAT_DIVE") == "1"
 
-    def start(self, call_id, retain_audio=False, invitation_id=None, *, mode=None, allowlisted=False):
+    def start(self, call_id, retain_audio=False, invitation_id=None, *, mode=None):
         if mode not in (None, "convai", "dive") or (invitation_id is not None and mode == "dive"):
             raise CallError(400, "invalid_voice_mode")
         with self.lock, closing(self.db()) as db:
@@ -568,8 +572,7 @@ class Calls:
             else:
                 if mode == "dive" and not self.dive_available():
                     raise CallError(503, "voice_engine_unavailable")
-                internal_trial = mode is None and allowlisted and invitation_id is None and "pipecat" in self.engines
-                name = "pipecat" if mode == "dive" or internal_trial else "convai"
+                name = "pipecat" if mode == "dive" else "convai"
                 engine = self.engines[name]
                 binding = engine.binding(call_id)
                 rtc = {key: binding[key] for key in ("appID", "channel", "uid", "agentUID")}
@@ -619,7 +622,7 @@ class Calls:
                 "mode": "dive" if name == "pipecat" else "convai",
                 "diveAvailable": self.dive_available(),
                 "retainAudio": self.retains_audio(call_id),
-                **(self.window_credentials(call_id) if name == "pipecat" else {}),
+                **self.window_credentials(call_id, name),
             }
 
     def collect(self, db, row, *, heartbeat=False):
@@ -679,12 +682,13 @@ class Calls:
             desktop_closed = False
             if row["state"] != "stopped":
                 db.execute("UPDATE calls SET state='stopping' WHERE id=?", (call_id,))
-                self.clear_frame(call_id)
-                try:
-                    result = self.mac("/desktop/close", {"id": call_id})
-                    desktop_closed = result.get("status") == "closed"
-                except (OSError, ValueError):
-                    pass  # The phone also revokes directly. Native grants expire independently.
+                if row["engine"] == "pipecat":
+                    self.clear_frame(call_id)
+                    try:
+                        result = self.mac("/desktop/close", {"id": call_id})
+                        desktop_closed = result.get("status") == "closed"
+                    except (OSError, ValueError):
+                        pass  # The phone also revokes directly. Native grants expire independently.
                 engine = self.engine_for(row)
                 room = json.loads(row["rtc"])["channel"] if row["rtc"] else self.channel(call_id)
                 agent = row["agent"] or engine.discover(room)

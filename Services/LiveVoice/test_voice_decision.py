@@ -123,9 +123,9 @@ class VoiceDecisionTests(unittest.TestCase):
         self.turn.status = "finished"
         self.turn.verified_chat = {"title": "林舟 (LinZhou)", "app": "企业微信"}
         blocked = self.route(question, decision, revision=None)
-        self.assertIn("重新共享", blocked["text"])
+        self.assertIn("Dive", blocked["text"])
         self.calls.mac.assert_not_called()
-        self.assertIn("重新共享", self.route("继续发送", {}, revision=None)["text"])
+        self.assertIn("Dive", self.route("继续发送", {}, revision=None)["text"])
         self.model.reset_mock()
         resumed = self.route("继续发送", {}, revision="new")
         self.assertIn("chunks", resumed)
@@ -263,6 +263,35 @@ class VoiceDecisionTests(unittest.TestCase):
         self.model.side_effect = late
         self.assertEqual(self.route("发给他", {}), {"text": ""})
         self.calls.mac.assert_not_called()
+
+    def conversation(self, question, action, offered=True):
+        self.model.return_value = {"content": json.dumps({"action": action})}
+        turn, _ = self.turns.enter(self.call, str(uuid.uuid4()))
+        return callback.route_conversation(self.calls, self.call, [{"role": "user", "content": question}], turn, offered)
+
+    @patch("review_tool.record_choice")
+    def test_conversation_review_requires_authorization_and_selection_requires_scope(self, record):
+        for offered in (True, False):
+            self.assertIsNone(self.conversation("能看到上次会议纪要吗？", "review", offered))
+            self.assertNotIn("选 review", self.model.call_args.args[1][0]["content"])
+        self.conversation("核对会议承诺，查完给我回电", "review", False)
+        self.conversation("第二场", "select")
+        record.assert_not_called()
+        self.conversation("核对会议承诺，查完给我回电", "review")
+        self.assertIn("选 review", self.model.call_args.args[1][0]["content"])
+        record.assert_called_once()
+        self.assertIsNone(record.call_args.args[-1])
+        with patch("review_tool.last_scope", return_value="parent"):
+            self.conversation("第二场", "select")
+            self.assertEqual(record.call_args.args[-1], "parent")
+        self.calls.mac.assert_not_called()
+
+    def test_conversation_rejects_desktop_actions_and_only_cancels_meeting_review(self):
+        self.conversation("打开浏览器", "computer")
+        self.calls.mac.assert_not_called()
+        self.calls.mac.return_value = {"message": "已取消核对"}
+        self.assertEqual(self.conversation("取消刚才的核对", "cancel_review"), {"text": "已取消核对"})
+        self.calls.mac.assert_called_once_with("/tasks/cancel-meeting-review", {"id": self.call})
 
     @patch("review_tool.record_choice")
     def test_meeting_requires_offered_tool_and_explicit_callback_or_scope(self, record):

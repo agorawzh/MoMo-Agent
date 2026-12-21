@@ -1,6 +1,5 @@
 import base64
 import json
-import time
 import unittest
 import uuid
 from unittest.mock import Mock, patch
@@ -527,55 +526,60 @@ class ComputerAgentTests(unittest.TestCase):
         self.assertNotIn("uuid", images[2])
         self.assertNotIn("image_uuid", event)
 
-    def route_mail(self, granted, initial_errors=()):
+    def conversation(self, question, action, *, errors=(), history=()):
         calls = self.calls
         calls.authorize_callback.return_value = self.call
         calls.event_for_call.return_value = {"title": "来电测试"}
         calls.browsing = desktop_loop.BrowseTurns()
-        calls.db.return_value.execute.return_value.fetchone.return_value = None
-        calls.mac.side_effect = [
-            *initial_errors,
-            {"sources": [], "window_revision": "scope", "computer_control": granted},
-            {"status": "review"}, {"status": "stopped", "answer": "已取消任务。"},
-        ]
-        handler = Mock()
+        calls.dive_available.return_value = True
+        calls.mac.side_effect = [*errors, {
+            "sources": [{"text": "测试资料"}], "current_topics": "测试主题",
+            "window_revision": "stale", "window_access": "shared", "computer_control": True,
+            "desktop_observation": {"status": "ok", "jpeg": "stale-image"},
+        }]
+        handler = Mock(path="/v1/chat/completions")
         handler.server.calls = calls
-        handler.path = "/v1/chat/completions"
-        content = json.dumps({"stream": True, "turn_id": 7, "messages": [
-            {"role": "user", "content": "帮我打开我的 Outlook。"},
-            {"role": "assistant", "content": "好，我来操作。"},
-            {"role": "user", "content": "我需要你给测试联系人发送一封邮件，说周五见。"},
-        ]}).encode()
+        content = json.dumps({"stream": True, "turn_id": 7,
+                              "messages": [*history, {"role": "user", "content": question}]}).encode()
         handler.headers = {"Content-Length": str(len(content)), "Authorization": "Bearer fixture"}
         handler.rfile = BytesIO(content)
         handler.wfile = BytesIO()
-        handler.voice_delta.side_effect = lambda **kw: callback.Handler.voice_delta(handler, **kw)
-        goal = "使用 Outlook 给测试联系人发邮件，说周五见"
-        with patch("review_tool.model", return_value={"content": json.dumps({"action": "computer", "goal": goal})}) as model:
+        with patch("review_tool.model", return_value={"content": json.dumps({"action": action})}) as model, \
+                patch("callback.HTTP.open", return_value=BytesIO(b"data: [DONE]\n\n")) as opened:
             callback.Handler.do_POST(handler)
-            model.assert_called_once()
-            payload = json.loads(model.call_args.args[1][-1]["content"])
-            self.assertIn("Outlook", payload["history"][0]["content"])
-            self.assertEqual(payload["memory"]["incoming_call_event"]["title"], "来电测试")
-            self.assertEqual(payload["tools"]["computer"], granted)
-        return "".join(json.loads(line[6:])["choices"][0]["delta"].get("content", "")
-                       for line in handler.wfile.getvalue().splitlines() if line.startswith(b"data: {"))
+        model.assert_called_once()
+        decision = model.call_args.args[1]
+        self.assertNotIn("stale", str(decision))
+        self.assertNotIn("desktop_share", str(decision))
+        self.assertEqual(json.loads(decision[-1]["content"])["history"], list(history))
+        for call in calls.mac.call_args_list:
+            self.assertEqual(call.args[0], "/context")
+            self.assertNotIn("window_status", call.args[1])
+        if action == "chat":
+            opened.assert_called_once()
+            messages = json.loads(opened.call_args.args[0].data)["messages"]
+            self.assertEqual(messages[-1]["content"], question)
+            prompt = messages[0]["content"]
+            for term in ("测试资料", "测试主题", "来电测试"):
+                self.assertIn(term, prompt)
+            for term in ("desktop_", "window_", "stale", "computer_control", "共享", "屏幕", "滚动", "Dive"):
+                self.assertNotIn(term, prompt)
+            self.assertEqual(handler.wfile.getvalue(), b"data: [DONE]\n\n")
+        else:
+            opened.assert_not_called()
+            return handler.voice_delta.call_args.kwargs["text"]
 
-    @patch("computer_agent.time.sleep")
-    def test_outlook_follow_up_only_prompts_after_mac_receipt(self, sleep):
-        spoken = self.route_mail(True)
-        self.assertEqual(spoken.count("请在手机上确认"), 1)
-        self.assertIn("已取消", spoken)
-        requests = [entry.args for entry in self.calls.mac.call_args_list]
-        self.assertEqual([path for path, _ in requests], ["/context", "/desktop/computer", "/desktop/computer"])
-        self.assertEqual(requests[1][1]["command"], "start")
-        self.assertEqual(requests[1][1]["text"], "任务：使用 Outlook 给测试联系人发邮件，说周五见\n本轮原话：我需要你给测试联系人发送一封邮件，说周五见。")
-        self.assertEqual(requests[2][1]["command"], "poll")
+    def test_conversation_never_executes_even_if_context_contains_a_stale_grant(self):
+        spoken = self.conversation("给测试联系人发送一封邮件，说周五见。", "dive", history=[
+            {"role": "user", "content": "打开 Outlook。"}])
+        self.assertIn("Dive", spoken)
+        self.assertNotIn("已发送", spoken)
+        self.calls.mac.assert_called_once()
 
-    def test_expired_grant_cannot_announce_confirmation(self):
-        spoken = self.route_mail(False)
-        self.assertIn("允许跨应用操作", spoken)
-        self.assertNotIn("请在手机上确认", spoken)
+    def test_explicit_screen_request_explains_mode_switch_without_capture(self):
+        spoken = self.conversation("你能看到我现在的屏幕吗？", "dive")
+        self.assertIn("Dive", spoken)
+        self.assertNotIn("共享", spoken)
         self.calls.mac.assert_called_once()
 
     def test_screen_sharing_skips_memory_until_share_ends(self):
@@ -609,30 +613,16 @@ class ComputerAgentTests(unittest.TestCase):
         handler.server.archive.context.assert_called_once_with(self.call, ["我喜欢什么？"])
 
     def test_context_timeout_retries_only_the_read(self):
-        spoken = self.route_mail(False, [TimeoutError()])
-        self.assertIn("允许跨应用操作", spoken)
+        self.conversation("你能看得到我最近一次的会议纪要吗？", "chat", errors=[TimeoutError()])
         first, second = self.calls.mac.call_args_list
         self.assertEqual(first, second)
-        self.assertEqual(first.args[0], "/context")
 
-    def test_prompt_echo_and_progress_do_not_supersede_recovering_task(self):
-        self.calls.browsing = desktop_loop.BrowseTurns()
-        turn, _ = self.calls.browsing.enter(self.call, "original")
-        turn.status = "reconnecting"
-        turn.goal = "打开 Outlook"
-        turn.review_spoken_at = time.monotonic()
-        self.calls.authorize_callback.return_value = self.call
-        for text, expected in [("请在手机上。", ""), ("请在手机上。 打开了吗？", "重新连接")]:
-            handler = Mock()
-            handler.server.calls = self.calls
-            handler.path = "/v1/chat/completions"
-            content = json.dumps({"stream": True, "messages": [{"role": "user", "content": text}]}).encode()
-            handler.headers = {"Content-Length": str(len(content)), "Authorization": "Bearer fixture"}
-            handler.rfile = BytesIO(content)
-            callback.Handler.do_POST(handler)
-            self.assertIn(expected, handler.voice_delta.call_args.kwargs["text"])
-            self.assertFalse(turn.cancelled.is_set())
-        self.calls.mac.assert_not_called()
+    def test_conversation_stop_and_progress_never_navigate(self):
+        for question in ("停一下", "进度怎么样", "你能看到我的笔记吗？"):
+            with self.subTest(question=question):
+                self.calls.mac.reset_mock()
+                self.conversation(question, "chat")
+                self.calls.mac.assert_called_once()
 
     @patch("computer_agent.time.sleep")
     @patch("computer_agent.commands", return_value="open Microsoft Outlook")

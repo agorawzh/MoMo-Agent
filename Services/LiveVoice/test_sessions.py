@@ -42,7 +42,7 @@ class VoiceCallTests(unittest.TestCase):
 
     def prime(self):
         with closing(self.calls.db()) as db:
-            db.execute("INSERT INTO calls(id,state,created) VALUES(?,'active',?)", (self.call, time.time()))
+            db.execute("INSERT INTO calls(id,state,created,engine) VALUES(?,'active',?,'pipecat')", (self.call, time.time()))
         self.calls.env.update(MOMO_MAC_CONTEXT_KEY="fixture", MOMO_MAC_CONTEXT_PORT="1234")
         self.calls.mac.return_value = {"status": "ok", "jpeg": "fixture-image"}
         body = dict(proof=self.calls.window_proof(self.call), event="ready", revision=str(uuid.uuid4()))
@@ -59,19 +59,18 @@ class VoiceCallTests(unittest.TestCase):
         self.calls.env.update(MOMO_PIPECAT_DIVE="1", MOMO_JEV_URL="fixture")
         return engine
 
-    def test_convai_does_not_request_speculative_ax(self):
-        body = self.prime()
-        self.calls.ax_block = 2112
-        self.calls.mac.return_value = dict(status="ok", jpeg="image", ax_geometry=True,
-                                           system="sys", observation="ABCD1234")
-        with patch.object(self.calls.warming, "acquire", return_value=False):
+    def test_convai_rejects_desktop_frames_even_with_a_valid_proof(self):
+        self.calls.start(self.call, mode="convai")
+        self.calls.mac.reset_mock()
+        body = dict(proof=self.calls.window_proof(self.call), event="ready", revision=str(uuid.uuid4()))
+        with self.assertRaises(CallError) as problem:
             self.calls.prepare_frame(self.call, body)
-        self.assertFalse(self.calls.prepared[self.call]["ax_geometry"])
+        self.assertEqual(problem.exception.status, 403)
+        self.assertNotIn(self.call, self.calls.prepared)
+        self.calls.mac.assert_not_called()
 
     def test_vad_refresh_reuses_pixels_but_invalidates_frame_bound_geometry(self):
         body = self.prime()
-        with closing(self.calls.db()) as db:
-            db.execute("UPDATE calls SET engine='pipecat' WHERE id=?", (self.call,))
         self.calls.mac.return_value = dict(status="ok", jpeg="fixture-image", ax_geometry=True,
                                            system="sys", observation="ABCD1234")
         self.calls.prepared[self.call].update(image_uuid="image", observation="old")
@@ -189,16 +188,18 @@ class VoiceCallTests(unittest.TestCase):
     def test_window_proof_is_scoped_and_only_advertised_after_mac_registration(self):
         import hashlib
 
-        self.assertEqual(self.calls.window_credentials(self.call), {})
+        self.assertEqual(self.calls.window_credentials(self.call, "convai"), {})
+        self.calls.mac.assert_not_called()
+        self.assertEqual(self.calls.window_credentials(self.call, "pipecat"), {})
         self.calls.mac.return_value = {"status": "ready"}
-        proof = self.calls.window_credentials(self.call)["windowProof"]
+        proof = self.calls.window_credentials(self.call, "pipecat")["windowProof"]
         self.calls.mac.assert_called_with("/desktop/open", {
             "id": self.call, "digest": hashlib.sha256(proof.encode()).hexdigest(),
         })
-        self.assertEqual(proof, self.calls.window_credentials(self.call)["windowProof"])
-        self.assertNotEqual(proof, self.calls.window_credentials(str(uuid.uuid4()))["windowProof"])
+        self.assertEqual(proof, self.calls.window_credentials(self.call, "pipecat")["windowProof"])
+        self.assertNotEqual(proof, self.calls.window_credentials(str(uuid.uuid4()), "pipecat")["windowProof"])
         self.calls.mac.side_effect = OSError("offline")
-        self.assertEqual(self.calls.window_credentials(self.call), {})
+        self.assertEqual(self.calls.window_credentials(self.call, "pipecat"), {})
 
     def route(self, question, action, **options):
         messages = [{"role": "user", "content": question}]
@@ -372,7 +373,7 @@ class VoiceCallTests(unittest.TestCase):
             self.calls.authorize_callback(self.calls.callback_key(self.call))
         )
 
-    def test_experimental_engine_is_bound_once_and_owns_the_whole_call(self):
+    def test_explicit_dive_is_bound_once_and_owns_the_whole_call(self):
         engine = Mock()
         engine.binding.return_value = dict(appID="test", uid=11, agentUID=22, channel="experiment")
         engine.credentials.side_effect = lambda rtc: dict(rtc, token="short-lived")
@@ -381,8 +382,9 @@ class VoiceCallTests(unittest.TestCase):
         engine.heartbeat.return_value = [{"role": "user", "content": "fixture"}]
         engine.history.return_value = []
         self.calls.engines["pipecat"] = engine
+        self.calls.env["MOMO_PIPECAT_DIVE"] = "1"
         with self.assertRaises(TimeoutError):
-            self.calls.start(self.call, allowlisted=True)
+            self.calls.start(self.call, mode="dive")
         with self.assertRaises(CallError) as conflict:
             self.calls.start(self.call, invitation_id=str(uuid.uuid4()))
         self.assertEqual(conflict.exception.status, 409)
@@ -394,7 +396,8 @@ class VoiceCallTests(unittest.TestCase):
         self.assertIsNone(restarted.authorize_callback(restarted.callback_key(self.call)))
         engine.join.assert_called_once()
         engine.binding.assert_called_once()
-        engine.discover.assert_called_once_with("experiment")
+        # Check for a lost join receipt, then rediscover the same room after restart.
+        self.assertEqual([entry.args for entry in engine.discover.call_args_list], [("experiment",)] * 2)
         with closing(restarted.db()) as db:
             row = db.execute("SELECT * FROM calls").fetchone()
             self.assertNotIn("short-lived", row["rtc"])
@@ -407,8 +410,8 @@ class VoiceCallTests(unittest.TestCase):
         self.assertEqual(sum(c.args[0] == "/history" for c in restarted.mac.call_args_list), 1)
         self.calls.api.assert_not_called()
 
-    def test_invitation_precedes_allowlist_and_disabled_engine_defaults_to_convai(self):
-        self.calls.start(self.call, allowlisted=True)
+    def test_invitation_and_disabled_engine_default_to_convai(self):
+        self.calls.start(self.call)
         self.calls.stop(self.call)
         engine = Mock()
         self.calls.engines["pipecat"] = engine
@@ -418,7 +421,7 @@ class VoiceCallTests(unittest.TestCase):
         invitation = str(uuid.uuid4())
         self.calls.invite(dict(id=invitation, reason="核对", opening="会议结束了吗？", context="会议"))
         incoming = str(uuid.uuid4())
-        self.calls.start(incoming, invitation_id=invitation, allowlisted=True)
+        self.calls.start(incoming, invitation_id=invitation)
         self.calls.start(incoming, invitation_id=invitation)
         joins = [c.args[1] for c in self.calls.api.call_args_list if c.args[0] == "/join"]
         self.assertEqual(len(joins), 3)
@@ -496,6 +499,7 @@ class VoiceCallTests(unittest.TestCase):
         self.assertEqual(len(joins), 2)
         self.assertTrue(all(item["greeting_message"] for item in joins))
         self.assertEqual([c.args[1]["id"] for c in self.calls.mac.call_args_list if c.args[0] == "/desktop/open"], [ids[1]])
+        self.assertEqual([c.args[1]["id"] for c in self.calls.mac.call_args_list if c.args[0] == "/desktop/close"], [ids[1]])
         engine.leave.assert_called_once()
 
     def test_failed_dive_join_does_not_block_conversation_recovery(self):
@@ -557,9 +561,10 @@ class VoiceCallTests(unittest.TestCase):
 
         engine = self.dive_engine()
         call = str(uuid.uuid4())
-        result = self.calls.start(call, allowlisted=True)
-        self.assertEqual(result["diveAvailable"], True)
-        engine.join.assert_called_once()
+        result = self.calls.start(call)
+        self.assertEqual((result["mode"], result["diveAvailable"]), ("convai", True))
+        self.assertNotIn("windowProof", result)
+        engine.join.assert_not_called()
 
     def test_existing_calls_migrate_as_convai_and_retain_their_outbox(self):
         with TemporaryDirectory() as directory:
@@ -572,7 +577,7 @@ class VoiceCallTests(unittest.TestCase):
             calls = Calls(self.calls.env, directory, pipecat=engine)
             calls.mac = self.calls.mac
             calls.api = self.calls.api
-            self.assertEqual(calls.start(self.call, allowlisted=True)["uid"], 1000)
+            self.assertEqual(calls.start(self.call)["uid"], 1000)
             with closing(calls.db()) as db:
                 self.assertEqual(db.execute("SELECT engine FROM calls").fetchone()[0], "convai")
                 self.assertEqual(db.execute("SELECT payload FROM history_outbox").fetchone()[0], "[]")

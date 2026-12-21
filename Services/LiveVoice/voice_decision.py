@@ -120,7 +120,7 @@ def unchanged_resume(question):
         question.strip()))
 
 
-SHARE_TO_SEND = "跨应用授权已结束，消息还没发。请重新共享 Mac 整屏，允许跨应用操作，再说「继续发送」。"
+SHARE_TO_SEND = "跨应用授权已结束，消息还没发。请切换到 Dive 模式，再交代发送任务。"
 
 
 def continue_send(question):
