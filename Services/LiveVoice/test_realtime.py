@@ -220,6 +220,23 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         routes = {r["extension"]: r for r in value["connections"]}
         self.assertEqual({x["name"] for x in routes["agora_sos_eos"]["cmd"]}, {"mmeos_eval", "llm_sos"})
 
+        volc = graph(config, rtc, provider="volcengine")["ten"]["predefined_graphs"][0]["graph"]
+        nodes = {n["name"]: n.get("property") for n in volc["nodes"]}
+        recognizer = "bytedance_llm_based_asr"
+        self.assertNotIn("aligned_periodic_asr", nodes)
+        self.assertEqual(nodes["momo_bridge"], {"provider": "volcengine"})
+        self.assertTrue(nodes["mmeos"]["enable"])
+        self.assertEqual(nodes[recognizer]["params"]["api_key"], "${env:MOMO_VOLC_API_KEY}")
+        self.assertTrue(nodes[recognizer]["params"]["request"]["enable_nonstream"])
+        routes = {r["extension"]: r for r in volc["connections"]}
+        self.assertEqual(routes["momo_bridge"]["data"],
+                         [dict(name="asr_finalize", dest=[dict(extension=recognizer)])])
+        self.assertEqual({r["name"] for r in routes[recognizer]["data"]}, {"asr_result", "asr_finalize_end", "error"})
+        peer = graph(config, rtc, peer=True, provider="volcengine")
+        self.assertNotIn(recognizer, json.dumps(peer))
+        with self.assertRaises(ValueError):
+            graph(config, rtc, provider="unknown")
+
 
 class ReplayTests(unittest.TestCase):
     def setUp(self):
