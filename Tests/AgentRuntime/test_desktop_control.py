@@ -139,7 +139,10 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
             self.service.store.revoke(self.device['id'])
             code, _ = await self.bridge.handle('POST', path, json.dumps(body), self.token)
             self.assertEqual(code, 403)
-            native.assert_awaited_once()
+            self.assertEqual(
+                [entry.args[1]['action'] for entry in native.await_args_list],
+                ['preview_display', 'allow_computer_direct', 'computer_status', 'share_heartbeat'],
+            )
 
     async def test_data_channel_retains_lease_and_rejects_revoked_or_disabled_viewer(self):
         with patch('desktop_control.native_request', new=AsyncMock(return_value=dict(approved=True, screen=True, input=True))) as native:
