@@ -94,7 +94,10 @@ class ConvAI:
                         **({"tools": [review_tool.tool(
                             self.env["MOMO_LLM_URL"], call_id + "." + self.calls.tool_key(call_id)
                         )]} if ready.get("meeting_reviews") else {}),
-                        "greeting_message": event["opening"] if event else "我在。",
+                        "greeting_message": (
+                            event["opening"] if event
+                            else self.env.get("MOMO_CONVAI_GREETING", "").strip() or "我在。"
+                        ),
                         "url": self.env["MOMO_LLM_URL"],
                         "api_key": secret,
                         "vendor": "custom",

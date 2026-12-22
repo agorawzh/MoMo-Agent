@@ -603,9 +603,24 @@ class VoiceCallTests(unittest.TestCase):
         )
         handler.wfile.write.assert_called_once_with(b"\x01\x02")
 
+    def test_configured_greeting_repeats_on_every_ordinary_call_and_can_be_disabled(self):
+        greeting = "各位评委、各位同事，大家好呀！我是 MoMo，今天这场 Hackday 路演的另一位主讲人。"
+        self.calls.env["MOMO_CONVAI_GREETING"] = greeting
+        for mode in (None, "convai"):
+            call = str(uuid.uuid4())
+            self.calls.start(call, mode=mode)
+            self.calls.start(call, mode=mode)
+            self.calls.stop(call)
+        self.calls.env["MOMO_CONVAI_GREETING"] = "  "
+        self.calls.start(self.call)
+        greetings = [entry.args[1]["properties"]["llm"]["greeting_message"]
+                     for entry in self.calls.api.call_args_list if entry.args[0] == "/join"]
+        self.assertEqual(greetings, [greeting, greeting, "我在。"])
+
     def test_join_requests_semantic_speech_start_and_end(self):
         self.calls.start(self.call)
         _, join = self.calls.api.call_args.args
+        self.assertEqual(join["properties"]["llm"]["greeting_message"], "我在。")
         detection = join["properties"]["turn_detection"]["config"]
         self.assertEqual(detection["start_of_speech"], {"mode": "semantic"})
         self.assertEqual(detection["end_of_speech"], {
@@ -618,6 +633,7 @@ class VoiceCallTests(unittest.TestCase):
         })
 
     def test_invitation_opens_only_on_accept_and_scopes_evidence_to_that_call(self):
+        self.calls.env["MOMO_CONVAI_GREETING"] = "普通通话开场"
         event = dict(id=str(uuid.uuid4()), reason="确认会议时间", opening="下午三点方便吗？", context="阿宁提议，青禾会议室")
         receipt = self.calls.invite(event)
         self.assertEqual(receipt, self.calls.invite(event))
