@@ -121,9 +121,7 @@ def score(case, answer, expected, trace):
 
 def run_case(config, case, mode, repetition):
     from openai import OpenAI
-    from agent.auxiliary_client import _CodexCompletionsAdapter
-    from agent.codex_headers import apply_required_codex_headers
-    from agent.process_bootstrap import build_keepalive_http_client
+    from codex_transport import CodexCompletionsAdapter, apply_required_codex_headers, build_keepalive_http_client
 
     with tempfile.TemporaryDirectory(prefix="momo-answer-eval-") as directory:
         data = Path(directory)
@@ -143,7 +141,7 @@ def run_case(config, case, mode, repetition):
         apply_required_codex_headers(kwargs, access_token=kwargs["api_key"], base_url=config["base_url"])
         trace, answer, started, rounds = [], {}, time.monotonic(), 0
         with OpenAI(**kwargs) as client:
-            completions = _CodexCompletionsAdapter(client, config["model_id"])
+            completions = CodexCompletionsAdapter(client, config["model_id"])
             # Equal evaluation budget; production retrieval has no new fixed call cap.
             while time.monotonic() - started < 240 and rounds < 12:
                 rounds += 1

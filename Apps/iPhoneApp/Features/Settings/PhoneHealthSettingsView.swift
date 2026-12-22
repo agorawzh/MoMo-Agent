@@ -7,9 +7,9 @@ struct PhoneHealthSettingsView: View {
             VStack(alignment: .leading, spacing: 20) {
                 PhoneSettingsSurface {
                     HStack {
-                        Text("用于 MoMo 对话").phoneText(.body)
+                        Text("同步给 MoMo").phoneText(.body)
                         Spacer(minLength: 16)
-                        Toggle("用于 MoMo 对话", isOn: Binding(get: { health.enabled }, set: { enabled in
+                        Toggle("同步给 MoMo", isOn: Binding(get: { health.enabled }, set: { enabled in
                         Task { if enabled { await health.enable() } else { await health.disable() } }
                     }))
                     .labelsHidden().tint(MoMoPalette.ink)
@@ -17,7 +17,7 @@ struct PhoneHealthSettingsView: View {
                     .accessibilityIdentifier("health.enabled")
                     }.padding(.horizontal, 18).frame(minHeight: 58)
                 }
-                Text("最近 7 天睡眠、运动、活动三环、步数、心率、心率变异性、血氧、呼吸频率与环境音量，同步到你的 Mac。相关问题由所选 AI 服务分析。")
+                Text("同步近 7 天睡眠、运动与心率等基础健康摘要到你的 Mac，用于对话问答与作息关怀。")
                     .phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
                 if !health.available { Text("此设备不支持健康数据。").phoneText(.metadata).foregroundStyle(MoMoPalette.muted) }
                 if health.enabled || health.deletionPending {
@@ -44,13 +44,13 @@ struct PhoneHealthSettingsView: View {
                             .phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
                     }
                 }
-                Text("打开 App 时同步。关闭后移除 Mac 副本，已有聊天保留。")
+                Text("打开 App 时自动更新；关闭后清除 Mac 上的同步副本，已有聊天保留。")
                     .phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
                 if let failure = health.failure {
                     Text(failure).phoneText(.metadata).foregroundStyle(MoMoPalette.failure).accessibilityIdentifier("health.error")
                 }
             }.padding(24)
-        }.phonePageSurface().navigationTitle("健康").navigationBarTitleDisplayMode(.inline)
+        }.phonePageSurface().navigationTitle("健康数据").navigationBarTitleDisplayMode(.inline)
             .accessibilityIdentifier("health.settings")
     }
 }

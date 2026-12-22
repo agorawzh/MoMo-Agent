@@ -22,7 +22,6 @@ for extra in (
     ROOT / "Apps/MacApp/Runtime",
     ROOT / "Apps/MacApp/Context",
     ROOT / "Apps/MacApp/Access",
-    ROOT / "Vendor/HermesAgent",
 ):
     if str(extra) not in sys.path:
         sys.path.insert(0, str(extra))
@@ -518,9 +517,10 @@ class SituationalSynthesisAndRoutesTests(unittest.TestCase):
         )
         self.assertEqual(cli_motion["items"][0]["records"][0]["title"], "automotive")
 
-        # Dream evidence page includes health_and_activity_summary (sleep & workouts, never battery %)
+        # Dream evidence page includes health_and_activity_summary (sleep & workouts, never battery %).
+        # Anchor dream_now to BASE_TS where health snapshots were seeded (48h lookback window).
         (self.data / "hermes/memories").mkdir(parents=True, exist_ok=True)
-        dream_now = max(BASE_TS, live_now)
+        dream_now = BASE_TS
         job, enqueued = memory_review.enqueue_manual_dream(self.store, self.data, now=dream_now)
         self.assertTrue(enqueued)
         self.store.db.execute("UPDATE memory_reviews SET state='running', first_attempt=? WHERE id=?", (dream_now, job["id"]))

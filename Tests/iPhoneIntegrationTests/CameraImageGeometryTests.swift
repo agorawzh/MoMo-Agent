@@ -14,7 +14,7 @@ final class CameraImageGeometryTests: XCTestCase {
                 let thumbnail = try XCTUnwrap(UIImage(data: XCTUnwrap(attachment.preview)))
                 let swapsAxes = [.left, .right, .leftMirrored, .rightMirrored].contains(orientation)
                 XCTAssertEqual(full.imageOrientation, .up)
-                XCTAssertEqual(full.size, swapsAxes ? CGSize(width: 768, height: 1_536) : CGSize(width: 1_536, height: 768),
+                XCTAssertEqual(full.size, swapsAxes ? CGSize(width: 1_024, height: 2_048) : CGSize(width: 2_048, height: 1_024),
                                "orientation \(orientation.rawValue), scale \(scale)")
                 for image in [full, thumbnail] {
                     try ChatImageTestFixture.assertGeometry(image, orientation: orientation)

@@ -19,7 +19,8 @@ dsh = root / 'superagent/node_modules/.bin/dsh'
 script = root / 'Apps/MacApp/Runtime/momo_agent.py'
 info = plistlib.loads((app / 'Contents/Info.plist').read_bytes())
 assert 'MoMoRepositoryRoot' not in info
-assert not (root / 'Vendor/HermesAgent/run_agent.py').exists()
+assert not (root / 'Vendor/HermesAgent').exists()
+assert not (root / 'Vendor/HermesAgent.UPSTREAM.json').exists()
 assert not (script.parent / 'personal_agent.py').exists()
 assert os.access(node, os.X_OK), f'Missing bundled Node binary: {node}'
 assert os.access(dsh, os.X_OK), f'Missing bundled dsh binary: {dsh}'
@@ -72,7 +73,9 @@ with tempfile.TemporaryDirectory(prefix='momo-cold-setup-') as temp:
     run('-c', 'import sys; from pathlib import Path; sys.path.insert(0, ' + repr(str(script.parent)) +
         '); from momo_agent import prepared_python; assert prepared_python(Path(sys.argv[1])) == Path(sys.executable)', str(data))
     run(str(root / 'Apps/MacApp/Access/access_server.py'), '--help')
-    run('-c', 'import ssl,sqlite3,aiohttp,aiortc,cryptography,openai,anthropic,mcp; assert sqlite3.sqlite_version_info >= (3,51,3)')
+    run('-c', 'import ssl,sqlite3,aiohttp,aiortc,cryptography,openai,anthropic,mcp,requests; assert sqlite3.sqlite_version_info >= (3,51,3)')
+    run('-c', 'import sys; sys.path.insert(0, ' + repr(str(script.parent)) +
+        '); import web_search; assert web_search.KEYLESS_VENDORS == ("parallel", "exa", "keenable")')
     run('-c', 'import sys; sys.path.insert(0, ' + repr(str(script.parent)) +
         '); from superagent_gateway import run_superagent_gateway')
     after = {str(p.relative_to(data)): hashlib.sha256(p.read_bytes()).hexdigest()

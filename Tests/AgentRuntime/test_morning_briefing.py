@@ -18,7 +18,6 @@ for extra in (
     ROOT / "Apps/MacApp/Runtime",
     ROOT / "Apps/MacApp/Context",
     ROOT / "Apps/MacApp/Access",
-    ROOT / "Vendor/HermesAgent",
 ):
     if str(extra) not in sys.path:
         sys.path.insert(0, str(extra))

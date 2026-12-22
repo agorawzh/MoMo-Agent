@@ -13,7 +13,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from context_store import ContextStore, Conflict
-from mac_audio_pipeline import MacAudioPipeline, MacSpeechBridgeClient
+from audio_pipeline import AudioPipeline, MacSpeechBridgeClient
 from memory_search import MemorySearch
 from voiceprint_store import VoiceprintStore
 from momo_memory import MoMoMemory, memory_home
@@ -58,7 +58,10 @@ class ContextService:
         self._connector_wake = threading.Event()
         self.illustration_wake = threading.Event()
         self.illustration_manual = threading.Event()
-        self.audio_wake = threading.Event()
+        self.audio_vad_wake = threading.Event()
+        self.audio_live_wake = threading.Event()
+        self.audio_backfill_wake = threading.Event()
+        self.audio_acoustic_wake = threading.Event()
         self.next_dispatch = time.monotonic() + 60
         base_port = int(connection.get("port") or (urllib.parse.urlsplit(connection["data_url"]).port - 1))
         speech_url = os.environ.get("MOMO_SPEECH_URL") or f"http://127.0.0.1:{base_port + 4}"
@@ -238,18 +241,18 @@ class ContextService:
                         or url.path.startswith("/v1/speech/")
                         or url.path.startswith("/v1/voiceprints/")
                     ):
-                        pipeline = MacAudioPipeline(store, data_dir=service.data)
+                        pipeline = AudioPipeline(store, data_dir=service.data)
 
                         if url.path == "/v1/audio/chunks" and self.command == "POST":
                             audio_bytes, meta = self._read_audio_payload()
                             result = pipeline.ingest_audio_chunk(meta=meta, audio_bytes=audio_bytes)
-                            service.audio_wake.set()
+                            service.wake_audio_pipeline(vad=True, asr=True, acoustic=True)
                             self.respond(200, result); return
                         if url.path == "/v1/audio/chunks/batch" and self.command == "POST":
                             items = self._read_audio_batch_payload()
                             result = pipeline.ingest_audio_chunks_batch(items)
                             if any(r.get("accepted") for r in result.get("results") or []):
-                                service.audio_wake.set()
+                                service.wake_audio_pipeline(vad=True, asr=True, acoustic=True)
                             self.respond(200, result); return
                         if url.path == "/v1/audio/chunks" and self.command == "GET":
                             sid = query.get("source_id", [""])[0]
@@ -293,7 +296,7 @@ class ContextService:
                                 body["source_id"],
                                 only_failed=bool(body.get("only_failed", False)),
                             )
-                            service.audio_wake.set()
+                            service.wake_audio_pipeline(vad=True, asr=True, acoustic=True)
                             self.respond(200, result); return
 
                         if url.path == "/v1/speech/settings":
@@ -303,7 +306,7 @@ class ContextService:
                                 body = json.loads(self._read_body_bytes(65_536) or b"{}")
                                 result = pipeline.update_settings(body)
                                 if not result.get("paused"):
-                                    service.audio_wake.set()
+                                    service.wake_audio_pipeline(vad=True, asr=True, acoustic=True)
                                 self.respond(200, result); return
                         if url.path == "/v1/speech/dictate" and self.command == "POST":
                             audio_bytes, meta = self._read_audio_payload()
@@ -319,7 +322,10 @@ class ContextService:
                         if url.path == "/v1/voiceprints/profiles":
                             if self.command == "GET":
                                 compact = query.get("compact", ["0"])[0] == "1"
-                                self.respond(200, {"profiles": vp.list_profiles(compact=compact)}); return
+                                payload_out = {"profiles": vp.list_profiles(compact=compact)}
+                                if query.get("include_guests", ["0"])[0] == "1":
+                                    payload_out["unclaimed_guests"] = vp.list_unclaimed_guests()
+                                self.respond(200, payload_out); return
                             if self.command == "POST":
                                 body = json.loads(self._read_body_bytes(65_536) or b"{}")
                                 prof = vp.create_or_update_profile(
@@ -420,11 +426,47 @@ class ContextService:
                         if url.path == "/v1/voiceprints/rematch" and self.command == "POST":
                             body = json.loads(self._read_body_bytes(65_536) or b"{}")
                             settings = pipeline.read_settings()
+                            eff_thr = float(body.get("threshold") or settings.get("speaker_lock_threshold", 0.56))
+                            eff_margin = float(body.get("margin") or settings.get("speaker_lock_margin", 0.08))
+                            if body.get("profile_ids") is None and settings.get("auto_claim_guests", True):
+                                vp.auto_claim_recurring_voices(
+                                    threshold=eff_thr,
+                                    margin=eff_margin,
+                                    auto_adapt_enabled=bool(settings.get("auto_adapt_voiceprints", True)),
+                                    auto_claim_enabled=True,
+                                )
                             result = vp.rematch_history(
                                 profile_ids=body.get("profile_ids"),
-                                threshold=float(body.get("threshold") or settings.get("speaker_lock_threshold", 0.56)),
-                                margin=float(body.get("margin") or settings.get("speaker_lock_margin", 0.08)),
+                                threshold=eff_thr,
+                                margin=eff_margin,
                             )
+                            self.respond(200, result); return
+
+                        if url.path == "/v1/voiceprints/guests" and self.command == "GET":
+                            limit = max(1, min(32, int(query.get("limit", ["8"])[0])))
+                            min_rec = max(1, min(10, int(query.get("min_recordings", ["2"])[0])))
+                            self.respond(200, {"guests": vp.list_unclaimed_guests(limit=limit, min_recordings=min_rec)}); return
+
+                        if url.path == "/v1/voiceprints/guests/claim" and self.command == "POST":
+                            body = json.loads(self._read_body_bytes(262_144) or b"{}")
+                            async_rematch = bool(body.get("async_rematch", False))
+                            result = vp.claim_unclaimed_guest(
+                                clusters=body.get("clusters") or [],
+                                profile_id=body.get("profile_id"),
+                                target_name=body.get("target_name"),
+                                is_owner=bool(body.get("is_owner", False)),
+                                enroll_voiceprint=bool(body.get("enroll_voiceprint", True)),
+                                rematch_history=bool(body.get("rematch_history", True)),
+                                async_rematch=async_rematch,
+                                reason=str(body.get("reason") or "User claimed recurring voice"),
+                            )
+                            if result.get("rematch_scheduled"):
+                                service.schedule_voiceprint_rematch(profile_id=result.get("profile_id"))
+                            self.respond(200, result); return
+
+                        if url.path == "/v1/voiceprints/guests/dismiss" and self.command == "POST":
+                            body = json.loads(self._read_body_bytes(262_144) or b"{}")
+                            result = vp.dismiss_unclaimed_guest(clusters=body.get("clusters") or [])
                             self.respond(200, result); return
 
                         self.respond(404, {"error": {"code": "not_found", "message": "Unknown speech/voiceprint route"}}); return
@@ -645,7 +687,10 @@ class ContextService:
         self.threads = [threading.Thread(target=self.server.serve_forever, daemon=True, name="momo-sync"),
                         threading.Thread(target=self.dispatch, daemon=True, name="momo-transcript-dispatch"),
                         threading.Thread(target=self.dispatch_summaries, daemon=True, name="momo-summary-dispatch"),
-                        threading.Thread(target=self.dispatch_audio_transcription, daemon=True, name="momo-audio-transcription")]
+                        threading.Thread(target=self.dispatch_audio_vad, daemon=True, name="momo-audio-vad"),
+                        threading.Thread(target=self.dispatch_audio_live_transcription, daemon=True, name="momo-audio-asr-live"),
+                        threading.Thread(target=self.dispatch_audio_backfill_transcription, daemon=True, name="momo-audio-asr-backfill"),
+                        threading.Thread(target=self.dispatch_audio_acoustic, daemon=True, name="momo-audio-acoustic")]
         self.threads.append(threading.Thread(target=self.dispatch_illustrations, daemon=True, name='momo-life-illustrations'))
         self.threads.append(threading.Thread(target=self.dispatch_connectors, daemon=True, name="momo-connector-sync"))
 
@@ -653,7 +698,7 @@ class ContextService:
         try:
             store = ContextStore(self.directory)
             try:
-                MacAudioPipeline(store, data_dir=self.data).recover_interrupted()
+                AudioPipeline(store, data_dir=self.data).recover_interrupted()
             finally:
                 store.close()
         except Exception as exc:
@@ -693,7 +738,7 @@ class ContextService:
                 store = None
                 try:
                     store = ContextStore(self.directory)
-                    pipeline = MacAudioPipeline(store, data_dir=self.data)
+                    pipeline = AudioPipeline(store, data_dir=self.data)
                     settings = pipeline.read_settings()
                     pipeline.voiceprints.rematch_history(
                         profile_ids=pids,
@@ -737,13 +782,22 @@ class ContextService:
             except Exception as exc:
                 logging.warning("MoMo connector sync failed: %s", type(exc).__name__)
 
+    def wake_audio_pipeline(self, *, vad: bool = True, asr: bool = True, acoustic: bool = False) -> None:
+        if vad:
+            self.audio_vad_wake.set()
+        if asr:
+            self.audio_live_wake.set()
+            self.audio_backfill_wake.set()
+        if acoustic:
+            self.audio_acoustic_wake.set()
+
     def close(self):
         _EMAIL_OAUTH.stop()
         _FEISHU_OAUTH.stop()
         self.stopped.set()
         self._connector_wake.set()
         self.illustration_wake.set()
-        self.audio_wake.set()
+        self.wake_audio_pipeline(vad=True, asr=True, acoustic=True)
         if self.threads[0].is_alive():
             self.server.shutdown()
         self.server.server_close()
@@ -751,29 +805,86 @@ class ContextService:
             if thread.ident is not None:
                 thread.join(timeout=6)
 
-    def dispatch_audio_transcription(self):
-        """Background single-pass CoreML transcription worker (Silero VAD -> MOSS -> ReDimNet2+ -> ContextStore)."""
-        last_prune = 0.0
+    def _notify_audio_source_committed(self, source_id: str, _sync_res: dict) -> None:
+        try:
+            self.request("/momo/v1/proactive/ingest", {"origin": "mac_audio_transcription", "source_id": source_id})
+        except Exception:
+            pass
+        self.illustration_wake.set()
+        self.next_dispatch = 0
+        self.notify_domain_changed("transcripts")
+
+    def dispatch_audio_vad(self):
+        """Dedicated CPU Silero VAD thread (~0.13s/min, newest-first) feeding ASR & acoustic queues immediately."""
         while not self.stopped.is_set():
-            self.audio_wake.wait(4.0)
-            self.audio_wake.clear()
+            self.audio_vad_wake.wait(4.0)
+            self.audio_vad_wake.clear()
             if self.stopped.is_set():
                 break
             store = ContextStore(self.directory)
             try:
-                pipeline = MacAudioPipeline(store, data_dir=self.data)
-
-                def _notify_ingest(source_id, _sync_res):
-                    try:
-                        self.request("/momo/v1/proactive/ingest", {"origin": "mac_audio_transcription", "source_id": source_id})
-                    except Exception:
-                        pass
-                    self.illustration_wake.set()
-                    self.next_dispatch = 0
-                    self.notify_domain_changed("transcripts")
-
+                pipeline = AudioPipeline(store, data_dir=self.data)
                 while not self.stopped.is_set():
-                    res = pipeline.process_next_batch(self.speech_bridge, on_source_committed=_notify_ingest)
+                    stats = pipeline.process_pending_vad_batch(self.speech_bridge, limit=4, analyze_acoustic=False)
+                    if stats["speech"] > 0:
+                        self.audio_live_wake.set()
+                        self.audio_backfill_wake.set()
+                    if stats["speech"] > 0 or stats["silent"] > 0:
+                        self.audio_acoustic_wake.set()
+                    if stats["processed"] == 0:
+                        break
+            except Exception as error:
+                logging.error("MoMo audio VAD dispatch failed: %s: %s", type(error).__name__, error)
+            finally:
+                store.close()
+
+    def dispatch_audio_live_transcription(self):
+        """Dedicated Live-Lane ASR thread (fresh speech <= 10 min, fast 60s short-KV windows)."""
+        while not self.stopped.is_set():
+            self.audio_live_wake.wait(2.0)
+            self.audio_live_wake.clear()
+            if self.stopped.is_set():
+                break
+            store = ContextStore(self.directory)
+            ran_any = False
+            try:
+                pipeline = AudioPipeline(store, data_dir=self.data)
+                while not self.stopped.is_set():
+                    res = pipeline.process_next_transcription_window(
+                        self.speech_bridge,
+                        lane="live",
+                        on_source_committed=self._notify_audio_source_committed,
+                    )
+                    if res is None:
+                        break
+                    ran_any = True
+            except Exception as error:
+                logging.error("MoMo audio live ASR dispatch failed: %s: %s", type(error).__name__, error)
+            finally:
+                store.close()
+                if ran_any and not self.stopped.is_set():
+                    self.audio_backfill_wake.set()
+
+    def dispatch_audio_backfill_transcription(self):
+        """Dedicated Backfill-Lane ASR thread (newest historical session first; yields immediately to Live Lane)."""
+        last_prune = 0.0
+        while not self.stopped.is_set():
+            self.audio_backfill_wake.wait(4.0)
+            self.audio_backfill_wake.clear()
+            if self.stopped.is_set():
+                break
+            store = ContextStore(self.directory)
+            try:
+                pipeline = AudioPipeline(store, data_dir=self.data)
+                while not self.stopped.is_set():
+                    if pipeline.has_ready_live_window():
+                        self.audio_live_wake.set()
+                        break
+                    res = pipeline.process_next_transcription_window(
+                        self.speech_bridge,
+                        lane="backfill",
+                        on_source_committed=self._notify_audio_source_committed,
+                    )
                     if res is None:
                         break
                 now = time.monotonic()
@@ -781,7 +892,26 @@ class ContextService:
                     pipeline.prune_expired_audio()
                     last_prune = now
             except Exception as error:
-                logging.error("MoMo Mac audio transcription dispatch failed: %s: %s", type(error).__name__, error)
+                logging.error("MoMo audio backfill ASR dispatch failed: %s: %s", type(error).__name__, error)
+            finally:
+                store.close()
+
+    def dispatch_audio_acoustic(self):
+        """Dedicated low-priority Metal GPU acoustic tagging thread; never blocks VAD or ASR."""
+        while not self.stopped.is_set():
+            self.audio_acoustic_wake.wait(6.0)
+            self.audio_acoustic_wake.clear()
+            if self.stopped.is_set():
+                break
+            store = ContextStore(self.directory)
+            try:
+                pipeline = AudioPipeline(store, data_dir=self.data)
+                while not self.stopped.is_set():
+                    stats = pipeline.process_pending_acoustic_batch(self.speech_bridge, limit=4)
+                    if stats["processed"] == 0 or stats["failed"] > 0:
+                        break
+            except Exception as error:
+                logging.error("MoMo audio acoustic dispatch failed: %s: %s", type(error).__name__, error)
             finally:
                 store.close()
 
@@ -890,6 +1020,28 @@ class ContextService:
                     review = memory_review.next_review(store, self.data, now)
                     if review:
                         self.advance_review(store, review)
+                    elif time.monotonic() >= getattr(self, "next_feedback_consolidate", 0):
+                        self.next_feedback_consolidate = time.monotonic() + 300
+                        import chat_feedback
+
+                        fb_res = chat_feedback.run_idle_consolidation(
+                            self.data, now_ts=now, stop=self.stopped
+                        )
+                        if fb_res.get("status") == "done" and (
+                            fb_res.get("proposals_added")
+                            or fb_res.get("rules_updated")
+                            or fb_res.get("observing_added")
+                        ):
+                            self.notify_domain_changed("memories")
+                        elif (
+                            not self.stopped.is_set()
+                            and fb_res.get("status") == "skipped"
+                            and time.monotonic() >= getattr(self, "next_feedback_maintenance", 0)
+                        ):
+                            self.next_feedback_maintenance = time.monotonic() + 900
+                            maint = chat_feedback.run_idle_maintenance(self.data, now_ts=now)
+                            if maint.get("revoked") or maint.get("edited") or maint.get("archived"):
+                                self.notify_domain_changed("memories")
             except Exception as error:
                 logging.error("MoMo memory dispatch transaction failed: %s", type(error).__name__)
             finally:
@@ -900,6 +1052,7 @@ class ContextService:
             store = ContextStore(self.directory)
             try:
                 recording_summary.recover_provider_failures(store, self.data)
+                recording_summary.prune_orphaned_auto_jobs(store)
                 job = recording_summary.next_job(store, provider_blocked=self.background_provider_paused(time.time()))
                 if job:
                     before = (job["state"], job["result"], job["error"])
@@ -1031,12 +1184,6 @@ class ContextService:
                         raise Conflict('Gateway lacks durable memory admission')
                     first = time.time(); deadline = first + guarantee['retention_seconds'] - 60
                     with store.write():
-                        if json.loads(job["input"]).get("manual_requested_at") is None:
-                            admitted = store.db.execute("""SELECT count(*) FROM memory_reviews
-                                WHERE first_attempt>? AND json_extract(input,'$.manual_requested_at') IS NULL""",
-                                (first - 86400,)).fetchone()[0]
-                            if admitted >= memory_review.AUTO_DREAM_RUNS_PER_DAY:
-                                return
                         job = store.db.execute("""UPDATE memory_reviews SET first_attempt=?,replay_before=?
                             WHERE id=? AND state='pending' AND first_attempt IS NULL RETURNING *""",
                             (first, deadline, job['id'])).fetchone()

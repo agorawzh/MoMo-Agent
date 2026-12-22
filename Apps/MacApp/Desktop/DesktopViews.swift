@@ -14,7 +14,6 @@ struct DesktopRoot: View {
     @State private var inspectorWidth: CGFloat = ProcessInfo.processInfo.environment["MOMO_UI_PREVIEW"] == "1"
         && ProcessInfo.processInfo.environment["MOMO_PREVIEW_OPEN_DETAIL"] == "1" ? 560 : 360
     @State private var sourcesResetToken: UInt64 = 0
-    @State private var composerFocusToken: UInt64 = 0
     @State private var recordingCitation: RecordingCitation?
     @State private var chatNoteID: String?
     @State private var notebookTarget: String?
@@ -64,12 +63,26 @@ struct DesktopRoot: View {
                     busy: model.taskStore?.hasActiveTask == true,
                     memoryCount: model.vaultSnapshot.flatVisibleItems.count,
                     updater: model.updater,
+                    isPrepared: model.isPrepared,
+                    modelQuota: model.modelQuota,
+                    loadingModelQuota: model.loadingModelQuota,
+                    modelQuotaError: model.modelQuotaError,
                     onSelect: { target in
                         if target == "sources" && model.selection == "sources" {
                             sourcesResetToken &+= 1
                         } else {
                             model.selection = target
                         }
+                    },
+                    onOpenQuotaPopover: {
+                        Task { await model.refreshModelQuota(force: false) }
+                    },
+                    onRefreshQuota: {
+                        Task { await model.refreshModelQuota(force: true) }
+                    },
+                    onOpenModelSettings: {
+                        model.managingModel = true
+                        openWindow(id: MoMoAgentMacApp.settingsID)
                     },
                     onOpenSettings: {
                         openWindow(id: MoMoAgentMacApp.settingsID)
@@ -88,6 +101,14 @@ struct DesktopRoot: View {
                                 .font(.system(size: 12.5))
                                 .lineLimit(2)
                             Spacer()
+                            Button("上传日志") {
+                                model.managingDiagnostics = true
+                                openWindow(id: MoMoAgentMacApp.settingsID)
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.primary)
+                            .accessibilityIdentifier("desktop.failure.uploadDiagnostics")
                             Button("关闭") { model.failure = nil }
                                 .buttonStyle(.plain)
                                 .font(.system(size: 12, weight: .medium))
@@ -106,7 +127,10 @@ struct DesktopRoot: View {
                        model.speechHost.downloadState != .idle || model.speechHost.hasMissingModels {
                         DesktopSpeechModelBanner(
                             speechHost: model.speechHost,
-                            onOpenSettings: { openWindow(id: MoMoAgentMacApp.settingsID) },
+                            onOpenSettings: {
+                                model.managingSpeech = true
+                                openWindow(id: MoMoAgentMacApp.settingsID)
+                            },
                             onDismiss: { speechBannerDismissed = true }
                         )
                     }
@@ -120,7 +144,7 @@ struct DesktopRoot: View {
                                 DesktopChat(
                                     model: model,
                                     isActive: active,
-                                    composerFocusToken: composerFocusToken,
+                                    composerFocusToken: model.composerFocusToken,
                                     noteID: $chatNoteID,
                                     openNotebook: { id in notebookTarget = id; model.selection = "memory" },
                                     onOpenSettings: { openWindow(id: MoMoAgentMacApp.settingsID) },
@@ -165,13 +189,7 @@ struct DesktopRoot: View {
                                         }
                                     },
                                     onDispatchTodo: { todo in
-                                        guard let store = model.taskStore else { return }
-                                        store.setDraft(TodayTodoPromptBuilder.draft(for: todo))
-                                        model.selection = "chat"
-                                        Task { @MainActor in
-                                            try? await Task.sleep(for: .milliseconds(60))
-                                            composerFocusToken &+= 1
-                                        }
+                                        model.dispatchTodoToChat(todo)
                                     },
                                     onOpenMemoryURL: { url in
                                         if let matched = DreamMemoryLinkResolver.resolve(url: url, in: model.vaultSnapshot.activeMemories) {
@@ -283,6 +301,15 @@ struct DesktopRoot: View {
             ),
             presenting: model.taskStore?.activeProviderNotice
         ) { notice in
+            if let provider = model.subscriptionReloginTarget(for: notice) {
+                Button("重新登录") {
+                    model.taskStore?.dismissProviderNotice(notice.id)
+                    model.modelProvider = provider
+                    model.managingModel = true
+                    model.pendingModelRelogin = true
+                    openWindow(id: MoMoAgentMacApp.settingsID)
+                }
+            }
             Button("更换模型服务") {
                 model.taskStore?.dismissProviderNotice(notice.id)
                 model.managingModel = true
@@ -293,6 +320,19 @@ struct DesktopRoot: View {
             }
         } message: { notice in
             Text(verbatim: notice.message)
+        }
+        .task(id: model.isPrepared && model.busy == nil) {
+            guard model.isPrepared && model.busy == nil else { return }
+            while !Task.isCancelled {
+                await model.refreshModelQuota(force: false)
+                do { try await Task.sleep(for: .seconds(300)) } catch { break }
+            }
+        }
+        .onChange(of: model.status?.agentOnline) { oldValue, newValue in
+            if newValue == true, oldValue != true, model.isPrepared, model.busy == nil,
+               model.modelQuota == nil || model.modelQuotaError != nil {
+                Task { await model.refreshModelQuota(force: false) }
+            }
         }
     }
 }
@@ -542,12 +582,27 @@ private struct DesktopSidebarRail: View {
     let busy: Bool
     let memoryCount: Int
     let updater: DesktopUpdater
+    let isPrepared: Bool
+    let modelQuota: ModelQuotaSnapshot?
+    let loadingModelQuota: Bool
+    let modelQuotaError: String?
     let onSelect: (String) -> Void
+    let onOpenQuotaPopover: () -> Void
+    let onRefreshQuota: () -> Void
+    let onOpenModelSettings: () -> Void
     let onOpenSettings: () -> Void
     @State private var commandHeld = false
     @State private var flagsMonitor: Any?
     @Namespace private var activeTileNamespace
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
+
+    private var shouldShowQuotaButton: Bool {
+        guard isPrepared else { return false }
+        if let snapshot = modelQuota {
+            return snapshot.supported
+        }
+        return loadingModelQuota || modelQuotaError != nil
+    }
 
     private var brandHelpText: String {
         if busy { return "MoMo 正在处理任务…" }
@@ -656,6 +711,18 @@ private struct DesktopSidebarRail: View {
                 ) {
                     updater.expandFloatingCard()
                 }
+                .padding(.bottom, 4)
+            }
+
+            if shouldShowQuotaButton {
+                DesktopSidebarQuotaButton(
+                    snapshot: modelQuota,
+                    loading: loadingModelQuota,
+                    errorMessage: modelQuotaError,
+                    onOpenPopover: onOpenQuotaPopover,
+                    onRefresh: onRefreshQuota,
+                    onOpenModelSettings: onOpenModelSettings
+                )
                 .padding(.bottom, 4)
             }
 
@@ -1085,6 +1152,262 @@ private struct DesktopSidebarRailItem: View {
     }
 }
 
+/// Compact bottom-rail quota ring surfacing the active model provider's quota/balance with a detail popover.
+private struct DesktopSidebarQuotaButton: View {
+    let snapshot: ModelQuotaSnapshot?
+    let loading: Bool
+    let errorMessage: String?
+    let onOpenPopover: () -> Void
+    let onRefresh: () -> Void
+    let onOpenModelSettings: () -> Void
+    @State private var hovered = false
+    @State private var showingPopover = false
+    @State private var pulsing = false
+    @AppStorage(ModelQuotaDisplayMode.storageKey) private var displayModeRaw = ModelQuotaDisplayMode.used.rawValue
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reducedMotion
+    @Environment(\.scenePhase) private var scenePhase
+
+    init(
+        snapshot: ModelQuotaSnapshot?,
+        loading: Bool,
+        errorMessage: String?,
+        onOpenPopover: @escaping () -> Void,
+        onRefresh: @escaping () -> Void,
+        onOpenModelSettings: @escaping () -> Void
+    ) {
+        self.snapshot = snapshot
+        self.loading = loading
+        self.errorMessage = errorMessage
+        self.onOpenPopover = onOpenPopover
+        self.onRefresh = onRefresh
+        self.onOpenModelSettings = onOpenModelSettings
+    }
+
+    private var displayMode: ModelQuotaDisplayMode {
+        ModelQuotaDisplayMode(rawValue: displayModeRaw) ?? .used
+    }
+
+    private var isInitialLoading: Bool {
+        loading && snapshot == nil
+    }
+
+    private var shouldPulse: Bool {
+        isInitialLoading && !reducedMotion && scenePhase == .active
+    }
+
+    private var primaryBucket: ModelQuotaBucket? {
+        snapshot?.primaryBucket
+    }
+
+    private var maxUsedPercent: Int {
+        snapshot?.maxUsedPercent ?? 0
+    }
+
+    private var isExhausted: Bool {
+        snapshot?.exhausted == true
+    }
+
+    private var isAlertState: Bool {
+        guard snapshot != nil else { return false }
+        return isExhausted || maxUsedPercent >= 80
+    }
+
+    private var ringColor: Color {
+        ModelQuotaStyle.ringColor(
+            maxUsedPercent: maxUsedPercent,
+            exhausted: isExhausted,
+            colorScheme: colorScheme
+        )
+    }
+
+    private var ringFraction: Double {
+        guard let bucket = primaryBucket else { return 0 }
+        let value = bucket.displayedPercent(showingRemaining: displayMode.showingRemaining)
+        guard value > 0 else { return 0 }
+        return max(0.05, min(1.0, Double(value) / 100.0))
+    }
+
+    private var captionText: String {
+        if isInitialLoading { return "额度" }
+        if errorMessage != nil && snapshot == nil { return "额度" }
+        if let bucket = primaryBucket {
+            let value = bucket.displayedPercent(showingRemaining: displayMode.showingRemaining)
+            return "\(value)%"
+        }
+        if let snapshot, !snapshot.balanceText.isEmpty {
+            return snapshot.compactBalanceLabel ?? (snapshot.exhausted ? "耗尽" : "余额")
+        }
+        return "额度"
+    }
+
+    private var hasNumericCaption: Bool {
+        primaryBucket != nil || snapshot?.compactBalanceLabel != nil
+    }
+
+    private var captionColor: Color {
+        if isAlertState { return ringColor }
+        if showingPopover || hovered { return MoMoPalette.ink.opacity(0.86) }
+        return MoMoPalette.muted.opacity(0.88)
+    }
+
+    private var activeTileFill: Color {
+        colorScheme == .dark
+            ? Color(.sRGB, red: 38.0 / 255, green: 38.0 / 255, blue: 43.0 / 255, opacity: 1.0)
+            : Color(.sRGB, red: 1.0, green: 1.0, blue: 1.0, opacity: 1.0)
+    }
+
+    private var activeTileRim: Color {
+        colorScheme == .dark
+            ? Color.white.opacity(0.13)
+            : Color.black.opacity(0.07)
+    }
+
+    private var helpText: String {
+        if isInitialLoading {
+            return String(localized: "正在获取模型额度…")
+        }
+        if let snapshot {
+            let provider = snapshot.displayProviderLabel.isEmpty ? String(localized: "模型额度") : snapshot.displayProviderLabel
+            if !snapshot.buckets.isEmpty {
+                let prefix = displayMode.showingRemaining ? "剩余" : "已用"
+                let parts = snapshot.buckets.prefix(3).map { bucket in
+                    let label = bucket.name.isEmpty ? bucket.window : bucket.name
+                    let pct = bucket.displayedPercent(showingRemaining: displayMode.showingRemaining)
+                    return "\(label) \(prefix) \(pct)%"
+                }
+                return "\(provider) · \(parts.joined(separator: " · "))"
+            }
+            if !snapshot.balanceText.isEmpty {
+                return "\(provider) · \(snapshot.balanceText)"
+            }
+            if !snapshot.summary.isEmpty {
+                return "\(provider) · \(snapshot.summary)"
+            }
+            return "\(provider) 额度详情"
+        }
+        if let errorMessage, !errorMessage.isEmpty {
+            return errorMessage
+        }
+        return String(localized: "模型额度与用量")
+    }
+
+    private func syncPulse() {
+        if shouldPulse {
+            withAnimation(.easeInOut(duration: 1.05).repeatForever(autoreverses: true)) {
+                pulsing = true
+            }
+        } else {
+            withAnimation(nil) {
+                pulsing = false
+            }
+        }
+    }
+
+    var body: some View {
+        let tileShape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+        let trackColor = MoMoPalette.ink.opacity(colorScheme == .dark ? 0.14 : 0.10)
+
+        Button {
+            showingPopover.toggle()
+        } label: {
+            VStack(spacing: 3.5) {
+                ZStack {
+                    if showingPopover {
+                        tileShape
+                            .fill(activeTileFill)
+                            .shadow(
+                                color: colorScheme == .dark ? Color.black.opacity(0.36) : Color.black.opacity(0.065),
+                                radius: colorScheme == .dark ? 6 : 4,
+                                x: 0,
+                                y: colorScheme == .dark ? 2 : 1.5
+                            )
+                            .overlay {
+                                tileShape.strokeBorder(activeTileRim, lineWidth: 0.5)
+                            }
+                    } else if hovered {
+                        tileShape.fill(MoMoPalette.hoverFill)
+                    }
+
+                    ZStack {
+                        Circle()
+                            .stroke(trackColor, lineWidth: 2.3)
+
+                        if isInitialLoading {
+                            Circle()
+                                .stroke(MoMoPalette.ink.opacity(pulsing ? 0.30 : 0.10), lineWidth: 2.3)
+                        } else if errorMessage != nil && snapshot == nil {
+                            Image(systemName: "exclamationmark")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(MoMoPalette.muted)
+                        } else if primaryBucket != nil {
+                            if ringFraction > 0 {
+                                Circle()
+                                    .trim(from: 0, to: ringFraction)
+                                    .stroke(
+                                        ringColor,
+                                        style: StrokeStyle(lineWidth: 2.3, lineCap: .round)
+                                    )
+                                    .rotationEffect(.degrees(-90))
+                                    .animation(reducedMotion ? nil : .easeOut(duration: 0.25), value: ringFraction)
+                            }
+                        } else if let snapshot, !snapshot.balanceText.isEmpty {
+                            Circle()
+                                .stroke(ringColor, lineWidth: 2.3)
+                            Circle()
+                                .fill(ringColor)
+                                .frame(width: 4, height: 4)
+                        }
+                    }
+                    .frame(width: 20, height: 20)
+                    .accessibilityHidden(true)
+                }
+                .frame(width: 42, height: 34)
+
+                Text(verbatim: captionText)
+                    .font(.system(
+                        size: 10.5,
+                        weight: (isAlertState || showingPopover) ? .semibold : (hasNumericCaption ? .medium : .regular)
+                    ))
+                    .tracking(-0.08)
+                    .monospacedDigit()
+                    .foregroundStyle(captionColor)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                    .frame(height: 13)
+            }
+            .frame(width: 58)
+            .padding(.vertical, 2)
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(MoMoPressableButtonStyle(scale: 0.95))
+        .onHover { hovered = $0 }
+        .onAppear { syncPulse() }
+        .onDisappear { pulsing = false }
+        .onChange(of: shouldPulse) { _, _ in syncPulse() }
+        .help(helpText)
+        .accessibilityLabel(helpText)
+        .accessibilityIdentifier("desktop.sidebar.quota")
+        .popover(isPresented: $showingPopover, arrowEdge: .trailing) {
+            ModelQuotaPopoverContent(
+                snapshot: snapshot,
+                loading: loading,
+                errorMessage: errorMessage,
+                onRefresh: onRefresh,
+                onOpenModelSettings: {
+                    showingPopover = false
+                    onOpenModelSettings()
+                }
+            )
+        }
+        .onChange(of: showingPopover) { _, isOpen in
+            if isOpen {
+                onOpenPopover()
+            }
+        }
+    }
+}
+
 /// Quiet bottom rail utility action (Settings) matching the narrow rail's optical proportions.
 private struct DesktopSidebarRailUtilityButton: View {
     let title: String
@@ -1162,6 +1485,7 @@ struct DesktopDevices: View {
     }
 
     @Bindable var model: DesktopModel
+    let permissions: DesktopPermissionsController
     @State private var revoking: AccessStatus.Device?
     @State private var showingPairing = false
     @Binding var showingMethod: Bool
@@ -1186,6 +1510,7 @@ struct DesktopDevices: View {
                     devices
                     network
                 }
+                macPermissionsSection
                 if let busy = model.busy { ProgressView(busy).controlSize(.small) }
                 if let failure = model.failure {
                     Text(failure).font(.callout).foregroundStyle(MoMoPalette.failure).textSelection(.enabled)
@@ -1215,7 +1540,7 @@ struct DesktopDevices: View {
                     .font(.system(size: 14, weight: .semibold))
                     .frame(width: RowLayout.symbolColumn)
                     .accessibilityHidden(true)
-                Text("配对手机").fontWeight(.medium)
+                Text("配对新手机").fontWeight(.medium)
                 Spacer(minLength: 0)
             }
             .foregroundStyle(Color.accentColor)
@@ -1237,7 +1562,7 @@ struct DesktopDevices: View {
                         Text(verbatim: device.name).font(.body.weight(.medium))
                         if let seen = device.lastSeen, seen > 0 {
                             HStack(spacing: 4) {
-                                Text("上次联系")
+                                Text("上次连接")
                                 Text(Date(timeIntervalSince1970: seen), format: .relative(presentation: .named))
                             }
                             .font(.caption).foregroundStyle(.secondary)
@@ -1260,7 +1585,7 @@ struct DesktopDevices: View {
             }
             pairPhone
         } header: {
-            Text(paired.isEmpty ? "尚未配对手机" : "已配对设备")
+            Text(paired.isEmpty ? "尚未配对手机" : "已配对手机")
         }
     }
 
@@ -1278,24 +1603,28 @@ struct DesktopDevices: View {
                 DesktopBackupRelay(model: model)
             }.padding(.top, 12).padding(.leading, 5)
         } label: {
-            Text("连接详情")
+            Text("网络代理与备用中继")
         }
         .accessibilityIdentifier("desktop.connectionDetails")
     }
 
     private var network: some View {
-        Section("这台 Mac") {
-            LabeledContent {
-                HStack(spacing: 8) {
-                    Text(tunnelLabel).foregroundStyle(.secondary)
-                    Toggle("远程访问", isOn: Binding(get: { model.status?.tunnel.state != "stopped" }, set: { enabled in
-                        Task { await model.control(enabled ? "tunnel/start" : "tunnel/stop") }
-                    }))
-                    .labelsHidden().toggleStyle(.switch)
-                    .accessibilityHint(tunnelLabel)
-                    .disabled(model.busy != nil).accessibilityIdentifier("desktop.remoteAccess")
+        Section("远程连接") {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("允许手机远程访问").font(.system(size: 14))
+                    Text("开启后，外出时也可通过手机与这台 Mac 上的 MoMo 对话并同步录音。")
+                        .font(.system(size: 12)).foregroundStyle(.secondary)
                 }
-            } label: { Text("远程访问") }
+                Spacer(minLength: 16)
+                Text(tunnelLabel).font(.system(size: 12.5)).foregroundStyle(.secondary)
+                Toggle("允许手机远程访问", isOn: Binding(get: { model.status?.tunnel.state != "stopped" }, set: { enabled in
+                    Task { await model.control(enabled ? "tunnel/start" : "tunnel/stop") }
+                }))
+                .labelsHidden().toggleStyle(.switch).controlSize(.small)
+                .accessibilityHint(tunnelLabel)
+                .disabled(model.busy != nil).accessibilityIdentifier("desktop.remoteAccess")
+            }
             Button { showingMethod = true } label: {
                 HStack {
                     Text("连接方式")
@@ -1307,6 +1636,41 @@ struct DesktopDevices: View {
             connectionDetails
             if let error = model.status?.tunnel.error {
                 Text(error).font(.system(size: 12)).foregroundStyle(MoMoPalette.failure).textSelection(.enabled)
+            }
+        }
+    }
+
+    private var macPermissionsSection: some View {
+        Section("Mac 辅助与屏幕权限") {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("屏幕录制与辅助功能").font(.system(size: 14))
+                    Text("在系统设置「隐私与安全性」开启后，MoMo 与配对手机可查看并操作电脑。")
+                        .font(.system(size: 12)).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 16)
+                Button("管理") { permissions.present() }
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("settings.permissions")
+            }
+            if model.desktopHost?.humanHasControl == true {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("你已暂时接管当前自动化操作").font(.system(size: 14))
+                        Text("需要让 MoMo 继续执行桌面操作时，可点击交还。")
+                            .font(.system(size: 12)).foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 16)
+                    Button("交还给 MoMo") {
+                        do { try model.desktopHost?.returnControl() }
+                        catch { model.desktopFailure = error.localizedDescription }
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("settings.returnControl")
+                }
+            }
+            if let error = model.desktopFailure {
+                Text(error).font(.system(size: 12)).foregroundStyle(MoMoPalette.failure)
             }
         }
     }
@@ -1626,7 +1990,13 @@ struct DesktopChat: View {
                             Rectangle().fill(MoMoPalette.borderSubtle).frame(height: 0.5)
                         }
 
-                        AgentActiveTasksSheet(store: model.taskStore, isPopover: true)
+                        AgentActiveTasksSheet(
+                            store: model.taskStore,
+                            isPopover: true,
+                            onPrefillChat: { prompt in
+                                model.taskStore?.prefillDraftAndFocus(prompt)
+                            }
+                        )
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                 }
@@ -1639,7 +2009,10 @@ struct DesktopChat: View {
                 await model.loadContextIfStale(maxAge: 15)
             }
         }
-        .clientAttachmentPreviewPresenter($previewAttachment)
+        .clientAttachmentPreviewPresenter($previewAttachment) { item in
+            guard let store = model.taskStore else { return item }
+            return try await store.resolveAttachment(item)
+        }
         .animation(reduced ? nil : .spring(response: 0.5, dampingFraction: 0.86), value: model.taskStore?.isEmpty)
     }
 }
@@ -1829,6 +2202,15 @@ private struct DesktopChatTranscriptStage: View {
                     onError(error.localizedDescription)
                 }
             },
+            onMessageFeedback: { messageID, reaction in
+                Task { await store.setMessageFeedback(messageID: messageID, reaction: reaction) }
+            },
+            onChoiceDecision: { decision in
+                if decision.disposition == "proceed" {
+                    composerScroll.requestLatest()
+                }
+                Task { _ = await store.respondToChoice(decision) }
+            },
             onLoadOlder: {
                 Task { await store.loadOlderPage() }
             }
@@ -1952,7 +2334,7 @@ private struct DesktopChatModeCapsule: View {
                 .contentShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
         }
         .buttonStyle(.plain)
-        .help(mode == .creator ? "切换至深度创作模式" : "切换至日常对话模式")
+        .help(mode == .creator ? "切换至扩展创作模式" : "切换至日常对话模式")
     }
 }
 
@@ -1970,7 +2352,7 @@ private struct DesktopComposerHost: View {
             inputID: "desktop.message",
             sendID: "desktop.send",
             prompt: String(localized: "发消息给 MoMo"),
-            focusRequestToken: focusRequestToken,
+            focusRequestToken: focusRequestToken &+ store.composerFocusRevision,
             onPreviewAttachment: onPreviewAttachment,
             onError: onError
         ) {
@@ -2043,28 +2425,39 @@ private struct RecordingScreeningSettings: View {
     private var valid: Bool { draft.isEmpty || (value ?? 0) > 0 }
 
     var body: some View {
-        Toggle("录音初筛", isOn: Binding(
+        Toggle(isOn: Binding(
             get: { limit != 0 },
             set: { save($0 ? nil : 0) }
-        ))
+        )) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("自动筛选新录音").font(.system(size: 14))
+                Text("新录音转录后自动提取待办与重点，有价值的内容再交给 MoMo 深入处理。")
+                    .font(.system(size: 12)).foregroundStyle(.secondary)
+            }
+        }
+        .toggleStyle(.switch)
+        .controlSize(.small)
         .onChange(of: limit, initial: true) { _, current in
             draft = current.flatMap { $0 > 0 ? String($0) : nil } ?? ""
         }
         if limit != 0 {
-            HStack {
-                Text("每 24 小时初筛用量上限")
-                Spacer()
-                TextField("不限", text: $draft)
-                    .frame(width: 110)
-                    .multilineTextAlignment(.trailing)
-                    .accessibilityIdentifier("settings.recordingTokenLimit")
-                    .onSubmit { if valid { save(value) } }
-                Text("Token")
-                Button("保存") { save(value) }
-                    .disabled(!valid || value == limit)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("每 24 小时筛选上限").font(.system(size: 14))
+                    Spacer()
+                    TextField("不限", text: $draft)
+                        .frame(width: 110)
+                        .multilineTextAlignment(.trailing)
+                        .accessibilityIdentifier("settings.recordingTokenLimit")
+                        .onSubmit { if valid { save(value) } }
+                    Text("Token").font(.system(size: 12.5)).foregroundStyle(.secondary)
+                    Button("保存") { save(value) }
+                        .buttonStyle(.bordered)
+                        .disabled(!valid || value == limit)
+                }
+                Text(valid ? "留空即不限；设限后超出额度会暂停当日自动筛选，可能延迟提醒。" : "请输入正整数，或留空取消上限。")
+                    .font(.system(size: 12)).foregroundStyle(.secondary)
             }
-            Text(valid ? "留空即可取消上限。手动设限后，剩余额度不足时将暂停初筛，可能延迟或错过提醒。转交主助手后的用量另计。" : "请输入正整数，或留空取消上限。")
-                .font(.caption).foregroundStyle(.secondary)
         }
     }
 
@@ -2078,18 +2471,40 @@ private struct RecordingScreeningSettings: View {
 }
 
 struct DesktopSettings: View {
+    private enum PageGroup: String, CaseIterable, Identifiable {
+        case personal = "个人"
+        case voiceAndSources = "语音与来源"
+        case devicesAndSystem = "设备与系统"
+        var id: Self { self }
+
+        var pages: [Page] {
+            switch self {
+            case .personal: [.general, .proactive, .model]
+            case .voiceAndSources: [.speech, .connectors]
+            case .devicesAndSystem: [.devices, .advanced]
+            }
+        }
+    }
+
     private enum Page: String, CaseIterable, Identifiable {
-        case general = "通用", model = "模型", speech = "声纹与转录", pairing = "设备", connectors = "连接器", controls = "电脑控制", runtime = "运行环境"
+        case general = "通用"
+        case proactive = "主动守护"
+        case model = "模型"
+        case speech = "声纹与转录"
+        case connectors = "连接器"
+        case devices = "设备与权限"
+        case advanced = "高级与诊断"
+
         var id: Self { self }
         var icon: String {
             switch self {
             case .general: "gearshape"
+            case .proactive: "bell"
             case .model: "sparkles"
             case .speech: "person.wave.2"
-            case .pairing: "iphone"
             case .connectors: "link.circle"
-            case .controls: "cursorarrow.click"
-            case .runtime: "cpu"
+            case .devices: "macbook.and.iphone"
+            case .advanced: "wrench.and.screwdriver"
             }
         }
     }
@@ -2101,7 +2516,7 @@ struct DesktopSettings: View {
         var page: Page {
             switch self {
             case .pane(let page): page
-            case .connectionMethod: .pairing
+            case .connectionMethod: .devices
             }
         }
 
@@ -2116,6 +2531,7 @@ struct DesktopSettings: View {
     @State private var search = ""
     @State private var permissions = DesktopPermissionsController()
     @State private var showingEngineTasks = false
+    @State private var showingServiceDetails = false
     @State private var showingProactivePromptEditor = false
     private var location: Location { history[index] }
     private var page: Page { location.page }
@@ -2130,12 +2546,20 @@ struct DesktopSettings: View {
     var body: some View {
         NavigationSplitView(columnVisibility: .constant(.all)) {
             List(selection: Binding(get: { page }, set: { navigate(.pane($0)) })) {
-                ForEach(matchingPages) { destination in
-                    Label(LocalizedStringKey(destination.rawValue), systemImage: destination.icon)
-                        .symbolVariant(.none)
-                        .symbolRenderingMode(.monochrome)
-                    .tag(destination)
-                    .accessibilityIdentifier("settings." + destination.rawValue)
+                let matched = Set(matchingPages)
+                ForEach(PageGroup.allCases) { group in
+                    let groupPages = group.pages.filter { matched.contains($0) }
+                    if !groupPages.isEmpty {
+                        Section(LocalizedStringKey(group.rawValue)) {
+                            ForEach(groupPages) { destination in
+                                Label(LocalizedStringKey(destination.rawValue), systemImage: destination.icon)
+                                    .symbolVariant(.none)
+                                    .symbolRenderingMode(.monochrome)
+                                    .tag(destination)
+                                    .accessibilityIdentifier("settings." + destination.rawValue)
+                            }
+                        }
+                    }
                 }
                 if matchingPages.isEmpty {
                     Text("没有匹配的设置").font(.callout).foregroundStyle(.secondary)
@@ -2145,23 +2569,23 @@ struct DesktopSettings: View {
             .toolbar(removing: .sidebarToggle)
             .searchable(text: $search, placement: .sidebar, prompt: Text("搜索"))
             .onSubmit(of: .search) { if let first = matchingPages.first { navigate(.pane(first)) } }
-            .navigationSplitViewColumnWidth(min: 172, ideal: 196, max: 240)
+            .navigationSplitViewColumnWidth(min: 180, ideal: 204, max: 240)
         } detail: {
             Group {
                 switch page {
                 case .model: modelSettings
                 case .speech: DesktopVoiceprintsAndSpeechView(model: model)
-                case .pairing:
-                    DesktopDevices(model: model, showingMethod: Binding(
+                case .devices:
+                    DesktopDevices(model: model, permissions: permissions, showingMethod: Binding(
                         get: { location == .connectionMethod },
                         set: { show in
                             if show { navigate(.connectionMethod) }
-                            else if index > 0, history[index - 1] == .pane(.pairing) { index -= 1 }
-                            else { navigate(.pane(.pairing)) }
+                            else if index > 0, history[index - 1] == .pane(.devices) { index -= 1 }
+                            else { navigate(.pane(.devices)) }
                         }
                     ))
                 case .connectors: DesktopConnectorsView(model: model)
-                case .general, .controls, .runtime: preferences
+                case .general, .proactive, .advanced: preferences
                 }
             }
             .navigationTitle(location.title)
@@ -2177,21 +2601,29 @@ struct DesktopSettings: View {
             }
         }
         .navigationSplitViewStyle(.balanced)
-        .frame(minWidth: 680, idealWidth: 790, minHeight: 450, idealHeight: 540)
+        .frame(minWidth: 680, idealWidth: 820, minHeight: 450, idealHeight: 560)
         .environment(\.desktopSettingsDensity, true)
         .onAppear {
             model.loadLifePulseConfiguration()
-            if model.managingModel { open(.model); model.managingModel = false }
-            else if model.managingConnection { open(.pairing); model.managingConnection = false }
+            if model.managingModel { openModelSettingsIfRequested() }
+            else if model.managingConnection { open(.devices); model.managingConnection = false }
+            else if model.managingSpeech { open(.speech); model.managingSpeech = false }
+            else if model.managingDiagnostics { open(.advanced); model.managingDiagnostics = false }
         }
         .sheet(isPresented: $showingProactivePromptEditor) {
             DesktopProactivePromptEditorSheet(model: model)
         }
         .onChange(of: model.managingConnection) { _, show in
-            if show { open(.pairing); model.managingConnection = false }
+            if show { open(.devices); model.managingConnection = false }
         }
         .onChange(of: model.managingModel) { _, show in
-            if show { open(.model); model.managingModel = false }
+            if show { openModelSettingsIfRequested() }
+        }
+        .onChange(of: model.managingSpeech) { _, show in
+            if show { open(.speech); model.managingSpeech = false }
+        }
+        .onChange(of: model.managingDiagnostics) { _, show in
+            if show { open(.advanced); model.managingDiagnostics = false }
         }
     }
 
@@ -2200,19 +2632,35 @@ struct DesktopSettings: View {
         navigate(.pane(page))
     }
 
+    private func openModelSettingsIfRequested() {
+        open(.model)
+        model.managingModel = false
+        if model.pendingModelRelogin {
+            model.pendingModelRelogin = false
+            model.beginModelLogin(force: true, applyAfterLogin: !model.modelName.isEmpty)
+        }
+    }
+
     private var matchingPages: [Page] {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return Page.allCases }
         return Page.allCases.filter { destination in
             let terms: [String]
             switch destination {
-            case .general: terms = [String(localized: "通用"), String(localized: "应用更新"), String(localized: "自动更新"), String(localized: "检查更新"), String(localized: "更新方式"), String(localized: "版本"), "Updates", String(localized: "主动守护"), String(localized: "巡检频率"), String(localized: "勿扰时段"), String(localized: "守护规则"), "Life Pulse", String(localized: "提示词"), String(localized: "时间线"), String(localized: "凌晨记录默认折叠至"), String(localized: "生活插画")]
-            case .controls: terms = [String(localized: "电脑控制"), String(localized: "屏幕与控制权限"), String(localized: "连接与权限")]
-            case .runtime: terms = [String(localized: "运行环境"), String(localized: "智能体引擎"), String(localized: "结果文件夹"), "DeepSeek Harness", "SuperAgent", "Antigravity", "ACP", "Proactive"]
-            case .model: terms = [String(localized: "模型"), String(localized: "聊天模式"), String(localized: "创作"), "Creator", "API", "Codex", "Claude", "Antigravity", "Gemini", "agy"]
-            case .speech: terms = [String(localized: "声纹与转录"), String(localized: "声纹"), String(localized: "转录"), String(localized: "说话人"), "MOSS", "ReDimNet2", "Core ML", String(localized: "热词")]
-            case .pairing: terms = [String(localized: "设备"), String(localized: "配对手机"), String(localized: "网络代理"), "Tailscale", String(localized: "远程访问")]
-            case .connectors: terms = [String(localized: "连接器"), String(localized: "飞书"), "Feishu", "Lark", String(localized: "邮件"), "Email", "Composio", "Outlook", "Gmail", "OAuth"]
+            case .general:
+                terms = [String(localized: "通用"), String(localized: "时间线"), String(localized: "新的一天起始时间"), String(localized: "凌晨记录默认折叠至"), String(localized: "生活插画"), String(localized: "应用更新"), String(localized: "自动更新"), String(localized: "检查更新"), String(localized: "版本"), "Updates"]
+            case .proactive:
+                terms = [String(localized: "主动守护"), String(localized: "主动检查间隔"), String(localized: "巡检频率"), String(localized: "触发频率"), String(localized: "勿扰时段"), String(localized: "守护偏好"), String(localized: "守护规则"), String(localized: "提示词"), String(localized: "录音自动整理"), String(localized: "录音初筛"), "Life Pulse", "Proactive", "Token"]
+            case .model:
+                terms = [String(localized: "模型"), String(localized: "额度"), String(localized: "用量"), String(localized: "配额"), "Quota", "Usage", String(localized: "对话方式"), String(localized: "日常对话"), String(localized: "扩展创作"), String(localized: "聊天模式"), String(localized: "创作"), "Creator", "API", "Codex", "Claude", "Antigravity", "Gemini", "agy", "MiniMax", "DeepSeek", "Kimi", "GLM", String(localized: "智谱")]
+            case .speech:
+                terms = [String(localized: "声纹与转录"), String(localized: "声纹"), String(localized: "转录"), String(localized: "人物声纹"), String(localized: "说话人"), "MOSS", "ReDimNet2", "Core ML", String(localized: "热词"), String(localized: "人声判定阈值"), String(localized: "语音灵敏度")]
+            case .connectors:
+                terms = [String(localized: "连接器"), String(localized: "飞书"), "Feishu", "Lark", String(localized: "邮箱"), String(localized: "邮件"), "Email", "Composio", "Outlook", "Gmail", "OAuth"]
+            case .devices:
+                terms = [String(localized: "设备与权限"), String(localized: "设备"), String(localized: "配对手机"), String(localized: "网络代理"), "Tailscale", String(localized: "远程访问"), String(localized: "电脑控制"), String(localized: "屏幕录制与辅助功能"), String(localized: "权限")]
+            case .advanced:
+                terms = [String(localized: "高级与诊断"), String(localized: "运行环境"), String(localized: "智能体引擎"), String(localized: "本地数据文件夹"), String(localized: "结果文件夹"), String(localized: "问题诊断"), String(localized: "诊断日志"), String(localized: "上传日志"), String(localized: "导出日志"), "Diagnostics", "Logs", "DeepSeek Harness", "SuperAgent", "Antigravity", "ACP"]
             }
             return terms.contains { $0.localizedStandardContains(query) }
         }
@@ -2222,9 +2670,9 @@ struct DesktopSettings: View {
         Form {
             if let notice = model.taskStore?.providerNotice {
                 HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: "info.circle.fill")
+                    Image(systemName: notice.isAuthIssue ? "exclamationmark.triangle.fill" : "info.circle.fill")
                         .font(.system(size: 15))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(notice.isAuthIssue ? MoMoPalette.failure : .secondary)
                         .padding(.top, 1)
                         .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 4) {
@@ -2235,46 +2683,65 @@ struct DesktopSettings: View {
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    Spacer(minLength: 0)
+                    Spacer(minLength: 8)
+                    if let provider = model.subscriptionReloginTarget(for: notice),
+                       model.modelLogin == nil {
+                        Button("重新登录") {
+                            model.modelProvider = provider
+                            model.beginModelLogin(force: true, applyAfterLogin: !model.modelName.isEmpty)
+                        }
+                        .buttonStyle(DesktopSetupButton(minimumHeight: 28, fontSize: 12))
+                        .disabled(model.busy != nil)
+                        .accessibilityIdentifier("settings.providerNotice.relogin")
+                    }
                 }
                 .accessibilityIdentifier("settings.providerNotice")
             }
-            if let store = model.taskStore {
-                ChatModeSettings(store: store)
+            if model.isPrepared && model.activeModel != nil {
+                Section("额度与用量") {
+                    ModelQuotaCardView(
+                        snapshot: model.modelQuota,
+                        loading: model.loadingModelQuota,
+                        errorMessage: model.modelQuotaError,
+                        onRefresh: { Task { await model.refreshModelQuota(force: true) } }
+                    )
+                    .padding(.vertical, 2)
+                }
             }
-            Section("接入方式") {
+            Section("模型服务") {
                 ModelConnectionFields(model: model)
+                if model.status?.agentOnline == true {
+                    Text("更换服务或模型并保存后，对话服务会自动重启生效，无需手动停止。")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
             }
-            if model.status?.agentOnline == true {
-                HStack {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("MoMo 正在运行").font(.system(size: 14))
-                        Text("可直接点击「更换接入服务」切换供应商或模型，保存时将自动重启生效").font(.system(size: 12)).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button("停止运行") { model.stopAgent() }
-                        .buttonStyle(.bordered)
-                        .disabled(!model.ownsAgent).accessibilityIdentifier("settings.stopAgent")
+            if let store = model.taskStore {
+                Section("对话方式") {
+                    ChatModeSettings(store: store)
                 }
             }
             if let busy = model.busy { ProgressView(busy).controlSize(.small) }
             if let failure = model.failure { Text(failure).font(.callout).foregroundStyle(MoMoPalette.failure).textSelection(.enabled) }
         }
         .formStyle(.grouped)
+        .task(id: model.activeModel) {
+            await model.refreshModelQuota()
+        }
     }
 
     private var preferences: some View {
         Form {
             switch page {
-            case .general: dailyPreferences
-            case .controls: controlPreferences
-            case .runtime: runtimePreferences
-            case .model, .pairing, .connectors, .speech: EmptyView()
+            case .general: generalPreferences
+            case .proactive: proactivePreferences
+            case .advanced: advancedPreferences
+            case .model, .devices, .connectors, .speech: EmptyView()
             }
         }
         .formStyle(.grouped)
-        .task(id: page == .runtime) {
-            guard page == .runtime else { return }
+        .task(id: page == .proactive || page == .advanced) {
+            guard page == .proactive || page == .advanced else { return }
             while !Task.isCancelled {
                 if model.status?.agentOnline == true {
                     await model.refreshProactiveSnapshot()
@@ -2284,22 +2751,57 @@ struct DesktopSettings: View {
         }
     }
 
-    @ViewBuilder private var dailyPreferences: some View {
-        Section("主动守护") {
-            if let error = model.lifePulseSaveError {
-                Text(error).foregroundStyle(.red)
-            }
-            if model.modelProvider != .agy {
-                RecordingScreeningSettings(model: model)
-            }
+    @ViewBuilder private var generalPreferences: some View {
+        Section("时间线与插画") {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("触发频率").font(.system(size: 14))
-                    Text("定时检查日程、录音和飞书的间隔。新录音的初筛单独运行。")
+                    Text("新的一天起始时间").font(.system(size: 14))
+                    Text("该时间点前的凌晨记录默认折叠，仅影响显示，不改变录音日期。默认 08:00。")
                         .font(.system(size: 12)).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 16)
-                Picker("触发频率", selection: Binding(
+                if model.dayStartHour != TranscriptReadingBoundary.defaultHour {
+                    Button("恢复默认") { model.selectDayStartHour(TranscriptReadingBoundary.defaultHour) }
+                        .buttonStyle(.bordered)
+                        .accessibilityIdentifier("settings.dayStartHour.reset")
+                }
+                Picker("新的一天起始时间", selection: Binding(
+                    get: { model.dayStartHour },
+                    set: { model.selectDayStartHour($0) }
+                )) {
+                    ForEach(Array(TranscriptReadingBoundary.hourRange), id: \.self) { hour in
+                        Text(TranscriptReadingBoundary.label(for: hour)).tag(hour)
+                    }
+                }
+                .labelsHidden()
+                .fixedSize()
+                .accessibilityIdentifier("settings.dayStartHour")
+            }
+
+            VStack(alignment: .leading, spacing: 7) {
+                LifeIllustrationSettingsControls(store: model.lifeIllustrations)
+            }
+            .toggleStyle(.switch).controlSize(.small)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        DesktopUpdateSettingsSection(updater: model.updater) {
+            model.prepareForUpdateRestart()
+        }
+    }
+
+    @ViewBuilder private var proactivePreferences: some View {
+        Section("巡检与提醒") {
+            if let error = model.lifePulseSaveError {
+                Text(error).foregroundStyle(MoMoPalette.failure)
+            }
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("主动检查间隔").font(.system(size: 14))
+                    Text("定期梳理日程、邮件与飞书动态，有需要关注的事项时主动提醒。")
+                        .font(.system(size: 12)).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 16)
+                Picker("主动检查间隔", selection: Binding(
                     get: { model.lifePulseConfig.intervalMinutes },
                     set: { mins in
                         var next = model.lifePulseConfig
@@ -2329,7 +2831,7 @@ struct DesktopSettings: View {
             )) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("勿扰时段").font(.system(size: 14))
-                    Text("该时段内默认静默，除非临近日程、运动或刚醒来。")
+                    Text("此时段内暂不主动打扰；临近重要日程等紧急事项仍会提醒。")
                         .font(.system(size: 12)).foregroundStyle(.secondary)
                 }
             }
@@ -2385,147 +2887,146 @@ struct DesktopSettings: View {
 
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("守护规则（Markdown）").font(.system(size: 14))
-                    Text("以 PROACTIVE_PREFERENCES.md 存储，你和 MoMo 都可直接编辑。")
+                    Text("守护偏好").font(.system(size: 14))
+                    Text("告诉 MoMo 哪些事值得主动提醒、哪些无需打扰；你在聊天里提的要求也会同步保存。")
                         .font(.system(size: 12)).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 16)
-                Button("编辑规则") { showingProactivePromptEditor = true }
+                Button("编辑偏好") { showingProactivePromptEditor = true }
                     .buttonStyle(.bordered)
                     .accessibilityIdentifier("settings.lifePulse.editPrompt")
             }
         }
 
-        Section("时间线") {
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("凌晨记录默认折叠至").font(.system(size: 14))
-                    Text("只折叠显示，不改变录音日期。默认 08:00。")
-                        .font(.system(size: 12)).foregroundStyle(.secondary)
+        Section("录音自动整理") {
+            if model.activeModelProvider == .agy {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("自动整理新录音").font(.system(size: 14))
+                        Text("当前使用 Antigravity 订阅，新录音的重点提取随主动守护自动完成，无需单独限额。")
+                            .font(.system(size: 12)).foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 16)
+                    Text("已自动启用")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(MoMoPalette.success)
                 }
-                Spacer(minLength: 16)
-                if model.dayStartHour != TranscriptReadingBoundary.defaultHour {
-                    Button("恢复默认") { model.selectDayStartHour(TranscriptReadingBoundary.defaultHour) }
-                        .buttonStyle(.bordered)
-                        .accessibilityIdentifier("settings.dayStartHour.reset")
-                }
-                Picker("凌晨记录默认折叠至", selection: Binding(
-                    get: { model.dayStartHour },
-                    set: { model.selectDayStartHour($0) }
-                )) {
-                    ForEach(Array(TranscriptReadingBoundary.hourRange), id: \.self) { hour in
-                        Text(TranscriptReadingBoundary.label(for: hour)).tag(hour)
+            } else {
+                RecordingScreeningSettings(model: model)
+                if let usage = model.proactiveSnapshot?.recordingUsage {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("近 24 小时统计").font(.system(size: 13)).foregroundStyle(.secondary)
+                            Spacer()
+                            Text("已筛选 \(usage.calls) 段 · 交给 MoMo \(usage.handoffs) 次 · \(usage.tokens) Token")
+                                .font(.system(size: 12.5).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        if usage.estimated_calls > 0 {
+                            Text("含 \(usage.estimated_calls) 次估算用量").font(.caption).foregroundStyle(.secondary)
+                        }
+                        if usage.paused {
+                            Text("自动筛选已暂停，待处理 \(usage.pending) 段").font(.caption).foregroundStyle(.secondary)
+                        }
+                        if usage.failures > 0 {
+                            Text("筛选失败 \(usage.failures) 次，请检查模型服务。").font(.caption).foregroundStyle(MoMoPalette.failure)
+                        }
                     }
                 }
-                .labelsHidden()
-                .fixedSize()
-                .accessibilityIdentifier("settings.dayStartHour")
             }
-        }
-        Section {
-            VStack(alignment: .leading, spacing: 7) {
-                LifeIllustrationSettingsControls(store: model.lifeIllustrations)
-            }
-            .toggleStyle(.switch).controlSize(.small)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        DesktopUpdateSettingsSection(updater: model.updater) {
-            model.prepareForUpdateRestart()
         }
     }
 
-    @ViewBuilder private var controlPreferences: some View {
-        Section("电脑控制") {
-            HStack {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("屏幕与控制权限").font(.system(size: 14))
-                    Text("在系统设置「隐私与安全性」开启辅助功能与屏幕录制后，MoMo 与配对手机可查看和操作电脑")
-                        .font(.system(size: 12)).foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 16)
-                Button("管理") { permissions.present() }
-                    .buttonStyle(.bordered)
-                    .accessibilityIdentifier("settings.permissions")
-            }
-            HStack {
-                Text("电脑控制权").fontWeight(.regular)
-                Spacer()
-                if model.desktopHost?.humanHasControl == true {
-                    Button("交还 MoMo") {
-                        do { try model.desktopHost?.returnControl() }
-                        catch { model.desktopFailure = error.localizedDescription }
-                    }
-                    .buttonStyle(.bordered)
-                    .accessibilityIdentifier("settings.returnControl")
-                } else {
-                    Text(model.desktopHost == nil ? "尚未连接" : "MoMo").foregroundStyle(.secondary)
-                }
-            }
-            if let error = model.desktopFailure { Text(error).font(.system(size: 12)).foregroundStyle(MoMoPalette.failure) }
-        }
-    }
-
-    @ViewBuilder private var runtimePreferences: some View {
+    @ViewBuilder private var advancedPreferences: some View {
         let activeEngineIsAgy: Bool = {
             if let runningEngine = model.proactiveSnapshot?.engine?.lowercased(), !runningEngine.isEmpty {
                 return runningEngine == "agy"
             }
-            return model.modelProvider == .agy
+            return model.activeModelProvider == .agy
         }()
-        Section("智能体引擎") {
-            HStack {
-                Text("Agent Runtime").font(.system(size: 14))
+        Section("数据与文件") {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("本地数据文件夹").font(.system(size: 14))
+                    Text("存放 MoMo 生成的文档、导出的文件与本地工作成果。")
+                        .font(.system(size: 12)).foregroundStyle(.secondary)
+                }
                 Spacer(minLength: 16)
-                Text(activeEngineIsAgy ? "Antigravity ACP" : "DeepSeek Harness").foregroundStyle(.secondary)
+                Button("打开") { model.showFiles() }
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("settings.openResults")
             }
-            if let snap = model.proactiveSnapshot {
-                if let usage = snap.recordingUsage {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("录音初筛 · 近 24 小时")
-                        Text("\(usage.tokens) Token · \(usage.calls) 次初筛 · 转交主助手 \(usage.handoffs) 次")
-                        if let limit = usage.limit, limit > 0 { Text("初筛上限 \(limit) Token") }
-                        if usage.estimated_calls > 0 { Text("含 \(usage.estimated_calls) 次估算用量") }
-                        if usage.paused { Text("初筛已暂停，待处理 \(usage.pending) 段") }
-                        if usage.failures > 0 { Text("初筛失败 \(usage.failures) 次，请检查模型服务。") }
-                    }.font(.callout)
-                }
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("引擎状态").font(.system(size: 14))
-                        Text(snap.dshReady
-                             ? String(localized: "已就绪 · 进行中 \(snap.activeTickets) · 已分析 \(snap.totalDecisions)")
-                             : (activeEngineIsAgy
-                                ? String(localized: "正在启动 Antigravity ACP…")
-                                : String(localized: "正在启动 DeepSeek SuperAgent…")))
-                            .font(.system(size: 12)).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button("查看任务") { showingEngineTasks.toggle() }
-                        .buttonStyle(.bordered)
-                        .accessibilityIdentifier("settings.superagentTasks")
-                        .popover(isPresented: $showingEngineTasks, arrowEdge: .bottom) {
-                            AgentActiveTasksSheet(store: model.taskStore, isPopover: true)
-                                .frame(width: 420)
-                                .frame(minHeight: 300, maxHeight: 540)
-                        }
-                }
-            }
-        }
-        Section("运行环境") {
-            if model.hasBundledRuntime {
-                HStack {
-                    Text("运行组件")
-                    Spacer()
-                    Text("已内置").foregroundStyle(.secondary)
-                }
-            } else {
+            if !model.hasBundledRuntime {
                 settingsAction("运行组件", action: "准备", id: "settings.prepareRuntime", disabled: model.busy != nil) {
                     Task { await model.prepare() }
                 }
             }
-            settingsAction("结果文件夹", action: "打开", id: "settings.openResults") { model.showFiles() }
             if let busy = model.busy { ProgressView(busy).controlSize(.small) }
             if let failure = model.failure { Text(failure).font(.system(size: 12)).foregroundStyle(MoMoPalette.failure) }
+        }
+        Section("问题诊断") {
+            DiagnosticsUploadSection(
+                canUpload: true,
+                onUpload: { note in
+                    try await model.uploadDiagnostics(note: note)
+                },
+                onExport: { note in
+                    try await model.exportDiagnostics(note: note)
+                }
+            )
+        }
+        Section("底层服务") {
+            DisclosureGroup(isExpanded: $showingServiceDetails) {
+                HStack {
+                    Text("运行后端").font(.system(size: 14))
+                    Spacer(minLength: 16)
+                    Text(activeEngineIsAgy ? "Antigravity ACP" : "DeepSeek Harness").foregroundStyle(.secondary)
+                }
+                if let snap = model.proactiveSnapshot {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("引擎状态").font(.system(size: 14))
+                            Text(snap.dshReady
+                                 ? String(localized: "运行正常 · 进行中 \(snap.activeTickets) · 已分析 \(snap.totalDecisions)")
+                                 : (activeEngineIsAgy
+                                    ? String(localized: "正在启动 Antigravity ACP…")
+                                    : String(localized: "正在启动 DeepSeek Harness…")))
+                                .font(.system(size: 12)).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("查看任务") { showingEngineTasks.toggle() }
+                            .buttonStyle(.bordered)
+                            .accessibilityIdentifier("settings.superagentTasks")
+                            .popover(isPresented: $showingEngineTasks, arrowEdge: .bottom) {
+                                AgentActiveTasksSheet(store: model.taskStore, isPopover: true)
+                                    .frame(width: 420)
+                                    .frame(minHeight: 300, maxHeight: 540)
+                            }
+                    }
+                }
+                if model.status?.agentOnline == true {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("本地对话服务").font(.system(size: 14))
+                            Text("通常无需手动干预；排查卡死或异常时可停止服务。")
+                                .font(.system(size: 12)).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("停止运行") { model.stopAgent() }
+                            .buttonStyle(.bordered)
+                            .disabled(!model.ownsAgent)
+                            .accessibilityIdentifier("settings.stopAgent")
+                    }
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Text("服务状态与引擎信息").font(.system(size: 14))
+                    Spacer()
+                    Text(model.status?.agentOnline == true ? "运行正常" : "未运行")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+            }
         }
     }
 
@@ -2608,9 +3109,9 @@ private struct DesktopProactivePromptEditorSheet: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("主动守护规则（PROACTIVE_PREFERENCES.md）")
+                    Text("守护偏好")
                         .font(.system(size: 15, weight: .semibold))
-                    Text("每次 Life Pulse 巡检都会直接读取这份 Markdown；在聊天里让 MoMo 调整也会同步更新此文件。")
+                    Text("MoMo 每次主动检查前都会参考以下偏好；你在聊天里提的新要求也会同步保存。")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                 }

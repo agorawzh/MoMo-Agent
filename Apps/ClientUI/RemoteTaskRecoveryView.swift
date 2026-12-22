@@ -634,15 +634,56 @@ private enum AgentTaskDateFormatter {
     }
 }
 
+enum ScheduledTaskPromptBuilder {
+    /// Clean, human-editable draft prefilled into the Chat composer (never auto-sent).
+    static func newTaskDraft() -> String {
+        String(localized: "帮我建一个定时任务：每天 22:00，结合我当天的录音和记忆，")
+    }
+
+    static func adjustTaskDraft(for task: ScheduledTask) -> String {
+        let title = task.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(localized: "帮我调整定时任务「\(title)」（当前：\(task.scheduleLabel)）：")
+    }
+
+    /// Maps transport and HTTP failures to calm, user-facing Chinese messages (never raw `NSURLErrorDomain` text).
+    static func userFacingError(_ error: Error) -> String {
+        if AgentTransportFailure.isSocketOrLinkFailure(error) {
+            return String(localized: "暂时无法连接 Mac，请稍后重试")
+        }
+        if case AgentClientError.http(let status, _, _, _) = error {
+            switch status {
+            case 401, 403: return String(localized: "配对已失效，请重新连接")
+            case 404: return String(localized: "这条定时任务已不存在")
+            case 409: return String(localized: "任务正在执行中，请稍候")
+            case 500...: return String(localized: "Mac 服务暂时繁忙，请稍后重试")
+            default: return String(localized: "操作未完成，请稍后重试")
+            }
+        }
+        return String(localized: "操作未完成，请稍后重试")
+    }
+}
+
 struct AgentActiveTasksSheet: View {
+    private enum PanelTab: String, Hashable {
+        case live
+        case scheduled
+    }
+
     let store: RemoteTaskStore?
     var isPopover = false
+    var onPrefillChat: ((String) -> Void)? = nil
     var onDetailPresentedChange: ((Bool) -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
+    @State private var activeTab: PanelTab = .live
     @State private var selectedWork: ConversationWork?
+    @State private var selectedScheduledTaskID: String?
     @State private var isSkippedExpanded = false
     @State private var isIncompleteExpanded = false
     @State private var overviewFailed = false
+    @State private var scheduledFailed = false
+    @State private var scheduledRetryNonce: UInt64 = 0
+    @State private var scheduledActionError: String?
+    @State private var togglingTaskIDs: Set<String> = []
 
     private var activeItems: [AgentActiveTasksSnapshot.Item] {
         let overviewActive = store?.workOverview?.active ?? []
@@ -686,6 +727,19 @@ struct AgentActiveTasksSheet: View {
         return combined.map { AgentActiveTasksSnapshot.makeItem(from: $0, store: store, isRecent: true) }
     }
 
+    private var scheduledTasks: [ScheduledTask] {
+        store?.scheduledTasks ?? []
+    }
+
+    private var selectedScheduledTask: ScheduledTask? {
+        guard let id = selectedScheduledTaskID else { return nil }
+        return scheduledTasks.first(where: { $0.id == id })
+    }
+
+    private var isDetailPresented: Bool {
+        selectedWork != nil || selectedScheduledTask != nil
+    }
+
     var body: some View {
         Group {
             if let work = selectedWork {
@@ -696,77 +750,37 @@ struct AgentActiveTasksSheet: View {
                     onBack: { selectedWork = nil },
                     onDismissSheet: { dismiss() }
                 )
+            } else if let task = selectedScheduledTask {
+                ScheduledTaskDetailView(
+                    store: store,
+                    task: task,
+                    isPopover: isPopover,
+                    onPrefillChat: onPrefillChat,
+                    onOpenLiveTab: {
+                        selectedScheduledTaskID = nil
+                        activeTab = .live
+                    },
+                    onBack: { selectedScheduledTaskID = nil },
+                    onDismissSheet: { dismiss() }
+                )
             } else {
                 listSurface
             }
         }
-        .onChange(of: selectedWork != nil) { _, isDetail in
+        .onChange(of: isDetailPresented) { _, isDetail in
             onDetailPresentedChange?(isDetail)
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("activeTasks.panel")
     }
 
     private var listSurface: some View {
-        let history = self.recentItems
-        let recentItems = history.filter { $0.work.state != "failed" }
-        let incomplete = history.filter { $0.work.state == "failed" }
-        return Group {
-            if activeItems.isEmpty && history.isEmpty && skippedItems.isEmpty {
-                emptyState
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
-                        if !activeItems.isEmpty {
-                            VStack(alignment: .leading, spacing: 9) {
-                                sectionTitle("正在进行", count: activeItems.count)
-                                ForEach(activeItems) { item in
-                                    ActiveTaskItemRow(store: store, item: item) {
-                                        selectedWork = item.work
-                                    }
-                                }
-                            }
-                        }
-                        if !recentItems.isEmpty {
-                            VStack(alignment: .leading, spacing: 9) {
-                                sectionTitle("最近派发记录", count: recentItems.count)
-                                ForEach(recentItems) { item in
-                                    ActiveTaskItemRow(store: store, item: item) {
-                                        selectedWork = item.work
-                                    }
-                                }
-                            }
-                        }
-                        if activeItems.isEmpty && history.isEmpty {
-                            HStack(spacing: 8) {
-                                Image(systemName: "checklist")
-                                    .font(.system(size: 13, weight: .medium))
-                                    .foregroundStyle(MoMoPalette.muted)
-                                    .accessibilityHidden(true)
-                                Text("当前没有正在进行或已执行的任务")
-                                    .font(.system(size: 13))
-                                    .foregroundStyle(MoMoPalette.muted)
-                                Spacer(minLength: 0)
-                            }
-                            .padding(.horizontal, 4)
-                            .padding(.top, 2)
-                        }
-                        if !incomplete.isEmpty {
-                            DisclosureGroup(isExpanded: $isIncompleteExpanded) {
-                                ForEach(incomplete) { item in
-                                    ActiveTaskItemRow(store: store, item: item) { selectedWork = item.work }
-                                }
-                            } label: {
-                                sectionTitle("未完成的任务", count: incomplete.count)
-                            }
-                            .accessibilityIdentifier("activeTasks.incomplete")
-                        }
-                        if !skippedItems.isEmpty {
-                            skippedCategorySection
-                        }
-                    }
-                    .padding(16)
-                }
-                .scrollBounceBehavior(.basedOnSize)
+        Group {
+            switch activeTab {
+            case .live:
+                liveTabContent
+            case .scheduled:
+                scheduledTabContent
             }
         }
         .phoneScrollHeader {
@@ -792,6 +806,238 @@ struct AgentActiveTasksSheet: View {
                 do { try await Task.sleep(for: .milliseconds(3200)) } catch { return }
             }
         }
+        .task(id: "\(store.map { ObjectIdentifier($0).hashValue } ?? 0)-\(activeTab.rawValue)-\(store?.connectionState.rawValue ?? "none")-\(store?.connectionReadyRevision ?? 0)-\(scheduledRetryNonce)") {
+            guard let store, store.canContactServer else { return }
+            guard activeTab == .scheduled || !store.scheduledTasksLoaded else { return }
+            if store.connectionState == .ready, !store.scheduledTasksLoaded {
+                scheduledFailed = false
+            }
+            while !Task.isCancelled {
+                do {
+                    try await store.refreshScheduledTasks()
+                    scheduledFailed = false
+                    return
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    if !store.scheduledTasksLoaded {
+                        scheduledFailed = true
+                    }
+                    do { try await Task.sleep(for: .milliseconds(3200)) } catch { return }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var liveTabContent: some View {
+        let history = self.recentItems
+        let recentItems = history.filter { $0.work.state != "failed" }
+        let incomplete = history.filter { $0.work.state == "failed" }
+        if activeItems.isEmpty && history.isEmpty && skippedItems.isEmpty {
+            emptyState
+        } else {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    if !activeItems.isEmpty {
+                        VStack(alignment: .leading, spacing: 9) {
+                            sectionTitle("正在进行", count: activeItems.count)
+                            ForEach(activeItems) { item in
+                                ActiveTaskItemRow(store: store, item: item) {
+                                    selectedWork = item.work
+                                }
+                            }
+                        }
+                    }
+                    if !recentItems.isEmpty {
+                        VStack(alignment: .leading, spacing: 9) {
+                            sectionTitle("最近派发记录", count: recentItems.count)
+                            ForEach(recentItems) { item in
+                                ActiveTaskItemRow(store: store, item: item) {
+                                    selectedWork = item.work
+                                }
+                            }
+                        }
+                    }
+                    if activeItems.isEmpty && history.isEmpty {
+                        HStack(spacing: 8) {
+                            Image(systemName: "checklist")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(MoMoPalette.muted)
+                                .accessibilityHidden(true)
+                            Text("当前没有正在进行或已执行的任务")
+                                .font(.system(size: 13))
+                                .foregroundStyle(MoMoPalette.muted)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 4)
+                        .padding(.top, 2)
+                    }
+                    if !incomplete.isEmpty {
+                        DisclosureGroup(isExpanded: $isIncompleteExpanded) {
+                            ForEach(incomplete) { item in
+                                ActiveTaskItemRow(store: store, item: item) { selectedWork = item.work }
+                            }
+                        } label: {
+                            sectionTitle("未完成的任务", count: incomplete.count)
+                        }
+                        .accessibilityIdentifier("activeTasks.incomplete")
+                    }
+                    if !skippedItems.isEmpty {
+                        skippedCategorySection
+                    }
+                }
+                .padding(16)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
+    }
+
+    @ViewBuilder
+    private var scheduledTabContent: some View {
+        let tasks = scheduledTasks
+        if tasks.isEmpty {
+            scheduledEmptyState
+        } else {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 8) {
+                        let activeCount = tasks.filter(\.enabled).count
+                        Text("已启用 \(activeCount) / \(tasks.count)")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(MoMoPalette.muted)
+                        Spacer(minLength: 8)
+                        if let onPrefillChat {
+                            Button {
+                                onPrefillChat(ScheduledTaskPromptBuilder.newTaskDraft())
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text("+ 定时")
+                                    Image(systemName: "arrow.up.right")
+                                        .font(.system(size: 10, weight: .semibold))
+                                }
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(MoMoPalette.canvas)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(MoMoPalette.ink, in: Capsule())
+                                .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("activeTasks.scheduled.new")
+                        }
+                    }
+                    .padding(.horizontal, 2)
+
+                    if let err = scheduledActionError, !err.isEmpty {
+                        HStack(spacing: 8) {
+                            Text(err)
+                                .font(.system(size: 12))
+                                .foregroundStyle(MoMoPalette.failure)
+                            Spacer(minLength: 4)
+                            Button("知道了") { scheduledActionError = nil }
+                                .font(.system(size: 11, weight: .medium))
+                                .buttonStyle(.plain)
+                                .foregroundStyle(MoMoPalette.muted)
+                        }
+                        .padding(10)
+                        .background(MoMoPalette.failure.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                    }
+
+                    VStack(alignment: .leading, spacing: 9) {
+                        ForEach(tasks) { task in
+                            ScheduledTaskItemRow(
+                                task: task,
+                                busy: togglingTaskIDs.contains(task.id),
+                                canContactServer: store?.canContactServer == true,
+                                onSelect: { selectedScheduledTaskID = task.id },
+                                onToggle: { enabled in
+                                    guard let store else { return }
+                                    togglingTaskIDs.insert(task.id)
+                                    scheduledActionError = nil
+                                    Task {
+                                        defer { togglingTaskIDs.remove(task.id) }
+                                        do {
+                                            try await store.toggleScheduledTask(task, enabled: enabled)
+                                        } catch {
+                                            scheduledActionError = ScheduledTaskPromptBuilder.userFacingError(error)
+                                        }
+                                    }
+                                }
+                            )
+                        }
+                    }
+
+                    Text("在聊天里直接告诉 MoMo 即可新建、改时间或调整内容。")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(MoMoPalette.muted)
+                        .padding(.horizontal, 4)
+                        .padding(.top, 2)
+                }
+                .padding(16)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
+    }
+
+    private var scheduledEmptyState: some View {
+        VStack(spacing: 12) {
+            if scheduledFailed && store?.scheduledTasksLoaded != true || store?.canContactServer != true {
+                Text("暂时无法同步")
+                    .font(.system(size: 14))
+                    .foregroundStyle(MoMoPalette.muted)
+                if let store, store.canContactServer {
+                    Button("重试") {
+                        scheduledFailed = false
+                        scheduledRetryNonce &+= 1
+                    }
+                    .font(.system(size: 13, weight: .medium))
+                    .buttonStyle(.plain)
+                    .foregroundStyle(MoMoPalette.ink)
+                }
+            } else if store?.scheduledTasksLoaded != true {
+                ProgressView().controlSize(.regular)
+                Text("正在同步定时任务…")
+                    .font(.system(size: 14))
+                    .foregroundStyle(MoMoPalette.muted)
+            } else {
+                Image(systemName: "clock")
+                    .font(.system(size: 26, weight: .regular))
+                    .foregroundStyle(MoMoPalette.muted)
+                    .accessibilityHidden(true)
+                Text("还没有定时任务")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(MoMoPalette.ink)
+                Text("告诉 MoMo 时间和想做的事，它会结合你的录音与记忆按时主动推送。")
+                    .font(.system(size: 12))
+                    .foregroundStyle(MoMoPalette.muted)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 248)
+                if let onPrefillChat {
+                    Button {
+                        onPrefillChat(ScheduledTaskPromptBuilder.newTaskDraft())
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text("告诉 MoMo 新建")
+                            Image(systemName: "arrow.up.right")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(MoMoPalette.canvas)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 9)
+                        .background(MoMoPalette.ink, in: Capsule())
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.top, 4)
+                    .accessibilityIdentifier("activeTasks.scheduled.emptyNew")
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(28)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("activeTasks.scheduled.empty")
     }
 
     private var skippedCategorySection: some View {
@@ -876,39 +1122,101 @@ struct AgentActiveTasksSheet: View {
     }
 
     private var headerBar: some View {
-        HStack(spacing: 10) {
-            Text("任务与子代理动态")
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(MoMoPalette.ink)
-                .accessibilityAddTraits(.isHeader)
-            if activeItems.count > 0 {
-                Text("\(activeItems.count)")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(MoMoPalette.canvas)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(MoMoPalette.ink, in: Capsule())
-                    .accessibilityLabel("共 \(activeItems.count) 项正在进行")
-            }
-            Spacer()
+        VStack(spacing: 10) {
             if !isPopover {
-                Button {
-                    dismiss()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(MoMoPalette.muted)
-                        .frame(width: 30, height: 30)
-                        .background(MoMoPalette.ink.opacity(0.06), in: Circle())
-                        .contentShape(Circle())
+                HStack(spacing: 10) {
+                    Text("任务")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(MoMoPalette.ink)
+                        .accessibilityAddTraits(.isHeader)
+                    if activeItems.count > 0 {
+                        Text("\(activeItems.count)")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(MoMoPalette.canvas)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(MoMoPalette.ink, in: Capsule())
+                            .accessibilityLabel("共 \(activeItems.count) 项正在进行")
+                    }
+                    Spacer()
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(MoMoPalette.muted)
+                            .frame(width: 30, height: 30)
+                            .background(MoMoPalette.ink.opacity(0.06), in: Circle())
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("关闭")
+                    .accessibilityIdentifier("activeTasks.close")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("关闭")
-                .accessibilityIdentifier("activeTasks.close")
             }
+
+            segmentedControl
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 14)
+        .padding(.horizontal, isPopover ? 14 : 18)
+        .padding(.top, isPopover ? 10 : 14)
+        .padding(.bottom, isPopover ? 10 : 12)
+    }
+
+    private var segmentedControl: some View {
+        HStack(spacing: 3) {
+            segmentButton(
+                tab: .live,
+                title: "实时动态",
+                badge: activeItems.count > 0 ? "\(activeItems.count)" : nil,
+                id: "activeTasks.tab.live"
+            )
+            segmentButton(
+                tab: .scheduled,
+                title: "定时任务",
+                badge: scheduledTasks.isEmpty ? nil : "\(scheduledTasks.count)",
+                id: "activeTasks.tab.scheduled"
+            )
+        }
+        .padding(3)
+        .background(MoMoPalette.ink.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private func segmentButton(tab: PanelTab, title: LocalizedStringKey, badge: String?, id: String) -> some View {
+        let selected = activeTab == tab
+        return Button {
+            withAnimation(.snappy(duration: 0.18)) {
+                activeTab = tab
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Text(title)
+                    .font(.system(size: 12.5, weight: selected ? .semibold : .medium))
+                if let badge {
+                    Text(badge)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(selected ? MoMoPalette.ink.opacity(0.7) : MoMoPalette.muted.opacity(0.8))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(
+                            MoMoPalette.ink.opacity(selected ? 0.08 : 0.05),
+                            in: Capsule()
+                        )
+                }
+            }
+            .foregroundStyle(selected ? MoMoPalette.ink : MoMoPalette.muted)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 6)
+            .background {
+                if selected {
+                    RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                        .fill(MoMoPalette.paper)
+                        .shadow(color: MoMoPalette.ink.opacity(0.08), radius: 2, y: 1)
+                }
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 7.5, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(id)
     }
 
     private var emptyState: some View {
@@ -1176,7 +1484,10 @@ private struct AgentTaskDetailView: View {
             }
         }
         .phonePageSurface()
-        .clientAttachmentPreviewPresenter($previewAttachment)
+        .clientAttachmentPreviewPresenter($previewAttachment) { item in
+            guard let store else { return item }
+            return try await store.resolveAttachment(item)
+        }
         .task(id: initialWork.id) {
             await fetchDetail()
             while !Task.isCancelled {
@@ -1578,6 +1889,456 @@ private struct AgentTaskDetailView: View {
     }
 
     private func detailSectionCard<Content: View>(
+        title: String,
+        icon: String,
+        tint: Color,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(tint)
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(MoMoPalette.muted)
+                Spacer()
+            }
+            content()
+        }
+        .padding(14)
+        .momoElevatedCard(cornerRadius: 12, shadowStrength: 0.55)
+    }
+}
+
+private struct ScheduledTaskItemRow: View {
+    let task: ScheduledTask
+    let busy: Bool
+    let canContactServer: Bool
+    let onSelect: () -> Void
+    let onToggle: (Bool) -> Void
+    @State private var hovered = false
+
+    private var statusTag: (text: String, tint: Color)? {
+        switch task.runStatus {
+        case .running:
+            return (String(localized: "正在执行"), MoMoPalette.ink)
+        case .failed:
+            return (String(localized: "上次失败"), MoMoPalette.failure)
+        default:
+            if !task.enabled {
+                return (String(localized: "已暂停"), MoMoPalette.muted)
+            }
+            return nil
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Button(action: onSelect) {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        Text(task.title)
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(task.enabled ? MoMoPalette.ink : MoMoPalette.muted)
+                            .lineLimit(1)
+                        if task.isRunning {
+                            ProgressView().controlSize(.mini)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    HStack(spacing: 5) {
+                        Text(task.scheduleLabel)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(task.enabled ? MoMoPalette.muted : MoMoPalette.muted.opacity(0.75))
+                        if let tag = statusTag {
+                            Text("·")
+                                .font(.system(size: 12))
+                                .foregroundStyle(MoMoPalette.muted.opacity(0.6))
+                            Text(tag.text)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(tag.tint)
+                                .lineLimit(1)
+                        }
+                    }
+
+                    Text(task.prompt)
+                        .font(.system(size: 12))
+                        .foregroundStyle(MoMoPalette.muted.opacity(task.enabled ? 0.85 : 0.6))
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(task.title)，\(task.scheduleLabel)，\(task.enabled ? "已启用" : "已暂停")，点击查看详情")
+
+            Toggle("", isOn: Binding(
+                get: { task.enabled },
+                set: { newValue in
+                    guard newValue != task.enabled else { return }
+                    onToggle(newValue)
+                }
+            ))
+            .labelsHidden()
+            .toggleStyle(.switch)
+            #if os(macOS)
+            .controlSize(.small)
+            #else
+            .tint(MoMoPalette.ink)
+            #endif
+            .disabled(busy || !canContactServer)
+            .accessibilityLabel(task.enabled ? "暂停定时任务：\(task.title)" : "启用定时任务：\(task.title)")
+            .accessibilityIdentifier("activeTasks.scheduled.toggle.\(task.id)")
+
+            Button(action: onSelect) {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(MoMoPalette.muted.opacity(0.75))
+                    .frame(width: 16, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHidden(true)
+        }
+        .padding(14)
+        .momoElevatedCard(cornerRadius: 12, isFocused: hovered, shadowStrength: hovered ? 0.95 : 0.55)
+        #if os(macOS)
+        .onHover { hovered = $0 }
+        #endif
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("activeTasks.scheduled.item.\(task.id)")
+    }
+}
+
+private struct ScheduledTaskDetailView: View {
+    let store: RemoteTaskStore?
+    let task: ScheduledTask
+    let isPopover: Bool
+    let onPrefillChat: ((String) -> Void)?
+    let onOpenLiveTab: () -> Void
+    let onBack: () -> Void
+    let onDismissSheet: () -> Void
+
+    @State private var toggling = false
+    @State private var triggering = false
+    @State private var deleting = false
+    @State private var confirmDelete = false
+    @State private var actionError: String?
+    @State private var runFeedback: String?
+
+    private var statusLabel: String {
+        if task.isRunning || triggering {
+            return String(localized: "执行中")
+        }
+        return task.enabled ? String(localized: "已启用") : String(localized: "已暂停")
+    }
+
+    private var lastRunStatusText: String? {
+        guard let st = task.runStatus else { return nil }
+        switch st {
+        case .running: return String(localized: "正在执行")
+        case .completed: return String(localized: "已完成")
+        case .skipped: return String(localized: "当日无新记录，已跳过")
+        case .cancelled: return String(localized: "已停止")
+        case .failed: return String(localized: "执行失败")
+        case .unknown: return task.lastRunStatus
+        }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                overviewCard
+
+                promptCard
+
+                if let summary = task.lastRunSummary, !summary.isEmpty {
+                    let isFailure = task.runStatus == .failed
+                    detailCard(
+                        title: isFailure ? "上次执行异常" : "上次执行摘要",
+                        icon: isFailure ? "exclamationmark.triangle" : "checkmark.seal",
+                        tint: isFailure ? MoMoPalette.failure : MoMoPalette.ink
+                    ) {
+                        Text(summary)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(isFailure ? MoMoPalette.failure : MoMoPalette.ink)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+
+                if let feedback = runFeedback {
+                    HStack(spacing: 8) {
+                        Text(feedback)
+                            .font(.system(size: 12))
+                            .foregroundStyle(MoMoPalette.ink)
+                        Spacer(minLength: 4)
+                        Button("查看动态", action: onOpenLiveTab)
+                            .font(.system(size: 12, weight: .semibold))
+                            .buttonStyle(.plain)
+                            .foregroundStyle(MoMoPalette.ink)
+                    }
+                    .padding(12)
+                    .background(MoMoPalette.ink.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+                }
+
+                if let actionError {
+                    Text(actionError)
+                        .font(.system(size: 12))
+                        .foregroundStyle(MoMoPalette.failure)
+                        .padding(.horizontal, 4)
+                }
+
+                actionButtons
+            }
+            .padding(16)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .phoneScrollHeader {
+            VStack(spacing: 0) {
+                detailHeaderBar
+                #if os(macOS)
+                Divider().overlay(MoMoPalette.line)
+                #endif
+            }
+        }
+        .phonePageSurface()
+        .confirmationDialog("删除这条定时任务？", isPresented: $confirmDelete, titleVisibility: .visible) {
+            Button("删除", role: .destructive) {
+                guard let store else { return }
+                deleting = true
+                actionError = nil
+                Task {
+                    defer { deleting = false }
+                    do {
+                        try await store.deleteScheduledTask(id: task.id)
+                        onBack()
+                    } catch {
+                        actionError = ScheduledTaskPromptBuilder.userFacingError(error)
+                    }
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("删除后将不再按时推送「\(task.title)」，已推送的聊天记录不会受影响。")
+        }
+    }
+
+    private var detailHeaderBar: some View {
+        HStack(spacing: 10) {
+            Button(action: onBack) {
+                HStack(spacing: 4) {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 13, weight: .semibold))
+                    Text("返回")
+                        .font(.system(size: 14, weight: .medium))
+                }
+                .foregroundStyle(MoMoPalette.ink)
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("activeTasks.scheduled.detail.back")
+
+            Spacer()
+
+            Text(statusLabel)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(task.enabled ? MoMoPalette.ink : MoMoPalette.muted)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(MoMoPalette.ink.opacity(task.enabled ? 0.1 : 0.06), in: Capsule())
+
+            if !isPopover {
+                Button(action: onDismissSheet) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(MoMoPalette.muted)
+                        .frame(width: 30, height: 30)
+                        .background(MoMoPalette.ink.opacity(0.06), in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭")
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+
+    private var overviewCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(task.title)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(MoMoPalette.ink)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            VStack(alignment: .leading, spacing: 6) {
+                metaRow(label: "触发时间", value: task.scheduleLabel)
+                if task.enabled, let nextTs = task.nextRunAt, nextTs > 0 {
+                    metaRow(
+                        label: "下次执行",
+                        value: AgentTaskDateFormatter.full(Date(timeIntervalSince1970: nextTs))
+                    )
+                }
+                if let lastTs = task.lastRunAt, lastTs > 0 {
+                    let dateStr = AgentTaskDateFormatter.full(Date(timeIntervalSince1970: lastTs))
+                    let value = lastRunStatusText.map { "\(dateStr) · \($0)" } ?? dateStr
+                    metaRow(label: "上次执行", value: value)
+                }
+            }
+
+            Divider().overlay(MoMoPalette.line.opacity(0.8))
+
+            HStack {
+                Text("自动按时执行")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(MoMoPalette.ink)
+                Spacer()
+                Toggle("", isOn: Binding(
+                    get: { task.enabled },
+                    set: { newValue in
+                        guard let store, newValue != task.enabled else { return }
+                        toggling = true
+                        actionError = nil
+                        Task {
+                            defer { toggling = false }
+                            do {
+                                try await store.toggleScheduledTask(task, enabled: newValue)
+                            } catch {
+                                actionError = ScheduledTaskPromptBuilder.userFacingError(error)
+                            }
+                        }
+                    }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                #if os(macOS)
+                .controlSize(.small)
+                #else
+                .tint(MoMoPalette.ink)
+                #endif
+                .disabled(toggling || store?.canContactServer != true)
+            }
+        }
+        .padding(14)
+        .momoElevatedCard(cornerRadius: 12, shadowStrength: 0.6)
+    }
+
+    private var promptCard: some View {
+        detailCard(title: "任务提示词", icon: "text.alignleft", tint: MoMoPalette.ink) {
+            Text(task.prompt)
+                .font(.system(size: 13))
+                .foregroundStyle(MoMoPalette.ink)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .lineSpacing(3)
+
+            Text("如需修改时间或内容，直接发消息让 MoMo 调整即可。")
+                .font(.system(size: 11.5))
+                .foregroundStyle(MoMoPalette.muted)
+                .padding(.top, 4)
+        }
+    }
+
+    private var actionButtons: some View {
+        VStack(spacing: 10) {
+            if let onPrefillChat {
+                Button {
+                    onPrefillChat(ScheduledTaskPromptBuilder.adjustTaskDraft(for: task))
+                } label: {
+                    HStack(spacing: 6) {
+                        Text("让 MoMo 调整")
+                        Image(systemName: "arrow.up.right")
+                            .font(.system(size: 11.5, weight: .semibold))
+                    }
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(MoMoPalette.canvas)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 40)
+                    .background(MoMoPalette.ink, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("activeTasks.scheduled.detail.editInChat")
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    guard let store else { return }
+                    triggering = true
+                    actionError = nil
+                    runFeedback = nil
+                    Task {
+                        defer { triggering = false }
+                        do {
+                            _ = try await store.runScheduledTaskNow(id: task.id)
+                            runFeedback = String(localized: "已开始执行，完成后会直接发到聊天里")
+                        } catch {
+                            actionError = ScheduledTaskPromptBuilder.userFacingError(error)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        if triggering {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: "play.fill")
+                                .font(.system(size: 10.5))
+                        }
+                        Text(triggering ? "触发中…" : "立即试跑")
+                    }
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(MoMoPalette.ink)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 36)
+                    .background(MoMoPalette.ink.opacity(0.07), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(triggering || task.isRunning || store?.canContactServer != true)
+                .accessibilityIdentifier("activeTasks.scheduled.detail.runNow")
+
+                Button {
+                    confirmDelete = true
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "trash")
+                            .font(.system(size: 11.5))
+                        Text(deleting ? "删除中…" : "删除")
+                    }
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(MoMoPalette.failure)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 36)
+                    .background(MoMoPalette.failure.opacity(0.09), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(deleting || store?.canContactServer != true)
+                .accessibilityIdentifier("activeTasks.scheduled.detail.delete")
+            }
+        }
+    }
+
+    private func metaRow(label: String, value: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Text(label)
+                .font(.system(size: 12))
+                .foregroundStyle(MoMoPalette.muted)
+                .frame(width: 56, alignment: .leading)
+            Text(value)
+                .font(.system(size: 12))
+                .foregroundStyle(MoMoPalette.ink)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func detailCard<Content: View>(
         title: String,
         icon: String,
         tint: Color,

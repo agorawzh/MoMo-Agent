@@ -219,5 +219,150 @@ class RecordingSummaryTests(unittest.TestCase):
         self.assertIsNotNone(immediate)
         self.assertEqual(rev4['id'], immediate['id'])
 
+    def test_prune_orphaned_auto_jobs_supersedes_merged_excluded_and_deleted_windows(self):
+        lib = str(uuid.uuid4())
+        session = str(uuid.uuid4())
+        device = str(uuid.uuid4())
+        base_ts = 1_795_000_000.0
+        span_late = dict(id=str(uuid.uuid4()), text='后半段讨论课程读写与具体分工方案，需要尽快落稿。', recorded_at=base_ts + 240.0, end_at=base_ts + 260.0)
+        payload1 = dict(
+            library_id=lib, session_id=session, device_id=device, generation=1, version=1, deleted=False,
+            recorded_at=base_ts + 240.0, spans=[span_late], text_sha256=digest(span_late['text']),
+        )
+        self.store.sync_source(payload1)
+        self.store.list_sources(summarize=True)
+        frag_id = summary.summary_id(lib, digest(span_late['text']))
+        self.assertEqual('pending', summary.read(self.store, frag_id)['state'])
+
+        # Earlier spans arrive out of order and merge with the later fragment under an earlier window_id.
+        span_early = dict(id=str(uuid.uuid4()), text='前半段先确认背景与目标，大家同步一下整体节奏。', recorded_at=base_ts, end_at=base_ts + 40.0)
+        merged_spans = [span_early, span_late]
+        payload2 = dict(
+            payload1, version=2, recorded_at=base_ts, spans=merged_spans,
+            text_sha256=digest('\n'.join(s['text'] for s in merged_spans)),
+        )
+        self.store.sync_source(payload2)
+        self.store.list_sources(summarize=True)
+        merged_id = summary.summary_id(lib, digest('\n\n'.join(s['text'] for s in merged_spans)))
+        self.assertEqual('pending', summary.read(self.store, merged_id)['state'])
+
+        # Manual request (with a distinct window_id) and an unsynced library's auto request must never be pruned.
+        manual = summary.enqueue(
+            self.store,
+            dict(library_id=lib, window_id=f'{int(base_ts + 1000)}-0', revision=digest('manual-only'), text='手动请求总结这条未同步片段内容。'),
+            auto_background=False,
+            window_end_at=base_ts + 1020.0,
+        )
+        unsynced_lib = str(uuid.uuid4())
+        unsynced = summary.enqueue(
+            self.store,
+            dict(library_id=unsynced_lib, window_id=f'{int(base_ts)}-0', revision=digest('unsynced'), text='另一台设备尚未同步来源的片段内容。'),
+            auto_background=True,
+            window_end_at=base_ts + 30.0,
+        )
+
+        self.assertEqual(1, summary.prune_orphaned_auto_jobs(self.store))
+        self.assertEqual('superseded', summary.read(self.store, frag_id)['state'])
+        self.assertEqual('pending', summary.read(self.store, merged_id)['state'])
+        self.assertEqual('pending', summary.read(self.store, manual['id'])['state'])
+        self.assertEqual('pending', summary.read(self.store, unsynced['id'])['state'])
+        # Steady-state cache hit returns 0 without mutating anything.
+        self.assertEqual(0, summary.prune_orphaned_auto_jobs(self.store))
+
+        # Excluding the source supersedes its pending automatic summary.
+        source_id = f'{lib}/{session}'
+        with self.store.write():
+            self.store.db.execute('INSERT INTO memory_exclusions(source_id) VALUES(?)', (source_id,))
+        self.assertEqual(1, summary.prune_orphaned_auto_jobs(self.store))
+        self.assertEqual('superseded', summary.read(self.store, merged_id)['state'])
+
+        # Deleting a synced source also supersedes its pending automatic summary.
+        session2 = str(uuid.uuid4())
+        span2 = dict(id=str(uuid.uuid4()), text='另一段稍后会被用户手动删除的完整测试录音片段内容，需要验证删除后自动清理。', recorded_at=base_ts + 5000.0, end_at=base_ts + 5030.0)
+        p_del = dict(
+            library_id=lib, session_id=session2, device_id=device, generation=1, version=1, deleted=False,
+            recorded_at=base_ts + 5000.0, spans=[span2], text_sha256=digest(span2['text']),
+        )
+        self.store.sync_source(p_del)
+        self.store.list_sources(summarize=True)
+        del_id = summary.summary_id(lib, digest(span2['text']))
+        self.assertEqual('pending', summary.read(self.store, del_id)['state'])
+        self.store.sync_source(dict(p_del, version=2, deleted=True, spans=[], text_sha256=digest('')))
+        self.assertEqual(1, summary.prune_orphaned_auto_jobs(self.store))
+        self.assertEqual('superseded', summary.read(self.store, del_id)['state'])
+
+    def test_next_job_ignores_stale_defer_until_and_prioritizes_explicit_in_progress_then_newest_auto(self):
+        now = 1_795_010_000.0
+        lib = self.body['library_id']
+        old_auto = summary.enqueue(
+            self.store,
+            dict(library_id=lib, window_id='1000-0', revision=digest('old-auto'), text='旧窗口自动总结'),
+            auto_background=True, window_end_at=1000.0,
+        )
+        in_prog = summary.enqueue(
+            self.store,
+            dict(library_id=lib, window_id='2000-0', revision=digest('in-prog'), text='已开始的分段自动总结'),
+            auto_background=True, window_end_at=2000.0,
+        )
+        new_auto = summary.enqueue(
+            self.store,
+            dict(library_id=lib, window_id='5000-0', revision=digest('new-auto'), text='最新窗口自动总结'),
+            auto_background=True, window_end_at=5000.0,
+        )
+        explicit = summary.enqueue(
+            self.store,
+            dict(library_id=lib, window_id='3000-0', revision=digest('explicit'), text='用户手动点击总结'),
+            auto_background=False, window_end_at=3000.0,
+        )
+        with self.store.write():
+            # Simulate legacy rows parked behind an old daily cap defer_until timestamp.
+            self.store.db.execute('UPDATE recording_summaries SET defer_until=?', (now + 86400.0,))
+            self.store.db.execute('UPDATE recording_summaries SET part=1 WHERE id=?', (in_prog['id'],))
+
+        order = []
+        while True:
+            job = summary.next_job(self.store, now=now)
+            if job is None:
+                break
+            order.append(job['id'])
+            with self.store.write():
+                self.store.db.execute("UPDATE recording_summaries SET state='done',result='ok' WHERE id=?", (job['id'],))
+        self.assertEqual([explicit['id'], in_prog['id'], new_auto['id'], old_auto['id']], order)
+
+    def test_non_retryable_content_rejection_circuit_breaks_without_burning_retries(self):
+        sys.path.insert(0, str(ROOT / 'Apps/MacApp/Runtime'))
+        from provider_notice import is_non_retryable_content_error
+
+        self.assertTrue(is_non_retryable_content_error("Error code: 422 - {'error': {'type': 'unprocessable_entity_error', 'message': 'input new_sensitive (1026)'}}"))
+        self.assertTrue(is_non_retryable_content_error("output new_sensitive (1027)"))
+        self.assertTrue(is_non_retryable_content_error("data_inspection_failed"))
+        self.assertFalse(is_non_retryable_content_error("Error code: 429 - rate_limit_exceeded"))
+        self.assertFalse(is_non_retryable_content_error("TimeoutError: read timed out"))
+
+        receipt = summary.enqueue(self.store, self.body)
+
+        def reject_request(path, body=None, operation=None):
+            res = self.native(path, body, operation)
+            if path.startswith('/v1/runs/'):
+                res = {**res, 'status': 'failed', 'error': 'content_rejected', 'non_retryable': True}
+            return res
+
+        summary.advance(self.store, summary.next_job(self.store), reject_request)
+        self.assertEqual(1, len(self.native.runs))
+        row = summary.read(self.store, receipt['id'])
+        self.assertEqual('needs_review', row['state'])
+        self.assertEqual('content_rejected', row['error'])
+        self.assertIsNone(summary.next_job(self.store))
+
+        # Sibling memory_review consumer also fails terminally on content_rejected without retrying.
+        import memory_review
+        with self.assertRaises(Conflict):
+            memory_review.handle_failed_run(
+                self.store,
+                'memory_reviews',
+                {'id': 'mr-1', 'attempt': 0},
+                {'error': 'content_rejected', 'non_retryable': True},
+            )
+
 
 if __name__ == '__main__': unittest.main()

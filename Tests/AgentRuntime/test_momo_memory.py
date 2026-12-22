@@ -11,7 +11,7 @@ import urllib.request
 import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT/'Apps/MacApp/Context'), str(ROOT/'Apps/MacApp/Runtime'), str(ROOT/'Vendor/HermesAgent')]
+sys.path[:0] = [str(ROOT/'Apps/MacApp/Context'), str(ROOT/'Apps/MacApp/Runtime')]
 from context_store import Conflict, ContextStore, digest
 from momo_memory import MoMoMemory, memory_home
 import memory_review
@@ -332,5 +332,30 @@ class MoMoMemoryTests(unittest.TestCase):
         self.assertEqual('note', custom_item['kind'])
         self.memory.forget(custom_item['id'])
         self.assertFalse((self.home / 'memories/技术沉淀').exists())
+
+    def test_write_notebook_append_checks_single_input_length_not_combined_total(self):
+        path = "journal/2026-12/long-running.md"
+        first_chunk = "# 2026-12 长期日志\n\n" + ("甲" * 20_000)
+        second_chunk = "## 晚间补充\n\n" + ("乙" * 15_000)
+        res1 = self.memory.write_notebook(path=path, content=first_chunk, mode="replace")
+        self.assertTrue(res1["success"])
+
+        # Combined note exceeds 32,000 chars, but single append chunk is within 32,000 -> must succeed!
+        res2 = self.memory.write_notebook(path=path, content=second_chunk, mode="append")
+        self.assertTrue(res2["success"])
+        self.assertGreater(res2["characters"], 32_000)
+        full_text = (self.home / "memories" / path).read_text(encoding="utf-8")
+        self.assertIn("甲" * 100, full_text)
+        self.assertIn("乙" * 100, full_text)
+
+        # Single append input exceeding 32,000 chars must still be rejected.
+        oversized_append = self.memory.write_notebook(path=path, content="丙" * 32_100, mode="append")
+        self.assertFalse(oversized_append["success"])
+        self.assertIn("32,000", oversized_append["error"])
+
+        # Replace mode exceeding 32,000 chars must still be rejected.
+        oversized_replace = self.memory.write_notebook(path=path, content="# 过长\n\n" + ("丁" * 32_100), mode="replace")
+        self.assertFalse(oversized_replace["success"])
+        self.assertIn("32,000", oversized_replace["error"])
 
 

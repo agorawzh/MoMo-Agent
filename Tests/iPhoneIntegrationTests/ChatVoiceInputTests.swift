@@ -1,5 +1,7 @@
+import ImageIO
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 import WebKit
 import CoreMotion
 import Security
@@ -2798,7 +2800,7 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
         XCTAssertEqual(reportedInsets.last ?? -1, 0, accuracy: 0.5)
         dockVC.composerBar.textView.resignFirstResponder()
 
-        // Verify zero-copy file URL image importer produces both 1536px JPEG and 160px preview.
+        // Verify lossless file URL image importer preserves original bytes and generates a 320px thumbnail preview.
         let renderer = UIGraphicsImageRenderer(size: CGSize(width: 640, height: 480))
         let imgData = renderer.jpegData(withCompressionQuality: 0.85) { ctx in
             UIColor.systemTeal.setFill()
@@ -2810,9 +2812,24 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
 
         let imported = try ClientAttachmentImporter.image(at: tempFile, name: "sample.jpg")
         XCTAssertEqual(imported.kind, .image)
-        XCTAssertNotNil(imported.data)
+        XCTAssertEqual(imported.mediaType, "image/jpeg")
+        XCTAssertEqual(imported.data, imgData)
         XCTAssertNotNil(imported.preview)
-        XCTAssertLessThanOrEqual(imported.preview?.count ?? .max, imported.data?.count ?? 0)
+        XCTAssertLessThanOrEqual(imported.preview?.count ?? .max, 64_000)
+
+        // Verify exotic image fallback transcoding updates the file extension to match the transcoded mediaType.
+        if let cgImage = UIImage(data: imgData)?.cgImage {
+            let tiffData = NSMutableData()
+            if let dest = CGImageDestinationCreateWithData(tiffData, UTType.tiff.identifier as CFString, 1, nil) {
+                CGImageDestinationAddImage(dest, cgImage, nil)
+                XCTAssertTrue(CGImageDestinationFinalize(dest))
+                let transcoded = try ClientAttachmentImporter.image(tiffData as Data, name: "scan.tiff")
+                XCTAssertEqual(transcoded.kind, .image)
+                XCTAssertTrue(["image/jpeg", "image/png"].contains(transcoded.mediaType))
+                let expectedExt = transcoded.mediaType == "image/png" ? "png" : "jpg"
+                XCTAssertEqual(transcoded.name, "scan.\(expectedExt)")
+            }
+        }
     }
 
     func testPhoneSourcesSyncCoalescesPerKindChangesAndSkipsUnchangedDigestUploads() async throws {

@@ -1,8 +1,11 @@
 import AppKit
 import SwiftUI
 import MoMoAgentClient
+import MoMoContracts
 
 struct DesktopMemory: View {
+    private static let learnedPreferencesSelectionID = "__learned_preferences__"
+
     @Bindable var model: DesktopModel
     @Binding var notebookTarget: String?
     var isActive: Bool = true
@@ -19,6 +22,7 @@ struct DesktopMemory: View {
     @State private var searching = false
     @State private var searchQuery = ""
     @State private var readingSource: ContextSource?
+    @State private var learnedPreferencesActiveCount: Int? = nil
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
 
@@ -119,10 +123,16 @@ struct DesktopMemory: View {
         }
     }
 
+    private var showsLearnedPreferencesEntry: Bool {
+        guard model.taskStore != nil else { return false }
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        return query.isEmpty || String(localized: "学到的偏好", bundle: AppLanguage.resourceBundle).localizedStandardContains(query)
+    }
+
     fileprivate func buildFlatEntries(tree: MemoryVaultTree, activeID: String?) -> [VaultSidebarEntry] {
         let metaByID = vault.rowMetaByID
         var entries: [VaultSidebarEntry] = []
-        entries.reserveCapacity(vault.activeMemories.count + tree.allFolderIDs.count)
+        entries.reserveCapacity(vault.activeMemories.count + tree.allFolderIDs.count + 2)
 
         for memory in tree.rootItems {
             let meta = metaByID[memory.id]
@@ -137,8 +147,11 @@ struct DesktopMemory: View {
         }
 
         let flatCoreOnly = showsSingleFlatCoreOnly(tree)
+        let includeLearned = showsLearnedPreferencesEntry
+        var emittedLearned = false
 
         func emitFolder(_ node: MemoryVaultFolderNode, showHeader: Bool) {
+            let isCore = node.id == "core"
             let expanded = !showHeader || isFolderExpanded(node.id)
             if showHeader {
                 entries.append(.folder(
@@ -146,13 +159,25 @@ struct DesktopMemory: View {
                     title: node.name,
                     accentKind: node.accentKind,
                     depth: node.depth,
-                    itemCount: node.totalItemCount,
+                    itemCount: node.totalItemCount + (isCore && includeLearned ? 1 : 0),
                     isExpanded: expanded
                 ))
             }
-            guard expanded else { return }
+            guard expanded else {
+                if isCore && includeLearned { emittedLearned = true }
+                return
+            }
 
             let childDepth = showHeader ? (node.depth + 1) : 0
+            if isCore && includeLearned {
+                emittedLearned = true
+                entries.append(.learnedPreferences(
+                    title: String(localized: "学到的偏好", bundle: AppLanguage.resourceBundle),
+                    activeCount: learnedPreferencesActiveCount,
+                    isSelected: activeID == Self.learnedPreferencesSelectionID,
+                    depth: childDepth
+                ))
+            }
             for sub in node.subfolders {
                 emitFolder(sub, showHeader: true)
             }
@@ -172,22 +197,46 @@ struct DesktopMemory: View {
         for root in tree.rootFolders {
             emitFolder(root, showHeader: !flatCoreOnly)
         }
+        if includeLearned && !emittedLearned {
+            let expanded = isFolderExpanded("core")
+            entries.append(.folder(
+                sectionID: "core",
+                title: String(localized: "核心记忆", bundle: AppLanguage.resourceBundle),
+                accentKind: "core",
+                depth: 0,
+                itemCount: 1,
+                isExpanded: expanded
+            ))
+            if expanded {
+                entries.append(.learnedPreferences(
+                    title: String(localized: "学到的偏好", bundle: AppLanguage.resourceBundle),
+                    activeCount: learnedPreferencesActiveCount,
+                    isSelected: activeID == Self.learnedPreferencesSelectionID,
+                    depth: 1
+                ))
+            }
+        }
         return entries
     }
 
     var body: some View {
         let colors = MemoryNotebookPalette(scheme: scheme)
         let tree = filteredTree
-        let active = resolvedSelectedMemory(wide: true, tree: tree)
+        let showingLearnedPreferences = selectedMemoryID == Self.learnedPreferencesSelectionID
+        let active = showingLearnedPreferences ? nil : resolvedSelectedMemory(wide: true, tree: tree)
+        let sidebarActiveID: String? = detailOpen
+            ? (showingLearnedPreferences ? Self.learnedPreferencesSelectionID : active?.id)
+            : nil
 
         HStack(spacing: 0) {
-            vaultExplorerSidebar(tree: tree, activeID: detailOpen ? active?.id : nil)
+            vaultExplorerSidebar(tree: tree, activeID: sidebarActiveID)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(MoMoPalette.pane)
 
             DesktopRightInspectorContainer(isOpen: $detailOpen, width: $inspectorWidth) {
                 documentWorkspacePane(
                     active: active,
+                    showingLearnedPreferences: showingLearnedPreferences,
                     tree: tree,
                     wide: true,
                     colors: colors,
@@ -203,6 +252,12 @@ struct DesktopMemory: View {
         .task(id: isActive) {
             guard isActive else { return }
             await model.loadContextIfStale(maxAge: 8)
+        }
+        .task(id: "\(isActive)|\(model.taskStore.map { ObjectIdentifier($0).debugDescription } ?? "none")|\(model.learnedPreferencesRefreshToken)") {
+            guard isActive, let store = model.taskStore else { return }
+            if let fetched = try? await store.fetchLearnedPreferences(minimumInterval: 30) {
+                learnedPreferencesActiveCount = fetched.counts.active
+            }
         }
         .sheet(item: $inspecting) { memory in
             DesktopMemoryDetail(model: model, memory: memory)
@@ -354,11 +409,11 @@ struct DesktopMemory: View {
                 .padding(.horizontal, 14)
             }
 
-            if model.contextLoading && vault.activeMemories.isEmpty {
+            if model.contextLoading && vault.activeMemories.isEmpty && !showsLearnedPreferencesEntry {
                 ProgressView("正在读取记忆")
                     .padding(32)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            } else if tree.isEmpty {
+            } else if tree.isEmpty && !showsLearnedPreferencesEntry {
                 ContentUnavailableView(
                     vault.activeMemories.isEmpty ? "还没有记忆" : "没有匹配的笔记",
                     systemImage: vault.activeMemories.isEmpty ? "folder" : "magnifyingglass",
@@ -387,6 +442,14 @@ struct DesktopMemory: View {
                             detailOpen = true
                         }
                     },
+                    onActivateLearnedPreferences: {
+                        readerBackStack.removeAll()
+                        readerForwardStack.removeAll()
+                        selectedMemoryID = Self.learnedPreferencesSelectionID
+                        withAnimation(reducedMotion ? nil : DesktopRightInspectorContainer<EmptyView>.toggleAnimation) {
+                            detailOpen = true
+                        }
+                    },
                     onOpenPopup: { item in
                         inspecting = item
                     },
@@ -403,12 +466,56 @@ struct DesktopMemory: View {
     @ViewBuilder
     private func documentWorkspacePane(
         active: ContextMemory?,
+        showingLearnedPreferences: Bool,
         tree: MemoryVaultTree,
         wide: Bool,
         colors: MemoryNotebookPalette,
         onClose: (() -> Void)? = nil
     ) -> some View {
-        if let memory = active {
+        if showingLearnedPreferences {
+            VStack(spacing: 0) {
+                ZStack {
+                    DesktopWindowDragRegion()
+                    HStack(spacing: 6) {
+                        Text("核心记忆", bundle: AppLanguage.resourceBundle)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(MoMoPalette.muted)
+                        Text("›")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(MoMoPalette.muted.opacity(0.6))
+                        Text("学到的偏好", bundle: AppLanguage.resourceBundle)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(MoMoPalette.ink)
+                        Spacer(minLength: 8)
+                        if let onClose {
+                            VaultIconButton(
+                                symbol: "xmark",
+                                isActive: false,
+                                help: String(localized: "关闭", bundle: AppLanguage.resourceBundle),
+                                accessibilityLabel: String(localized: "关闭", bundle: AppLanguage.resourceBundle)
+                            ) {
+                                onClose()
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 18)
+                }
+                .frame(height: 44)
+
+                Rectangle()
+                    .fill(MoMoPalette.borderSubtle)
+                    .frame(height: 0.5)
+                    .accessibilityHidden(true)
+
+                LearnedPreferencesView(
+                    store: model.taskStore,
+                    refreshTrigger: model.learnedPreferencesRefreshToken,
+                    onActiveCountChanged: { learnedPreferencesActiveCount = $0 }
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .background(MoMoPalette.pane)
+        } else if let memory = active {
             let outgoing = vault.childrenByParentID[memory.id] ?? []
             let incoming = vault.backlinksByTargetID[memory.id] ?? []
             let sourceMap = model.transcriptSnapshot.sourceByIDRevision
@@ -783,6 +890,12 @@ fileprivate enum VaultSidebarEntry: Identifiable, Equatable {
         isSelected: Bool,
         depth: Int
     )
+    case learnedPreferences(
+        title: String,
+        activeCount: Int?,
+        isSelected: Bool,
+        depth: Int
+    )
 
     var id: String {
         switch self {
@@ -790,6 +903,8 @@ fileprivate enum VaultSidebarEntry: Identifiable, Equatable {
             return "folder:\(sectionID)"
         case .note(let memory, _, _, _, _, _):
             return memory.id
+        case .learnedPreferences:
+            return "special:learned_preferences"
         }
     }
 
@@ -800,6 +915,8 @@ fileprivate enum VaultSidebarEntry: Identifiable, Equatable {
         case let (.note(m1, t1, sym1, d1, sel1, dep1), .note(m2, t2, sym2, d2, sel2, dep2)):
             return m1.id == m2.id && m1.revision == m2.revision && t1 == t2 && sym1 == sym2
                 && d1 == d2 && sel1 == sel2 && dep1 == dep2
+        case let (.learnedPreferences(t1, c1, s1, d1), .learnedPreferences(t2, c2, s2, d2)):
+            return t1 == t2 && c1 == c2 && s1 == s2 && d1 == d2
         default:
             return false
         }
@@ -868,6 +985,9 @@ private final class MacVaultRowCellView: NSTableCellView {
         case let .note(memory, title, _, _, _, _):
             setAccessibilityLabel(title)
             setAccessibilityIdentifier("remote.memoryRow.\(memory.id)")
+        case let .learnedPreferences(title, _, _, _):
+            setAccessibilityLabel(title)
+            setAccessibilityIdentifier("remote.memoryRow.learnedPreferences")
         }
         needsDisplay = true
     }
@@ -938,6 +1058,47 @@ private final class MacVaultRowCellView: NSTableCellView {
             var rightEdge = pillRect.maxX - 8
             if let date = shortJournalDate {
                 let trail = date as NSString
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular),
+                    .foregroundColor: MacVaultPalette.muted.withAlphaComponent(0.82)
+                ]
+                let sz = trail.size(withAttributes: attrs)
+                rightEdge -= sz.width
+                trail.draw(at: NSPoint(x: rightEdge, y: pillRect.midY - sz.height * 0.5), withAttributes: attrs)
+                rightEdge -= 5
+            }
+
+            let titleX = pillRect.minX + 25
+            let titleWidth = max(10, rightEdge - titleX)
+            let titleColor = isSelected ? MacVaultPalette.ink : MacVaultPalette.ink.withAlphaComponent(0.84)
+            drawTruncatedText(title, font: .systemFont(ofSize: 14.5, weight: isSelected ? .medium : .regular), color: titleColor, in: NSRect(x: titleX, y: pillRect.minY, width: titleWidth, height: pillRect.height))
+
+        case let .learnedPreferences(title, activeCount, isSelected, depth):
+            if depth > 0 {
+                MacVaultPalette.ink.withAlphaComponent(0.08).setFill()
+                for level in 0..<depth {
+                    NSRect(x: outerInset + 9 + CGFloat(level) * stepIndent, y: 0, width: 0.5, height: b.height).fill()
+                }
+            }
+            let indent = CGFloat(depth) * stepIndent
+            let pillRect = NSRect(x: outerInset + indent, y: 0.5, width: max(10, b.width - outerInset * 2 - indent), height: max(10, b.height - 1))
+            if isSelected {
+                MacVaultPalette.ink.withAlphaComponent(0.085).setFill()
+                NSBezierPath(roundedRect: pillRect, xRadius: 7, yRadius: 7).fill()
+                MacVaultPalette.ink.withAlphaComponent(0.85).setFill()
+                let barRect = NSRect(x: pillRect.minX, y: pillRect.minY + 6, width: 2, height: max(4, pillRect.height - 12))
+                NSBezierPath(roundedRect: barRect, xRadius: 1, yRadius: 1).fill()
+            } else if isHovered {
+                MacVaultPalette.ink.withAlphaComponent(0.048).setFill()
+                NSBezierPath(roundedRect: pillRect, xRadius: 7, yRadius: 7).fill()
+            }
+
+            let symColor = isSelected ? MacVaultPalette.ink : MacVaultPalette.muted.withAlphaComponent(0.82)
+            drawSymbol("slider.horizontal.3", pointSize: 11, weight: .regular, color: symColor, in: NSRect(x: pillRect.minX + 8, y: pillRect.minY, width: 12, height: pillRect.height))
+
+            var rightEdge = pillRect.maxX - 8
+            if let activeCount, activeCount > 0 {
+                let trail = "\(activeCount)" as NSString
                 let attrs: [NSAttributedString.Key: Any] = [
                     .font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular),
                     .foregroundColor: MacVaultPalette.muted.withAlphaComponent(0.82)
@@ -1061,6 +1222,7 @@ private struct MacVaultSidebarListView: NSViewRepresentable {
     let onConsumedReveal: () -> Void
     let onToggleFolder: (String) -> Void
     let onActivateNote: (ContextMemory) -> Void
+    let onActivateLearnedPreferences: () -> Void
     let onOpenPopup: (ContextMemory) -> Void
     let onDelete: (ContextMemory) -> Void
 
@@ -1068,6 +1230,7 @@ private struct MacVaultSidebarListView: NSViewRepresentable {
         var entries: [VaultSidebarEntry] = []
         var onToggleFolder: (String) -> Void
         var onActivateNote: (ContextMemory) -> Void
+        var onActivateLearnedPreferences: () -> Void
         var onOpenPopup: (ContextMemory) -> Void
         var onDelete: (ContextMemory) -> Void
         weak var tableView: MacVaultNSTableView?
@@ -1076,11 +1239,13 @@ private struct MacVaultSidebarListView: NSViewRepresentable {
         init(
             onToggleFolder: @escaping (String) -> Void,
             onActivateNote: @escaping (ContextMemory) -> Void,
+            onActivateLearnedPreferences: @escaping () -> Void,
             onOpenPopup: @escaping (ContextMemory) -> Void,
             onDelete: @escaping (ContextMemory) -> Void
         ) {
             self.onToggleFolder = onToggleFolder
             self.onActivateNote = onActivateNote
+            self.onActivateLearnedPreferences = onActivateLearnedPreferences
             self.onOpenPopup = onOpenPopup
             self.onDelete = onDelete
         }
@@ -1119,7 +1284,7 @@ private struct MacVaultSidebarListView: NSViewRepresentable {
             guard entries.indices.contains(row) else { return 36 }
             switch entries[row] {
             case let .folder(_, _, _, depth, _, _): return depth == 0 ? 34 : 32
-            case .note: return 36
+            case .note, .learnedPreferences: return 36
             }
         }
 
@@ -1151,6 +1316,8 @@ private struct MacVaultSidebarListView: NSViewRepresentable {
                 onToggleFolder(sectionID)
             case let .note(memory, _, _, _, _, _):
                 onActivateNote(memory)
+            case .learnedPreferences:
+                onActivateLearnedPreferences()
             }
         }
 
@@ -1158,7 +1325,7 @@ private struct MacVaultSidebarListView: NSViewRepresentable {
             guard entries.indices.contains(row) else { return nil }
             let targetMemory: ContextMemory
             switch entries[row] {
-            case .folder:
+            case .folder, .learnedPreferences:
                 return nil
             case let .note(memory, _, _, _, _, _):
                 targetMemory = memory
@@ -1204,6 +1371,7 @@ private struct MacVaultSidebarListView: NSViewRepresentable {
         Coordinator(
             onToggleFolder: onToggleFolder,
             onActivateNote: onActivateNote,
+            onActivateLearnedPreferences: onActivateLearnedPreferences,
             onOpenPopup: onOpenPopup,
             onDelete: onDelete
         )
@@ -1255,6 +1423,7 @@ private struct MacVaultSidebarListView: NSViewRepresentable {
         let coord = context.coordinator
         coord.onToggleFolder = onToggleFolder
         coord.onActivateNote = onActivateNote
+        coord.onActivateLearnedPreferences = onActivateLearnedPreferences
         coord.onOpenPopup = onOpenPopup
         coord.onDelete = onDelete
 
@@ -1281,7 +1450,7 @@ private struct MacVaultSidebarListView: NSViewRepresentable {
         if let targetID = revealMemoryID {
             if let idx = entries.firstIndex(where: { entry in
                 switch entry {
-                case .folder: return false
+                case .folder, .learnedPreferences: return false
                 case .note(let m, _, _, _, _, _): return m.id == targetID
                 }
             }) {

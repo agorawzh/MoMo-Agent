@@ -20,8 +20,6 @@ from collections.abc import Callable
 
 RUNTIME_DIR = Path(__file__).resolve().parent
 REPOSITORY = Path(__file__).resolve().parents[3]
-SOURCE = REPOSITORY / "Vendor" / "HermesAgent"
-UPSTREAM = REPOSITORY / "Vendor" / "HermesAgent.UPSTREAM.json"
 DEFAULT_DATA = Path.home() / "Library/Application Support/MoMoAgent/Agent"
 RUNTIME_LOCK = REPOSITORY / "Apps/MacApp/Runtime/requirements.lock"
 ACCESS_LOCK = REPOSITORY / "Apps/MacApp/Access/requirements.lock"
@@ -118,6 +116,8 @@ def child_environment(data: Path) -> dict[str, str]:
         "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
         "http_proxy", "https_proxy", "all_proxy", "no_proxy",
         "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
+        "MOMO_APP_VERSION", "MOMO_APP_BUILD", "MOMO_LOG_LEVEL",
+        "MOMO_DIAGNOSTICS_UPLOAD_URL",
     )
     environment = {key: os.environ[key] for key in allowed if key in os.environ}
     # A Finder-launched app has no shell proxy environment. Keep an explicit
@@ -131,8 +131,7 @@ def child_environment(data: Path) -> dict[str, str]:
     if "*" not in entries: entries += [host for host in ("127.0.0.1", "localhost", "::1") if host not in entries]
     environment["NO_PROXY"] = environment["no_proxy"] = ",".join(entries)
     environment.update({
-        "HERMES_HOME": str(profile_directory(data)),
-        "HERMES_RUNTIME_DIR": str(data / "runtime/tools"),
+        "MOMO_PROFILE_DIR": str(profile_directory(data)),
         "PYTHONUNBUFFERED": "1",
         "PYTHONPYCACHEPREFIX": str(data / "runtime/bytecode"),
     })
@@ -140,10 +139,8 @@ def child_environment(data: Path) -> dict[str, str]:
 
 
 def fingerprint() -> dict:
-    upstream = json.loads(UPSTREAM.read_text(encoding="utf-8"))
     return {
-        "source": str(SOURCE),
-        "upstream_commit": upstream["commit"],
+        "source": str(RUNTIME_DIR),
         "runtime_lock_sha256": hashlib.sha256(RUNTIME_LOCK.read_bytes()).hexdigest(),
     }
 
@@ -173,9 +170,9 @@ def prepared_python(data: Path) -> Path:
 
 
 def dependency_identity(record: dict) -> dict:
-    # The vendored provider helpers are loaded from this release, so their
-    # location may change without invalidating the pinned environment.
-    return {key: value for key, value in record.items() if key != "source"}
+    # Release path (`source`) and the retired Hermes `upstream_commit` field do not
+    # change the locked Python packages installed in an existing source venv.
+    return {key: value for key, value in record.items() if key not in {"source", "upstream_commit"}}
 
 
 def prepare(data: Path, progress: Callable[[str], None] = lambda phase: None) -> None:
@@ -206,9 +203,7 @@ def _prepare_base_python(data: Path, progress: Callable[[str], None] = lambda ph
         executable = data / "runtime/venv/bin/python"
         if not executable.is_file():
             raise ValueError("Agent dependencies changed; prepare a new runtime directory")
-        # Allow upgrading an existing source venv when only the locked Python requirements changed.
-        if record.get("upstream_commit") != expected["upstream_commit"]:
-            raise ValueError("Agent dependencies changed; prepare a new runtime directory")
+        # Allow upgrading an existing source venv in-place when locked Python requirements or manifest schema changed.
         progress("connection")
         prepare_python_packages(data, executable=executable)
         atomic_private(marker, json.dumps(expected, indent=2) + "\n")
@@ -270,6 +265,9 @@ def gateway(data: Path) -> None:
 def run_gateway(data: Path) -> None:
     if str(RUNTIME_DIR) not in sys.path:
         sys.path.insert(0, str(RUNTIME_DIR))
+    from runtime_logging import configure_runtime_logging
+
+    configure_runtime_logging("momo.gateway", log_path=data / "runtime/desktop-momo_agent.log")
     from backends import AutoBackend
 
     AutoBackend.from_config(data).run_gateway(
@@ -325,12 +323,51 @@ def engine_command(data: Path, *, set_engine: str | None = None, proactive: str 
                      ensure_ascii=False, indent=2))
 
 
+def diagnostics_command(
+    data: Path,
+    *,
+    upload: bool = False,
+    output: Path | None = None,
+    note: str = "",
+    platform_label: str = "macOS",
+    upload_url: str | None = None,
+) -> None:
+    if str(RUNTIME_DIR) not in sys.path:
+        sys.path.insert(0, str(RUNTIME_DIR))
+    from diagnostics_bundle import DiagnosticsUploadError, export_diagnostics_zip, upload_diagnostics_zip
+
+    client_context = {"platform": platform_label, **({"note": note} if note else {})}
+    try:
+        if upload:
+            result = upload_diagnostics_zip(
+                data,
+                upload_url=upload_url,
+                client_context=client_context,
+                repo_root=REPOSITORY,
+            )
+        else:
+            result = export_diagnostics_zip(
+                data,
+                destination=output,
+                client_context=client_context,
+                repo_root=REPOSITORY,
+            )
+    except DiagnosticsUploadError as exc:
+        raise ValueError(str(exc)) from exc
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="MoMo Agent embedded Agent runtime")
-    parser.add_argument("command", choices=["init", "prepare", "serve", "status", "engine", "_gateway"])
+    parser.add_argument("command", choices=["init", "prepare", "serve", "status", "engine", "diagnostics", "_gateway"])
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA)
     parser.add_argument("--port", type=int, default=8765, help="Local API port for init")
     parser.add_argument("--progress", action="store_true", help="Emit preparation phase events for the desktop app")
+    parser.add_argument("--upload", action="store_true", help="Upload redacted diagnostics zip and print bundle ID")
+    parser.add_argument("--output", type=Path, default=None, help="Output zip path for diagnostics export")
+    parser.add_argument("--note", default="", help="Optional problem note attached to diagnostics bundle")
+    parser.add_argument("--platform", default="macOS", help="Originating client platform label")
+    parser.add_argument("--upload-url", default=None, help="Override diagnostics upload gateway URL")
     parser.add_argument(
         "--engine",
         choices=["superagent"],
@@ -350,6 +387,15 @@ def main() -> None:
                 write_engine_config(data, engine=args.engine, proactive_mode=args.proactive)
         elif args.command == "engine":
             engine_command(data, set_engine=args.engine, proactive=args.proactive)
+        elif args.command == "diagnostics":
+            diagnostics_command(
+                data,
+                upload=args.upload,
+                output=args.output,
+                note=args.note,
+                platform_label=args.platform,
+                upload_url=args.upload_url,
+            )
         else:
             if args.engine or args.proactive:
                 if str(RUNTIME_DIR) not in sys.path:

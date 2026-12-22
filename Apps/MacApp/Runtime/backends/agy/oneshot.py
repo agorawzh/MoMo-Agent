@@ -22,6 +22,7 @@ from .mcp_bridge import EphemeralMcpHttpServer
 
 DEFAULT_ONESHOT_MODEL = "gemini-4-hydrogen-medium"
 DEFAULT_MAX_SESSIONS_PER_CLIENT = 32
+DEFAULT_POOL_IDLE_TIMEOUT = 180.0
 DEFAULT_CURATOR_TIMEOUT = 240.0
 _VALID_REASONING_EFFORTS = frozenset({"low", "medium", "high", "xhigh"})
 
@@ -130,13 +131,14 @@ def validate_json_schema(instance: Any, schema: dict[str, Any], *, path: str = "
 
 
 class _PooledSlot:
-    __slots__ = ("client", "work_dir", "tmpdir", "sessions_used")
+    __slots__ = ("client", "work_dir", "tmpdir", "sessions_used", "idle_since")
 
     def __init__(self, client: AgyAcpClient, work_dir: Path, tmpdir: tempfile.TemporaryDirectory[str]) -> None:
         self.client = client
         self.work_dir = work_dir
         self.tmpdir = tmpdir
         self.sessions_used = 0
+        self.idle_since = time.monotonic()
 
     def close(self) -> None:
         with contextlib.suppress(Exception):
@@ -146,11 +148,12 @@ class _PooledSlot:
 
 
 class AgyAcpPool:
-    """Thread-safe bounded pool of warm `agy acp` processes with automatic session recycling.
+    """Thread-safe bounded pool of warm `agy acp` processes with automatic session & idle recycling.
 
     Supports `max_clients` concurrent callers without single-lock starvation, propagates
-    `env`/`add_dirs`/`mcp_servers` cleanly, and recycles warm processes after `max_sessions_per_client`
-    ephemeral sessions so memory/session tables never grow unbounded.
+    `env`/`add_dirs`/`mcp_servers` cleanly, recycles warm processes after `max_sessions_per_client`
+    ephemeral sessions, and reaps idle subprocesses after `idle_timeout` seconds so background memory
+    returns to zero when MoMo is idle.
     """
 
     def __init__(
@@ -159,6 +162,7 @@ class AgyAcpPool:
         client_factory: Callable[[Path], AgyAcpClient] | None = None,
         max_clients: int = 2,
         max_sessions_per_client: int = DEFAULT_MAX_SESSIONS_PER_CLIENT,
+        idle_timeout: float | None = DEFAULT_POOL_IDLE_TIMEOUT,
         env: dict[str, str] | None = None,
         add_dirs: Sequence[Path] = (),
         mcp_servers: Sequence[dict[str, Any]] = (),
@@ -167,15 +171,59 @@ class AgyAcpPool:
         self._client_factory = client_factory
         self._max_clients = max(1, int(max_clients))
         self._max_sessions = max(1, int(max_sessions_per_client))
+        self._idle_timeout = float(idle_timeout) if idle_timeout is not None and float(idle_timeout) > 0 else None
         self._env = dict(env) if env is not None else None
         self._add_dirs = tuple(Path(d) for d in add_dirs)
         self._mcp_servers = tuple(mcp_servers)
         self._dangerously_skip_permissions = bool(dangerously_skip_permissions)
         self._sem = threading.BoundedSemaphore(self._max_clients)
-        self._idle: queue.LifoQueue[_PooledSlot] = queue.LifoQueue()
+        self._idle_slots: list[_PooledSlot] = []
         self._lock = threading.Lock()
         self._all_slots: set[_PooledSlot] = set()
+        self._reap_timer: threading.Timer | None = None
         self._closed = False
+
+    def _schedule_reaper_locked(self) -> None:
+        if self._closed or self._idle_timeout is None or not self._idle_slots:
+            return
+        if self._reap_timer is not None:
+            return
+        earliest_idle = min(s.idle_since for s in self._idle_slots)
+        delay = max(0.02, (earliest_idle + self._idle_timeout) - time.monotonic())
+        timer = threading.Timer(delay, self._on_reap_timer)
+        timer.daemon = True
+        self._reap_timer = timer
+        timer.start()
+
+    def _on_reap_timer(self) -> None:
+        with self._lock:
+            self._reap_timer = None
+        self.reap_idle()
+
+    def reap_idle(self) -> int:
+        """Close idle pooled ACP clients that exceeded `idle_timeout` (or exited unexpectedly)."""
+        now = time.monotonic()
+        expired: list[_PooledSlot] = []
+        with self._lock:
+            if self._closed:
+                return 0
+            keep: list[_PooledSlot] = []
+            for slot in self._idle_slots:
+                is_expired = (
+                    self._idle_timeout is not None
+                    and (now - slot.idle_since) >= self._idle_timeout
+                )
+                if not slot.client.alive or slot.sessions_used >= self._max_sessions or is_expired:
+                    self._all_slots.discard(slot)
+                    expired.append(slot)
+                else:
+                    keep.append(slot)
+            self._idle_slots = keep
+            if self._idle_slots:
+                self._schedule_reaper_locked()
+        for slot in expired:
+            slot.close()
+        return len(expired)
 
     def _spawn_slot(self) -> _PooledSlot:
         tmpdir = tempfile.TemporaryDirectory(prefix="momo-agy-oneshot-")
@@ -226,11 +274,17 @@ class AgyAcpPool:
             if stop is not None and stop.is_set():
                 raise AcpTimeoutError("AgyAcpPool slot acquisition cancelled")
             while True:
-                try:
-                    slot = self._idle.get_nowait()
-                except queue.Empty:
+                with self._lock:
+                    if self._closed:
+                        raise AcpError("AgyAcpPool is closed")
+                    slot = self._idle_slots.pop() if self._idle_slots else None
+                if slot is None:
                     return self._spawn_slot()
-                if slot.client.alive and slot.sessions_used < self._max_sessions:
+                expired = (
+                    self._idle_timeout is not None
+                    and (time.monotonic() - slot.idle_since) >= self._idle_timeout
+                )
+                if slot.client.alive and slot.sessions_used < self._max_sessions and not expired:
                     return slot
                 self._discard_slot(slot)
         except Exception:
@@ -243,13 +297,18 @@ class AgyAcpPool:
         slot.close()
 
     def _release_slot(self, slot: _PooledSlot, *, healthy: bool) -> None:
+        discard = False
         try:
             with self._lock:
-                is_closed = self._closed
-            if is_closed or not healthy or not slot.client.alive or slot.sessions_used >= self._max_sessions:
-                self._discard_slot(slot)
-            else:
-                self._idle.put(slot)
+                if self._closed or not healthy or not slot.client.alive or slot.sessions_used >= self._max_sessions:
+                    self._all_slots.discard(slot)
+                    discard = True
+                else:
+                    slot.idle_since = time.monotonic()
+                    self._idle_slots.append(slot)
+                    self._schedule_reaper_locked()
+            if discard:
+                slot.close()
         finally:
             self._sem.release()
 
@@ -288,13 +347,13 @@ class AgyAcpPool:
     def close(self) -> None:
         with self._lock:
             self._closed = True
+            timer = self._reap_timer
+            self._reap_timer = None
+            self._idle_slots.clear()
             slots = list(self._all_slots)
             self._all_slots.clear()
-        while True:
-            try:
-                self._idle.get_nowait()
-            except queue.Empty:
-                break
+        if timer is not None:
+            timer.cancel()
         for slot in slots:
             slot.close()
 
@@ -571,7 +630,10 @@ def run_agy_curator_loop(
                             "url": u,
                             "snippet": str(item.get("description") or item.get("snippet") or "")[:500],
                         })
-            return {"success": bool(compact), "results": compact}
+            payload: dict[str, Any] = {"success": bool(compact), "results": compact}
+            if not compact and isinstance(res, dict) and res.get("error"):
+                payload["error"] = str(res["error"])[:300]
+            return payload
 
         if tool_name == "momo_curator_web_extract":
             raw_urls = args.get("urls")

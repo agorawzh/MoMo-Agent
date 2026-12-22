@@ -10,7 +10,7 @@ import time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from device_telemetry import probe_mac_telemetry
-from mac_audio_pipeline import aggregate_acoustic_tags, format_acoustic_cue, query_acoustic_chunks
+from audio_pipeline import aggregate_acoustic_tags, format_acoustic_cue, query_acoustic_chunks
 
 WEEKDAYS_ZH = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 
@@ -213,7 +213,12 @@ def _build_concise_summary(
     return " · ".join(out)[:239]
 
 
-def _load_open_today_todos(data_dir, now_ts: float, limit: int = 16) -> list[dict]:
+def _load_open_today_todos(
+    data_dir,
+    now_ts: float,
+    limit: int = 16,
+    tz: _dt.tzinfo | None = None,
+) -> list[dict]:
     """Read open MoMo Today todos (including pending rollovers) read-only without creating or mutating SQLite."""
     if data_dir is None:
         return []
@@ -228,7 +233,7 @@ def _load_open_today_todos(data_dir, now_ts: float, limit: int = 16) -> list[dic
             logical_today_day,
         )
 
-        active_day = logical_today_day(base, now=now_ts)
+        active_day = logical_today_day(base, now=now_ts, tz=tz)
         with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=2.0)) as conn:
             conn.row_factory = sqlite3.Row
             tables = {
@@ -647,7 +652,7 @@ def read_situational_context(store, data_dir=None, now: float | None = None) -> 
                 "overdue": bool(due_ts is not None and due_ts < now_ts),
             })
 
-    today_todos = _load_open_today_todos(data_dir, now_ts, limit=16)
+    today_todos = _load_open_today_todos(data_dir, now_ts, limit=16, tz=tz)
 
     schedule = {
         "calendar_state": enabled_cal["state"] if enabled_cal else (calendar_docs[0]["state"] if calendar_docs else "not_synced"),

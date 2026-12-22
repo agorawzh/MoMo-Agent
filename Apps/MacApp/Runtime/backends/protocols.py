@@ -11,6 +11,10 @@ from typing import Any, Protocol, runtime_checkable
 class ModelSetupError(Exception):
     """Actionable user-facing error raised during subscription model setup, login, or probe."""
 
+    def __init__(self, message: str, *, issue_kind: str | None = None) -> None:
+        super().__init__(message)
+        self.issue_kind = issue_kind
+
 
 @dataclass(frozen=True)
 class BackendCapabilities:
@@ -39,12 +43,14 @@ class QuotaBucket:
     group: str = ""
 
     def to_dict(self) -> dict[str, Any]:
+        remaining_percent = max(0, min(100, int(round(self.remaining_fraction * 100))))
         return {
             "id": self.id,
             "name": self.name,
             "window": self.window,
             "remaining_fraction": self.remaining_fraction,
-            "remaining_percent": max(0, min(100, int(round(self.remaining_fraction * 100)))),
+            "remaining_percent": remaining_percent,
+            "used_percent": max(0, min(100, 100 - remaining_percent)),
             "reset_time": self.reset_time,
             "description": self.description,
             "group": self.group,
@@ -53,20 +59,32 @@ class QuotaBucket:
 
 @dataclass(frozen=True)
 class QuotaSnapshot:
-    """Normalized quota summary for subscription backends."""
+    """Normalized quota and balance summary across subscription and API providers."""
 
     provider: str
     buckets: tuple[QuotaBucket, ...] = ()
     summary: str = ""
     exhausted: bool = False
     fetched_at: float = 0.0
+    provider_label: str = ""
+    plan_type: str = ""
+    balance_text: str = ""
+    supported: bool = True
+    status: str = "ok"
+    error: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "provider": self.provider,
+            "provider_label": self.provider_label,
+            "plan_type": self.plan_type,
             "buckets": [bucket.to_dict() for bucket in self.buckets],
             "summary": self.summary,
+            "balance_text": self.balance_text,
             "exhausted": self.exhausted,
+            "supported": self.supported,
+            "status": self.status,
+            "error": self.error,
             "fetched_at": self.fetched_at,
         }
 
@@ -106,6 +124,7 @@ class OneshotRequest:
     json_schema: dict[str, Any] | None = None
     stop: threading.Event | None = None
     model: str = ""
+    usage_source: str = ""
 
 
 @dataclass(frozen=True)
@@ -116,6 +135,7 @@ class OneshotResponse:
     structured: dict[str, Any] | list[Any] | None = None
     model: str = ""
     usage: dict[str, int] | None = None
+    finish_reason: str = ""
 
 
 @runtime_checkable

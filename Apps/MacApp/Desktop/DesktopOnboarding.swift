@@ -56,20 +56,12 @@ struct ModelConnectionFields: View {
                 if continueSetup {
                     pageTitle("配置 API")
                 } else {
-                    HStack {
-                        Label("自定义兼容 OpenAI API", systemImage: "key.horizontal").font(.system(size: 14, weight: .medium))
-                        Spacer()
-                        Button("更换服务") {
-                            choosingModel = false
-                            page = .choices
-                            model.failure = nil
-                        }
-                        .buttonStyle(DesktopSetupButton(minimumHeight: 28, fontSize: 12))
-                        .disabled(model.busy != nil || model.loadingModelAccount)
-                    }.padding(.vertical, 6)
+                    Label("自定义兼容 OpenAI API", systemImage: "key.horizontal")
+                        .font(.system(size: 14, weight: .medium))
+                        .padding(.vertical, 6)
                 }
                 apiFields
-                Text("密钥保存在这台电脑。验证时会发送一条测试消息。")
+                Text("密钥仅保存在这台 Mac，保存时会发送一条测试请求校验。")
                     .font(.system(size: 12)).foregroundStyle(.secondary)
                 if continueSetup { continueButton }
             case .subscription:
@@ -108,11 +100,17 @@ struct ModelConnectionFields: View {
                         ProgressView("正在准备登录…").controlSize(.small)
                             .frame(maxWidth: .infinity, alignment: .center)
                     }
-                    Button(login.failure == nil ? "重新开始" : "重试") { model.beginModelLogin(flow: login.flow) }
+                    Button(login.failure == nil ? "重新开始" : "重试") {
+                        model.beginModelLogin(flow: login.flow, force: login.force, applyAfterLogin: login.applyAfterLogin)
+                    }
                         .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityIdentifier("model.retryLogin")
                     if login.provider == .codex {
                         Button(login.flow == .device ? "改用浏览器登录" : "改用验证码登录") {
-                            model.beginModelLogin(flow: login.flow == .device ? .browser : .device)
+                            model.beginModelLogin(
+                                flow: login.flow == .device ? .browser : .device,
+                                force: login.force,
+                                applyAfterLogin: login.applyAfterLogin
+                            )
                         }.buttonStyle(.plain).foregroundStyle(.secondary).accessibilityIdentifier("model.switchLogin")
                     }
                 }
@@ -128,7 +126,7 @@ struct ModelConnectionFields: View {
                     backButton
                     Spacer()
                     if currentPage == .api || currentPage == .subscription {
-                        Button(model.status?.agentOnline == true ? "保存并重启" : "保存并启动") {
+                        Button(model.status?.agentOnline == true ? "保存并应用" : "保存并启动") {
                             Task { await model.connectModel(continueSetup: false) }
                         }
                         .buttonStyle(DesktopSetupButton(minimumHeight: 36, fontSize: 13))
@@ -162,7 +160,24 @@ struct ModelConnectionFields: View {
             browserFailed = false
             if currentPage == .login, let url { openLoginPage(url) }
         }
-        .onDisappear { if model.modelLogin != nil { model.cancelModelConnection() } }
+        .onChange(of: model.modelLogin?.id) { _, loginID in
+            // If re-login started externally (banner/alert) while browsing .api or .choices,
+            // ensure completing login lands on .subscription instead of snapping back.
+            if loginID != nil, page == .api || page == .choices {
+                page = .login
+            }
+        }
+        .onChange(of: model.modelProvider) { _, provider in
+            if provider != .api, page == .api {
+                page = nil
+            }
+        }
+        .onDisappear {
+            if model.modelLogin != nil { model.cancelModelConnection() }
+            if !continueSetup, model.busy == nil {
+                model.resetModelDraftToActive()
+            }
+        }
         .task {
             guard !continueSetup, !model.modelName.isEmpty, model.modelProvider != .api else { return }
             await model.refreshModelAccount()
@@ -174,7 +189,13 @@ struct ModelConnectionFields: View {
             Button("返回") {
                 choosingModel = false
                 let origin = currentPage
-                if origin == .login { model.cancelModelConnection() }
+                if origin == .login {
+                    model.cancelModelConnection()
+                    if page == .subscription {
+                        model.failure = nil
+                        return
+                    }
+                }
                 if origin == .choices { model.advanceSetup(model.hasBundledRuntime ? .welcome : .prepare) }
                 else { page = .choices; model.failure = nil }
             }
@@ -182,12 +203,20 @@ struct ModelConnectionFields: View {
             .disabled(model.busy != nil || model.loadingModelAccount)
             .accessibilityIdentifier("model.back")
         } else {
-            Button(currentPage == .login ? "返回" : "更换接入服务") {
+            Button(currentPage == .login ? "返回" : "更换服务") {
                 choosingModel = false
                 let origin = currentPage
-                if origin == .login { model.cancelModelConnection() }
+                if origin == .login {
+                    model.cancelModelConnection()
+                    if page == .subscription || (page == nil && !model.modelName.isEmpty) {
+                        page = .subscription
+                        model.failure = nil
+                        return
+                    }
+                }
                 page = .choices
                 model.failure = nil
+                model.resetModelDraftToActive()
             }
             .buttonStyle(DesktopSetupButton(minimumHeight: 32, fontSize: 13))
             .disabled(model.busy != nil || model.loadingModelAccount)
@@ -221,11 +250,12 @@ struct ModelConnectionFields: View {
             VStack(spacing: 16) {
                 subscriptionIdentity
                 modelSelection
-                if model.modelProvider == .agy, let quota = model.modelAccount?.quota, !quota.summary.isEmpty {
+                if let quota = (model.modelAccount?.quota ?? (model.modelProvider == model.activeModelProvider ? model.modelQuota : nil)),
+                   !quota.summary.isEmpty {
                     Text(quota.summary)
                         .font(.system(size: 12))
                         .foregroundStyle(quota.exhausted ? MoMoPalette.failure : .secondary)
-                        .accessibilityIdentifier("model.agy.quota")
+                        .accessibilityIdentifier(model.modelProvider == .agy ? "model.agy.quota" : "model.subscription.quota")
                 }
             }
             .padding(20)
@@ -238,7 +268,8 @@ struct ModelConnectionFields: View {
                     Spacer(minLength: 0)
                     modelSelection.frame(maxWidth: 264)
                 }.desktopSettingsRow()
-                if model.modelProvider == .agy, let quota = model.modelAccount?.quota, !quota.summary.isEmpty {
+                if (model.modelProvider != model.activeModelProvider || model.modelQuota == nil),
+                   let quota = model.modelAccount?.quota, !quota.summary.isEmpty {
                     HStack(spacing: 24) {
                         Text("额度").font(.system(size: 14, weight: .medium))
                         Spacer(minLength: 0)
@@ -248,7 +279,7 @@ struct ModelConnectionFields: View {
                             .multilineTextAlignment(.trailing)
                     }
                     .desktopSettingsRow()
-                    .accessibilityIdentifier("model.agy.quota")
+                    .accessibilityIdentifier(model.modelProvider == .agy ? "model.agy.quota" : "model.subscription.quota")
                 }
             }
         }
@@ -262,13 +293,51 @@ struct ModelConnectionFields: View {
             if model.loadingModelAccount {
                 ProgressView().controlSize(.small).accessibilityLabel("正在检查登录状态")
                     .accessibilityIdentifier("model.account.refreshing")
+            } else if model.subscriptionNeedsReauth {
+                HStack(spacing: 10) {
+                    Label("登录已失效", systemImage: "exclamationmark.triangle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(MoMoPalette.failure)
+                    reloginButton(prominent: true)
+                }
             } else if model.subscriptionConnected {
-                Label("已登录", systemImage: "checkmark.circle").font(.system(size: 12)).foregroundStyle(MoMoPalette.success)
+                HStack(spacing: 10) {
+                    Label("已登录", systemImage: "checkmark.circle")
+                        .font(.system(size: 12))
+                        .foregroundStyle(MoMoPalette.success)
+                    reloginButton(prominent: false)
+                }
             } else if model.modelAccount == nil {
-                Text("已配置").font(.system(size: 12)).foregroundStyle(.secondary)
+                HStack(spacing: 10) {
+                    Text("已配置").font(.system(size: 12)).foregroundStyle(.secondary)
+                    reloginButton(prominent: false)
+                }
             } else {
-                Button("重新登录") { model.beginModelLogin() }.buttonStyle(.plain)
+                reloginButton(prominent: true)
             }
+        }
+    }
+
+    @ViewBuilder private func reloginButton(prominent: Bool) -> some View {
+        let action = {
+            page = .subscription
+            model.beginModelLogin(
+                force: true,
+                applyAfterLogin: !continueSetup && !model.modelName.isEmpty
+            )
+        }
+        if prominent, !continueSetup {
+            Button("重新登录", action: action)
+                .buttonStyle(DesktopSetupButton(minimumHeight: 28, fontSize: 12))
+                .disabled(model.busy != nil)
+                .accessibilityIdentifier("model.relogin")
+        } else {
+            Button("重新登录", action: action)
+                .buttonStyle(.plain)
+                .font(.system(size: 12, weight: prominent ? .medium : .regular))
+                .foregroundStyle(prominent ? MoMoPalette.ink : .secondary)
+                .disabled(model.busy != nil)
+                .accessibilityIdentifier("model.relogin")
         }
     }
 
@@ -394,7 +463,11 @@ struct ModelConnectionFields: View {
         model.failure = nil
         if provider == .api { page = .api; return }
         page = .login
-        model.beginModelLogin()
+        let needsReauth = model.subscriptionNeedsReauth
+        model.beginModelLogin(
+            force: needsReauth,
+            applyAfterLogin: !continueSetup && needsReauth && !model.modelName.isEmpty
+        )
     }
 }
 

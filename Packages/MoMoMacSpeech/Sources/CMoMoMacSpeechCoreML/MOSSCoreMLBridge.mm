@@ -709,9 +709,10 @@ struct MoMoMOSSCoreMLHandle {
         int32_t im_end_token_id,
         int32_t max_new_tokens,
         int32_t *out_token_ids,
+        int32_t existing_gen_count,
         int32_t *out_generated_count,
         int32_t *out_possibly_truncated,
-        int32_t *out_final_pos,
+        bool *out_hit_kv_limit,
         MoMoMOSSStepCallback step_cb,
         void *step_user_data) {
         ActivateExclusiveState(slot);
@@ -719,7 +720,7 @@ struct MoMoMOSSCoreMLHandle {
         int32_t pos = 0;
         const int32_t prefill_target = prompt_len - 1;
         while (pos + slot.prefill_len <= prefill_target) {
-            if (step_cb && step_cb(-1, 0, step_user_data) == 2) {
+            if (step_cb && step_cb(-1, existing_gen_count, step_user_data) == 2) {
                 return false;
             }
             slot.RunChunkPrefill(
@@ -733,7 +734,7 @@ struct MoMoMOSSCoreMLHandle {
         }
         const int32_t tail_rem = prefill_target - pos;
         if (tail_rem >= 5 && pos + slot.prefill_len <= slot.kv_len) {
-            if (step_cb && step_cb(-1, 0, step_user_data) == 2) {
+            if (step_cb && step_cb(-1, existing_gen_count, step_user_data) == 2) {
                 return false;
             }
             slot.RunChunkPrefill(
@@ -748,7 +749,7 @@ struct MoMoMOSSCoreMLHandle {
 
         int32_t best_id = eos_token_id;
         while (pos < prompt_len) {
-            if (step_cb && step_cb(-1, 0, step_user_data) == 2) {
+            if (step_cb && step_cb(-1, existing_gen_count, step_user_data) == 2) {
                 return false;
             }
             const bool is_last_prompt = (pos == prompt_len - 1);
@@ -762,9 +763,11 @@ struct MoMoMOSSCoreMLHandle {
             ++pos;
         }
 
-        const int32_t budget = std::min(max_new_tokens, slot.kv_len - pos);
-        int32_t gen_count = 0;
+        const int32_t remaining_new = std::max<int32_t>(0, max_new_tokens - existing_gen_count);
+        const int32_t budget = std::min(remaining_new, std::max<int32_t>(0, slot.kv_len - pos));
+        int32_t gen_count = existing_gen_count;
         int32_t truncated = 0;
+        bool hit_kv_limit = false;
 
         for (int32_t step = 0; step < budget; ++step) {
             if (best_id == eos_token_id || best_id == im_end_token_id) {
@@ -784,15 +787,19 @@ struct MoMoMOSSCoreMLHandle {
                     break;
                 }
             }
-            // Fast repetition-loop guard: abort early if the last 12-token block repeats 3x consecutively
+            // Fast repetition-loop guard: abort early only on genuine decoder loops.
+            // Require enough consecutive repeats per period so natural Chinese speech / stutters
+            // ("对对对", "好好好", "嗯嗯嗯", "哈哈哈", "我我我", "000") NEVER trigger false aborts & bisection.
             if (gen_count >= 36) {
                 bool loopFound = false;
-                for (int32_t period = 1; period <= 12; ++period) {
-                    int32_t span = period * 3;
+                for (int32_t period = 1; period <= 16; ++period) {
+                    const int32_t minRepeats = (period == 1) ? 8 : (period == 2 ? 5 : (period <= 5 ? 4 : 3));
+                    const int32_t span = period * minRepeats;
                     if (gen_count >= span) {
                         bool allMatch = true;
                         const int32_t base = gen_count - span;
-                        for (int32_t k = 0; k < period * 2; ++k) {
+                        const int32_t cmpLen = period * (minRepeats - 1);
+                        for (int32_t k = 0; k < cmpLen; ++k) {
                             if (out_token_ids[base + k] != out_token_ids[base + k + period]) {
                                 allMatch = false;
                                 break;
@@ -809,8 +816,11 @@ struct MoMoMOSSCoreMLHandle {
                     break;
                 }
             }
-            if (step + 1 >= budget || pos >= slot.kv_len) {
+            if (step + 1 >= budget || pos + 1 >= slot.kv_len) {
                 truncated = 1;
+                // Record true KV-capacity exhaustion (distinct from repetition aborts or caller max_new_tokens cap).
+                // Note `pos` holds the KV slot of the just-emitted token (so `pos + 1 == slot.kv_len` when full).
+                hit_kv_limit = (pos + 1 >= slot.kv_len) && (gen_count < max_new_tokens);
                 break;
             }
             embedding->LookupFp16(best_id, scratch_tok_fp16.data());
@@ -826,7 +836,7 @@ struct MoMoMOSSCoreMLHandle {
 
         *out_generated_count = gen_count;
         *out_possibly_truncated = truncated;
-        if (out_final_pos) *out_final_pos = pos;
+        if (out_hit_kv_limit) *out_hit_kv_limit = hit_kv_limit;
         return true;
     }
 };
@@ -1164,10 +1174,10 @@ int32_t MoMoMOSSGenerateEx(
                 }
 
                 // Route <= ~70s clips to fast short-KV slot (~76 tok/s, 176 MB state) with transparent
-                // overflow retry on lazy-loaded 4096-KV slot if generation ever hits short_slot.kv_len.
+                // chunked-prefill continuation on lazy-loaded 4096-KV slot if generation ever hits short_slot.kv_len.
                 int32_t gen_count = 0;
                 int32_t truncated = 0;
-                int32_t final_pos = 0;
+                bool hit_kv_limit = false;
 
                 const bool tryShort = handle->short_slot.is_loaded()
                     && (prompt_len <= handle->short_slot.kv_len - 480)
@@ -1181,32 +1191,52 @@ int32_t MoMoMOSSGenerateEx(
                             im_end_token_id,
                             max_new_tokens,
                             out_token_ids,
+                            0,
                             &gen_count,
                             &truncated,
-                            &final_pos,
+                            &hit_kv_limit,
                             step_cb,
                             step_user_data)) {
                         WriteErr(error_buf, error_buf_size, "Cancelled");
                         return -2;
                     }
-                    if (truncated == 1 && final_pos >= handle->short_slot.kv_len && handle->short_slot.kv_len < handle->max_kv_len) {
-                        // Rare high-density speech overflowed short KV bucket -> rerun transparently on 4096 KV
-                        DecoderKVSlot &longSlot = handle->EnsureLongSlotLoaded();
-                        if (!handle->RunGenerateOnSlot(
-                                longSlot,
-                                ctx_fp16,
-                                prompt_len,
-                                eos_token_id,
-                                im_end_token_id,
-                                max_new_tokens,
-                                out_token_ids,
-                                &gen_count,
-                                &truncated,
-                                &final_pos,
-                                step_cb,
-                                step_user_data)) {
+                    if (truncated == 1 && hit_kv_limit && handle->short_slot.kv_len < handle->max_kv_len) {
+                        if (step_cb && step_cb(-1, gen_count, step_user_data) == 2) {
                             WriteErr(error_buf, error_buf_size, "Cancelled");
                             return -2;
+                        }
+                        // Rare high-density speech overflowed short KV bucket (1536):
+                        // Chunk-prefill prompt + already-decoded tokens into 4096-KV slot and decode ONLY
+                        // the remaining tail tokens (saves ~14s re-decode AND avoids bisection).
+                        const int32_t prefix_gen = gen_count;
+                        const int32_t continued_len = prompt_len + prefix_gen;
+                        if (continued_len < handle->max_kv_len) {
+                            ctx_fp16.resize(static_cast<size_t>(continued_len) * kHiddenSize);
+                            for (int32_t i = 0; i < prefix_gen; ++i) {
+                                handle->embedding->LookupFp16(
+                                    out_token_ids[i],
+                                    ctx_fp16.data() + static_cast<size_t>(prompt_len + i) * kHiddenSize
+                                );
+                            }
+                            DecoderKVSlot &longSlot = handle->EnsureLongSlotLoaded();
+                            bool long_hit_kv = false;
+                            if (!handle->RunGenerateOnSlot(
+                                    longSlot,
+                                    ctx_fp16,
+                                    continued_len,
+                                    eos_token_id,
+                                    im_end_token_id,
+                                    max_new_tokens,
+                                    out_token_ids,
+                                    prefix_gen,
+                                    &gen_count,
+                                    &truncated,
+                                    &long_hit_kv,
+                                    step_cb,
+                                    step_user_data)) {
+                                WriteErr(error_buf, error_buf_size, "Cancelled");
+                                return -2;
+                            }
                         }
                     }
                 } else {
@@ -1219,9 +1249,10 @@ int32_t MoMoMOSSGenerateEx(
                             im_end_token_id,
                             max_new_tokens,
                             out_token_ids,
+                            0,
                             &gen_count,
                             &truncated,
-                            &final_pos,
+                            &hit_kv_limit,
                             step_cb,
                             step_user_data)) {
                         WriteErr(error_buf, error_buf_size, "Cancelled");

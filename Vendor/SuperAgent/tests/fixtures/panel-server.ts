@@ -163,6 +163,7 @@ const stateView = (): StateView => ({
   // The panel does not read health; the service script does.
   health: {},
   orchestratorError: null,
+  masterSession: null,
 })
 const settingsView = (): ApiResponse<'GET settings'> => ({
   policyVersion: 'abcdef1234567890',

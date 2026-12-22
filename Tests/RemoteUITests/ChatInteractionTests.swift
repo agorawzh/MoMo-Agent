@@ -535,4 +535,78 @@ import UIKit
             XCTAssertGreaterThan(input.frame.maxY, baselineMaxY - 24, "Cycle \(cycle): composer must return to baseline after collapse")
         }
     }
+
+    func testScheduledTasksPanelAndComposerPrefill() async throws {
+        let probeURL = try XCTUnwrap(URL(string: "http://127.0.0.1:19879/momo/v1/scheduled-tasks"))
+        let probeResp = try? await URLSession.shared.data(from: probeURL)
+        let probeStatus = (probeResp?.1 as? HTTPURLResponse)?.statusCode
+        try XCTSkipUnless(probeStatus == 200 || probeStatus == 401,
+                          "Start local scheduled tasks fixture gateway on 127.0.0.1:19879 and seed pairing file")
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchEnvironment["MOMO_UI_TEST_RUN_ID"] = "5F12C378-A804-4E20-A46D-213FE37495AD"
+        app.launchEnvironment["MOMO_UI_TEST_TIMELINE_FIXTURE"] = "chat"
+        app.launchEnvironment["MOMO_UI_TEST_AVATAR_UNAVAILABLE"] = "1"
+        app.launchArguments += ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launch()
+        defer { app.terminate() }
+
+        if app.buttons["welcome.skip"].waitForExistence(timeout: 5) {
+            app.buttons["welcome.skip"].tap()
+            if app.buttons["welcome.start"].waitForExistence(timeout: 5) { app.buttons["welcome.start"].tap() }
+        }
+        if app.buttons["onboarding.finish"].waitForExistence(timeout: 8) { app.buttons["onboarding.finish"].tap() }
+
+        let input = app.textViews["remote.input"]
+        XCTAssertTrue(input.waitForExistence(timeout: 25), app.debugDescription)
+        let tasksButton = app.buttons["remote.tasks"]
+        XCTAssertTrue(tasksButton.waitForExistence(timeout: 10), app.debugDescription)
+        try await Task.sleep(for: .milliseconds(900))
+        capture(app, "iphone-01-chat-header")
+
+        // 1. Open Tasks sheet -> Live tab
+        tasksButton.tap()
+        let scheduledTab = app.buttons["activeTasks.tab.scheduled"]
+        XCTAssertTrue(scheduledTab.waitForExistence(timeout: 10), app.debugDescription)
+        try await Task.sleep(for: .milliseconds(800))
+        capture(app, "iphone-02-tasks-live-tab")
+
+        // 2. Switch to Scheduled Tasks tab -> verify list & +定时 CTA
+        scheduledTab.tap()
+        let newBtn = app.buttons["activeTasks.scheduled.new"]
+        XCTAssertTrue(newBtn.waitForExistence(timeout: 10), app.debugDescription)
+        let firstTaskTitle = app.staticTexts["晚间承诺与思考复盘"]
+        XCTAssertTrue(firstTaskTitle.waitForExistence(timeout: 10), app.debugDescription)
+        try await Task.sleep(for: .milliseconds(400))
+        capture(app, "iphone-03-tasks-scheduled-list")
+
+        // 3. Open first scheduled task detail
+        firstTaskTitle.tap()
+        let editInChat = app.buttons["activeTasks.scheduled.detail.editInChat"]
+        XCTAssertTrue(editInChat.waitForExistence(timeout: 10), app.debugDescription)
+        try await Task.sleep(for: .milliseconds(400))
+        capture(app, "iphone-04-tasks-scheduled-detail")
+
+        // 4. Tap "让 MoMo 调整" -> sheet dismisses, composer prefills and focuses keyboard
+        editInChat.tap()
+        let kb = app.keyboards.firstMatch
+        XCTAssertTrue(kb.waitForExistence(timeout: 8), "Composer must auto-focus keyboard after sheet dismissal")
+        try await Task.sleep(for: .milliseconds(400))
+        let prefilled = input.value as? String ?? ""
+        XCTAssertTrue(prefilled.contains("晚间承诺与思考复盘"), "Expected task title in composer draft, got: \(prefilled)")
+        XCTAssertTrue(prefilled.contains("每天 22:00"), "Expected schedule label in composer draft, got: \(prefilled)")
+        capture(app, "iphone-05-adjust-prefill-focused")
+
+        // 5. Reopen Tasks -> Scheduled -> tap "+ 定时" -> composer prefills new task draft
+        tasksButton.tap()
+        XCTAssertTrue(scheduledTab.waitForExistence(timeout: 10), app.debugDescription)
+        scheduledTab.tap()
+        XCTAssertTrue(newBtn.waitForExistence(timeout: 10), app.debugDescription)
+        newBtn.tap()
+        XCTAssertTrue(kb.waitForExistence(timeout: 8), "Composer must auto-focus keyboard after tapping +定时")
+        try await Task.sleep(for: .milliseconds(400))
+        let newDraft = input.value as? String ?? ""
+        XCTAssertTrue(newDraft.contains("帮我建一个定时任务"), "Expected new task prompt in composer draft, got: \(newDraft)")
+        capture(app, "iphone-06-new-task-prefill")
+    }
 }

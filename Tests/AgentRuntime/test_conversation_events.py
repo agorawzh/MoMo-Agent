@@ -201,5 +201,14 @@ class ConversationEventsTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual('heartbeat', legacy_next['kind'])
             self.assertEqual(cursor_before, self.store.events.cursor)
 
+    async def test_close_wakes_and_ends_active_sse_subscribers_cleanly(self):
+        async with self.session.get(self.public.make_url('/momo/v1/conversation/subscribe?after=0'), headers=self.headers) as stream:
+            await self.frame(stream, 'ready')
+            self.assertTrue(self.store.events.listeners)
+            self.store.events.close()
+            async with asyncio.timeout(1):
+                self.assertEqual(b'', (await stream.read()).strip())
+            self.assertFalse(self.store.events.listeners)
+
 
 if __name__=='__main__':unittest.main()

@@ -201,6 +201,7 @@ def parse_agy_usage_json(raw_stdout: str, *, fetched_at: float | None = None) ->
 
     snapshot = QuotaSnapshot(
         provider="agy",
+        provider_label="Antigravity",
         buckets=tuple(buckets),
         summary=summary,
         exhausted=exhausted,

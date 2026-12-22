@@ -67,8 +67,8 @@
     <string name="chat_dismiss">关闭</string>
     <string name="chat_retry">重试</string>
     <string name="chat_notice_ok">知道了</string>
-    <string name="chat_attachment_invalid">只支持不超过 1 MB 的 JPEG/PNG 图片，以及不超过 256 KB 的纯文本文件。</string>
-    <string name="chat_attachment_limit">最多添加 4 个附件。</string>
+    <string name="chat_attachment_invalid">只支持单张不超过 50 MB（单条合计不超过 100 MB）的图片，以及不超过 256 KB 的纯文本文件。</string>
+    <string name="chat_attachment_limit">最多添加 9 个附件。</string>
     <string name="chat_desktop">电脑桌面</string>
     <string name="desktop_close">关闭电脑桌面</string>
     <string name="desktop_connecting">正在连接你的 Mac…</string>
@@ -165,7 +165,7 @@
     <string name="transcripts_discuss">围绕这段时间提问</string>
     <string name="transcripts_reference_name">录音引用 · %1$s</string>
     <string name="transcripts_reference_changed">这段录音已更新或删除，请重新打开该时间段后再试。</string>
-    <string name="transcripts_reference_limit">最多添加 4 个附件，其中只能有一个录音引用。请先移除其他附件。</string>
+    <string name="transcripts_reference_limit">最多添加 9 个附件，其中只能有一个录音引用。请先移除其他附件。</string>
     <string name="transcripts_discuss_unavailable">连接 Mac 后才能引用录音。</string>
     <string name="transcripts_discuss_failed">无法添加录音引用</string>
     <string name="recording_reference_changed">录音在发送前已更新，请重新打开该时间段后再试。</string>
@@ -252,4 +252,20 @@
     <string name="desktop_scroll_hint">拖动可滚动 Mac 画面</string>
     <string name="desktop_screen_permission">在 Mac 的「隐私与安全性」中允许 MoMo Agent 录制屏幕。</string>
     <string name="desktop_input_permission">在 Mac 的「隐私与安全性」中允许 MoMo Agent 使用辅助功能，即可接管。</string>
+    <string name="learned_preferences_title">学到的偏好</string>
+    <string name="learned_pref_remember">记住</string>
+    <string name="learned_pref_ignore">忽略</string>
+    <string name="learned_pref_filter_all">全部</string>
+    <string name="learned_pref_filter_decision">推进边界</string>
+    <string name="learned_pref_filter_thumb">回复风格</string>
+    <string name="learned_pref_filter_observing">观察中</string>
+    <string name="learned_pref_source">来源</string>
+    <string name="learned_pref_edit">编辑</string>
+    <string name="learned_pref_forget">忘记</string>
+    <string name="learned_pref_undo">撤销</string>
+    <string name="learned_pref_save">保存</string>
+    <string name="learned_pref_reload">重新加载</string>
+    <string name="learned_pref_empty">还没有学到的偏好</string>
+    <string name="learned_pref_filter_empty">该分类下暂无偏好</string>
+    <string name="learned_pref_action_failed">操作未完成，请重试</string>
 </resources>

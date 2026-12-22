@@ -18,7 +18,7 @@ import time
 import uuid
 
 from audio_playback_clip import playback_clip
-from mac_audio_pipeline import aggregate_acoustic_tags, parse_acoustic_tags_json
+from audio_pipeline import aggregate_acoustic_tags, parse_acoustic_tags_json
 from momo_memory import memory_home
 from transcript_speakers import classify_transcript_span
 

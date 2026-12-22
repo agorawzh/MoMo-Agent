@@ -8,18 +8,19 @@ import urllib.error
 import urllib.parse
 import uuid
 
-from context_store import Conflict, canonical, digest
+from context_store import Conflict, canonical, digest, natural_groups, read_early_transcript_hour
+import threading
 
 PART_BYTES = 32_000
 RESULT_BYTES = 8_000
 MAX_INPUT_BYTES = 2_000_000
 LIVE_WINDOW_SETTLE_SECONDS = 300.0
 RECOMPUTE_COOLDOWN_SECONDS = 1800.0
-AUTO_CALLS_PER_DAY = 12
-AUTO_INPUT_CHARS_PER_DAY = 64_000
 # Applies to all map, reduce and retry calls for a single revision, including explicit requests.
 MAX_JOB_CALLS = 96
 MAX_JOB_INPUT_CHARS = 3_000_000
+_ORPHAN_PRUNE_LOCK = threading.Lock()
+_ORPHAN_PRUNE_CACHE: dict[tuple, tuple] = {}
 POLICY = '''你正在为 MoMo Agent 的录音详情生成总结。只输出简洁的中文 Markdown 总结，直接写内容，不寒暄、不说明正在总结。
 严格按以下固定结构输出（总长尽量在 250–550 字以内）：
 1. 第一行必须是二级标题：`## <8–18 字的简短主题标题>`（直指核心主题，不加书名号、引号或句号）。
@@ -63,7 +64,7 @@ def completed_summaries(store, library, revisions):
     return {row["fingerprint"]: {"id": row["id"], "text": row["result"]} for row in rows}
 
 
-def enqueue(store, body, *, auto_background=False, window_end_at=None, hold=None):
+def enqueue(store, body, *, auto_background=False, window_end_at=None, hold=None, source_id=None):
     library = str(uuid.UUID(body['library_id']))
     revision, text, window = body['revision'], body['text'], body['window_id']
     if not isinstance(window, str) or not re.fullmatch(r'-?\d+-[-\d]+', window):
@@ -77,6 +78,10 @@ def enqueue(store, body, *, auto_background=False, window_end_at=None, hold=None
     identity = summary_id(library, revision)
     fingerprint = digest(text)
     end_ts = float(window_end_at) if isinstance(window_end_at, (int, float)) else None
+    input_meta = {'library_id': library, 'revision': revision, 'window_id': window,
+                  'user_requested': not auto_background}
+    if isinstance(source_id, str) and source_id:
+        input_meta['source_id'] = source_id
     with store.write():
         previous = store.db.execute('SELECT * FROM recording_summaries WHERE id=?', (identity,)).fetchone()
         if previous and previous['fingerprint'] != fingerprint:
@@ -90,8 +95,7 @@ def enqueue(store, body, *, auto_background=False, window_end_at=None, hold=None
                 (
                     identity,
                     fingerprint,
-                    canonical({'library_id': library, 'revision': revision, 'window_id': window,
-                               'user_requested': not auto_background}),
+                    canonical(input_meta),
                     canonical(chunks(text)),
                     int(bool(auto_background)),
                     end_ts,
@@ -161,6 +165,121 @@ def read(store, identity, *, hold=None):
             'text': row['result'], 'error': waiting['kind'] if waiting else row['error']}
 
 
+def prune_orphaned_auto_jobs(store):
+    """Supersede automatic pending jobs whose window was merged, edited, excluded or deleted.
+
+    When out-of-order audio chunks backfill an earlier span, `natural_groups()` merges
+    two clusters under the earlier `window_id`, leaving the later fragment's pending row
+    orphaned forever. Only touches `auto_background=1` rows in `pending`/`waiting_provider`
+    when authoritative source records in `sources` prove the window no longer exists.
+    """
+    pending_rows = store.db.execute(
+        """SELECT rowid, id, fingerprint, input, window_end_at FROM recording_summaries
+           WHERE auto_background=1 AND state IN ('pending','waiting_provider')"""
+    ).fetchall()
+    if not pending_rows:
+        return 0
+
+    early_hour = read_early_transcript_hour(store.directory)
+    excluded_ids = frozenset(r[0] for r in store.db.execute("SELECT source_id FROM memory_exclusions").fetchall())
+    pending_sig = (len(pending_rows), max(r['rowid'] for r in pending_rows))
+    db_id = getattr(store, '_db_id', None)
+    sig = (store.revision, excluded_ids, early_hour, pending_sig)
+    if db_id is not None:
+        with _ORPHAN_PRUNE_LOCK:
+            if _ORPHAN_PRUNE_CACHE.get(db_id) == sig:
+                return 0
+
+    parsed = []
+    libs = set()
+    referenced_sources = set()
+    for row in pending_rows:
+        try:
+            inp = json.loads(row['input'])
+            lib = str(uuid.UUID(inp['library_id']))
+            w_start = int(inp['window_id'].rsplit('-', 1)[0])
+        except Exception:
+            continue
+        w_end = float(row['window_end_at']) if isinstance(row['window_end_at'], (int, float)) else float(w_start)
+        src_id = inp.get('source_id') if isinstance(inp.get('source_id'), str) else None
+        libs.add(lib)
+        if src_id:
+            referenced_sources.add(src_id)
+        parsed.append((row['rowid'], row['id'], row['fingerprint'], lib, w_start, w_end, src_id))
+
+    if not parsed:
+        return 0
+
+    live_fps_by_lib = {}
+    coverage_by_lib = {}
+    known_sources = set()
+    for row in store.db.execute("SELECT id, deleted, payload FROM sources"):
+        sid = row['id']
+        if sid in referenced_sources:
+            known_sources.add(sid)
+        if row['deleted']:
+            continue
+        # Source IDs are `{library_id}/{session_id}`; skip unrelated libraries before parsing JSON.
+        prefix = sid.split('/', 1)[0].lower()
+        if prefix not in libs and sid not in referenced_sources:
+            continue
+        try:
+            payload = json.loads(row['payload'])
+            raw_lib = payload.get('library_id')
+            if not raw_lib:
+                continue
+            lib = str(uuid.UUID(raw_lib))
+        except Exception:
+            continue
+        if lib not in libs:
+            continue
+        spans = payload.get('spans') or []
+        if not spans:
+            continue
+        min_ts = min(float(s['recorded_at']) for s in spans)
+        max_ts = max(float(s.get('end_at') or s['recorded_at']) for s in spans)
+        coverage_by_lib.setdefault(lib, []).append((min_ts, max_ts))
+        if sid in excluded_ids:
+            continue
+        fps = live_fps_by_lib.setdefault(lib, set())
+        for group in natural_groups(spans, early_hour):
+            fps.add(digest('\n\n'.join(s['text'] for s in group['spans'])))
+
+    stale_ids = []
+    for rowid, sid, fp, lib, w_start, w_end, src_id in parsed:
+        if fp in live_fps_by_lib.get(lib, ()):
+            continue
+        authoritative = (
+            (src_id is not None and (src_id in known_sources or src_id in excluded_ids))
+            or any(lo <= w_end + 1.0 and w_start <= hi + 1.0 for lo, hi in coverage_by_lib.get(lib, ()))
+        )
+        if authoritative:
+            stale_ids.append(sid)
+
+    pruned = 0
+    if stale_ids:
+        with store.write():
+            for batch_start in range(0, len(stale_ids), 200):
+                chunk = stale_ids[batch_start:batch_start + 200]
+                placeholders = ','.join('?' for _ in chunk)
+                pruned += store.db.execute(
+                    f"""UPDATE recording_summaries SET state='superseded'
+                        WHERE id IN ({placeholders})
+                          AND auto_background=1 AND state IN ('pending','waiting_provider')""",
+                    chunk,
+                ).rowcount
+
+    if db_id is not None:
+        stale_set = set(stale_ids)
+        remaining_rowids = [r['rowid'] for r in pending_rows if r['id'] not in stale_set]
+        post_sig = (len(remaining_rowids), max(remaining_rowids)) if remaining_rowids else (0, 0)
+        with _ORPHAN_PRUNE_LOCK:
+            if len(_ORPHAN_PRUNE_CACHE) >= 128:
+                _ORPHAN_PRUNE_CACHE.clear()
+            _ORPHAN_PRUNE_CACHE[db_id] = (store.revision, excluded_ids, early_hour, post_sig)
+    return pruned
+
+
 def next_job(store, now=None, *, provider_blocked=False):
     # Reconcile an admitted run before starting another. Multiple GETs never trigger inference.
     running = store.db.execute(
@@ -174,7 +293,11 @@ def next_job(store, now=None, *, provider_blocked=False):
     ts = time.time() if now is None else float(now)
     candidates = store.db.execute(
         """SELECT * FROM recording_summaries WHERE state IN ('pending','waiting_provider')
-           AND defer_until <= ? ORDER BY auto_background ASC, rowid ASC""", (ts,)
+           ORDER BY auto_background ASC,
+                    CASE WHEN first_attempt IS NOT NULL OR stage > 0 OR part > 0 THEN 0 ELSE 1 END ASC,
+                    CASE WHEN auto_background = 0 THEN rowid ELSE 0 END ASC,
+                    CASE WHEN auto_background = 1 THEN COALESCE(window_end_at, 0) ELSE 0 END DESC,
+                    CASE WHEN auto_background = 1 THEN rowid ELSE 0 END DESC"""
     ).fetchall()
     for row in candidates:
         # Explicit user requests and already-started multi-part reductions run without delay.
@@ -250,12 +373,6 @@ def reserve_admission(store, job, text, now):
     if calls >= MAX_JOB_CALLS or chars + len(text) > MAX_JOB_INPUT_CHARS:
         store.db.execute("UPDATE recording_summaries SET state='needs_review', error='summary_budget_exhausted' WHERE id=?", (job['id'],))
         return False
-    if job['auto_background']:
-        used, chars, oldest = store.db.execute("""SELECT count(*),coalesce(sum(input_chars),0),min(charged_at)
-            FROM summary_admissions WHERE automatic=1 AND charged_at>?""", (now - 86400,)).fetchone()
-        if used >= AUTO_CALLS_PER_DAY or (used and chars + len(text) > AUTO_INPUT_CHARS_PER_DAY):
-            store.db.execute("UPDATE recording_summaries SET defer_until=? WHERE id=?", (oldest + 86400, job['id']))
-            return False
     store.db.execute("INSERT INTO summary_admissions VALUES(?,?,?,?,?)",
                      (key, job['id'], now, len(text), job['auto_background']))
     return True
@@ -309,6 +426,11 @@ def advance(store, job, request):
                 if issue in ('quota', 'rate_limit', 'unavailable', 'auth'):
                     store.db.execute("""UPDATE recording_summaries SET state='waiting_provider',error=?,
                         resume_failed_at=?,defer_until=0 WHERE id=?""", (issue, run['updated_at'], job['id']))
+                elif run.get('non_retryable') or run.get('error') in ('content_rejected', 'unprocessable_entity'):
+                    store.db.execute(
+                        "UPDATE recording_summaries SET state='needs_review',error='content_rejected' WHERE id=?",
+                        (job['id'],),
+                    )
                 else:
                     retry_failed(store, job)
             elif run['status'] not in {'started', 'queued', 'running', 'stopping'}:

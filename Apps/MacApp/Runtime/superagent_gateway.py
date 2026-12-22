@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections.abc import Callable
 from contextlib import closing, suppress
+import contextvars
 from dataclasses import dataclass
 from datetime import datetime
 import hashlib
@@ -16,13 +18,16 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import signal
 import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+from typing import Any
 from urllib.parse import quote, unquote
 import urllib.error
 import urllib.request
@@ -35,8 +40,6 @@ if str(REPOSITORY / "Apps/MacApp/Runtime") not in sys.path:
     sys.path.insert(0, str(REPOSITORY / "Apps/MacApp/Runtime"))
 if str(REPOSITORY / "Apps/MacApp/Context") not in sys.path:
     sys.path.insert(0, str(REPOSITORY / "Apps/MacApp/Context"))
-if str(REPOSITORY / "Vendor/HermesAgent") not in sys.path:
-    sys.path.insert(0, str(REPOSITORY / "Vendor/HermesAgent"))
 
 from momo_memory import memory_home
 from memory_search import MemorySearch, SEARCH_SCHEMA, READ_SCHEMA, execute_search_tool
@@ -44,7 +47,7 @@ from momo_agent import profile_directory
 from memory_review import InvalidReviewReceipt, STALLED_REVIEW, outcome as verify_review_receipt
 from apple_pim import ApplePIM
 from context_store import Conflict as ContextConflict, ContextStore, logical_local_date, read_day_start_hour
-from conversation_store import ProductStore, collect_deliverable_attachments, strip_delivery_directives
+from conversation_store import ConversationConflictError, ProductStore, collect_deliverable_attachments, strip_delivery_directives
 from confirmation import active_attention, confirmation_message, ticket_strength
 from provider_notice import (
     canonical_provider,
@@ -57,17 +60,35 @@ from provider_notice import (
     check_stream_failure,
     classify_provider_issue,
     clear_provider_notice,
+    clear_verified_provider,
+    is_non_retryable_content_error,
+    looks_like_provider_issue_line,
     provider_display_label,
     read_provider_notice,
     record_provider_issue,
 )
+from llm_usage_ledger import record_llm_usage_batch, record_response_usage
+from provider_quota import QuotaCache
+import scheduled_tasks as scheduled_tasks_mod
 from superagent_computer import SuperAgentComputer
 from push_notifications import DEFAULT_GATEWAY_URL, PushOutbox, load_provider
 from recording_triage import (
     READ_HISTORY, REFERENCE_MARKER, TRANSCRIPT_CARD_CHARS, TRANSCRIPT_SESSION_GAP_SECONDS,
-    RecordingTriage, transcript_session_start,
+    RecordingTriage, split_transcript_card, transcript_session_start,
+)
+from diagnostics_bundle import (
+    DiagnosticsUploadError,
+    export_diagnostics_zip,
+    upload_diagnostics_zip,
 )
 from runtime_engine import PROACTIVE_MODES, read_engine_config, write_engine_config
+from runtime_logging import (
+    build_startup_banner,
+    configure_runtime_logging,
+    rotate_log_file,
+    safe_endpoint_host,
+    write_dsh_launch_header,
+)
 from superagent_runtime import (
     classify_transcript_span,
     dsh_api_request,
@@ -76,12 +97,14 @@ from superagent_runtime import (
     prepare_dsh_instance,
     prepare_superagent,
     prepared_dsh_binary,
+    refresh_codex_runtime_token,
     resolve_superagent_llm,
     seed_superagent_orchestrator,
     superagent_fingerprint,
 )
 
 log = logging.getLogger("momo.superagent_gateway")
+_ONESHOT_USAGE_SOURCE: contextvars.ContextVar[str] = contextvars.ContextVar("_ONESHOT_USAGE_SOURCE", default="")
 
 CAPABILITIES = dict(
     shared_conversation=True,
@@ -93,11 +116,22 @@ CAPABILITIES = dict(
     conversation_events=True,
     domain_events=True,
     recording_references=True,
+    binary_attachment_upload=True,
     proactive_agent=True,
+    chat_feedback=True,
+)
+
+MAX_MESSAGE_ATTACHMENT_COUNT = 9
+MAX_ATTACHMENT_ASSET_BYTES = 50 * 1024 * 1024
+MAX_MESSAGE_ATTACHMENTS_BYTES = 100 * 1024 * 1024
+MAX_INLINE_USER_IMAGE_BYTES = 4 * 1024 * 1024
+MAX_INLINE_USER_TOTAL_IMAGE_BYTES = 5 * 1024 * 1024
+_SUPPORTED_UPLOAD_IMAGE_TYPES = frozenset(
+    {"image/jpeg", "image/png", "image/webp", "image/heic", "image/heif", "image/gif"}
 )
 
 ALLOWED_INVALIDATION_RESOURCES = frozenset(
-    {"illustrations", "memories", "summaries", "transcripts", "today", "voiceprints"}
+    {"chat_feedback", "illustrations", "memories", "scheduled_tasks", "summaries", "transcripts", "today", "voiceprints"}
 )
 
 # Outer gateway hang ceilings for Today's Interest Reading curation and cover backfill.
@@ -138,41 +172,7 @@ class _TranscriptWindowConfig:
         )
 
 
-def _split_transcript_trigger_text(raw_text: str) -> tuple[str, list[str], list[str], list[str]]:
-    """Split a transcript trigger into (header, new_body_lines, meta_notes, prior_context_lines)."""
-    hdr: list[str] = []
-    body_lines: list[str] = []
-    meta_notes: list[str] = []
-    prior_lines: list[str] = []
-    in_prior = False
-    saw_body = False
-    for line in raw_text.strip().splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
-        if stripped.startswith("[MoMo 同步录音转写 |") and not saw_body and not hdr:
-            hdr.append(stripped)
-            continue
-        if (
-            stripped.startswith("[⚠️")
-            or stripped.startswith("[日期参考：")
-            or stripped.startswith("[近期相关工单：")
-            or stripped.startswith("[说话人归属提醒：")
-        ):
-            meta_notes.append(stripped)
-            continue
-        if stripped == "[近期前文参考]":
-            in_prior = True
-            continue
-        if stripped == "[本次新增转写]":
-            in_prior = False
-            continue
-        if in_prior:
-            prior_lines.append(stripped)
-        else:
-            saw_body = True
-            body_lines.append(stripped)
-    return "\n".join(hdr), body_lines, meta_notes, prior_lines
+_split_transcript_trigger_text = split_transcript_card
 
 
 _EVIDENCE_READS = frozenset({
@@ -318,6 +318,8 @@ class BridgeStore:
                 run_id TEXT,
                 polled_at REAL
             );
+            CREATE INDEX IF NOT EXISTS triggers_unpolled_seq ON triggers(seq, kind, source_id)
+                WHERE polled_at IS NULL;
             CREATE TABLE IF NOT EXISTS chat_runs(
                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
                 run_id TEXT UNIQUE NOT NULL,
@@ -650,6 +652,7 @@ class SuperAgentGateway:
         self.manage_dsh = manage_dsh
         self.api_key = (self.data / "api-key").read_text(encoding="utf-8").strip()
         self._conversation_db_path = self.data / "runtime/conversation.sqlite"
+        self.attachment_assets = self.data / "runtime/conversation-assets"
         self.store = ProductStore(self._conversation_db_path, connection)
         self.bridge = BridgeStore(self.data / "superagent/bridge.sqlite")
         default_push_url = None
@@ -675,15 +678,31 @@ class SuperAgentGateway:
         self.bridge_secret = ""
         self.model_name = ""
         self.dsh_provider = ""
+        self.dsh_wire_api = ""
+        self.dsh_context_window: int | None = None
         self.dsh_ready = False
         self.dsh_error: str | None = None
         self.dsh_proc: subprocess.Popen | None = None
         self.dsh_reaper_proc: subprocess.Popen | None = None
         self._dsh_consecutive_failures = 0
+        self._dsh_codex_token_digest: str = ""
+        self._last_codex_refresh_attempt: float | None = None
+        self._codex_auth_refresh_needed: bool = False
         self.dsh_work_dir = self.data / "superagent/work"
         self._trigger_wakeup = asyncio.Event()
         # AGY runs its own isolated triage. The DSH source otherwise wakes the full router.
-        self.recording_triage = RecordingTriage(self.data, self.bridge, self._trigger_wakeup) if manage_dsh else None
+        self.recording_triage = (
+            RecordingTriage(
+                self.data,
+                self.bridge,
+                self._trigger_wakeup,
+                has_active_source_ticket=self._has_active_inferred_source_ticket,
+            )
+            if manage_dsh
+            else None
+        )
+        self._last_dsh_session_usage: dict[str, dict[str, int]] = {}
+        self._today_lazy_probe_task: asyncio.Task | None = None
         self._run_streams: dict[str, list[asyncio.Queue]] = {}
         self._tasks: list[asyncio.Task] = []
         self._cached_tickets: list[dict] = []
@@ -695,6 +714,7 @@ class SuperAgentGateway:
         self._dsh_seeded_failure_baseline: bool = False
         self._started_at: float = time.time()
         self._last_dsh_model_health: dict = {}
+        self._last_dsh_runtime_state: str | None = None
         self._seen_dsh_failure_keys: dict[str, None] = {}
         self._retried_orch_error_keys: dict[tuple[str, str], None] = {}
         self._source_meta_cache: dict[str, tuple[str | None, float | None]] = {}
@@ -718,6 +738,8 @@ class SuperAgentGateway:
         self._pending_transcript_sources: dict[str, dict[str, object]] = {}
         self._pending_transcript_event = asyncio.Event()
         self._stopping = False
+        self._quota_cache = QuotaCache()
+        self.scheduled_tasks = scheduled_tasks_mod.ScheduledTaskStore(self.data)
         self.computer = SuperAgentComputer(self.data, self._computer_ticket)
         self.pim = ApplePIM(self.data)
 
@@ -731,6 +753,9 @@ class SuperAgentGateway:
         app.router.add_post("/v1/runs/{run_id}/stop", self.handle_stop_run)
         app.router.add_get("/momo/v1/proactive", self.handle_get_proactive)
         app.router.add_post("/momo/v1/proactive", self.handle_post_proactive)
+        app.router.add_get("/momo/v1/model/quota", self.handle_get_model_quota)
+        app.router.add_post("/momo/v1/diagnostics/export", self.handle_diagnostics_export)
+        app.router.add_post("/momo/v1/diagnostics/upload", self.handle_diagnostics_upload)
         app.router.add_post("/momo/v1/proactive/ingest", self.handle_proactive_ingest)
         app.router.add_post("/momo/v1/briefing/regenerate", self.handle_regenerate_briefing)
         app.router.add_get("/momo/v1/briefing/editions", self.handle_list_briefing_editions)
@@ -750,6 +775,16 @@ class SuperAgentGateway:
         app.router.add_post("/momo/v1/weekly-wrapped/generate", self.handle_generate_weekly_wrapped)
         app.router.add_get("/momo/v1/weekly-wrapped/config", self.handle_get_weekly_wrapped_config)
         app.router.add_post("/momo/v1/weekly-wrapped/config", self.handle_post_weekly_wrapped_config)
+        app.router.add_get("/momo/v1/memories/learned-preferences", self.handle_get_learned_preferences)
+        app.router.add_post("/momo/v1/memories/learned-preferences/decide", self.handle_decide_learned_preference)
+        app.router.add_post("/momo/v1/memories/learned-preferences/edit", self.handle_edit_learned_preference)
+        app.router.add_post("/momo/v1/memories/learned-preferences/revoke", self.handle_revoke_learned_preference)
+        app.router.add_get("/momo/v1/scheduled-tasks", self.handle_list_scheduled_tasks)
+        app.router.add_post("/momo/v1/scheduled-tasks", self.handle_create_scheduled_task)
+        app.router.add_post("/momo/v1/scheduled-tasks/{task_id}/toggle", self.handle_toggle_scheduled_task)
+        app.router.add_post("/momo/v1/scheduled-tasks/{task_id}/update", self.handle_update_scheduled_task)
+        app.router.add_post("/momo/v1/scheduled-tasks/{task_id}/delete", self.handle_delete_scheduled_task)
+        app.router.add_post("/momo/v1/scheduled-tasks/{task_id}/run", self.handle_run_scheduled_task)
         app.router.add_route("*", "/momo/v1/conversation{tail:.*}", self.handle_conversation)
         app.router.add_get("/momo/internal/superagent/triggers", self.handle_internal_triggers)
         app.router.add_get("/momo/internal/superagent/context", self.handle_internal_context)
@@ -757,6 +792,7 @@ class SuperAgentGateway:
         app.router.add_post("/momo/internal/superagent/computer", self.handle_internal_computer)
         app.router.add_post("/momo/internal/superagent/pim", self.handle_internal_pim)
         app.on_startup.append(self.on_startup)
+        app.on_shutdown.append(self.on_shutdown)
         app.on_cleanup.append(self.on_cleanup)
         return app
 
@@ -780,6 +816,9 @@ class SuperAgentGateway:
     # ── Lifecycle & dsh supervision ─────────────────────────────────────────────
 
     async def on_startup(self, _: web.Application) -> None:
+        self._stopping = False
+        if hasattr(self.store.events, "_closing"):
+            self.store.events._closing = False
         # Remove transcript snapshots created by the earlier recording-reference implementation.
         for path in (self.data / "workspace/attachments").glob("recording-*.jsonl"):
             operation = path.stem.removeprefix("recording-")
@@ -813,11 +852,16 @@ class SuperAgentGateway:
         self.ingest_context_sources(force_flush=True)  # Recover committed sources once after downtime.
         self._tasks.append(asyncio.create_task(self._transcript_buffer_flush_loop()))
         self._tasks.append(asyncio.create_task(self._morning_briefings()))
+        self._tasks.append(asyncio.create_task(self._scheduled_tasks_loop()))
         self._deliver_pending_chat_failure_replies()
         if self.manage_dsh:
             self._tasks.append(asyncio.create_task(self.recording_triage.run(self._background_hold)))
             self._tasks.append(asyncio.create_task(self._supervise_dsh_loop()))
             self._tasks.append(asyncio.create_task(self._reconcile_dsh_loop()))
+
+    async def on_shutdown(self, _: web.Application) -> None:
+        self._stopping = True
+        self.store.events.close()
 
     async def on_cleanup(self, _: web.Application) -> None:
         self._stopping = True
@@ -1067,8 +1111,13 @@ class SuperAgentGateway:
         self.bridge_secret = instance["bridge_secret"]
         self.model_name = instance["model_id"]
         self.dsh_provider = instance["dsh_provider"]
+        self.dsh_wire_api = str(instance.get("wire_api") or "")
+        self.dsh_context_window = instance.get("context_window")
         self.dsh_provider_scope = provider_scope(self.data, self.dsh_provider, base_url=instance.get("base_url"))
         self.dsh_work_dir = instance["work_dir"]
+        codex_token = str(instance["llm_env"].get("MOMO_LLM_API_KEY") or "").strip() if self.dsh_provider == "openai-codex" else ""
+        self._dsh_codex_token_digest = hashlib.sha256(codex_token.encode("utf-8")).hexdigest()[:16] if codex_token else ""
+        self._codex_auth_refresh_needed = False
         workspace_dir = self.data / "workspace"
         workspace_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         env = dict(self.base_env)
@@ -1083,10 +1132,19 @@ class SuperAgentGateway:
         env["DSH_SUPERAGENT_MOMO_WORKSPACE"] = str(workspace_dir)
         log_path = self.data / "superagent/dsh.log"
         log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with suppress(OSError):
-            self._dsh_log_offset = log_path.stat().st_size if log_path.is_file() else 0
+        rotated = rotate_log_file(log_path)
         log_fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         try:
+            write_dsh_launch_header(
+                log_fd,
+                gateway_pid=os.getpid(),
+                provider=str(self.dsh_provider),
+                model=str(self.model_name),
+                base_url=str(instance.get("base_url") or ""),
+                repo_root=REPOSITORY,
+            )
+            with suppress(OSError):
+                self._dsh_log_offset = os.lseek(log_fd, 0, os.SEEK_END)
             proc = subprocess.Popen(
                 [str(dsh_bin), "--profile", "momo", "--patch", str(instance["state_dir"] / "momo-runtime.patch.yml")],
                 cwd=str(workspace_dir),
@@ -1098,6 +1156,17 @@ class SuperAgentGateway:
             )
         finally:
             os.close(log_fd)
+        log.info(
+            "dsh.started pid=%d port=%d provider=%s model=%s host=%s wire_api=%s ctx=%s rotated=%s",
+            proc.pid,
+            self.dsh_port,
+            self.dsh_provider,
+            self.model_name,
+            safe_endpoint_host(instance.get("base_url")) or "-",
+            self.dsh_wire_api or "-",
+            self.dsh_context_window if self.dsh_context_window is not None else "-",
+            rotated,
+        )
         self.dsh_proc = proc
         with suppress(OSError):
             pid_file = self._dsh_pid_file()
@@ -1137,7 +1206,11 @@ class SuperAgentGateway:
         while not self._stopping:
             try:
                 if not self.dsh_ready or self.dsh_proc is None or self.dsh_proc.poll() is not None:
+                    prev_exit = self.dsh_proc.poll() if self.dsh_proc is not None else None
+                    if self.dsh_proc is not None and prev_exit is not None:
+                        log.warning("dsh.exited exit_code=%s; restarting supervisor cycle", prev_exit)
                     self.dsh_ready = False
+                    t_dsh_start = time.monotonic()
                     await asyncio.to_thread(self._stop_dsh_process)
                     await asyncio.to_thread(self._start_dsh_process)
                     # Wait for dsh /orchestrator/api/state to come online on loopback.
@@ -1166,9 +1239,27 @@ class SuperAgentGateway:
                         self._dsh_consecutive_failures = 0
                         self.dsh_ready = True
                         self.dsh_error = None
-                        log.info("DeepSeek SuperAgent ready on 127.0.0.1:%s (model=%s)", self.dsh_port, self.model_name)
+                        elapsed_ms = int((time.monotonic() - t_dsh_start) * 1000)
+                        log.info(
+                            "dsh.ready port=%s provider=%s model=%s elapsed_ms=%d proactive_mode=%s",
+                            self.dsh_port,
+                            self.dsh_provider,
+                            self.model_name,
+                            elapsed_ms,
+                            proactive_mode,
+                        )
                     else:
+                        elapsed_ms = int((time.monotonic() - t_dsh_start) * 1000)
+                        exit_code = self.dsh_proc.poll() if self.dsh_proc is not None else None
                         self.dsh_error = "dsh_startup_timeout"
+                        log.warning(
+                            "dsh.startup_failed reason=%s elapsed_ms=%d exit_code=%s provider=%s model=%s",
+                            self.dsh_error,
+                            elapsed_ms,
+                            exit_code,
+                            self.dsh_provider,
+                            self.model_name,
+                        )
                         await asyncio.to_thread(self._stop_dsh_process)
             except Exception as exc:
                 self.dsh_ready = False
@@ -1183,15 +1274,28 @@ class SuperAgentGateway:
             if self.dsh_ready:
                 try:
                     fetched = await asyncio.to_thread(self._fetch_dsh_snapshots)
-                    runtime_state = fetched[0].get("health", {}).get("runtime", {}).get("state")
+                    runtime_info = fetched[0].get("health", {}).get("runtime", {})
+                    runtime_state = runtime_info.get("state") if isinstance(runtime_info, dict) else None
+                    if runtime_state != self._last_dsh_runtime_state:
+                        log.info(
+                            "dsh.runtime_state prev=%s next=%s detail=%s",
+                            self._last_dsh_runtime_state or "-",
+                            runtime_state or "-",
+                            str(runtime_info.get("detail") or "")[:160] if isinstance(runtime_info, dict) else "",
+                        )
+                        self._last_dsh_runtime_state = runtime_state
                     if runtime_state == "error":
-                        raise RuntimeError(f"DSH runtime reported error state: {fetched[0].get('health', {}).get('runtime')}")
+                        raise RuntimeError(f"DSH runtime reported error state: {runtime_info}")
                     self._dsh_consecutive_failures = 0
                     cancelled = await self._reconcile_cancelled_tickets(fetched[1], fetched[2])
                     expired = await self._recover_interrupted_tickets(fetched[0], [t for t in fetched[1] if t.get("id") not in cancelled])
                     projected_tickets = [t for t in fetched[1] if t.get("id") not in expired] if expired else fetched[1]
                     self._apply_dsh_projections(fetched[0], projected_tickets, fetched[2])
-                    await asyncio.to_thread(self._unsubscribe_ended_transcript_threads, fetched[1])
+                    if self._codex_auth_refresh_needed:
+                        self._codex_auth_refresh_needed = False
+                        await self._try_refresh_codex_dsh_credentials()
+                    if self.dsh_ready:
+                        await asyncio.to_thread(self._unsubscribe_ended_transcript_threads, fetched[1])
                     self.publish_live_state()
                 except Exception as exc:
                     self._dsh_consecutive_failures += 1
@@ -1602,15 +1706,63 @@ class SuperAgentGateway:
         provider: str = "",
         status_code: int | None = None,
     ) -> dict | None:
-        return record_provider_issue(
+        resolved_provider = provider or self._active_provider_hint()
+        notice = record_provider_issue(
             self.data,
             raw_error,
-            provider=provider or self._active_provider_hint(),
+            provider=resolved_provider,
             status_code=status_code,
         )
+        if notice is not None:
+            log.warning(
+                "provider.issue_recorded provider=%s kind=%s status=%s",
+                notice.get("provider") or resolved_provider,
+                notice.get("kind") or "unknown",
+                status_code if status_code is not None else "-",
+            )
+            if (
+                notice.get("kind") == "auth"
+                and canonical_provider(str(notice.get("provider") or resolved_provider)) == "openai-codex"
+                and self.dsh_provider == "openai-codex"
+                and self.dsh_ready
+            ):
+                self._codex_auth_refresh_needed = True
+        return notice
+
+    async def _try_refresh_codex_dsh_credentials(self) -> bool:
+        """Attempt one bounded Codex OAuth refresh when a running dsh process hits an auth error."""
+        if self._stopping or not self.manage_dsh or not self.dsh_ready or self.dsh_provider != "openai-codex":
+            return False
+        now = time.monotonic()
+        if self._last_codex_refresh_attempt is not None and (now - self._last_codex_refresh_attempt) < 300.0:
+            return False
+        self._last_codex_refresh_attempt = now
+        refresh_started = time.time()
+        try:
+            new_token = await asyncio.to_thread(refresh_codex_runtime_token, self.data)
+        except Exception as exc:
+            log.warning("dsh.codex_token_refresh_failed error_type=%s", type(exc).__name__)
+            return False
+        if self._stopping or not self.dsh_ready or self.dsh_provider != "openai-codex":
+            return False
+        new_digest = hashlib.sha256(new_token.encode("utf-8")).hexdigest()[:16] if new_token else ""
+        if not new_digest or new_digest == self._dsh_codex_token_digest:
+            log.warning("dsh.codex_token_refresh_unchanged; keeping auth notice for manual re-login")
+            return False
+        log.info("dsh.codex_token_refreshed; restarting dsh with fresh OAuth token")
+        clear_verified_provider(self.data, "openai-codex", probe_started=refresh_started)
+        with suppress(Exception):
+            self._quota_cache.invalidate()
+        self.dsh_ready = False
+        await asyncio.to_thread(self._stop_dsh_process)
+        with suppress(Exception):
+            self.publish_live_state()
+        return True
 
     def _clear_provider_notice_if_recovered(self, provider: str = "") -> None:
-        if clear_provider_notice(self.data, provider=provider or self._active_provider_hint()):
+        resolved_provider = provider or self._active_provider_hint()
+        if clear_provider_notice(self.data, provider=resolved_provider):
+            log.info("provider.issue_cleared provider=%s", resolved_provider)
             with suppress(Exception):
                 self.publish_live_state()
 
@@ -1654,11 +1806,7 @@ class SuperAgentGateway:
             if not stripped:
                 continue
             # Only inspect lines that look like LLM/HTTP/provider errors, never generic prompt echoes.
-            if not re.search(
-                r"\b(401|402|403|429|529|insufficient_quota|usage_limit|quota|credit balance|overloaded_error|authentication_error|invalid_api_key|budget_exceeded|rate_limit|resource_exhausted)\b",
-                stripped,
-                re.IGNORECASE,
-            ):
+            if not looks_like_provider_issue_line(stripped):
                 continue
             if self._record_provider_issue(stripped):
                 break
@@ -1684,6 +1832,7 @@ class SuperAgentGateway:
         "INVALID_REPLAY_STATE",
         "INVALID_REQUEST",
         "MISSING_CREDENTIAL",
+        "MODEL_SWITCH_COMPACTION_FAILED",
         "MODEL_UNSUPPORTED",
         "NO_ADAPTER",
         "NO_CREDENTIAL_STORE",
@@ -1709,8 +1858,22 @@ class SuperAgentGateway:
         re.IGNORECASE,
     )
 
+    _CONTEXT_OVERFLOW_DETAIL_RE = re.compile(
+        r"context[_\s-]*(?:length|window)[_\s-]*(?:exceeded|limit|full|overflow)"
+        r"|maximum\s+context\s+length"
+        r"|exceeds?\s+(?:the\s+)?(?:model'?s?\s+)?context\s+(?:length|window)"
+        r"|prompt\s+is\s+too\s+long"
+        r"|too\s+many\s+tokens",
+        re.IGNORECASE,
+    )
+
     _ORCH_HTTP_STATUS_RE = re.compile(
         r"(?:^\s*\[?|\bHTTP(?:/\d(?:\.\d)?)?\s+|\bstatus(?:[_\s-]*code)?\s*[:=]\s*|\bError\s+code:\s*|\bAPI\s+error\s*\()([45]\d\d)\b",
+        re.IGNORECASE,
+    )
+
+    _TIMEOUT_ERROR_RE = re.compile(
+        r"\[code=TIMEOUT\b|\b(?:api[_-]?timeout[_-]?error|timed?\s*out|timeout|etimedout|gateway\s+timeout)\b|请求超时",
         re.IGNORECASE,
     )
 
@@ -1771,6 +1934,12 @@ class SuperAgentGateway:
 
     @classmethod
     def _is_non_retryable_orchestrator_error(cls, orch_error: dict, notice: dict | None = None) -> bool:
+        if notice is None and orch_error.get("raw_for_notice"):
+            notice = classify_provider_issue(
+                orch_error["raw_for_notice"],
+                provider=orch_error.get("provider", ""),
+                status_code=orch_error.get("status"),
+            )
         if notice and notice.get("kind") in ("auth", "quota"):
             return True
         code = str(orch_error.get("code") or "").strip().upper()
@@ -1844,7 +2013,11 @@ class SuperAgentGateway:
         elif not detail and code and code != "UNKNOWN":
             detail = code
         suffix = f"（{detail}）" if detail else ""
-        if code == "CONTEXT_WINDOW_EXCEEDED" or re.search(r"context[_\s-]*(?:length|window)", detail, re.IGNORECASE):
+        if code == "MODEL_SWITCH_COMPACTION_FAILED":
+            return f"切换模型后压缩历史上下文失败，请重试或新开对话{suffix}。"
+        if code == "MAX_TOKENS":
+            return "当前会话上下文已接近模型上限导致回复被截断，系统正在自动整理会话，请稍后重试。"
+        if code == "CONTEXT_WINDOW_EXCEEDED" or self._CONTEXT_OVERFLOW_DETAIL_RE.search(detail):
             return f"当前上下文超出模型长度限制，请新开对话或精简内容后重试{suffix}。"
         if (
             status == 404
@@ -1852,6 +2025,8 @@ class SuperAgentGateway:
             or re.search(r"model[_\s-]*not[_\s-]*found|does\s+not\s+exist|not\s+found", detail, re.IGNORECASE)
         ):
             return f"{label} 模型不可用或不存在，请前往「设置 → 模型」检查模型名称或切换服务{suffix}。"
+        if status in (408, 504) or code == "TIMEOUT" or self._TIMEOUT_ERROR_RE.search(detail):
+            return f"{label} 请求超时，请稍后重试或检查网络连接。"
         if (
             (isinstance(status, int) and 400 <= status < 500 and status not in (408, 429))
             or code in self._NON_RETRYABLE_ORCHESTRATOR_CODES
@@ -1859,7 +2034,87 @@ class SuperAgentGateway:
             return f"{label} 请求被拒绝，请前往「设置 → 模型」检查模型或接口配置{suffix}。"
         return f"{label} 调用失败，请稍后重试或在「设置 → 模型」检查配置{suffix}。"
 
-    def _requeue_chat_run_retry(self, row: sqlite3.Row, trig_row: sqlite3.Row, now: float) -> None:
+    def _active_provider_notice_for_failure(self, now: float) -> dict | None:
+        notice = read_provider_notice(self.data, now=now)
+        if not notice:
+            return None
+        active_scope = provider_scope(self.data, self._active_provider_hint())
+        notice_scope = str(notice.get("scope") or notice.get("provider") or "unknown")
+        same_scope = (
+            active_scope == "unknown"
+            or notice_scope in (active_scope, "unknown")
+            or (active_scope.startswith("custom:") and notice_scope == "custom")
+            or (notice_scope.startswith("custom:") and active_scope == "custom")
+        )
+        if not same_scope:
+            return None
+        updated_at = float(notice.get("updated_at", 0.0))
+        if notice.get("kind") in ("quota", "auth"):
+            return notice if updated_at <= now + 5.0 else None
+        return notice if (now - updated_at) <= 180.0 else None
+
+    def _format_unaccepted_chat_failure_reply(
+        self,
+        row: sqlite3.Row,
+        *,
+        notice: dict | None = None,
+        orch_error: dict | None = None,
+        timed_out: bool = False,
+    ) -> str:
+        """Build app-owned chat failure copy for runs that failed before ticket creation (never echoes raw SDK text)."""
+        if row["intent"] == "steer":
+            return "这条补充消息未被原任务接收。"
+        if notice and notice.get("short_error"):
+            return str(notice["short_error"])
+        if orch_error:
+            provider = orch_error.get("provider") or self._active_provider_hint()
+            label = provider_display_label(provider)
+            status = orch_error.get("status")
+            code = str(orch_error.get("code") or "").strip().upper()
+            raw_msg = str(orch_error.get("message") or "")
+            if code == "MODEL_SWITCH_COMPACTION_FAILED":
+                return "切换模型后压缩历史上下文失败，请重试或新开对话。"
+            if code == "CONTEXT_WINDOW_EXCEEDED" or self._CONTEXT_OVERFLOW_DETAIL_RE.search(raw_msg):
+                return "当前上下文超出模型长度限制，请新开对话或精简内容后重试。"
+            if (
+                status == 404
+                or code in ("UNKNOWN_MODEL", "MODEL_UNSUPPORTED", "NO_ADAPTER")
+                or re.search(r"model[_\s-]*not[_\s-]*found|does\s+not\s+exist|not\s+found", raw_msg, re.IGNORECASE)
+            ):
+                return f"{label} 模型不可用或不存在，请前往「设置 → 模型」检查模型名称或切换服务。"
+            if status in (408, 504) or code == "TIMEOUT" or self._TIMEOUT_ERROR_RE.search(raw_msg):
+                return f"{label} 请求超时，请稍后重试或检查网络连接。"
+            if (
+                (isinstance(status, int) and 400 <= status < 500 and status not in (408, 429))
+                or code in self._NON_RETRYABLE_ORCHESTRATOR_CODES
+            ):
+                return f"{label} 请求被拒绝，请前往「设置 → 模型」检查模型或接口配置。"
+            return f"{label} 暂时无法响应，请稍后重试或在「设置 → 模型」检查配置。"
+        if timed_out:
+            return "等待回复超时，请重新发送。"
+        return "这条请求未能确认受理，请重新发送。"
+
+    @classmethod
+    def _format_ticket_failure_reply(cls, notice: dict | None, reason: str) -> str:
+        """Build app-owned chat failure copy for an accepted task ticket that ended in failure."""
+        base = "这次交办的任务没能完成。"
+        if notice:
+            if notice.get("kind") == "rate_limit":
+                return base + "当时服务繁忙。"
+            if notice.get("kind") in ("quota", "auth") and notice.get("short_error"):
+                return base + str(notice["short_error"])
+        if reason and cls._TIMEOUT_ERROR_RE.search(reason):
+            return base + "模型请求超时，请稍后重试。"
+        return base
+
+    def _requeue_chat_run_retry(
+        self,
+        row: sqlite3.Row,
+        trig_row: sqlite3.Row,
+        now: float,
+        *,
+        reason: str = "",
+    ) -> None:
         gen = int(row["execution_generation"] or 1)
         retry_trig_id = f"{trig_row['id']}-r{gen}"
         with self.bridge.db:
@@ -1890,7 +2145,15 @@ class SuperAgentGateway:
                 parent_id=trig_row["parent_id"],
             )
         self._trigger_wakeup.set()
-        log.info("Auto-retrying interrupted chat run %s with %s", row["run_id"], retry_trig_id)
+        log.info(
+            "chat_run.retry run_id=%s reason=%s gen=%d->%d trigger=%s->%s",
+            row["run_id"],
+            reason or "interrupted",
+            gen,
+            gen + 1,
+            trig_row["id"],
+            retry_trig_id,
+        )
 
     def _inspect_dsh_provider_health(
         self, state: dict, tickets: list[dict], decisions: list[dict],
@@ -1976,6 +2239,7 @@ class SuperAgentGateway:
         self._cached_state = state
         self._cached_tickets = tickets
         self._cached_decisions = decisions
+        self._sync_dsh_session_usage(state)
         orch_error, orch_notice, orch_checked = self._inspect_dsh_provider_health(state, tickets, decisions)
 
         decisions_by_trigger = self._decisions_by_trigger(decisions)
@@ -2064,6 +2328,11 @@ class SuperAgentGateway:
             err = row["error"]
             legacy_failure = row["legacy_failure_ticket_id"]
             failure_reply = None
+            failure_notice: dict | None = None
+            failure_orch_error: dict | None = None
+            failure_branch = ""
+            polled_age_s: float | None = None
+            timed_out_failure = False
             followup_timeout = False
             if not ticket_id and dec and dec.get("kind") == "fanout":
                 # A subsequent snapshot can lose the route. Keep waiting for a handback or an exact receipt.
@@ -2089,16 +2358,26 @@ class SuperAgentGateway:
                     if not ticket_id and row["intent"] == "steer":
                         new_status = "failed"
                         wait_reason = None
+                        failure_branch = "ignore_steer_rejected"
                         err = "原任务未接收这条补充消息。"
                     elif orch_error and self._orchestrator_error_matches_run(orch_error, row, trig_row, orch_idle=orch_idle):
                         notice = _ensure_orch_notice(orch_error)
                         new_status = "failed"
                         wait_reason = None
+                        failure_branch = "ignore_orch_error"
                         err = self._format_orchestrator_turn_error(orch_error, notice)
+                        failure_notice = notice
+                        failure_orch_error = orch_error
                     elif orch_idle and now - float(row["updated_at"]) >= 120.0:
                         new_status = "failed"
                         wait_reason = None
-                        err = "这条消息的回复未送达，请重试。"
+                        failure_branch = "ignore_idle_120s"
+                        active_notice = self._active_provider_notice_for_failure(now)
+                        if active_notice:
+                            err = active_notice["short_error"]
+                            failure_notice = active_notice
+                        else:
+                            err = "这条消息的回复未送达，请重试。"
             elif ticket:
                 ended_info = ticket.get("ended")
                 ended_outcome = (
@@ -2139,6 +2418,7 @@ class SuperAgentGateway:
                     wait_reason = None
                     if relay_expired:
                         followup_timeout = True
+                        failure_branch = "followup_relay_expired"
                         failure_reply = err = "这条补充消息没有收到单独答复。"
                 elif ended_outcome == "failed" and not relay_expired and legacy_report:
                     # A legacy worker authorized a separate answer. Allow its relay to enqueue the verified text.
@@ -2149,18 +2429,19 @@ class SuperAgentGateway:
                     wait_reason = None
                     missing_result = isinstance(ended_info, dict) and ended_info.get("reason") == "workerResultMissing"
                     if missing_result:
+                        failure_branch = "ticket_missing_result"
                         err = "这次任务已停止，但没有可确认的结果。"
                         if ticket_strength(ticket) != "inferred" and not row["cancel_requested"]:
                             failure_reply = err
                     else:
+                        failure_branch = "ticket_failed"
                         reason = self._extract_ticket_failure_text(ticket)
                         notice = self._record_provider_issue(reason)
+                        failure_notice = notice
                         err = notice["short_error"] if notice else "无法完成。"
                         if (ticket_strength(ticket) != "inferred" and not row["cancel_requested"]
                                 and (delivery != "sent" or not self._has_settled_non_ack_reply_for_work(row, ticket_id, origin))):
-                            failure_reply = "这次交办的任务没能完成。"
-                            if notice and notice["kind"] == "rate_limit":
-                                failure_reply += "当时服务繁忙。"
+                            failure_reply = self._format_ticket_failure_reply(notice, reason)
                 elif ended_outcome in ("dropped",) or t_state in ("dropped",):
                     ended_reason = str(ended_info.get("reason") or "") if isinstance(ended_info, dict) else ""
                     if ended_reason == "staleAttentionExpired":
@@ -2178,6 +2459,8 @@ class SuperAgentGateway:
                     new_status = "failed" if delivery == "dropped" else "completed"
                     wait_reason = None
                     err = "任务已完成，但结果未送达。" if delivery == "dropped" else None
+                    if delivery == "dropped":
+                        failure_branch = "ticket_delivery_dropped"
                     if ticket_strength(ticket) == "explicit" and not row["cancel_requested"] and not (
                             accepted_steer and delivery == "sent"):
                         if delivery == "dropped":
@@ -2187,6 +2470,7 @@ class SuperAgentGateway:
                             new_status = "started"
                             if relay_expired:
                                 new_status = "failed"
+                                failure_branch = "ticket_relay_expired"
                                 failure_reply = err = "任务已结束，但没有收到可确认的结果。"
                 elif not origin and (ticket.get("stage") or t_state) == "idle" and self._has_settled_non_ack_reply_for_work(row, ticket_id):
                     # Ticket finished its current turn without ending (e.g. waiting for external reply) and
@@ -2200,6 +2484,7 @@ class SuperAgentGateway:
             elif ticket_id in self._missing_chat_tickets and now - self._missing_chat_tickets[ticket_id] >= 120:
                 new_status = "failed"
                 wait_reason = None
+                failure_branch = "ticket_missing_120s"
                 failure_reply = err = "未能找回这次任务的结果。"
             elif row["status"] in ("queued", "started") and not ticket_id and trig_id and wait_reason != "fanout":
                 has_reply = self._has_non_ack_reply(row["run_id"])
@@ -2209,6 +2494,8 @@ class SuperAgentGateway:
                 ).fetchone()
                 is_unavailable = bool(dec and dec.get("kind") == "unavailable")
                 polled_at = float(trig_row["polled_at"]) if (trig_row and trig_row["polled_at"] is not None) else None
+                if polled_at is not None:
+                    polled_age_s = max(0.0, now - polled_at)
                 matched_orch_error = (
                     orch_error
                     if (
@@ -2226,37 +2513,64 @@ class SuperAgentGateway:
                     notice = _ensure_orch_notice(matched_orch_error)
                     gen = int(row["execution_generation"] or 1)
                     if row["intent"] != "steer" and not self._is_non_retryable_orchestrator_error(matched_orch_error, notice) and gen < 2:
-                        self._requeue_chat_run_retry(row, trig_row, now)
+                        self._requeue_chat_run_retry(row, trig_row, now, reason=f"orch_error:{matched_orch_error.get('code') or matched_orch_error.get('status') or 'unknown'}")
                         self._retried_orch_error_keys[(row["run_id"], matched_orch_error["key"])] = None
                         while len(self._retried_orch_error_keys) > 400:
                             self._retried_orch_error_keys.pop(next(iter(self._retried_orch_error_keys)))
                         continue
                     new_status = "failed"
                     wait_reason = None
+                    failure_branch = "orch_error"
                     err = self._format_orchestrator_turn_error(matched_orch_error, notice)
+                    failure_notice = notice
+                    failure_orch_error = matched_orch_error
                 elif (trig_row is not None and polled_at is None and orch_idle and not dec
                       and now - float(row["updated_at"]) >= 120.0):
                     # The idle runtime never claimed it. Retire the trigger before inviting a resend.
                     new_status = "failed"
                     wait_reason = None
-                    err = "这条消息未被领取。"
+                    failure_branch = "unpolled_120s"
+                    active_notice = self._active_provider_notice_for_failure(now)
+                    if active_notice:
+                        err = active_notice["short_error"]
+                        failure_notice = active_notice
+                    else:
+                        err = "这条消息未被领取。"
                 elif trig_row is not None and polled_at is not None and orch_idle and (
                     (is_unavailable and (now - polled_at) >= 45.0)
                     or ((now - polled_at) >= 120.0 and (now - float(row["updated_at"])) >= 120.0)
                 ):
+                    active_notice = self._active_provider_notice_for_failure(now)
+                    non_retryable_notice = bool(
+                        active_notice
+                        and active_notice.get("kind") in ("quota", "auth")
+                        and float(active_notice.get("updated_at", 0.0)) >= polled_at - 5.0
+                    )
                     gen = int(row["execution_generation"] or 1)
-                    if gen < 2 and row["intent"] != "steer":
-                        self._requeue_chat_run_retry(row, trig_row, now)
+                    if gen < 2 and row["intent"] != "steer" and not non_retryable_notice:
+                        self._requeue_chat_run_retry(
+                            row,
+                            trig_row,
+                            now,
+                            reason="unavailable_45s" if is_unavailable else "polled_idle_120s",
+                        )
                         continue
                     new_status = "failed"
                     wait_reason = None
-                    recent_notice = self.current_provider_notice()
-                    if recent_notice and (now - float(recent_notice.get("updated_at", 0))) <= 180.0:
-                        err = recent_notice["short_error"]
+                    failure_branch = "unavailable_timeout_45s" if is_unavailable else "polled_idle_timeout_120s"
+                    if active_notice:
+                        err = active_notice["short_error"]
+                        failure_notice = active_notice
                     else:
                         err = "等待回复超时，请重新发送。"
+                        timed_out_failure = True
             if new_status == "failed" and not ticket_id and not row["cancel_requested"]:
-                failure_reply = "这条补充消息未被原任务接收。" if row["intent"] == "steer" else "这条请求未能确认受理，请重新发送。"
+                failure_reply = self._format_unaccepted_chat_failure_reply(
+                    row,
+                    notice=failure_notice,
+                    orch_error=failure_orch_error,
+                    timed_out=timed_out_failure,
+                )
             if (new_status, ticket_id, wait_reason, err, legacy_failure) != (
                     row["status"], row["ticket_id"], row["wait_reason"], row["error"], row["legacy_failure_ticket_id"]):
                 with self.bridge.db:
@@ -2284,6 +2598,42 @@ class SuperAgentGateway:
                                WHERE id=? AND run_id=? AND kind='chat' AND human=1 AND thread_id=?""",
                             (failure_reply, trig_id, row["run_id"], f"chat:{row['work_id']}"),
                         )
+                if new_status == "failed":
+                    master_sess = state.get("masterSession") if isinstance(state, dict) and isinstance(state.get("masterSession"), dict) else {}
+                    log.warning(
+                        "chat_run.failed run_id=%s branch=%s gen=%d intent=%s ticket_id=%s trigger_id=%s "
+                        "polled_age_s=%s updated_age_s=%.1f orch_idle=%s dsh_ready=%s dec_kind=%s "
+                        "notice_kind=%s orch_status=%s orch_code=%s master_status=%s master_tokens=%s "
+                        "master_ctx=%s last_turn=%s reply=%s",
+                        row["run_id"],
+                        failure_branch or "unknown",
+                        int(row["execution_generation"] or 1),
+                        row["intent"],
+                        ticket_id or "-",
+                        trig_id or "-",
+                        f"{polled_age_s:.1f}" if polled_age_s is not None else "unpolled",
+                        max(0.0, now - float(row["updated_at"])),
+                        orch_idle,
+                        self.dsh_ready,
+                        (dec.get("kind") if isinstance(dec, dict) else None) or "-",
+                        (failure_notice.get("kind") if isinstance(failure_notice, dict) else None) or "-",
+                        (failure_orch_error.get("status") if isinstance(failure_orch_error, dict) else None) or "-",
+                        (failure_orch_error.get("code") if isinstance(failure_orch_error, dict) else None) or "-",
+                        master_sess.get("status") or "-",
+                        master_sess.get("estimatedTokens") if master_sess.get("estimatedTokens") is not None else "-",
+                        master_sess.get("contextWindow") if master_sess.get("contextWindow") is not None else "-",
+                        master_sess.get("lastTurnEndReason") or "-",
+                        (failure_reply or err or "")[:120],
+                    )
+                elif new_status in ("completed", "cancelled"):
+                    log.info(
+                        "chat_run.terminal run_id=%s status=%s ticket_id=%s gen=%d elapsed_s=%.1f",
+                        row["run_id"],
+                        new_status,
+                        ticket_id or "-",
+                        int(row["execution_generation"] or 1),
+                        max(0.0, now - float(row["created_at"])),
+                    )
                 if new_status in ("completed", "failed", "cancelled"):
                     self._settle_steer(row, "not_applied")
                     terminal_runs.append((row["run_id"], new_status))
@@ -2511,6 +2861,71 @@ class SuperAgentGateway:
 
     # ── Proactive Context Watcher ───────────────────────────────────────────────
 
+    def _has_active_inferred_source_ticket(self, source_id: str) -> bool:
+        if not source_id:
+            return False
+        prefix = f"momo:transcript:{source_id}"
+        for ticket in getattr(self, "_cached_tickets", ()):
+            if not isinstance(ticket, dict) or ticket.get("ended") or ticket.get("state") == "ended":
+                continue
+            if ticket_strength(ticket) != "inferred":
+                continue
+            for th in self._thread_keys(ticket.get("threads")):
+                if th == prefix or th.startswith(prefix + ":"):
+                    return True
+        return False
+
+    def _sync_dsh_session_usage(self, state: dict) -> None:
+        master_sess = state.get("masterSession") if isinstance(state, dict) else None
+        session_usage = master_sess.get("sessionUsage") if isinstance(master_sess, dict) else None
+        if not isinstance(session_usage, dict):
+            return
+        if not hasattr(self, "_last_dsh_session_usage"):
+            self._last_dsh_session_usage = {}
+        model = str(getattr(self, "model_name", "") or "")
+        wire_api = str(getattr(self, "dsh_wire_api", "") or "")
+        entries: list[dict[str, Any]] = []
+        for role in ("master", "worker", "memory"):
+            cur = session_usage.get(role)
+            if not isinstance(cur, dict):
+                continue
+            prev = self._last_dsh_session_usage.get(role) or {}
+            cur_calls = int(cur.get("calls") or 0)
+            prev_calls = int(prev.get("calls") or 0)
+            if cur_calls < prev_calls:
+                prev = {}
+                prev_calls = 0
+            d_calls = cur_calls - prev_calls
+            d_in = max(0, int(cur.get("inputTokens") or 0) - int(prev.get("inputTokens") or 0))
+            d_out = max(0, int(cur.get("outputTokens") or 0) - int(prev.get("outputTokens") or 0))
+            d_cr = max(0, int(cur.get("cacheReadTokens") or 0) - int(prev.get("cacheReadTokens") or 0))
+            d_cw = max(0, int(cur.get("cacheWriteTokens") or 0) - int(prev.get("cacheWriteTokens") or 0))
+            d_tot = max(0, int(cur.get("totalTokens") or 0) - int(prev.get("totalTokens") or 0))
+            if d_calls > 0 or d_tot > 0:
+                entries.append(
+                    {
+                        "source": role,
+                        "model": model,
+                        "wire_api": wire_api,
+                        "input_tokens": d_in,
+                        "output_tokens": d_out,
+                        "cache_read_tokens": d_cr,
+                        "cache_write_tokens": d_cw,
+                        "total_tokens": d_tot,
+                        "calls": d_calls,
+                    }
+                )
+            self._last_dsh_session_usage[role] = {
+                "calls": cur_calls,
+                "inputTokens": int(cur.get("inputTokens") or 0),
+                "outputTokens": int(cur.get("outputTokens") or 0),
+                "cacheReadTokens": int(cur.get("cacheReadTokens") or 0),
+                "cacheWriteTokens": int(cur.get("cacheWriteTokens") or 0),
+                "totalTokens": int(cur.get("totalTokens") or 0),
+            }
+        if entries:
+            record_llm_usage_batch(self.data, entries, conn=self.bridge.db)
+
     async def _morning_briefings(self) -> None:
         while not self._stopping:
             try:
@@ -2587,7 +3002,7 @@ class SuperAgentGateway:
             # During automatic silent daytime updates, keep existing reading calm (only fill if absent).
             self._schedule_interest_reading(day, force=(force and not silent))
         with suppress(Exception):
-            self._schedule_today_todos(day, force=(force or silent))
+            self._schedule_today_todos(day, force=(force and not silent), refresh_if_changed=silent)
 
         note = self.data / "memories/BRIEFING.md"
         if not note.is_file():
@@ -2615,10 +3030,14 @@ class SuperAgentGateway:
                     local_time=now_dt.strftime("%H:%M"),
                 )
                 try:
-                    generated = await asyncio.wait_for(
-                        asyncio.to_thread(self._call_configured_llm_oneshot, prompt),
-                        timeout=90 if bundle.get("has_rich_context") else 60,
-                    )
+                    usage_token = _ONESHOT_USAGE_SOURCE.set("today_briefing")
+                    try:
+                        generated = await asyncio.wait_for(
+                            asyncio.to_thread(self._call_configured_llm_oneshot, prompt),
+                            timeout=110 if bundle.get("has_rich_context") else 105,
+                        )
+                    finally:
+                        _ONESHOT_USAGE_SOURCE.reset(usage_token)
                     normalized = morning_briefing.normalize_generated_briefing(day, generated)
                     if normalized:
                         markdown = normalized
@@ -2791,22 +3210,26 @@ class SuperAgentGateway:
         prompt = weekly_wrapped.build_weekly_wrapped_prompt(facts, recent_ledgers)
 
         try:
-            raw_output = await asyncio.wait_for(
-                asyncio.to_thread(
-                    self._call_configured_llm_oneshot,
-                    prompt,
-                    stop,
-                    timeout=320.0,
-                    reasoning_effort="low",
-                    max_tokens=16384,
-                    instructions=(
-                        "Strictly honor MoMo's flat high-contrast visual design kit while crafting a genuinely "
-                        "distinct, non-repetitive editorial narrative tailored to this specific week's real data "
-                        "and anti-repetition ledger."
+            usage_token = _ONESHOT_USAGE_SOURCE.set("weekly_wrapped")
+            try:
+                raw_output = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        self._call_configured_llm_oneshot,
+                        prompt,
+                        stop,
+                        timeout=320.0,
+                        reasoning_effort="low",
+                        max_tokens=16384,
+                        instructions=(
+                            "Strictly honor MoMo's flat high-contrast visual design kit while crafting a genuinely "
+                            "distinct, non-repetitive editorial narrative tailored to this specific week's real data "
+                            "and anti-repetition ledger."
+                        ),
                     ),
-                ),
-                timeout=360.0,
-            )
+                    timeout=360.0,
+                )
+            finally:
+                _ONESHOT_USAGE_SOURCE.reset(usage_token)
         except Exception as exc:
             self._record_provider_issue(exc)
             log.warning("Weekly wrapped LLM generation failed for %s: %s", resolved_edition, type(exc).__name__)
@@ -2969,6 +3392,150 @@ class SuperAgentGateway:
             status=202,
         )
 
+    # ── User-Defined Scheduled Tasks (/momo/v1/scheduled-tasks*) ────────────────
+
+    def _notify_scheduled_tasks_changed(self) -> None:
+        store = getattr(self, "store", None)
+        events = getattr(store, "events", None)
+        if events is not None:
+            events.publish_ephemeral("resource.changed", {"resource": "scheduled_tasks"})
+
+    async def _scheduled_tasks_loop(self) -> None:
+        while not self._stopping:
+            try:
+                if not self._background_hold():
+                    due = await asyncio.to_thread(self.scheduled_tasks.claim_due_tasks)
+                    for task, slot_key, work_id in due:
+                        if self._stopping:
+                            break
+                        self._dispatch_scheduled_task(
+                            task,
+                            slot_key=slot_key,
+                            work_id=work_id,
+                            trigger_kind="scheduled",
+                        )
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                log.warning("Scheduled tasks dispatch tick failed: %s", type(exc).__name__)
+            try:
+                await asyncio.sleep(30.0)
+            except asyncio.CancelledError:
+                return
+
+    def _dispatch_scheduled_task(
+        self,
+        task: dict,
+        *,
+        slot_key: str,
+        work_id: str,
+        trigger_kind: str,
+    ) -> None:
+        """Dispatch a scheduled task into MoMo's real Agent runtime (DSH explicit trigger; overridden by AgyGateway)."""
+        prompt_text = scheduled_tasks_mod.build_scheduled_trigger_prompt(task, trigger_kind=trigger_kind)
+        thread_id = f"scheduled:{task['id']}:{slot_key}"
+        self.bridge.enqueue_trigger(
+            trigger_id=f"momo:sched:{work_id}",
+            kind="scheduled_task",
+            thread_id=thread_id,
+            message_id=f"sched-{work_id}",
+            actor_id="owner",
+            actor_name="User",
+            addressed=True,
+            human=True,
+            observed=False,
+            text=prompt_text,
+            title=task["title"],
+        )
+        self._notify_scheduled_tasks_changed()
+        self.publish_live_state()
+
+    async def handle_list_scheduled_tasks(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        tasks = await asyncio.to_thread(self.scheduled_tasks.list_tasks)
+        return web.json_response({"tasks": tasks})
+
+    async def handle_create_scheduled_task(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError("Request body must be a JSON object")
+            created = await asyncio.to_thread(
+                self.scheduled_tasks.create_task,
+                title=body.get("title", ""),
+                prompt=body.get("prompt", ""),
+                schedule_kind=body.get("schedule_kind", "daily"),
+                time_hhmm=body.get("time", "22:00"),
+                weekdays=body.get("weekdays"),
+                once_date=body.get("once_date"),
+                enabled=bool(body.get("enabled", True)),
+            )
+        except (ValueError, TypeError) as exc:
+            return web.json_response({"error": {"code": "invalid_request", "message": str(exc)}}, status=400)
+        self._notify_scheduled_tasks_changed()
+        return web.json_response({"task": created}, status=201)
+
+    async def handle_toggle_scheduled_task(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        task_id = str(request.match_info.get("task_id") or "").strip()
+        enabled_arg: bool | None = None
+        if request.can_read_body:
+            with suppress(Exception):
+                parsed = await request.json()
+                if isinstance(parsed, dict) and "enabled" in parsed and parsed["enabled"] is not None:
+                    enabled_arg = bool(parsed["enabled"])
+        try:
+            updated = await asyncio.to_thread(self.scheduled_tasks.toggle_task, task_id, enabled_arg)
+        except scheduled_tasks_mod.TaskNotFoundError:
+            return web.json_response({"error": {"code": "not_found", "message": "Scheduled task not found"}}, status=404)
+        self._notify_scheduled_tasks_changed()
+        return web.json_response({"task": updated})
+
+    async def handle_update_scheduled_task(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        task_id = str(request.match_info.get("task_id") or "").strip()
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError("Request body must be a JSON object")
+            updated = await asyncio.to_thread(self.scheduled_tasks.update_task, task_id, body)
+        except scheduled_tasks_mod.TaskNotFoundError:
+            return web.json_response({"error": {"code": "not_found", "message": "Scheduled task not found"}}, status=404)
+        except (ValueError, TypeError) as exc:
+            return web.json_response({"error": {"code": "invalid_request", "message": str(exc)}}, status=400)
+        self._notify_scheduled_tasks_changed()
+        return web.json_response({"task": updated})
+
+    async def handle_delete_scheduled_task(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        task_id = str(request.match_info.get("task_id") or "").strip()
+        try:
+            await asyncio.to_thread(self.scheduled_tasks.delete_task, task_id)
+        except scheduled_tasks_mod.TaskNotFoundError:
+            return web.json_response({"error": {"code": "not_found", "message": "Scheduled task not found"}}, status=404)
+        self._notify_scheduled_tasks_changed()
+        return web.json_response({"ok": True, "deleted": task_id})
+
+    async def handle_run_scheduled_task(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        task_id = str(request.match_info.get("task_id") or "").strip()
+        try:
+            task, slot_key, work_id = await asyncio.to_thread(self.scheduled_tasks.claim_manual_run, task_id)
+        except scheduled_tasks_mod.TaskNotFoundError:
+            return web.json_response({"error": {"code": "not_found", "message": "Scheduled task not found"}}, status=404)
+        self._dispatch_scheduled_task(task, slot_key=slot_key, work_id=work_id, trigger_kind="manual")
+        return web.json_response(
+            {"ok": True, "run": {"run_id": work_id, "task_id": task_id, "state": "running", "started_at": time.time()}},
+            status=202,
+        )
+
     # ── Morning Briefing 'Related to Your Interests' Discovery ──────────────────
 
     def _notify_today_changed(self) -> None:
@@ -2986,28 +3553,74 @@ class SuperAgentGateway:
     def _is_today_dynamic_refresh_running(self) -> bool:
         return self._today_dynamic_refresh_task is not None and not self._today_dynamic_refresh_task.done()
 
-    def _maybe_dynamic_refresh_today(self, *, min_interval_seconds: float = 1800.0) -> asyncio.Task | None:
-        """Silently refresh today's briefing & Work/Life todos during the day when meaningful new context arrives."""
-        if self._stopping or self._is_today_dynamic_refresh_running():
-            return None
+    def _probe_today_dynamic_refresh_due(
+        self,
+        *,
+        min_interval_seconds: float,
+        off_thread: bool = False,
+    ) -> tuple[str, float] | None:
+        """Pure freshness probe suitable for running off the event loop via `asyncio.to_thread`."""
         now_dt = datetime.now()
         if now_dt.hour < read_day_start_hour(self.data):
             return None
         day = now_dt.date().isoformat()
         now_ts = time.time()
-        try:
-            import interest_reading
+        import interest_reading
 
-            store = interest_reading.InterestReadingStore(self.data)
-            briefing_ts = store.get_briefing_generated_at(day)
-            if briefing_ts is None:
+        store = interest_reading.InterestReadingStore(self.data)
+        briefing_ts = store.get_briefing_generated_at(day)
+        if briefing_ts is None:
+            return None
+        last_baseline = max(briefing_ts, self._today_dynamic_refresh_last_attempt.get(day, 0.0))
+        if now_ts - last_baseline < min_interval_seconds:
+            return None
+        latest_activity = interest_reading.latest_context_activity_ts(
+            self.data,
+            chat_db=None if off_thread else self.store.db,
+        )
+        if latest_activity <= briefing_ts + 90.0:
+            return None
+        return day, now_ts
+
+    def _schedule_lazy_today_refresh(self, *, min_interval_seconds: float = 1800.0) -> asyncio.Task | None:
+        """Non-blocking background freshness probe triggered when the user opens today's edition."""
+        if self._stopping or self._is_today_dynamic_refresh_running() or self._background_hold():
+            return None
+        existing = getattr(self, "_today_lazy_probe_task", None)
+        if existing is not None and not existing.done():
+            return existing
+
+        async def _probe() -> None:
+            try:
+                due = await asyncio.to_thread(
+                    self._probe_today_dynamic_refresh_due,
+                    min_interval_seconds=min_interval_seconds,
+                    off_thread=True,
+                )
+                if due is None or self._stopping or self._is_today_dynamic_refresh_running() or self._background_hold():
+                    return
+                day, now_ts = due
+                self._today_dynamic_refresh_last_attempt[day] = now_ts
+                self._today_dynamic_refresh_task = asyncio.create_task(
+                    self._deliver_morning_briefing(force=True, silent=True, daytime_update=True),
+                    name=f"today-dynamic-refresh:{day}",
+                )
+            except Exception:
+                log.debug("Skipping lazy Today dynamic refresh check", exc_info=True)
+
+        task = asyncio.create_task(_probe(), name="today-lazy-refresh-probe")
+        self._today_lazy_probe_task = task
+        return task
+
+    def _maybe_dynamic_refresh_today(self, *, min_interval_seconds: float = 5400.0) -> asyncio.Task | None:
+        """Silently refresh today's briefing & Work/Life todos during the day when meaningful new context arrives."""
+        if self._stopping or self._is_today_dynamic_refresh_running() or self._background_hold():
+            return None
+        try:
+            due = self._probe_today_dynamic_refresh_due(min_interval_seconds=min_interval_seconds)
+            if due is None:
                 return None
-            last_baseline = max(briefing_ts, self._today_dynamic_refresh_last_attempt.get(day, 0.0))
-            if now_ts - last_baseline < min_interval_seconds:
-                return None
-            latest_activity = interest_reading.latest_context_activity_ts(self.data, chat_db=self.store.db)
-            if latest_activity <= briefing_ts + 90.0:
-                return None
+            day, now_ts = due
             self._today_dynamic_refresh_last_attempt[day] = now_ts
             task = asyncio.create_task(
                 self._deliver_morning_briefing(force=True, silent=True, daytime_update=True),
@@ -3054,7 +3667,13 @@ class SuperAgentGateway:
         except Exception:
             log.debug("Skipping background interest reading / todos check", exc_info=True)
 
-    def _schedule_today_todos(self, day: str, *, force: bool = False) -> asyncio.Task | None:
+    def _schedule_today_todos(
+        self,
+        day: str,
+        *,
+        force: bool = False,
+        refresh_if_changed: bool = False,
+    ) -> asyncio.Task | None:
         if self._background_hold():
             return None
         if self._stopping:
@@ -3063,7 +3682,7 @@ class SuperAgentGateway:
             return self._today_todos_task
         import interest_reading
 
-        if not force and interest_reading.InterestReadingStore(self.data).has_todos_for_day(day):
+        if not force and not refresh_if_changed and interest_reading.InterestReadingStore(self.data).has_todos_for_day(day):
             return None
 
         self._today_todos_last_attempt[day] = time.time()
@@ -3071,8 +3690,8 @@ class SuperAgentGateway:
         async def _runner() -> list | None:
             try:
                 result = await asyncio.wait_for(
-                    asyncio.to_thread(interest_reading.generate_today_todos, self.data, day=day),
-                    timeout=90,
+                    asyncio.to_thread(interest_reading.generate_today_todos, self.data, day=day, force=force),
+                    timeout=110,
                 )
                 if result is not None:
                     self._notify_today_changed()
@@ -3170,7 +3789,8 @@ class SuperAgentGateway:
                         _maybe_schedule_covers(ed)
                 return None
             except Exception as exc:
-                self._record_provider_issue(exc)
+                if not isinstance(exc, interest_reading.InterestReadingSearchError):
+                    self._record_provider_issue(exc)
                 log.warning("Interest reading generation failed for %s: %s", day, exc)
                 return None
 
@@ -3302,6 +3922,11 @@ class SuperAgentGateway:
             generating=self._is_interest_reading_running(),
             todos_generating=self._is_today_todos_running(),
         )
+        # Non-blocking background freshness probe when the user actively opens today's edition
+        # (>30m stale with new context), keeping GET /momo/v1/briefing/edition strictly single-RTT.
+        if query_day is None or query_day == interest_reading.logical_today_day(self.data):
+            with suppress(Exception):
+                self._schedule_lazy_today_refresh(min_interval_seconds=1800.0)
         return web.json_response(payload)
 
     async def handle_confirm_today_todo(self, request: web.Request) -> web.Response:
@@ -4128,6 +4753,7 @@ class SuperAgentGateway:
             "run_stop": True,
             "run_steer": True,
             "proactive_agent": True,
+            "chat_feedback": True,
         }
         return web.json_response(
             {
@@ -4152,6 +4778,7 @@ class SuperAgentGateway:
                     "runs": {"method": "POST", "path": "/v1/runs"},
                     "run_status": {"method": "GET", "path": "/v1/runs/{run_id}"},
                     "proactive": {"method": "GET", "path": "/momo/v1/proactive"},
+                    "model_quota": {"method": "GET", "path": "/momo/v1/model/quota"},
                 },
             }
         )
@@ -4160,6 +4787,115 @@ class SuperAgentGateway:
         if refused := self._check_bearer(request):
             return refused
         return web.json_response({"object": "list", "data": [{"id": self.model_name or "default", "object": "model"}]})
+
+    async def handle_get_model_quota(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        raw_refresh = str(request.query.get("refresh") or "").strip().lower()
+        force = raw_refresh in {"1", "true", "yes"}
+        snap = await asyncio.to_thread(self._quota_cache.get, self.data, force=force)
+        return web.json_response(snap.to_dict())
+
+    def _diagnostics_gateway_state(self) -> dict:
+        state = self._cached_state if isinstance(getattr(self, "_cached_state", None), dict) else {}
+        tickets = self._cached_tickets if isinstance(getattr(self, "_cached_tickets", None), list) else []
+        decisions = self._cached_decisions if isinstance(getattr(self, "_cached_decisions", None), list) else []
+        engine_name = "agy" if getattr(self, "dsh_provider", "") == "agy" else "superagent"
+        return {
+            "engine": engine_name,
+            "provider": str(getattr(self, "dsh_provider", "") or ""),
+            "model": str(getattr(self, "model_name", "") or ""),
+            "wire_api": getattr(self, "dsh_wire_api", "") or None,
+            "context_window": getattr(self, "dsh_context_window", None),
+            "dsh_ready": bool(getattr(self, "dsh_ready", False)),
+            "dsh_error": getattr(self, "dsh_error", None),
+            "uptime_s": round(max(0.0, time.time() - float(getattr(self, "_started_at", time.time()))), 1),
+            "health": state.get("health") if isinstance(state, dict) else None,
+            "paused": state.get("paused") if isinstance(state, dict) else None,
+            "orchestratorError": state.get("orchestratorError") if isinstance(state, dict) else None,
+            "masterSession": state.get("masterSession") if isinstance(state, dict) else None,
+            "tickets": tickets,
+            "decisions": decisions,
+        }
+
+    async def _read_optional_json_body(self, request: web.Request, *, max_bytes: int = 262_144) -> dict:
+        raw = await request.read()
+        if not raw:
+            return {}
+        if len(raw) > max_bytes:
+            raise ValueError("Payload too large")
+        parsed = json.loads(raw.decode("utf-8"))
+        if not isinstance(parsed, dict):
+            raise ValueError("JSON object required")
+        return parsed
+
+    async def handle_diagnostics_export(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        try:
+            body = await self._read_optional_json_body(request)
+        except (ValueError, UnicodeDecodeError) as exc:
+            return web.json_response({"error": {"code": "invalid_request", "message": str(exc)}}, status=400)
+        client_context = {
+            k: body[k] for k in ("platform", "client_version", "client_build", "note") if isinstance(body.get(k), str)
+        }
+        client_diag = body.get("client_diagnostics") if isinstance(body.get("client_diagnostics"), dict) else None
+        gw_state = self._diagnostics_gateway_state()
+        try:
+            result = await asyncio.to_thread(
+                export_diagnostics_zip,
+                self.data,
+                gateway_state=gw_state,
+                client_context=client_context,
+                client_diagnostics=client_diag,
+                repo_root=REPOSITORY,
+            )
+            return web.json_response(result)
+        except Exception as exc:
+            log.warning("diagnostics.export_failed error_type=%s detail=%s", type(exc).__name__, exc)
+            return web.json_response(
+                {"error": {"code": "export_failed", "message": "导出诊断日志失败，请稍后重试。"}},
+                status=500,
+            )
+
+    async def handle_diagnostics_upload(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        try:
+            body = await self._read_optional_json_body(request)
+        except (ValueError, UnicodeDecodeError) as exc:
+            return web.json_response({"error": {"code": "invalid_request", "message": str(exc)}}, status=400)
+        client_context = {
+            k: body[k] for k in ("platform", "client_version", "client_build", "note") if isinstance(body.get(k), str)
+        }
+        client_diag = body.get("client_diagnostics") if isinstance(body.get("client_diagnostics"), dict) else None
+        gw_state = self._diagnostics_gateway_state()
+        try:
+            result = await asyncio.to_thread(
+                upload_diagnostics_zip,
+                self.data,
+                gateway_state=gw_state,
+                client_context=client_context,
+                client_diagnostics=client_diag,
+                repo_root=REPOSITORY,
+            )
+            return web.json_response(result)
+        except DiagnosticsUploadError as exc:
+            return web.json_response(
+                {"error": {"code": exc.code, "message": str(exc)}},
+                status=exc.status,
+            )
+        except ValueError as exc:
+            return web.json_response(
+                {"error": {"code": "invalid_config", "message": str(exc)}},
+                status=400,
+            )
+        except Exception as exc:
+            log.warning("diagnostics.upload_unexpected error_type=%s detail=%s", type(exc).__name__, exc)
+            return web.json_response(
+                {"error": {"code": "upload_failed", "message": "上传诊断日志失败，请稍后重试或先导出本地 ZIP。"}},
+                status=500,
+            )
 
     # ── /v1/runs (Recording summary & direct background runs) ───────────────────
 
@@ -4245,6 +4981,7 @@ class SuperAgentGateway:
                     "output": row["output_text"],
                     "error": err_text,
                     "provider_issue": (row["provider_issue"] or background_issue_kind(err_text)) if status == "failed" else None,
+                    "non_retryable": bool(status == "failed" and err_text == "content_rejected"),
                 }
             )
         chat_row = self.bridge.db.execute("SELECT * FROM chat_runs WHERE run_id=?", (run_id,)).fetchone()
@@ -4349,10 +5086,15 @@ class SuperAgentGateway:
                             self._call_configured_llm_memory_review, session_id, prompt, stop_review, hb_cb,
                         )
             else:
-                text = await asyncio.wait_for(
-                    asyncio.to_thread(self._call_configured_llm_oneshot, prompt, stop_review),
-                    timeout=300.0,
-                )
+                usage_source = "summary" if session_id.startswith("momo-summary-") else "api_run"
+                usage_token = _ONESHOT_USAGE_SOURCE.set(usage_source)
+                try:
+                    text = await asyncio.wait_for(
+                        asyncio.to_thread(self._call_configured_llm_oneshot, prompt, stop_review),
+                        timeout=300.0,
+                    )
+                finally:
+                    _ONESHOT_USAGE_SOURCE.reset(usage_token)
             with self.bridge.db:
                 self.bridge.db.execute(
                     "UPDATE api_runs SET status='completed', output_text=?, updated_at=? WHERE run_id=?",
@@ -4367,6 +5109,8 @@ class SuperAgentGateway:
                             "unavailable": "model_unavailable", "auth": "登录状态已过期"}[exc.hold["kind"]]
             elif notice:
                 err_code = notice["short_error"]
+            elif is_non_retryable_content_error(exc):
+                err_code = "content_rejected"
             else:
                 err_code = "model_unavailable" if background_issue_kind(exc) == "unavailable" else "execution_failed"
             if isinstance(exc, RepeatedToolRead):
@@ -5075,13 +5819,20 @@ class SuperAgentGateway:
                 return None
             return output
 
-        if provider == "anthropic":
-            from agent.anthropic_adapter import build_anthropic_client, build_anthropic_kwargs, create_anthropic_message
-            from agent.anthropic_credentials import _is_oauth_token
+        wire_api = str(llm.get("wire_api") or "").strip().lower()
+        if provider == "anthropic" or wire_api == "anthropic-messages":
+            from anthropic_transport import (
+                build_anthropic_client,
+                build_anthropic_kwargs,
+                create_anthropic_message,
+                is_oauth_token,
+            )
+            from model_catalog import normalize_anthropic_base_url
 
             token = llm["env"].get("ANTHROPIC_OAUTH_TOKEN") or llm["env"]["MOMO_LLM_API_KEY"]
-            is_oauth = _is_oauth_token(token)
-            with background_provider_request(self.data, scope), build_anthropic_client(token, llm["base_url"], timeout=120) as client:
+            anthropic_base = normalize_anthropic_base_url(str(llm.get("base_url") or "")) or llm["base_url"]
+            is_oauth = is_oauth_token(token)
+            with background_provider_request(self.data, scope), build_anthropic_client(token, anthropic_base, timeout=120) as client:
                 while True:
                     check_round()
                     kwargs = build_anthropic_kwargs(
@@ -5091,9 +5842,16 @@ class SuperAgentGateway:
                         max_tokens=8192,
                         reasoning_config={"enabled": False},
                         is_oauth=is_oauth,
-                        base_url=llm["base_url"],
+                        base_url=anthropic_base,
                     )
                     resp = create_anthropic_message(client, kwargs)
+                    record_response_usage(
+                        self.data,
+                        source="memory_review",
+                        model=model_id,
+                        wire_api="anthropic-messages",
+                        response=resp,
+                    )
                     text_blocks = [getattr(b, "text", "") for b in resp.content if getattr(b, "type", None) == "text"]
                     tool_uses = [b for b in resp.content if getattr(b, "type", None) == "tool_use"]
                     if not tool_uses:
@@ -5132,8 +5890,7 @@ class SuperAgentGateway:
         from openai import OpenAI
 
         if provider == "openai-codex":
-            from agent.codex_headers import apply_required_codex_headers
-            from agent.process_bootstrap import build_keepalive_http_client
+            from codex_transport import apply_required_codex_headers, build_keepalive_http_client
 
             token = llm["env"]["MOMO_LLM_API_KEY"]
             client_kwargs: dict = dict(api_key=token, base_url=llm["base_url"], timeout=90, max_retries=0)
@@ -5153,14 +5910,21 @@ class SuperAgentGateway:
         )
         with background_provider_request(self.data, scope), client_ctx as client:
             if use_responses_api:
-                from agent.auxiliary_client import _CodexCompletionsAdapter
+                from codex_transport import CodexCompletionsAdapter
 
-                completions = _CodexCompletionsAdapter(client, model_id)
+                completions = CodexCompletionsAdapter(client, model_id)
             else:
                 completions = client.chat.completions
             while True:
                 check_round()
                 resp = completions.create(model=model_id, messages=messages, tools=openai_tools, timeout=120)
+                record_response_usage(
+                    self.data,
+                    source="memory_review",
+                    model=model_id,
+                    wire_api=wire_api or ("openai-codex-responses" if provider == "openai-codex" else "openai-completions"),
+                    response=resp,
+                )
                 msg = resp.choices[0].message
                 tool_calls = getattr(msg, "tool_calls", None) or []
                 if not tool_calls:
@@ -5206,10 +5970,11 @@ class SuperAgentGateway:
         prompt: str,
         stop: threading.Event | None = None,
         *,
-        timeout: float = 60.0,
+        timeout: float = 90.0,
         reasoning_effort: str | None = None,
         max_tokens: int = 4096,
         instructions: str = "Follow the user prompt accurately.",
+        usage_source: str = "",
     ) -> str:
         from backends import AutoBackend, OneshotRequest
 
@@ -5222,6 +5987,7 @@ class SuperAgentGateway:
                 timeout_seconds=timeout,
                 reasoning_effort=reasoning_effort,
                 stop=stop,
+                usage_source=usage_source or _ONESHOT_USAGE_SOURCE.get(),
             )
         ).text
 
@@ -5363,13 +6129,30 @@ class SuperAgentGateway:
 
     # ── Shared Conversation Endpoints (/momo/v1/conversation*) ──────────────────
 
+    def _resolve_attachment_asset(self, digest: str) -> Path:
+        if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
+            raise ValueError("Invalid attachment digest")
+        assets_root = self.attachment_assets.resolve()
+        candidate = self.attachment_assets / digest
+        if not candidate.exists() or candidate.is_symlink():
+            raise ValueError("Uploaded attachment asset not found")
+        resolved = candidate.resolve()
+        if resolved.parent != assets_root or not resolved.is_file():
+            raise ValueError("Uploaded attachment asset not found")
+        size = resolved.stat().st_size
+        if size <= 0 or size > MAX_ATTACHMENT_ASSET_BYTES:
+            raise ValueError("Uploaded attachment asset size invalid")
+        return resolved
+
     def _validate_attachments(self, raw):
         if raw is None:
             return None
-        if not isinstance(raw, list) or not 1 <= len(raw) <= 4:
+        if not isinstance(raw, list) or not 1 <= len(raw) <= MAX_MESSAGE_ATTACHMENT_COUNT:
             raise ValueError("Invalid attachments")
         seen = set()
         total_text = 0
+        total_inline_image = 0
+        total_attachment_bytes = 0
         result = []
         for item in raw:
             if not isinstance(item, dict):
@@ -5382,6 +6165,7 @@ class SuperAgentGateway:
             kind = item.get("kind", "")
             media_type = item.get("media_type") or item.get("mediaType") or ""
             byte_count = item.get("byte_count") if "byte_count" in item else item.get("byteCount")
+            asset_sha256 = item.get("asset_sha256") if "asset_sha256" in item else item.get("assetSHA256")
             if (
                 not isinstance(name, str)
                 or not name
@@ -5389,6 +6173,7 @@ class SuperAgentGateway:
                 or any(c in name for c in ("\n", "\r", "\0"))
                 or kind not in ("image", "document")
                 or not isinstance(media_type, str)
+                or not media_type
                 or type(byte_count) is not int
                 or (byte_count != 0 if "recording" in item else byte_count <= 0)
             ):
@@ -5406,17 +6191,39 @@ class SuperAgentGateway:
                     raise ValueError("Invalid attachment preview")
                 normalized["preview"] = preview
             if "recording" in item:
-                if kind != "document" or any(item.get(key) is not None for key in ("text", "data", "preview")):
+                if kind != "document" or any(
+                    item.get(key) is not None for key in ("text", "data", "preview", "asset_sha256", "assetSHA256")
+                ):
                     raise ValueError("Invalid recording attachment")
                 if any("recording" in other for other in result):
                     raise ValueError("Only one recording selection can be attached")
                 normalized["recording"] = self._validate_recording_reference(item["recording"])
+            elif asset_sha256 is not None:
+                if item.get("data") is not None or item.get("text") is not None:
+                    raise ValueError("Uploaded attachment reference cannot include inline payload")
+                if kind == "image" and media_type.lower() not in _SUPPORTED_UPLOAD_IMAGE_TYPES:
+                    raise ValueError("Invalid image attachment")
+                resolved = self._resolve_attachment_asset(asset_sha256)
+                actual_size = resolved.stat().st_size
+                if byte_count != actual_size:
+                    raise ValueError("Attachment byte count mismatch")
+                total_attachment_bytes += actual_size
+                if total_attachment_bytes > MAX_MESSAGE_ATTACHMENTS_BYTES:
+                    raise ValueError("Total attachments exceed 100 MiB limit")
+                normalized["asset_sha256"] = asset_sha256
             elif kind == "image":
                 data = item.get("data")
-                if media_type not in ("image/jpeg", "image/png") or not isinstance(data, str) or item.get("text") is not None:
+                if media_type.lower() not in _SUPPORTED_UPLOAD_IMAGE_TYPES or not isinstance(data, str) or item.get("text") is not None:
                     raise ValueError("Invalid image attachment")
                 decoded = base64.b64decode(data, validate=True)
-                if not decoded or len(decoded) > 1_048_576:
+                total_inline_image += len(decoded)
+                total_attachment_bytes += len(decoded)
+                if (
+                    not decoded
+                    or len(decoded) > MAX_INLINE_USER_IMAGE_BYTES
+                    or total_inline_image > MAX_INLINE_USER_TOTAL_IMAGE_BYTES
+                    or total_attachment_bytes > MAX_MESSAGE_ATTACHMENTS_BYTES
+                ):
                     raise ValueError("Image attachment too large")
                 normalized["data"] = data
             else:
@@ -5425,7 +6232,8 @@ class SuperAgentGateway:
                     raise ValueError("Invalid document attachment")
                 encoded_len = len(text.encode())
                 total_text += encoded_len
-                if encoded_len > 256_000 or total_text > 256_000:
+                total_attachment_bytes += encoded_len
+                if encoded_len > 256_000 or total_text > 256_000 or total_attachment_bytes > MAX_MESSAGE_ATTACHMENTS_BYTES:
                     raise ValueError("Document attachment text too large")
                 normalized["text"] = text
             result.append(normalized)
@@ -5612,7 +6420,14 @@ class SuperAgentGateway:
             or basis_scope.get("stream") == "life_signals"
             or any(th.removeprefix("momo:").startswith(("signal:", "pulse:")) for th in threads)
         )
-        if is_transcript:
+        is_scheduled = (
+            (trig_row is not None and trig_row["kind"] == "scheduled_task")
+            or basis_scope.get("stream") == "scheduled_task"
+            or any(th.removeprefix("momo:").startswith("scheduled:") for th in threads)
+        )
+        if is_scheduled:
+            origin_kind, origin_label = "scheduled", "定时任务"
+        elif is_transcript:
             origin_kind, origin_label = "proactive_transcript", "录音主动派发"
         elif is_signal:
             origin_kind, origin_label = "proactive_signal", "生活信号派发"
@@ -6048,7 +6863,13 @@ class SuperAgentGateway:
             ticket_id = ident.removeprefix("proactive-")
 
         run_row = self.bridge.db.execute(
-            "SELECT * FROM chat_runs WHERE work_id=? OR run_id=? OR (ticket_id IS NOT NULL AND ticket_id=?) ORDER BY seq DESC LIMIT 1",
+            """SELECT * FROM chat_runs
+               WHERE work_id=? OR run_id=? OR (ticket_id IS NOT NULL AND ticket_id=?)
+               ORDER BY CASE
+                   WHEN status IN ('queued','started','waiting_for_input') THEN 0
+                   WHEN ticket_id IS NOT NULL THEN 1
+                   ELSE 2
+               END, seq DESC LIMIT 1""",
             (ident, ident, ticket_id or ident),
         ).fetchone()
         if run_row and run_row["ticket_id"]:
@@ -6311,7 +7132,11 @@ class SuperAgentGateway:
         # this anchor are replayed even if auxiliary run pages are read in between.
         initial = runs_before is None
         top = self.store.db.execute("SELECT coalesce(max(seq),0) FROM messages").fetchone()[0] if initial else 0
-        messages = self.store.page(before=top + 1, limit=50) if initial else {"data": [], "next_cursor": 0, "has_more": False}
+        messages = (
+            self.store.page(before=top + 1, limit=50)
+            if initial
+            else {"data": [], "next_cursor": 0, "has_more": False, "message_feedback": {}, "choice_states": {}}
+        )
         snapshot = {
             "conversation_id": self.store.identity["id"],
             "cursor": self.store.events.cursor,
@@ -6319,6 +7144,9 @@ class SuperAgentGateway:
             "runs": [],
             "background_work": self.background_work() if initial else [],
             "message_states": {r["id"]: r["delivery_state"] for r in messages["data"] if "delivery_state" in r},
+            "message_feedback": dict(messages.get("message_feedback") or {}),
+            "choice_states": dict(messages.get("choice_states") or {}),
+            "feedback_server_ts": self.store.feedback_watermark() if initial else None,
             "provider_notice": self.current_provider_notice() if initial else None,
         }
         limit = 8 * 1024 * 1024  # buffered Swift and RTC response ceiling
@@ -6414,6 +7242,82 @@ class SuperAgentGateway:
                         "latest_seq": self.store.db.execute("SELECT coalesce(max(seq),0) FROM messages").fetchone()[0],
                     }
                 )
+            if request.method == "POST" and suffix == "/attachments":
+                if request.query:
+                    raise ValueError("Invalid attachment query")
+                if request.content_length is not None and request.content_length > MAX_ATTACHMENT_ASSET_BYTES:
+                    return web.json_response(
+                        {"error": {"code": "payload_too_large", "message": "单文件超过 50 MiB 上限。"}},
+                        status=413,
+                        dumps=self.store.wire_json,
+                    )
+                raw_content_type = (request.content_type or "application/octet-stream").strip().lower()
+                media_type = raw_content_type if raw_content_type and len(raw_content_type) <= 128 else "application/octet-stream"
+                self.attachment_assets.mkdir(mode=0o700, parents=True, exist_ok=True)
+                fd, tmp_name = tempfile.mkstemp(prefix=".upload-", dir=self.attachment_assets)
+                hasher = hashlib.sha256()
+                total = 0
+                try:
+                    os.fchmod(fd, 0o600)
+                    with os.fdopen(fd, "wb") as handle:
+                        async for chunk in request.content.iter_chunked(64 * 1024):
+                            if not chunk:
+                                continue
+                            total += len(chunk)
+                            if total > MAX_ATTACHMENT_ASSET_BYTES:
+                                raise web.HTTPRequestEntityTooLarge(
+                                    max_size=MAX_ATTACHMENT_ASSET_BYTES,
+                                    actual_size=total,
+                                )
+                            hasher.update(chunk)
+                            handle.write(chunk)
+                    if total <= 0:
+                        raise ValueError("Empty attachment upload")
+                    digest = hasher.hexdigest()
+                    target = self.attachment_assets / digest
+                    if target.is_file() and not target.is_symlink():
+                        os.unlink(tmp_name)
+                    else:
+                        os.replace(tmp_name, target)
+                except web.HTTPRequestEntityTooLarge:
+                    with suppress(OSError):
+                        os.unlink(tmp_name)
+                    return web.json_response(
+                        {"error": {"code": "payload_too_large", "message": "单文件超过 50 MiB 上限。"}},
+                        status=413,
+                        dumps=self.store.wire_json,
+                    )
+                except BaseException:
+                    with suppress(OSError):
+                        os.unlink(tmp_name)
+                    raise
+                return web.json_response(
+                    {"asset_sha256": digest, "byte_count": total, "media_type": media_type},
+                    dumps=self.store.wire_json,
+                )
+            if request.method == "GET" and suffix.startswith("/attachments/"):
+                if request.query:
+                    raise ValueError("Invalid attachment query")
+                digest = suffix[len("/attachments/") :]
+                if not re.fullmatch(r"[a-f0-9]{64}", digest):
+                    raise ValueError("Invalid attachment digest")
+                assets_root = self.attachment_assets.resolve()
+                candidate = self.attachment_assets / digest
+                if not candidate.exists() or candidate.is_symlink():
+                    raise web.HTTPNotFound()
+                resolved = candidate.resolve()
+                if resolved.parent != assets_root or not resolved.is_file():
+                    raise web.HTTPNotFound()
+                if resolved.stat().st_size > MAX_ATTACHMENT_ASSET_BYTES:
+                    raise web.HTTPNotFound()
+                return web.FileResponse(
+                    resolved,
+                    headers={
+                        "Content-Type": "application/octet-stream",
+                        "X-Content-Type-Options": "nosniff",
+                        "Cache-Control": "private, max-age=31536000, immutable",
+                    },
+                )
             if request.method == "GET" and suffix in ("/messages", "/events"):
                 if set(request.query) - {"after", "before", "limit"} or ("after" in request.query and "before" in request.query):
                     raise ValueError("Invalid cursor")
@@ -6445,6 +7349,26 @@ class SuperAgentGateway:
                 return await self.store.events.subscribe(request, lambda: self._check_bearer(request) is None)
             if request.method == "POST" and suffix == "/messages":
                 return await self._handle_post_message(request)
+            if request.method == "GET" and suffix == "/feedback":
+                if set(request.query) - {"after_ts", "limit"}:
+                    raise ValueError("Invalid feedback query")
+                after_raw = request.query.get("after_ts")
+                after_ts = None
+                if after_raw is not None and after_raw != "":
+                    after_ts = float(after_raw)
+                    if not math.isfinite(after_ts) or after_ts < 0:
+                        raise ValueError("Invalid after_ts")
+                limit_raw = request.query.get("limit")
+                limit_val = 500
+                if limit_raw is not None and limit_raw != "":
+                    limit_val = int(limit_raw)
+                    if not 1 <= limit_val <= 1000:
+                        raise ValueError("Invalid limit")
+                return web.json_response(self.store.feedback_since(after_ts, limit=limit_val), dumps=self.store.wire_json)
+            if request.method == "POST" and suffix == "/feedback":
+                return await self._handle_post_feedback(request)
+            if request.method == "POST" and suffix == "/choices/respond":
+                return await self._handle_choice_respond(request)
             if request.method == "GET" and suffix == "/works":
                 if set(request.query) - {"limit"}:
                     raise ValueError("Invalid works query")
@@ -6511,8 +7435,279 @@ class SuperAgentGateway:
                 self.push.read(device, seq)
                 return web.json_response({"through_seq": seq})
             raise web.HTTPNotFound()
+        except ConversationConflictError as exc:
+            _conflict(exc.code)
+        except LookupError as exc:
+            return web.json_response({"error": {"code": "not_found", "message": str(exc)}}, status=404, dumps=self.store.wire_json)
         except (ValueError, KeyError, TypeError) as exc:
-            return web.json_response({"error": {"code": "invalid_request", "message": str(exc)}}, status=400)
+            return web.json_response({"error": {"code": "invalid_request", "message": str(exc)}}, status=400, dumps=self.store.wire_json)
+
+    @staticmethod
+    def _resolve_operation_id(request: web.Request, body: dict) -> str:
+        header_op = str(request.headers.get("Idempotency-Key") or "").strip()
+        body_op = str(body.get("operation_id") or "").strip()
+        if header_op and body_op and header_op != body_op:
+            raise ValueError("operation_id does not match Idempotency-Key")
+        op = body_op or header_op
+        if not op:
+            raise ValueError("Missing operation_id")
+        return op
+
+    async def _handle_post_feedback(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise ValueError("Expected JSON object")
+        allowed = {"operation_id", "message_id", "reaction", "note"}
+        if set(body) - allowed:
+            raise ValueError("Invalid feedback fields")
+        operation_id = self._resolve_operation_id(request, body)
+        device_id = request.headers.get("X-MoMo-Device", "local")
+        result = self.store.record_message_feedback(
+            operation_id=operation_id,
+            message_id=body.get("message_id"),
+            reaction=body.get("reaction"),
+            device_id=device_id,
+            note=body.get("note") or "",
+        )
+        if result.get("changed"):
+            self.store.events.publish_ephemeral("resource.changed", {"resource": "chat_feedback"})
+        return web.json_response(result, dumps=self.store.wire_json)
+
+    async def _handle_choice_respond(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise ValueError("Expected JSON object")
+        allowed = {
+            "operation_id",
+            "message_id",
+            "card_key",
+            "card_id",
+            "card_kind",
+            "card_topic",
+            "card_title",
+            "disposition",
+            "selected_option_ids",
+            "selected_labels",
+            "unselected_labels",
+            "reply_text",
+            "reason",
+            "send_reply",
+            "update_reason",
+        }
+        if set(body) - allowed:
+            raise ValueError("Invalid choice response fields")
+        operation_id = self._resolve_operation_id(request, body)
+        device_id = request.headers.get("X-MoMo-Device", "local")
+        update_reason = body.get("update_reason", False)
+        if type(update_reason) is not bool:
+            raise ValueError("update_reason must be boolean")
+
+        selected_option_ids = body.get("selected_option_ids") or []
+        selected_labels = body.get("selected_labels") or []
+        unselected_labels = body.get("unselected_labels") or []
+        if not (
+            isinstance(selected_option_ids, list)
+            and isinstance(selected_labels, list)
+            and isinstance(unselected_labels, list)
+        ):
+            raise ValueError("selected_option_ids, selected_labels, and unselected_labels must be arrays")
+
+        raw_disp = body.get("disposition")
+        norm_disp = str(raw_disp or "").strip().lower()
+        raw_send_reply = body.get("send_reply")
+        if raw_send_reply is not None and type(raw_send_reply) is not bool:
+            raise ValueError("send_reply must be boolean")
+
+        if update_reason:
+            if raw_send_reply is True:
+                raise ValueError("update_reason cannot send a chat reply")
+            result = self.store.record_choice_decision(
+                operation_id=operation_id,
+                message_id=body.get("message_id"),
+                card_key=body.get("card_key"),
+                disposition=norm_disp or None,
+                card_id=body.get("card_id"),
+                card_kind=body.get("card_kind") or "choice",
+                card_topic=body.get("card_topic") or "",
+                card_title=body.get("card_title") or "",
+                selected_option_ids=selected_option_ids,
+                selected_labels=selected_labels,
+                unselected_labels=unselected_labels,
+                reason=body.get("reason") or "",
+                update_reason=True,
+                device_id=device_id,
+            )
+            if result.get("changed"):
+                self.store.events.publish_ephemeral("resource.changed", {"resource": "chat_feedback"})
+            result.pop("_recovery_reply", None)
+            return web.json_response({**result, "run": None}, dumps=self.store.wire_json)
+
+        if norm_disp not in ("proceed", "decline", "defer"):
+            raise ValueError("disposition must be proceed, decline, or defer")
+
+        send_reply = (raw_send_reply is not False) if norm_disp == "proceed" else False
+        reply_text = str(body.get("reply_text") or "")
+        if send_reply and not reply_text.strip():
+            fallback_reply = "\n".join(str(x).strip() for x in selected_labels if str(x).strip())
+            reply_text = fallback_reply
+        if send_reply:
+            if not reply_text.strip() or len(reply_text.encode("utf-8")) > 16384:
+                raise ValueError("reply_text is required and must be <= 16384 bytes when send_reply=true")
+            reply_op = str(uuid.uuid5(uuid.NAMESPACE_URL, f"choice-reply:{operation_id}"))
+            reply_msg_id = "user-" + reply_op
+        else:
+            reply_op = None
+            reply_msg_id = None
+
+        result = self.store.record_choice_decision(
+            operation_id=operation_id,
+            message_id=body.get("message_id"),
+            card_key=body.get("card_key"),
+            disposition=norm_disp,
+            card_id=body.get("card_id"),
+            card_kind=body.get("card_kind") or "choice",
+            card_topic=body.get("card_topic") or "",
+            card_title=body.get("card_title") or "",
+            selected_option_ids=selected_option_ids,
+            selected_labels=selected_labels,
+            unselected_labels=unselected_labels,
+            reason=body.get("reason") or "",
+            reply_message_id=reply_msg_id,
+            reply_op=reply_op,
+            reply_text=reply_text,
+            send_reply=send_reply,
+            update_reason=False,
+            device_id=device_id,
+        )
+        recovery_reply = result.pop("_recovery_reply", None)
+
+        run_receipt = None
+        if recovery_reply:
+            rec_op = recovery_reply["reply_op"]
+            rec_text = recovery_reply["reply_text"]
+            if result.get("already_decided"):
+                # Crash-recovery path: if choice_state was committed as submitted with send_reply=True,
+                # verify whether the deterministic reply_op actually entered inputs + chat_runs; recover if missing.
+                inp_row = self.store.db.execute(
+                    "SELECT run_id FROM inputs WHERE operation_id=?", (rec_op,)
+                ).fetchone()
+                has_run = bool(
+                    inp_row
+                    and self.bridge.db.execute(
+                        "SELECT 1 FROM chat_runs WHERE run_id=?", (inp_row["run_id"],)
+                    ).fetchone()
+                )
+                if not has_run:
+                    run_receipt = self._admit_user_message(
+                        {
+                            "operation_id": rec_op,
+                            "content": rec_text,
+                            "intent": "new",
+                        }
+                    )
+            else:
+                # Fresh submit or same-operation_id idempotent replay: _admit_user_message is idempotent by rec_op.
+                run_receipt = self._admit_user_message(
+                    {
+                        "operation_id": rec_op,
+                        "content": rec_text,
+                        "intent": "new",
+                    }
+                )
+        if result.get("changed"):
+            self.store.events.publish_ephemeral("resource.changed", {"resource": "chat_feedback"})
+        return web.json_response({**result, "run": run_receipt}, dumps=self.store.wire_json)
+
+    # ── Phase 3: Learned Preferences API ───────────────────────────────────────
+
+    async def handle_get_learned_preferences(self, request: web.Request) -> web.Response:
+        if (refused := self._check_bearer(request)) is not None:
+            return refused
+        import chat_feedback
+
+        data = await asyncio.to_thread(chat_feedback.list_learned_preferences, self.data)
+        return web.json_response(data, dumps=self.store.wire_json)
+
+    async def _run_learned_preference_mutation(
+        self,
+        request: web.Request,
+        *,
+        allowed_fields: set[str],
+        invalid_fields_message: str,
+        fn: Callable[[dict[str, Any]], Any],
+    ) -> web.Response:
+        if (refused := self._check_bearer(request)) is not None:
+            return refused
+        import chat_feedback
+
+        try:
+            body = await request.json()
+            if not isinstance(body, dict) or set(body) - allowed_fields:
+                raise ValueError(invalid_fields_message)
+            res = await asyncio.to_thread(fn, body)
+            if res.get("changed"):
+                # Learned-preference mutations invalidate `memories` only (never `chat_feedback`,
+                # which is scoped strictly to per-message reactions and choice-card states).
+                self.store.events.publish_ephemeral("resource.changed", {"resource": "memories"})
+            return web.json_response(res, dumps=self.store.wire_json)
+        except chat_feedback.PreferencePersistenceError as exc:
+            return web.json_response(
+                {"error": {"code": "persistence_failed", "message": str(exc)}},
+                status=500,
+                dumps=self.store.wire_json,
+            )
+        except LookupError as exc:
+            return web.json_response({"error": {"code": "not_found", "message": str(exc)}}, status=404, dumps=self.store.wire_json)
+        except (ValueError, KeyError, TypeError) as exc:
+            return web.json_response({"error": {"code": "invalid_request", "message": str(exc)}}, status=400, dumps=self.store.wire_json)
+
+    async def handle_decide_learned_preference(self, request: web.Request) -> web.Response:
+        import chat_feedback
+
+        return await self._run_learned_preference_mutation(
+            request,
+            allowed_fields={"proposal_id", "action"},
+            invalid_fields_message="Invalid proposal decision fields",
+            fn=lambda body: chat_feedback.decide_preference_proposal(
+                self.data,
+                body.get("proposal_id"),
+                body.get("action"),
+            ),
+        )
+
+    async def handle_edit_learned_preference(self, request: web.Request) -> web.Response:
+        import chat_feedback
+
+        return await self._run_learned_preference_mutation(
+            request,
+            allowed_fields={"rule_id", "rule_text"},
+            invalid_fields_message="Invalid preference edit fields",
+            fn=lambda body: chat_feedback.edit_learned_preference(
+                self.data,
+                body.get("rule_id"),
+                body.get("rule_text"),
+            ),
+        )
+
+    async def handle_revoke_learned_preference(self, request: web.Request) -> web.Response:
+        import chat_feedback
+
+        def _invoke(body: dict[str, Any]) -> dict[str, Any]:
+            restore = body.get("restore", False)
+            if type(restore) is not bool:
+                raise ValueError("restore must be boolean")
+            return chat_feedback.revoke_learned_preference(
+                self.data,
+                body.get("rule_id"),
+                restore=restore,
+            )
+
+        return await self._run_learned_preference_mutation(
+            request,
+            allowed_fields={"rule_id", "restore"},
+            invalid_fields_message="Invalid preference revoke fields",
+            fn=_invoke,
+        )
 
     def _format_recording_reference_prompt(self, operation_id: str) -> str:
         return (
@@ -6521,8 +7716,9 @@ class SuperAgentGateway:
             "引用时使用片段的 citation_url。如果引用已失效，请告知用户重新选择。"
         )
 
-    async def _handle_post_message(self, request: web.Request) -> web.Response | web.StreamResponse:
-        value = await request.json()
+    def _admit_user_message(self, value: dict) -> dict:
+        if not isinstance(value, dict):
+            raise ValueError("Invalid message payload")
         allowed = {"operation_id", "content", "intent", "target_run_id", "execution_generation", "work_id", "attachments"}
         if set(value) - allowed:
             raise ValueError("Invalid message fields")
@@ -6599,6 +7795,28 @@ class SuperAgentGateway:
             for item in attachments or ():
                 if item.get("kind") == "document" and item.get("text"):
                     prompt_text += f"\n\n[附件文件: {item['name']}]\n{item['text']}"
+                elif item.get("asset_sha256"):
+                    asset_source = self._resolve_attachment_asset(item["asset_sha256"])
+                    attach_dir = self.data / "workspace/attachments"
+                    attach_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    fallback_name = "image.bin" if item.get("kind") == "image" else "attachment.bin"
+                    safe_name = "".join(c if c.isalnum() or c in ("-", "_", ".") else "_" for c in Path(item["name"]).name) or fallback_name
+                    saved_path = attach_dir / f"{item['id'][:8]}_{safe_name}"
+                    if not saved_path.exists():
+                        fd, tmp_copy = tempfile.mkstemp(prefix=".att-", dir=attach_dir)
+                        try:
+                            os.fchmod(fd, 0o600)
+                            with os.fdopen(fd, "wb") as dst, asset_source.open("rb") as src:
+                                shutil.copyfileobj(src, dst, length=64 * 1024)
+                            os.replace(tmp_copy, saved_path)
+                        except BaseException:
+                            with suppress(OSError):
+                                os.unlink(tmp_copy)
+                            raise
+                    if item.get("kind") == "image":
+                        prompt_text += f"\n\n[用户附带图片: {item['name']} (本地路径: {saved_path})]"
+                    else:
+                        prompt_text += f"\n\n[附件文件: {item['name']} (本地路径: {saved_path})]"
                 elif item.get("kind") == "image" and item.get("data"):
                     attach_dir = self.data / "workspace/attachments"
                     attach_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -6653,7 +7871,19 @@ class SuperAgentGateway:
                         parent_id=parent_id,
                     )
             if speaker_decision is None:
+                if self.dsh_ready and self.recording_triage is not None:
+                    with suppress(Exception):
+                        self.recording_triage.flush_deferred(piggyback=True)
                 self._trigger_wakeup.set()
+                log.info(
+                    "chat_run.submitted run_id=%s work_id=%s trigger_id=%s intent=%s mode=%s dsh_ready=%s",
+                    run_id,
+                    row["work_id"],
+                    trigger_id,
+                    intent,
+                    mode,
+                    self.dsh_ready,
+                )
         # The user echo is in a separate database. A retried POST can repair admission
         # after the bridge transaction committed without inserting a second trigger.
         with self.store.db:
@@ -6671,6 +7901,11 @@ class SuperAgentGateway:
             "disposition": "steering" if target else "queued",
         }
         self.store.events.changed("run:" + run_id, "run.updated", {"run": receipt})
+        return receipt
+
+    async def _handle_post_message(self, request: web.Request) -> web.Response | web.StreamResponse:
+        value = await request.json()
+        receipt = self._admit_user_message(value)
         if request.headers.get("Accept") == "text/event-stream":
             return await self._stream_run_sse(request, receipt)
         return web.json_response(receipt)
@@ -6893,6 +8128,7 @@ class SuperAgentGateway:
                         "UPDATE chat_runs SET status='started', updated_at=? WHERE run_id=? AND status='queued'",
                         (now, run_id),
                     )
+            log.info("chat_run.polled run_ids=%s total_events=%d next_cursor=%s", ",".join(polled_runs), len(items), cursor)
             self.publish_live_state()
         return web.json_response({"events": items, "next_cursor": cursor})
 
@@ -6987,7 +8223,7 @@ class SuperAgentGateway:
             return web.json_response(result)
         except PermissionError as error:
             return web.json_response({"error": str(error)}, status=409)
-        except (ValueError, RuntimeError, OSError, TimeoutError, sqlite3.Error) as error:
+        except (ValueError, RuntimeError, OSError, TimeoutError, subprocess.SubprocessError, sqlite3.Error) as error:
             return web.json_response({"error": str(error)}, status=400)
 
     async def _run_today_todo_tool_op(self, op: str, args: dict) -> dict:
@@ -7367,6 +8603,7 @@ class SuperAgentGateway:
         if delivery_cwd is not None:
             return collect_deliverable_attachments(
                 text, allowed_roots=[workspace_root], source_key=source_key,
+                asset_directory=self.attachment_assets,
                 delivery_errors=delivery_errors, delivery_cwd=delivery_cwd, legacy_since_ns=legacy_since_ns,
             )
         allowed_roots = [workspace_root, work_root]
@@ -7410,6 +8647,7 @@ class SuperAgentGateway:
             allowed_roots=allowed_roots,
             extra_dirs=extra_dirs,
             source_key=source_key,
+            asset_directory=self.attachment_assets,
             delivery_errors=delivery_errors,
         )
 
@@ -7420,16 +8658,9 @@ class SuperAgentGateway:
         """
         if not text or not deliverables:
             return text
-        from life_pulse import _CHOICE_BLOCK_RE
+        from momo_choices_parser import stash_momo_choices_blocks
 
-        saved_blocks: list[str] = []
-
-        def _stash(match: re.Match[str]) -> str:
-            idx = len(saved_blocks)
-            saved_blocks.append(match.group(0))
-            return f"__MOMO_CHOICE_BLOCK_{idx}__"
-
-        cleaned = _CHOICE_BLOCK_RE.sub(_stash, text)
+        cleaned, saved_blocks = stash_momo_choices_blocks(text)
         roots: list[str] = ["$DSH_SUPERAGENT_MOMO_WORKSPACE"]
         for root in (self.data / "workspace", self.dsh_work_dir):
             for candidate in (str(root), str(root.expanduser())):
@@ -7627,7 +8858,7 @@ class SuperAgentGateway:
                 )
             return web.json_response({"status": "sent"})
 
-        if kind == "reply":
+        if kind == "reply" and result_outcome != "failed":
             self._clear_provider_notice_if_recovered(self._active_provider_hint())
         if linked_run:
             run_id = linked_run["run_id"]
@@ -7731,6 +8962,18 @@ class SuperAgentGateway:
         self._emit_run_stream(run_id, event)
         if not is_ack and not is_question and not intermediate:
             self._finish_run_stream(run_id, terminal_status)
+            clean_channel = channel_id.removeprefix("momo:")
+            if clean_channel.startswith("scheduled:"):
+                parts = clean_channel.split(":")
+                if len(parts) >= 2 and parts[1]:
+                    with suppress(Exception):
+                        self.scheduled_tasks.record_outcome(
+                            parts[1],
+                            status=terminal_status,
+                            summary=text[:200],
+                            now_ts=now,
+                        )
+                        self._notify_scheduled_tasks_changed()
         self.publish_live_state()
         return web.json_response({"status": "sent", "message_id": msg_id})
 
@@ -7739,7 +8982,8 @@ def run_superagent_gateway(data: Path, connection: dict, *, python_executable: P
     """Start ContextService + SuperAgentGateway on the configured MoMo loopback ports."""
     from context_server import ContextService
 
-    resolve_superagent_llm(data)
+    configure_runtime_logging("momo.superagent_gateway", log_path=data / "runtime/desktop-momo_agent.log")
+    llm = resolve_superagent_llm(data)
     try:
         prepared_dsh_binary(data)
     except ValueError:
@@ -7755,17 +8999,27 @@ def run_superagent_gateway(data: Path, connection: dict, *, python_executable: P
         manage_dsh=True,
     )
     app = gateway.create_app()
-    print(
-        json.dumps(
-            {
-                "application": "MoMoAgent",
-                "engine": "superagent",
-                "runtime_source": str(REPOSITORY / "Vendor/SuperAgent"),
-                "data_directory": str(data),
-                "upstream_commit": superagent_fingerprint()["upstream_commit"],
-            }
-        ),
-        flush=True,
+    banner = build_startup_banner(
+        data,
+        engine="superagent",
+        provider=str(llm.get("dsh_provider") or ""),
+        model=str(llm.get("model_id") or ""),
+        base_url=str(llm.get("base_url") or ""),
+        repo_root=REPOSITORY,
+        extra={
+            "runtime_source": str(REPOSITORY / "Vendor/SuperAgent"),
+            "upstream_commit": superagent_fingerprint()["upstream_commit"],
+        },
+    )
+    print(json.dumps(banner, ensure_ascii=False), flush=True)
+    log.info(
+        "gateway.started engine=superagent app=%s(%s) provider=%s model=%s host=%s port=%s",
+        banner["app_version"],
+        banner["app_build"],
+        banner["provider"] or "-",
+        banner["model"] or "-",
+        banner["endpoint_host"] or "-",
+        connection["port"],
     )
     async def start_context(_: web.Application) -> None:
         context.start()

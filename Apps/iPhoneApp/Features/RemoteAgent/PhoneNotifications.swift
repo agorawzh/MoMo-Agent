@@ -183,11 +183,24 @@ final class PhoneNotifications {
                 startCatchUp()
             }
         } else {
-            Task {
-                await agent.resetStaleRelayForNotificationOpenIfNeeded()
-                await store.catchUpInbox()
-                await store.refresh(userInitiated: true)
-                await restoreTarget()
+            let startSnapshotCatchUp: @MainActor () -> Void = { [weak self, weak agent, weak store] in
+                guard let self, let agent, let store, self.agent === agent, agent.store === store else { return }
+                store.requestNotificationSnapshotCatchUp { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        await self?.restoreTarget()
+                    }
+                }
+                if store.hasActiveNotificationCatchUp {
+                    agent.armNotificationSilentSocketWatchdog()
+                }
+            }
+            if agent.needsStaleRelayResetForNotificationOpen {
+                Task { @MainActor in
+                    await agent.resetStaleRelayForNotificationOpenIfNeeded()
+                    startSnapshotCatchUp()
+                }
+            } else {
+                startSnapshotCatchUp()
             }
         }
     }

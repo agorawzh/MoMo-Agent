@@ -87,11 +87,19 @@ public actor NativeRelayHost {
     static let maxPendingUploadsPerRoom = 8
     static let maxSingleFrameBodyBytes = 512 * 1024
     static let maxRequestBodyBytes = 8 * 1024 * 1024
+    static let maxAttachmentRequestBodyBytes = 50 * 1024 * 1024
     static let maxRequestChunkBytes = 64 * 1024
     static let responseChunkSize = 32_768
     static let maxMessageBytes = 1024 * 1024
     static let permanentCloseCodes: Set<Int> = [4000, 4002, 4003, 4401]
     static let allowedMethods: Set<String> = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"]
+
+    static func maxRequestBodyBytes(method: String, path: String) -> Int {
+        if method.uppercased() == "POST" && path == "/momo/v1/conversation/attachments" {
+            return maxAttachmentRequestBodyBytes
+        }
+        return maxRequestBodyBytes
+    }
 
     static let allowedRequestHeaders: Set<String> = [
         "authorization", "content-type", "accept", "last-event-id", "idempotency-key",
@@ -122,7 +130,20 @@ public actor NativeRelayHost {
         let method: String
         let path: String
         let headers: [String: String]
+        let limit: Int
+        var byteCount: Int = 0
         var body = Data()
+        var fileURL: URL? = nil
+        var fileHandle: FileHandle? = nil
+
+        mutating func cleanup() {
+            try? fileHandle?.close()
+            fileHandle = nil
+            if let url = fileURL {
+                fileURL = nil
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
     }
 
     private struct TrackedTask {
@@ -570,7 +591,9 @@ public actor NativeRelayHost {
     ) throws {
         switch inner.t {
         case "hcancel":
-            room.uploads.removeValue(forKey: requestID)
+            if var removed = room.uploads.removeValue(forKey: requestID) {
+                removed.cleanup()
+            }
             if let entry = room.tasks.removeValue(forKey: requestID) {
                 entry.task.cancel()
             }
@@ -614,36 +637,62 @@ public actor NativeRelayHost {
                   let path = inner.path else {
                 throw RelayError.protocolFailure
             }
-            room.uploads[requestID] = PendingUpload(
+            let limit = Self.maxRequestBodyBytes(method: method, path: path)
+            var upload = PendingUpload(
                 id: requestID,
                 method: method,
                 path: path,
-                headers: inner.headers ?? [:]
+                headers: inner.headers ?? [:],
+                limit: limit
             )
+            if limit > Self.maxRequestBodyBytes {
+                let url = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("momo-relay-upload-\(UUID().uuidString.lowercased()).bin", isDirectory: false)
+                guard FileManager.default.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600]),
+                      let handle = try? FileHandle(forWritingTo: url) else {
+                    try? FileManager.default.removeItem(at: url)
+                    throw RelayError.unavailable
+                }
+                upload.fileURL = url
+                upload.fileHandle = handle
+            }
+            room.uploads[requestID] = upload
 
         case "hreq_chunk":
             guard var upload = room.uploads[requestID],
                   let encoded = inner.b,
                   let rawChunk = Data(base64Encoded: encoded),
                   rawChunk.count <= Self.maxRequestChunkBytes,
-                  upload.body.count + rawChunk.count <= Self.maxRequestBodyBytes else {
+                  upload.byteCount + rawChunk.count <= upload.limit else {
                 throw RelayError.requestTooLarge
             }
-            upload.body.append(rawChunk)
+            upload.byteCount += rawChunk.count
+            if let handle = upload.fileHandle {
+                try handle.write(contentsOf: rawChunk)
+            } else {
+                upload.body.append(rawChunk)
+            }
             room.uploads[requestID] = upload
 
         case "hreq_end":
-            guard let upload = room.uploads.removeValue(forKey: requestID),
-                  room.tasks[requestID] == nil,
-                  room.tasks.count < Self.maxTasksPerRoom else {
+            guard var upload = room.uploads.removeValue(forKey: requestID) else {
                 throw RelayError.protocolFailure
             }
+            guard room.tasks[requestID] == nil,
+                  room.tasks.count < Self.maxTasksPerRoom else {
+                upload.cleanup()
+                throw RelayError.protocolFailure
+            }
+            try? upload.fileHandle?.close()
+            upload.fileHandle = nil
             spawnForwardTask(
                 requestID: requestID,
                 method: upload.method,
                 path: upload.path,
                 headers: upload.headers,
                 body: upload.body,
+                bodyFileURL: upload.fileURL,
+                bodyByteCount: upload.byteCount,
                 roomID: roomID,
                 room: room,
                 on: conn
@@ -660,19 +709,26 @@ public actor NativeRelayHost {
         path: String,
         headers: [String: String],
         body: Data,
+        bodyFileURL: URL? = nil,
+        bodyByteCount: Int? = nil,
         roomID: String,
         room: RoomState,
         on conn: ActiveConnection
     ) {
         let token = UUID()
         let task = Task { [weak self] in
-            guard let self else { return }
+            guard let self else {
+                if let bodyFileURL { try? FileManager.default.removeItem(at: bodyFileURL) }
+                return
+            }
             await self.forwardToLoopback(
                 requestID: requestID,
                 method: method,
                 path: path,
                 headers: headers,
                 body: body,
+                bodyFileURL: bodyFileURL,
+                bodyByteCount: bodyByteCount ?? body.count,
                 roomID: roomID,
                 room: room,
                 on: conn
@@ -709,15 +765,23 @@ public actor NativeRelayHost {
         path: String,
         headers: [String: String],
         body: Data,
+        bodyFileURL: URL?,
+        bodyByteCount: Int,
         roomID: String,
         room: RoomState,
         on conn: ActiveConnection
     ) async {
+        defer {
+            if let bodyFileURL {
+                try? FileManager.default.removeItem(at: bodyFileURL)
+            }
+        }
         do {
             let normalizedMethod = method.uppercased()
+            let bodyLimit = Self.maxRequestBodyBytes(method: normalizedMethod, path: path)
             guard Self.allowedMethods.contains(normalizedMethod),
                   Self.isValidLocalPath(path),
-                  body.count <= Self.maxRequestBodyBytes,
+                  bodyByteCount <= bodyLimit,
                   let targetURL = URL(string: "http://127.0.0.1:\(configuration.localPort)\(path)"),
                   targetURL.host == "127.0.0.1",
                   targetURL.port == configuration.localPort,
@@ -726,7 +790,9 @@ public actor NativeRelayHost {
             }
             var request = URLRequest(url: targetURL)
             request.httpMethod = normalizedMethod
-            request.timeoutInterval = 125
+            let isAttachmentRoute = path == "/momo/v1/conversation/attachments"
+                || path.hasPrefix("/momo/v1/conversation/attachments/")
+            request.timeoutInterval = isAttachmentRoute ? 300 : 125
             for (k, v) in headers {
                 if Self.allowedRequestHeaders.contains(k.lowercased()),
                    !v.unicodeScalars.contains(where: { $0.value < 32 }) {
@@ -734,7 +800,13 @@ public actor NativeRelayHost {
                 }
             }
             request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-            if !body.isEmpty || ["POST", "PUT", "PATCH"].contains(normalizedMethod) {
+            if let bodyFileURL {
+                guard let stream = InputStream(url: bodyFileURL) else {
+                    throw RelayError.unavailable
+                }
+                request.httpBodyStream = stream
+                request.setValue(String(bodyByteCount), forHTTPHeaderField: "Content-Length")
+            } else if !body.isEmpty || ["POST", "PUT", "PATCH"].contains(normalizedMethod) {
                 request.httpBody = body
             }
 
@@ -876,6 +948,9 @@ public actor NativeRelayHost {
     private func closeRoom(_ roomID: String, on conn: ActiveConnection) async {
         guard let room = conn.rooms.removeValue(forKey: roomID) else { return }
         room.closed = true
+        for var upload in room.uploads.values {
+            upload.cleanup()
+        }
         room.uploads.removeAll()
         let waiters = room.sendWaiters
         room.sendWaiters.removeAll()
@@ -1330,7 +1405,7 @@ private final class LoopbackHTTPBridge: Sendable {
         config.urlCache = nil
         config.httpCookieStorage = nil
         config.urlCredentialStorage = nil
-        config.timeoutIntervalForRequest = 125
+        config.timeoutIntervalForRequest = 300
         config.timeoutIntervalForResource = 0
         config.httpMaximumConnectionsPerHost = 64
         let delegate = Delegate()

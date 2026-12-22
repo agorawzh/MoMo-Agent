@@ -157,6 +157,31 @@
       "file": "src/core/{replies,reasons}.ts, src/client/locales.ts, src/app/tools/main.ts, tests/tools.spec.ts, lib/",
       "reason": "Fix two false-failure chat edge cases: (1) mark unlinked MoMo chat follow-ups attached via orchestrator_route(attach) as acceptedSteer once the worker has read the input and explicitly acknowledges it, preventing false '没有收到单独答复' timeouts when the combined final result settles the turn; (2) refuse orchestrator_route(kind='ignore') on unanswered direct MoMo chat triggers unless they already have a queued/sent reply or specify covered_by_trigger_id naming a verified recent (<=120s) replied/accepted/attached direct MoMo chat sibling, recording structured reason { code: 'coveredBy', values: { trigger } }.",
       "validation": "LC_ALL=C pnpm --dir Vendor/SuperAgent check (tsc --noEmit, 63/63 active test files / 1264 passed / 1 opt-in skipped including tools.spec.ts + locales.spec.ts + docs.spec.ts, and tsdown build) and Tests/AgentRuntime/test_superagent_runtime.py (73 tests OK)."
+    },
+    {
+      "file": "src/executor/dsh.ts, tests/session-management.spec.ts, lib/index.js",
+      "reason": "Generalize NON_TRANSIENT quota/plan-limit/balance exhaustion matching across English and Chinese providers so HTTP 429 plan-quota errors fail fast instead of burning transient retries.",
+      "validation": "LC_ALL=C pnpm --dir Vendor/SuperAgent check (tsc --noEmit, 63/63 active test files / 1264 passed / 1 opt-in skipped, and tsdown build), Tests/Support/check-architecture-invariants.py PASS, and Tests/Support/run-agent-runtime-tests.py (437 tests OK, 7 skipped)."
+    },
+    {
+      "file": "cordis.patch.yml, src/app/role-models.ts, src/app/sessions.ts, src/executor/dsh.ts, tests/{bundle-patch,role-models,session-management}.spec.ts, lib/index.js",
+      "reason": "Prevent permanent MODEL_SWITCH_COMPACTION_FAILED deadlocks when switching models/providers on resumed sessions: bind compaction-basic summarizationProvider/summarizationModel in router and worker presets to MOMO_LLM_PROVIDER/MOMO_LLM_MODEL when set, install an llm/stream compaction fallback in Sessions/role-models that transparently redirects stale/removed model failures (UNKNOWN_MODEL, NO_ADAPTER, AUTH, QUOTA, etc.) to the active switched model and trims oldest middle turns on cross-window CONTEXT_WINDOW_EXCEEDED, and mark MODEL_SWITCH_COMPACTION_FAILED non-transient.",
+      "validation": "LC_ALL=C pnpm --dir Vendor/SuperAgent check (tsc --noEmit, 63/63 active test files / 1267 passed / 1 opt-in skipped, and tsdown build), Tests/Support/check-architecture-invariants.py PASS, and Tests/Support/run-agent-runtime-tests.py (469 tests OK, 7 skipped)."
+    },
+    {
+      "file": "cordis.patch.yml, src/app/{http,retry-health,role-models,runtime,session-management,sessions}.ts, tests/{bundle-patch,http,retry-health,role-models,session-management}.spec.ts, tests/fixtures/panel-server.ts, lib/index.js",
+      "reason": "Eliminate reasoning-model compaction exhaustion and silent max-tokens main-session zombie deadlocks: raise compaction-basic maxTokens from 4096 to 16384 in router and worker presets; buffer compaction streams in installCompactionModelFallback so reasoning-only max-tokens truncations, MAX_TOKENS errors, and empty-text stops trim oldest turns, drop reasoningEffort, and raise maxTokens to 16384; surface terminal turn/end max-tokens as MAX_TOKENS in RetryHealth with consecutive streak tracking; add cooldown-guarded automatic main-session self-healing rotation on repeated max-tokens truncations, repeated compaction failures near context window limits, consecutive eval timeouts, and saturated/max-tokens startup sessions; expose privacy-safe masterSession runtime telemetry on GET /orchestrator/api/state.",
+      "validation": "LC_ALL=C pnpm --dir Vendor/SuperAgent check (tsc --noEmit, 63/63 active test files / 1270 passed / 1 opt-in skipped, and tsdown build), Tests/Support/check-architecture-invariants.py PASS, Tests/Support/run-mac-desktop-checks.py PASS, and Tests/Support/run-agent-runtime-tests.py."
+    },
+    {
+      "file": "src/app/sessions.ts, tests/runtime.spec.ts, lib/index.js",
+      "reason": "Hot-inject LEARNINGS.md active rules (<=1200 chars, excluding cold archive/observing sections) inside tail systemPrompt.context('momo-memory') without touching surface-0 prefix cache, align PROACTIVE_PREFERENCES.md read budget to 5000 chars, exclude LEARNINGS.md from Top-80 vault index duplication, and fix memories directory fallback order to prefer memories -> profile/memories -> hermes/memories.",
+      "validation": "LC_ALL=C pnpm --dir Vendor/SuperAgent check passed (tsc --noEmit, 63/63 active test files / 1270 passed / 1 opt-in skipped, and tsdown build updating lib/index.js)."
+    },
+    {
+      "file": "src/app/sessions.ts, tests/runtime.spec.ts, lib/index.js",
+      "reason": "Add a 200K worker/memory working-set context cap (`workerContextCap`, retain 24K, env `MOMO_WORKER_MAX_CONTEXT_TOKENS` with `0|off` escape hatch) for ultra-long-window (`> ceil(cap / 0.7)`, e.g. 400K/1M) models while keeping the 120K orchestrator cap unchanged and letting <=262K models (including 204.8K MiniMax-M2.5/2.7) defer to DSH built-in compaction; fix DSH 0.2.2 TokenUsage (`inputTokens`/`outputTokens`/`cacheReadTokens`/`cacheWriteTokens`) extraction in `sanitizeTelemetryEvent` and expose privacy-safe cumulative `sessionUsage` counters by role (`master`/`worker`/`memory`) on `masterTelemetry()`.",
+      "validation": "LC_ALL=C pnpm --dir Vendor/SuperAgent check passed (tsc --noEmit, 63/63 active test files / 1270 passed / 1 opt-in skipped, and tsdown build updating lib/index.js)."
     }
   ]
 }

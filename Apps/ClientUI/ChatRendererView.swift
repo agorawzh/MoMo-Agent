@@ -1,6 +1,7 @@
 import SwiftUI
 import WebKit
 import OSLog
+import MoMoAgentClient
 import MoMoContracts
 #if os(iOS)
 import UIKit.UIGestureRecognizerSubclass
@@ -43,6 +44,8 @@ struct ChatRendererView: View {
     var onAttachment: (UUID) -> Void = { _ in }
     var onRetryMessage: (UUID) -> Void = { _ in }
     var onQuickReply: (String) -> Void = { _ in }
+    var onMessageFeedback: (String, String?) -> Void = { _, _ in }
+    var onChoiceDecision: (ChatChoiceDecisionRequest) -> Void = { _ in }
     var onLoadOlder: (() -> Void)? = nil
     var onDismissKeyboard: (() -> Void)? = nil
     @Environment(\.colorScheme) private var colorScheme
@@ -73,7 +76,7 @@ struct ChatRendererView: View {
                         failed: { renderingFailed = true }, rendered: { rendererReady = true },
                         recovering: { rendererReady = false; nativeEntryPlaced = false },
                         open: { openURL($0) }, regenerate: onRegenerate,
-                        readingPosition: onReadingPosition, systemAction: onSystemAction, attachment: onAttachment, retryMessage: onRetryMessage, quickReply: onQuickReply, loadOlder: onLoadOlder, dismissKeyboard: onDismissKeyboard)
+                        readingPosition: onReadingPosition, systemAction: onSystemAction, attachment: onAttachment, retryMessage: onRetryMessage, quickReply: onQuickReply, messageFeedback: onMessageFeedback, choiceDecision: onChoiceDecision, loadOlder: onLoadOlder, dismissKeyboard: onDismissKeyboard)
                         .opacity(rendererReady ? 1 : 0)
                         .accessibilityHidden(!rendererReady)
                         .accessibilityIdentifier("assistant.transcript")
@@ -335,6 +338,8 @@ struct ChatBubbleRegion: Sendable {
     let isUser: Bool
     let docRect: CGRect
     let viewportRect: CGRect
+    let chipDocRect: CGRect?
+    let chipViewportRect: CGRect?
     let copyText: String
     let codeBlocks: [CodeBlock]
     let interactiveDocRects: [CGRect]
@@ -351,8 +356,12 @@ fileprivate struct PressedBubbleState: Sendable {
     let docY: CGFloat
     let dx: CGFloat
     let dy: CGFloat
+    let vpX: CGFloat
+    let vpY: CGFloat
     let width: CGFloat
     let height: CGFloat
+    let chipDocRect: CGRect?
+    let chipViewportRect: CGRect?
     let copyText: String
     let codeText: String
     let selectedText: String
@@ -386,6 +395,8 @@ private struct ChatWebSurface: ChatWebRepresentable {
     let attachment: (UUID) -> Void
     let retryMessage: (UUID) -> Void
     let quickReply: (String) -> Void
+    let messageFeedback: (String, String?) -> Void
+    let choiceDecision: (ChatChoiceDecisionRequest) -> Void
     let loadOlder: (() -> Void)?
     let dismissKeyboard: (() -> Void)?
 
@@ -397,6 +408,8 @@ private struct ChatWebSurface: ChatWebRepresentable {
         coordinator.attachment = attachment
         coordinator.retryMessage = retryMessage
         coordinator.quickReply = quickReply
+        coordinator.onMessageFeedback = messageFeedback
+        coordinator.onChoiceDecision = choiceDecision
         coordinator.onLoadOlder = loadOlder
         coordinator.onDismissKeyboard = dismissKeyboard
         if let composerScroll {
@@ -489,6 +502,8 @@ private struct ChatWebSurface: ChatWebRepresentable {
         context.coordinator.attachment = attachment
         context.coordinator.retryMessage = retryMessage
         context.coordinator.quickReply = quickReply
+        context.coordinator.onMessageFeedback = messageFeedback
+        context.coordinator.onChoiceDecision = choiceDecision
         context.coordinator.onLoadOlder = loadOlder
         context.coordinator.onDismissKeyboard = dismissKeyboard
         if let composerScroll {
@@ -562,6 +577,7 @@ extension ChatWebCoordinator: UIGestureRecognizerDelegate {
             // desyncs out-of-process keyboard extensions like WeType on iOS 26/27).
             if let onDismissKeyboard {
                 onDismissKeyboard()
+                blurInlineWebInput()
             } else {
                 UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
             }
@@ -578,6 +594,13 @@ extension ChatWebCoordinator: UIGestureRecognizerDelegate {
         return velocity.y > 0 && velocity.y > abs(velocity.x)
     }
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool { true }
+
+    private func blurInlineWebInput() {
+        webView?.callAsyncJavaScript(
+            "if (document.activeElement instanceof HTMLInputElement && document.activeElement.dataset.declineReason) document.activeElement.blur();",
+            arguments: [:], in: nil, in: .page, completionHandler: nil
+        )
+    }
 }
 #endif
 
@@ -618,6 +641,8 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
     var attachment: (UUID) -> Void = { _ in }
     var retryMessage: (UUID) -> Void = { _ in }
     var quickReply: (String) -> Void = { _ in }
+    var onMessageFeedback: (String, String?) -> Void = { _, _ in }
+    var onChoiceDecision: (ChatChoiceDecisionRequest) -> Void = { _ in }
     var onLoadOlder: (() -> Void)? = nil
     var onDismissKeyboard: (() -> Void)? = nil
     var rendered: () -> Void = {}
@@ -629,6 +654,9 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
     fileprivate weak var activePreviewHost: UIView?
     fileprivate var activeContextBubbleID: String?
     fileprivate var activeContextBubbleRect: CGRect?
+    fileprivate var activeContextChipRect: CGRect?
+    fileprivate var activeContextPreviewRect: CGRect?
+    fileprivate var activeContextPreviewPath: UIBezierPath?
     fileprivate weak var activeBubbleSelectionView: TelegramBubbleSelectionView?
     fileprivate var cachedSelectionRawLayout: RawExtractedBubbleLayout?
     fileprivate var selectionPrefetchGeneration = 0
@@ -638,6 +666,7 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
     #else
     fileprivate var pendingMacCopyText: String?
     fileprivate var pendingMacCodeText: String?
+    fileprivate var pendingMacFeedbackMessageID: String?
     #endif
     fileprivate var lastAppliedDark: Bool?
     #if os(iOS)
@@ -797,6 +826,10 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
               previous.snapshot.hasOlderMessages == next.snapshot.hasOlderMessages,
               previous.snapshot.loadingOlderMessages == next.snapshot.loadingOlderMessages,
               previous.snapshot.olderMessagesError == next.snapshot.olderMessagesError,
+              previous.snapshot.messageFeedback == next.snapshot.messageFeedback,
+              previous.snapshot.choiceStates == next.snapshot.choiceStates,
+              previous.snapshot.chatFeedbackSupported == next.snapshot.chatFeedbackSupported,
+              previous.snapshot.feedbackSyncEpoch == next.snapshot.feedbackSyncEpoch,
               previous.snapshot.messages.count == next.snapshot.messages.count,
               let prevLast = previous.snapshot.messages.last,
               let nextLast = next.snapshot.messages.last,
@@ -959,6 +992,17 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
                 cancelNativeEntryScroll(epoch: entryScrollSyncEpoch + 1)
             }
             #endif
+        case "resetUnintendedZoom":
+            #if os(iOS)
+            if let scrollView = webView?.scrollView,
+               !scrollView.isZooming, !scrollView.isZoomBouncing,
+               scrollView.zoomScale > 1.01 {
+                scrollView.setZoomScale(1.0, animated: false)
+                if scrollView.contentOffset.x > 0 {
+                    scrollView.setContentOffset(CGPoint(x: 0, y: scrollView.contentOffset.y), animated: false)
+                }
+            }
+            #endif
         case "bubbleRegions":
             if let list = body["value"] as? [[String: Any]] { receiveBubbleRegions(list) }
         case "pressedBubble":
@@ -969,10 +1013,55 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
         case "quickReply":
             if let value = body["value"] as? [String: String],
                let rawText = value["text"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !rawText.isEmpty, rawText.count <= 2000,
+               !rawText.isEmpty, rawText.utf8.count <= 16_384,
                let snapshot = pending?.snapshot ?? sent?.snapshot,
                value["sessionID"] == snapshot.sessionID {
                 quickReply(rawText)
+            }
+        case "messageFeedback":
+            if let value = body["value"] as? [String: Any],
+               let sessionID = value["sessionID"] as? String,
+               let messageID = value["messageID"] as? String,
+               !messageID.isEmpty,
+               let snapshot = pending?.snapshot ?? sent?.snapshot,
+               sessionID == snapshot.sessionID,
+               snapshot.messages.contains(where: { $0.id == messageID && $0.role == "assistant" && $0.state == "complete" }) {
+                let rawReaction = (value["reaction"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let rawReaction, !rawReaction.isEmpty {
+                    guard let normalized = ChatMessageReaction.normalize(rawReaction) else { break }
+                    onMessageFeedback(messageID, normalized)
+                } else {
+                    onMessageFeedback(messageID, nil)
+                }
+            }
+        case "choiceDecision":
+            if let value = body["value"] as? [String: Any],
+               let sessionID = value["sessionID"] as? String,
+               let messageID = value["messageID"] as? String,
+               let cardKey = value["cardKey"] as? String,
+               let disposition = value["disposition"] as? String,
+               !messageID.isEmpty, !cardKey.isEmpty,
+               ["proceed", "decline", "defer"].contains(disposition),
+               let snapshot = pending?.snapshot ?? sent?.snapshot,
+               sessionID == snapshot.sessionID,
+               snapshot.messages.contains(where: { $0.id == messageID && $0.role == "assistant" }) {
+                let request = ChatChoiceDecisionRequest(
+                    messageID: messageID,
+                    cardKey: cardKey,
+                    cardID: (value["cardID"] as? String) ?? "",
+                    cardKind: (value["cardKind"] as? String) ?? "choice",
+                    cardTopic: (value["cardTopic"] as? String) ?? "",
+                    cardTitle: (value["cardTitle"] as? String) ?? "",
+                    disposition: disposition,
+                    selectedOptionIDs: (value["selectedOptionIDs"] as? [String]) ?? [],
+                    selectedLabels: (value["selectedLabels"] as? [String]) ?? [],
+                    unselectedLabels: (value["unselectedLabels"] as? [String]) ?? [],
+                    replyText: (value["replyText"] as? String) ?? "",
+                    reason: (value["reason"] as? String) ?? "",
+                    sendReply: (value["sendReply"] as? Bool) ?? (disposition == "proceed"),
+                    updateReason: (value["updateReason"] as? Bool) ?? false
+                )
+                onChoiceDecision(request)
             }
         case "loadOlder":
             if let value = body["value"] as? [String: Any],
@@ -1089,6 +1178,32 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
         })
     }
 
+    private struct ReactionMenuOption {
+        let reaction: ChatMessageReaction
+        let title: String
+        let symbol: String
+    }
+
+    private static func reactionMenuOptions() -> [ReactionMenuOption] {
+        [
+            .init(reaction: .thumbsUp, title: String(localized: "赞成", bundle: AppLanguage.resourceBundle), symbol: "hand.thumbsup"),
+            .init(reaction: .heart, title: String(localized: "喜欢", bundle: AppLanguage.resourceBundle), symbol: "heart"),
+            .init(reaction: .thumbsDown, title: String(localized: "不太对", bundle: AppLanguage.resourceBundle), symbol: "hand.thumbsdown"),
+            .init(reaction: .spark, title: String(localized: "有启发", bundle: AppLanguage.resourceBundle), symbol: "sparkles"),
+            .init(reaction: .smile, title: String(localized: "开心", bundle: AppLanguage.resourceBundle), symbol: "face.smiling"),
+        ]
+    }
+
+    private static func canFeedback(messageID: String, isUser: Bool, in snapshot: ChatRenderSnapshot?) -> Bool {
+        guard !isUser, !messageID.isEmpty, snapshot?.chatFeedbackSupported != false else { return false }
+        guard !messageID.hasPrefix("outgoing-"),
+              !messageID.hasPrefix("local-"),
+              !messageID.hasSuffix(":streaming") else { return false }
+        return snapshot?.messages.contains(where: {
+            $0.id == messageID && $0.role == "assistant" && $0.state == "complete"
+        }) == true
+    }
+
     static func copyTextToPasteboard(_ text: String) {
         #if os(macOS)
         NSPasteboard.general.clearContents()
@@ -1096,6 +1211,31 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
         #else
         UIPasteboard.general.string = text
         #endif
+    }
+
+    private static func parseChipRects(_ raw: Any?, bubbleDocRect: CGRect, bubbleViewportRect: CGRect) -> (doc: CGRect, viewport: CGRect)? {
+        guard let dict = raw as? [String: Any],
+              let vpX = (dict["x"] as? NSNumber)?.doubleValue,
+              let vpY = (dict["y"] as? NSNumber)?.doubleValue,
+              let w = (dict["w"] as? NSNumber)?.doubleValue,
+              let h = (dict["h"] as? NSNumber)?.doubleValue,
+              vpX.isFinite, vpY.isFinite, w.isFinite, h.isFinite,
+              w > 0, h > 0 else { return nil }
+        let vpRect = CGRect(x: vpX, y: vpY, width: w, height: h)
+        let docRect: CGRect
+        if let docX = (dict["docX"] as? NSNumber)?.doubleValue,
+           let docY = (dict["docY"] as? NSNumber)?.doubleValue,
+           docX.isFinite, docY.isFinite {
+            docRect = CGRect(x: docX, y: docY, width: w, height: h)
+        } else {
+            docRect = CGRect(
+                x: bubbleDocRect.minX + (vpRect.minX - bubbleViewportRect.minX),
+                y: bubbleDocRect.minY + (vpRect.minY - bubbleViewportRect.minY),
+                width: w,
+                height: h
+            )
+        }
+        return (doc: docRect, viewport: vpRect)
     }
 
     private func receiveBubbleRegions(_ raw: [[String: Any]]) {
@@ -1110,6 +1250,7 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
                   let copyText = item["copyText"] as? String, !copyText.isEmpty,
                   let docRect = rect(item, xKey: "x", yKey: "y"),
                   let vpRect = rect(item, xKey: "vpX", yKey: "vpY") else { return nil }
+            let chipRects = Self.parseChipRects(item["chipRect"], bubbleDocRect: docRect, bubbleViewportRect: vpRect)
             let codeBlocks: [ChatBubbleRegion.CodeBlock] = ((item["codeBlocks"] as? [[String: Any]]) ?? []).compactMap { cb in
                 guard let text = cb["text"] as? String, !text.isEmpty,
                       let cDoc = rect(cb, xKey: "x", yKey: "y"),
@@ -1123,6 +1264,8 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
                 isUser: (item["isUser"] as? Bool) ?? false,
                 docRect: docRect,
                 viewportRect: vpRect,
+                chipDocRect: chipRects?.doc,
+                chipViewportRect: chipRects?.viewport,
                 copyText: copyText,
                 codeBlocks: codeBlocks,
                 interactiveDocRects: linksRaw.compactMap { rect($0, xKey: "x", yKey: "y") },
@@ -1133,18 +1276,33 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
 
     private func receivePressedBubble(_ dict: [String: Any]) {
         let hit = (dict["hit"] as? Bool) ?? false
+        let docX = CGFloat((dict["docX"] as? Double) ?? 0)
+        let docY = CGFloat((dict["docY"] as? Double) ?? 0)
+        let vpX = CGFloat((dict["vpX"] as? Double) ?? 0)
+        let vpY = CGFloat((dict["vpY"] as? Double) ?? 0)
+        let width = CGFloat((dict["width"] as? Double) ?? 0)
+        let height = CGFloat((dict["height"] as? Double) ?? 0)
+        let chipRects = Self.parseChipRects(
+            dict["chipRect"],
+            bubbleDocRect: CGRect(x: docX, y: docY, width: width, height: height),
+            bubbleViewportRect: CGRect(x: vpX, y: vpY, width: width, height: height)
+        )
         pressedBubble = PressedBubbleState(
             hit: hit,
             id: (dict["id"] as? String) ?? "",
             messageID: (dict["messageID"] as? String) ?? "",
             isUser: (dict["isUser"] as? Bool) ?? false,
             isLink: (dict["isLink"] as? Bool) ?? false,
-            docX: CGFloat((dict["docX"] as? Double) ?? 0),
-            docY: CGFloat((dict["docY"] as? Double) ?? 0),
+            docX: docX,
+            docY: docY,
             dx: CGFloat((dict["dx"] as? Double) ?? 0),
             dy: CGFloat((dict["dy"] as? Double) ?? 0),
-            width: CGFloat((dict["width"] as? Double) ?? 0),
-            height: CGFloat((dict["height"] as? Double) ?? 0),
+            vpX: vpX,
+            vpY: vpY,
+            width: width,
+            height: height,
+            chipDocRect: chipRects?.doc,
+            chipViewportRect: chipRects?.viewport,
             copyText: (dict["copyText"] as? String) ?? "",
             codeText: (dict["codeText"] as? String) ?? "",
             selectedText: (dict["selectedText"] as? String) ?? "",
@@ -1159,7 +1317,7 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
         completionHandler(nil)
     }
 
-    func resolveBubbleHit(at location: CGPoint, in webView: WKWebView) -> (id: String, messageID: String, isUser: Bool, rectInWebView: CGRect, copyText: String, codeText: String?)? {
+    func resolveBubbleHit(at location: CGPoint, in webView: WKWebView) -> (id: String, messageID: String, isUser: Bool, rectInWebView: CGRect, chipRectInWebView: CGRect?, copyText: String, codeText: String?)? {
         guard activeBubbleSelectionView == nil else { return nil }
         let contentView = Self.findWKContentView(in: webView)
         if let pressed = pressedBubble, pressed.timestamp.duration(to: .now) < .milliseconds(700) {
@@ -1168,7 +1326,19 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
                 let docRect = CGRect(x: pressed.docX, y: pressed.docY, width: pressed.width, height: pressed.height)
                 let rect = contentView.map { webView.convert(docRect, from: $0) } ?? CGRect(x: location.x + pressed.dx, y: location.y + pressed.dy, width: pressed.width, height: pressed.height)
                 if rect.width > 0, rect.height > 0, !pressed.copyText.isEmpty {
-                    return (pressed.id, pressed.messageID, pressed.isUser, rect, pressed.copyText, pressed.codeText.isEmpty ? nil : pressed.codeText)
+                    let chipRectInWeb: CGRect? = if let chipDoc = pressed.chipDocRect, let contentView {
+                        webView.convert(chipDoc, from: contentView)
+                    } else if let chipVp = pressed.chipViewportRect {
+                        CGRect(
+                            x: rect.minX + (chipVp.minX - pressed.vpX),
+                            y: rect.minY + (chipVp.minY - pressed.vpY),
+                            width: chipVp.width,
+                            height: chipVp.height
+                        )
+                    } else {
+                        nil
+                    }
+                    return (pressed.id, pressed.messageID, pressed.isUser, rect, chipRectInWeb, pressed.copyText, pressed.codeText.isEmpty ? nil : pressed.codeText)
                 }
             }
         }
@@ -1188,7 +1358,12 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
                 let cbRect = contentView.map { webView.convert(cb.docRect, from: $0) } ?? cb.viewportRect
                 if cbRect.contains(location) { hitCode = cb.text; break }
             }
-            return (region.id, region.messageID, region.isUser, rectInWeb, region.copyText, hitCode)
+            let chipRectInWeb: CGRect? = if let chipDoc = region.chipDocRect, let contentView {
+                webView.convert(chipDoc, from: contentView)
+            } else {
+                region.chipViewportRect
+            }
+            return (region.id, region.messageID, region.isUser, rectInWeb, chipRectInWeb, region.copyText, hitCode)
         }
         return nil
     }
@@ -1303,18 +1478,58 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
 
         var copyText: String? = nil
         var codeText: String? = nil
+        var hitMessageID = ""
+        var hitIsUser = true
         if let pressed = pressedBubble, pressed.timestamp.duration(to: .now) < .milliseconds(700), pressed.hit, !pressed.copyText.isEmpty {
             copyText = pressed.copyText
             codeText = pressed.codeText.isEmpty ? nil : pressed.codeText
+            hitMessageID = pressed.messageID
+            hitIsUser = pressed.isUser
         } else if let region = bubbleRegions.first(where: { $0.viewportRect.insetBy(dx: -4, dy: -4).contains(vpPoint) }) {
             copyText = region.copyText
             codeText = region.codeBlocks.first(where: { $0.viewportRect.contains(vpPoint) })?.text
+            hitMessageID = region.messageID
+            hitIsUser = region.isUser
+        }
+
+        pendingMacFeedbackMessageID = nil
+        let activeSnapshot = pending?.snapshot ?? sent?.snapshot
+        let canFeedback = Self.canFeedback(messageID: hitMessageID, isUser: hitIsUser, in: activeSnapshot)
+        let makeFeedbackMenuItem: () -> NSMenuItem? = { [weak self] in
+            guard let self, canFeedback else { return nil }
+            let currentReaction = ChatMessageReaction.normalize(activeSnapshot?.messageFeedback[hitMessageID])
+            self.pendingMacFeedbackMessageID = hitMessageID
+            let parentItem = NSMenuItem(
+                title: String(localized: "表态", bundle: AppLanguage.resourceBundle),
+                action: nil,
+                keyEquivalent: ""
+            )
+            parentItem.image = NSImage(systemSymbolName: "face.smiling", accessibilityDescription: nil)
+            let submenu = NSMenu(title: String(localized: "表态", bundle: AppLanguage.resourceBundle))
+            for opt in Self.reactionMenuOptions() {
+                let isSelected = currentReaction == opt.reaction.rawValue
+                let item = NSMenuItem(
+                    title: opt.title,
+                    action: #selector(selectMacMessageFeedback(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = isSelected ? "" : opt.reaction.rawValue
+                item.state = isSelected ? .on : .off
+                item.image = NSImage(systemSymbolName: opt.symbol, accessibilityDescription: nil)
+                submenu.addItem(item)
+            }
+            parentItem.submenu = submenu
+            return parentItem
         }
 
         if hasNativeSelectionCopy {
             if let copyText {
                 pendingMacCopyText = copyText
                 menu.addItem(.separator())
+                if let feedbackItem = makeFeedbackMenuItem() {
+                    menu.addItem(feedbackItem)
+                }
                 let fullItem = NSMenuItem(title: String(localized: "拷贝整条消息", bundle: AppLanguage.resourceBundle),
                                           action: #selector(copyMacFullMessage(_:)), keyEquivalent: "")
                 fullItem.target = self
@@ -1326,6 +1541,10 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
 
         menu.removeAllItems()
         guard let copyText else { return }
+        if let feedbackItem = makeFeedbackMenuItem() {
+            menu.addItem(feedbackItem)
+            menu.addItem(.separator())
+        }
         pendingMacCopyText = copyText
         let copyItem = NSMenuItem(title: String(localized: "拷贝", bundle: AppLanguage.resourceBundle),
                                   action: #selector(copyMacFullMessage(_:)), keyEquivalent: "")
@@ -1341,6 +1560,13 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
             codeItem.image = NSImage(systemSymbolName: "chevron.left.forwardslash.chevron.right", accessibilityDescription: nil)
             menu.addItem(codeItem)
         }
+    }
+
+    @objc private func selectMacMessageFeedback(_ sender: NSMenuItem) {
+        guard let messageID = pendingMacFeedbackMessageID else { return }
+        let raw = (sender.representedObject as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nextReaction = (raw?.isEmpty == false) ? ChatMessageReaction.normalize(raw) : nil
+        onMessageFeedback(messageID, nextReaction)
     }
 
     @objc private func copyMacFullMessage(_ sender: Any?) {
@@ -1363,6 +1589,9 @@ extension ChatWebCoordinator: UIContextMenuInteractionDelegate {
         activePreviewHost = nil
         activeContextBubbleID = hit.id
         activeContextBubbleRect = hit.rectInWebView
+        activeContextChipRect = hit.chipRectInWebView
+        activeContextPreviewRect = nil
+        activeContextPreviewPath = nil
         pendingSelectionRequest = nil
 
         let hitID = hit.id
@@ -1370,18 +1599,39 @@ extension ChatWebCoordinator: UIContextMenuInteractionDelegate {
         let copyText = hit.copyText
         let codeText = hit.codeText
         let messageID = hit.messageID
-        let canRegenerate = (pending?.snapshot.canRegenerate == true) && (pending?.snapshot.busy == false) && !hit.isUser && !messageID.isEmpty
+        let activeSnapshot = pending?.snapshot ?? sent?.snapshot
+        let canRegenerate = (activeSnapshot?.canRegenerate == true) && (activeSnapshot?.busy == false) && !hit.isUser && !messageID.isEmpty
+        let canFeedback = Self.canFeedback(messageID: messageID, isUser: hit.isUser, in: activeSnapshot)
+        let currentReaction = ChatMessageReaction.normalize(activeSnapshot?.messageFeedback[messageID])
 
         // Pre-warm exact DOM glyph boxes while the user inspects the context menu so tapping "选择文本" activates in <1ms.
         prefetchBubbleSelectionLayout(hitID)
 
         return UIContextMenuConfiguration(identifier: hitID as NSString, previewProvider: nil) { [weak self] _ in
-            var actions: [UIMenuElement] = [
+            var actions: [UIMenuElement] = []
+            if canFeedback {
+                let reactionActions = Self.reactionMenuOptions().map { opt -> UIAction in
+                    let isSelected = currentReaction == opt.reaction.rawValue
+                    return UIAction(
+                        title: opt.title,
+                        image: UIImage(systemName: opt.symbol),
+                        state: isSelected ? .on : .off
+                    ) { [weak self] _ in
+                        self?.onMessageFeedback(messageID, isSelected ? nil : opt.reaction.rawValue)
+                    }
+                }
+                if #available(iOS 17.0, *) {
+                    actions.append(UIMenu(title: "", options: [.displayInline, .displayAsPalette], children: reactionActions))
+                } else {
+                    actions.append(UIMenu(title: "", options: .displayInline, children: reactionActions))
+                }
+            }
+            actions.append(
                 UIAction(title: String(localized: "拷贝", bundle: AppLanguage.resourceBundle),
                          image: UIImage(systemName: "doc.on.doc")) { _ in
                     ChatWebCoordinator.copyTextToPasteboard(copyText)
                 }
-            ]
+            )
             if let codeText, !codeText.isEmpty {
                 actions.append(
                     UIAction(title: String(localized: "拷贝代码", bundle: AppLanguage.resourceBundle),
@@ -1417,28 +1667,65 @@ extension ChatWebCoordinator: UIContextMenuInteractionDelegate {
         }
     }
 
+    private static func contextPreviewPath(bubbleRect: CGRect, chipRect: CGRect?) -> UIBezierPath {
+        let bubblePath = UIBezierPath(roundedRect: bubbleRect, cornerRadius: 18)
+        guard let chipRect, !chipRect.isNull, chipRect.width >= 4, chipRect.height >= 4 else {
+            return bubblePath
+        }
+        let chipRadius = min(chipRect.width, chipRect.height) / 2
+        let chipPath = UIBezierPath(roundedRect: chipRect, cornerRadius: chipRadius)
+        let combined = bubblePath.cgPath.union(chipPath.cgPath, using: .winding)
+        let path: UIBezierPath
+        if combined.isEmpty {
+            let fallback = UIBezierPath(cgPath: bubblePath.cgPath)
+            fallback.append(chipPath)
+            path = fallback
+        } else {
+            path = UIBezierPath(cgPath: combined)
+        }
+        path.usesEvenOddFillRule = false
+        return path
+    }
+
     func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
                                 previewForHighlightingMenuWithConfiguration configuration: UIContextMenuConfiguration) -> UITargetedPreview? {
         guard let webView,
               let bubbleRect = activeContextBubbleRect,
               let bubbleID = activeContextBubbleID else { return nil }
-        let visibleRect = bubbleRect.intersection(webView.bounds)
-        guard visibleRect.width >= 16, visibleRect.height >= 16,
-              let snapshot = webView.resizableSnapshotView(from: visibleRect, afterScreenUpdates: false, withCapInsets: .zero) else {
+        let bubbleVisible = bubbleRect.intersection(webView.bounds)
+        guard !bubbleVisible.isNull, bubbleVisible.width >= 16, bubbleVisible.height >= 16 else {
             return nil
         }
-        let host = UIView(frame: visibleRect)
+        let chipVisible: CGRect? = activeContextChipRect.flatMap { rawChip in
+            let clipped = rawChip.intersection(webView.bounds)
+            return (!clipped.isNull && clipped.width >= 4 && clipped.height >= 4) ? clipped : nil
+        }
+        let unionRect = chipVisible.map { bubbleVisible.union($0) } ?? bubbleVisible
+        guard unionRect.width >= 16, unionRect.height >= 16,
+              let snapshot = webView.resizableSnapshotView(from: unionRect, afterScreenUpdates: false, withCapInsets: .zero) else {
+            return nil
+        }
+        let host = UIView(frame: unionRect)
         host.backgroundColor = .clear
         host.isUserInteractionEnabled = false
         snapshot.frame = host.bounds
         host.addSubview(snapshot)
         webView.addSubview(host)
         activePreviewHost = host
+        activeContextPreviewRect = unionRect
         setDOMBubbleHidden(bubbleID, hidden: true)
 
         let parameters = UIPreviewParameters()
         parameters.backgroundColor = .clear
-        let path = UIBezierPath(roundedRect: host.bounds, cornerRadius: 18)
+        let path: UIBezierPath
+        if let chipVisible {
+            let bubbleLocal = bubbleVisible.offsetBy(dx: -unionRect.minX, dy: -unionRect.minY)
+            let chipLocal = chipVisible.offsetBy(dx: -unionRect.minX, dy: -unionRect.minY)
+            path = Self.contextPreviewPath(bubbleRect: bubbleLocal, chipRect: chipLocal)
+        } else {
+            path = UIBezierPath(roundedRect: host.bounds, cornerRadius: 18)
+        }
+        activeContextPreviewPath = path
         parameters.visiblePath = path
         parameters.shadowPath = path
         return UITargetedPreview(view: host, parameters: parameters)
@@ -1449,13 +1736,21 @@ extension ChatWebCoordinator: UIContextMenuInteractionDelegate {
         if pendingSelectionRequest != nil {
             return nil
         }
-        guard let host = activePreviewHost, host.superview != nil else { return nil }
+        guard let webView,
+              webView.window != nil,
+              let host = activePreviewHost,
+              host.superview != nil else { return nil }
         let parameters = UIPreviewParameters()
         parameters.backgroundColor = .clear
-        let path = UIBezierPath(roundedRect: host.bounds, cornerRadius: 18)
+        let path = activeContextPreviewPath ?? UIBezierPath(roundedRect: host.bounds, cornerRadius: 18)
         parameters.visiblePath = path
         parameters.shadowPath = path
-        return UITargetedPreview(view: host, parameters: parameters)
+        let targetCenter = activeContextPreviewRect.map { CGPoint(x: $0.midX, y: $0.midY) } ?? host.center
+        return UITargetedPreview(
+            view: host,
+            parameters: parameters,
+            target: UIPreviewTarget(container: webView, center: targetCenter)
+        )
     }
 
     func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
@@ -1467,6 +1762,9 @@ extension ChatWebCoordinator: UIContextMenuInteractionDelegate {
         activePreviewHost = nil
         activeContextBubbleID = nil
         activeContextBubbleRect = nil
+        activeContextChipRect = nil
+        activeContextPreviewRect = nil
+        activeContextPreviewPath = nil
         pendingSelectionRequest = nil
 
         if hadSelectionRequest {

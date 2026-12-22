@@ -251,6 +251,7 @@ struct SpeakerProfilesView: View {
 
     @Environment(\.scenePhase) private var scenePhase
     @State private var macProfiles: [VoiceprintProfile] = []
+    @State private var unclaimedGuests: [VoiceprintUnclaimedGuest] = []
     @State private var localPeople: [SpeakerProfile] = []
     @State private var loaded = false
     @State private var rematching = false
@@ -259,7 +260,9 @@ struct SpeakerProfilesView: View {
 
     @State private var showingOnboarding = false
     @State private var showingNewPerson = false
+    @State private var showUnclaimedGuests = false
     @State private var selectedProfile: VoiceprintProfile?
+    @State private var claimingGuest: VoiceprintUnclaimedGuest?
     @State private var deletingMacProfile: VoiceprintProfile?
 
     @State private var listPreview = VoiceprintSamplePlaybackCoordinator()
@@ -283,7 +286,7 @@ struct SpeakerProfilesView: View {
         }
         .buttonStyle(.automatic)
         .phoneSoftTopEdge()
-        .navigationTitle("人物与声纹")
+        .navigationTitle("人物声纹")
         .navigationBarTitleDisplayMode(.inline)
         .tint(MoMoPalette.ink)
         .toolbar {
@@ -384,6 +387,24 @@ struct SpeakerProfilesView: View {
                 )
             }
         }
+        .sheet(item: $claimingGuest) { guest in
+            if let client = remoteAgent?.backendDataClient {
+                MacClaimGuestSheet(
+                    client: client,
+                    guest: guest,
+                    profiles: sortedProfiles,
+                    onClaimed: { message in
+                        claimingGuest = nil
+                        rematchMessage = message
+                        Task {
+                            await reload()
+                            await uploader?.syncRemoteTranscriptsFromMac(force: true)
+                            await onSpeakersChanged?()
+                        }
+                    }
+                )
+            }
+        }
         .confirmationDialog(
             "删除人物？",
             isPresented: Binding(get: { deletingMacProfile != nil }, set: { if !$0 { deletingMacProfile = nil } }),
@@ -457,6 +478,83 @@ struct SpeakerProfilesView: View {
                 Text(rematchMessage)
             }
         }
+
+        if !unclaimedGuests.isEmpty {
+            Section {
+                DisclosureGroup("未命名的常见声音（\(unclaimedGuests.count)）", isExpanded: $showUnclaimedGuests) {
+                    ForEach(unclaimedGuests) { guest in
+                        unclaimedGuestRow(guest)
+                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                Button(role: .destructive) {
+                                    Task { await dismissUnclaimedGuest(guest) }
+                                } label: {
+                                    Label("忽略", systemImage: "eye.slash")
+                                }
+                            }
+                    }
+                }
+            }
+        }
+    }
+
+    private func unclaimedGuestRow(_ guest: VoiceprintUnclaimedGuest) -> some View {
+        let playKey = "guest:\(guest.id)"
+        let isPlaying = (listPreview.playingID == playKey)
+        return HStack(spacing: 12) {
+            Circle()
+                .fill(MoMoPalette.ink.opacity(0.06))
+                .frame(width: 34, height: 34)
+                .overlay {
+                    Image(systemName: "waveform")
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(MoMoPalette.muted)
+                }
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(guest.dayCount >= 2 ? "\(guest.recordingCount) 段录音 · \(guest.dayCount) 天" : "\(guest.recordingCount) 段录音")
+                        .foregroundStyle(MoMoPalette.ink)
+                    Text(String(format: "%.0fs", max(1, guest.totalCleanSeconds)))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                }
+                if !guest.sampleExcerpt.isEmpty {
+                    Text("“\(guest.sampleExcerpt)”")
+                        .font(.caption)
+                        .foregroundStyle(MoMoPalette.muted)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 6)
+
+            if let clip = guest.previewClip {
+                Button {
+                    toggleGuestPlay(guestID: guest.id, clip: clip)
+                } label: {
+                    Group {
+                        if listPreview.loadingID == playKey {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: isPlaying ? "stop.circle.fill" : "play.circle.fill")
+                                .font(.title3)
+                                .foregroundStyle(isPlaying ? MoMoPalette.success : MoMoPalette.muted)
+                        }
+                    }
+                    .frame(width: 32, height: 32)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isPlaying || listPreview.loadingID == playKey ? "停止试听" : "试听声音")
+            }
+
+            Button("认领") {
+                listPreview.stop()
+                claimingGuest = guest
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
     }
 
     private func rosterRow(_ person: VoiceprintProfile) -> some View {
@@ -486,6 +584,13 @@ struct SpeakerProfilesView: View {
                                 .padding(.vertical, 1.5)
                                 .background(MoMoPalette.successBackground, in: Capsule())
                                 .foregroundStyle(MoMoPalette.success)
+                        } else if person.autoClaimed {
+                            Text("自动")
+                                .font(.caption2.weight(.medium))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(MoMoPalette.ink.opacity(0.06), in: Capsule())
+                                .foregroundStyle(MoMoPalette.muted)
                         }
                     }
                     Spacer(minLength: 8)
@@ -565,10 +670,41 @@ struct SpeakerProfilesView: View {
         )
     }
 
+    private func toggleGuestPlay(guestID: String, clip: VoiceprintGuestPreviewClip) {
+        guard let client = remoteAgent?.backendDataClient else { return }
+        configurePreviewCoordinator()
+        listPreview.toggle(
+            id: "guest:\(guestID)",
+            fetchAudio: {
+                try await client.fetchAudioClip(
+                    chunkIDString: clip.chunkId,
+                    startMicroseconds: clip.startUs,
+                    endMicroseconds: clip.endUs
+                )
+            },
+            onFailure: { message in
+                failure = message
+            }
+        )
+    }
+
+    private func dismissUnclaimedGuest(_ guest: VoiceprintUnclaimedGuest) async {
+        guard let client = remoteAgent?.backendDataClient else { return }
+        listPreview.stop()
+        do {
+            _ = try await client.dismissUnclaimedGuest(clusters: guest.clusters)
+            unclaimedGuests.removeAll { $0.id == guest.id }
+        } catch {
+            failure = error.localizedDescription
+        }
+    }
+
     private func reload() async {
         if let client = remoteAgent?.backendDataClient {
             do {
-                macProfiles = try await client.voiceprintProfiles()
+                let roster = try await client.voiceprintRoster(includeGuests: true)
+                macProfiles = roster.profiles
+                unclaimedGuests = roster.unclaimedGuests ?? []
                 loaded = true
                 return
             } catch {
@@ -843,6 +979,8 @@ private struct MacVoiceprintPersonDetailSheet: View {
     }
 
     private func friendlySource(_ s: VoiceprintSample) -> String {
+        if s.sourceKind == "auto_claim" { return "自动认领" }
+        if s.sourceKind == "auto_adapt" { return "自动优化" }
         if s.sourceKind == "transcript_bind" || s.sourceKind == "transcript_confirm" { return "录音" }
         if s.sourceDevice.contains("iphone") { return "iPhone" }
         if s.sourceDevice.contains("mac") { return "Mac" }
@@ -953,5 +1091,135 @@ private struct MacVoiceprintPersonDetailSheet: View {
                 self.error = message
             }
         )
+    }
+}
+
+private struct MacClaimGuestSheet: View {
+    let client: AgentClient
+    let guest: VoiceprintUnclaimedGuest
+    let profiles: [VoiceprintProfile]
+    let onClaimed: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @State private var isOwner = false
+    @State private var saving = false
+    @State private var error: String?
+    @FocusState private var nameFocused: Bool
+
+    private var hasOwner: Bool { profiles.contains(where: \.isOwner) }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if !guest.sampleExcerpt.isEmpty {
+                    Section {
+                        Text("“\(guest.sampleExcerpt)”")
+                            .font(.subheadline)
+                            .foregroundStyle(MoMoPalette.muted)
+                    }
+                }
+
+                Section("新建人物") {
+                    TextField("姓名", text: $name)
+                        .textContentType(.name)
+                        .focused($nameFocused)
+                        .submitLabel(.done)
+                        .onSubmit { Task { await claimAsNew() } }
+                    if !hasOwner {
+                        Toggle("这是我本人", isOn: $isOwner)
+                    }
+                }
+
+                if !profiles.isEmpty {
+                    Section("或合并到已有的人物") {
+                        ForEach(profiles) { profile in
+                            Button {
+                                Task { await claimInto(profile: profile) }
+                            } label: {
+                                HStack {
+                                    Text(profile.name)
+                                        .foregroundStyle(MoMoPalette.ink)
+                                    if profile.isOwner {
+                                        Text("本人")
+                                            .font(.caption2.weight(.medium))
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 1.5)
+                                            .background(MoMoPalette.successBackground, in: Capsule())
+                                            .foregroundStyle(MoMoPalette.success)
+                                    }
+                                    Spacer()
+                                    Text("合并")
+                                        .font(.caption)
+                                        .foregroundStyle(MoMoPalette.muted)
+                                }
+                            }
+                            .disabled(saving)
+                        }
+                    }
+                }
+
+                if let error {
+                    Section {
+                        Text(error).font(.footnote).foregroundStyle(MoMoPalette.failure)
+                    }
+                }
+            }
+            .navigationTitle("认领声音")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }.disabled(saving)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("认领") { Task { await claimAsNew() } }
+                        .disabled(saving || (!isOwner && name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+                }
+            }
+            .onAppear { nameFocused = true }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func claimAsNew() async {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isOwner || !trimmed.isEmpty, !saving else { return }
+        saving = true; error = nil
+        defer { saving = false }
+        do {
+            let res = try await client.claimUnclaimedGuest(
+                clusters: guest.clusters,
+                targetName: trimmed.isEmpty && isOwner ? "我" : trimmed,
+                isOwner: isOwner,
+                enrollVoiceprint: true,
+                rematchHistory: true
+            )
+            let total = res.updatedSpanCount + (res.rematch?.updatedSpans ?? 0)
+            let msg = total > 0 ? "已认领「\(res.targetName)」· 更新 \(total) 处" : "已认领「\(res.targetName)」"
+            onClaimed(msg)
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func claimInto(profile: VoiceprintProfile) async {
+        guard !saving else { return }
+        saving = true; error = nil
+        defer { saving = false }
+        do {
+            let res = try await client.claimUnclaimedGuest(
+                clusters: guest.clusters,
+                profileID: profile.id,
+                targetName: profile.name,
+                isOwner: profile.isOwner,
+                enrollVoiceprint: true,
+                rematchHistory: true
+            )
+            let total = res.updatedSpanCount + (res.rematch?.updatedSpans ?? 0)
+            let msg = total > 0 ? "已合并到「\(res.targetName)」· 更新 \(total) 处" : "已合并到「\(res.targetName)」"
+            onClaimed(msg)
+        } catch {
+            self.error = error.localizedDescription
+        }
     }
 }

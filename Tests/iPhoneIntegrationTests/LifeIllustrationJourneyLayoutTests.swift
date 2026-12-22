@@ -54,6 +54,49 @@ final class LifeIllustrationJourneyLayoutTests: XCTestCase {
         XCTAssertFalse(projection.isLoading)
     }
 
+    @MainActor
+    func testMemoryProjectionInvalidatesOverviewWhenReferenceDayChanges() async throws {
+        let payload: [[String: Any]] = [
+            [
+                "id": "proj-day1",
+                "kind": "project",
+                "basis": "dream",
+                "status": "current",
+                "revision": 1,
+                "evidence": [],
+                "path": "projects/day1.md",
+                "text": "# 前一日项目\n## 2026-12-19\n- 当日记录。"
+            ],
+            [
+                "id": "proj-day2",
+                "kind": "project",
+                "basis": "dream",
+                "status": "current",
+                "revision": 1,
+                "evidence": [],
+                "path": "projects/day2.md",
+                "text": "# 跨午夜项目\n## 2026-12-20\n- 次日生效。"
+            ]
+        ]
+        let memories = try JSONDecoder().decode([ContextMemory].self, from: JSONSerialization.data(withJSONObject: payload))
+
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = Calendar.autoupdatingCurrent.timeZone
+        let dec19 = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 19)))
+        let dec20 = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 20)))
+
+        let projection = RemoteMemoryProjection()
+        await projection.update(.init(memories: memories, query: "", referenceDay: dec19))
+        let dec19Projects = try XCTUnwrap(projection.overview.categories.first { $0.kind == .projects })
+        XCTAssertEqual(dec19Projects.chips.map(\.id), ["proj-day1", "proj-day2"])
+        XCTAssertNil(dec19Projects.chips.first(where: { $0.id == "proj-day2" })?.dateBadge)
+
+        await projection.update(.init(memories: memories, query: "", referenceDay: dec20))
+        let dec20Projects = try XCTUnwrap(projection.overview.categories.first { $0.kind == .projects })
+        XCTAssertEqual(dec20Projects.chips.map(\.id), ["proj-day2", "proj-day1"])
+        XCTAssertEqual(dec20Projects.chips.first(where: { $0.id == "proj-day2" })?.dateBadge, "2026-12-20")
+    }
+
     private func largeMemoryFixture() throws -> [ContextMemory] {
         let body = String(repeating: "- 记录项目讨论、下一步安排及来源。\n", count: 60)
         let payload = (0..<1_200).map { index -> [String: Any] in

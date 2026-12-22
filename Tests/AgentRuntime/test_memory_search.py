@@ -106,6 +106,10 @@ class MemorySearchTests(unittest.TestCase):
         hit = self.search.search('咖啡')['matches'][0]
         self.assertEqual('people/team/a.md', hit['path'])
         self.search.path.unlink()
+        # Simulate filesystems (e.g. Linux ext4) that reuse the freed inode on recreate.
+        self.search.path.touch()
+        import memory_search as memory_search_mod
+        memory_search_mod._SCHEMA_READY_KEYS.add((str(self.search.path.resolve()), self.search.path.stat().st_ino))
         self.assertEqual(hit['revision'], self.search.search('咖啡')['matches'][0]['revision'])
         self.memory.remove_notebook(path='people/team/a.md', user_initiated=True)
         self.assertEqual([], self.search.search('咖啡')['matches'])

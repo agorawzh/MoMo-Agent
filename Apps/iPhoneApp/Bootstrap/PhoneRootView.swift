@@ -281,6 +281,7 @@ private struct PhoneMemoryTabHost: View {
             RemoteMemoryView(
                 sync: sync,
                 taskStore: runtime.remoteAgent.store,
+                learnedPreferencesRefreshToken: runtime.remoteAgent.learnedPreferencesRefreshToken,
                 notebookTarget: $notebookTarget,
                 allowsAutoRefresh: { [weak agent = runtime.remoteAgent] in
                     agent?.connectionManager.state == .ready

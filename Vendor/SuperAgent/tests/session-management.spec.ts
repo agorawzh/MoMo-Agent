@@ -70,12 +70,17 @@ it('classifies WebSocket 1006, stream idle timeout, connection error, and overlo
   expect(transient(new Error('401 Unauthorized: WebSocket closed 1006'))).toBe(false)
   expect(transient({ status: 401, message: 'Unauthorized' })).toBe(false)
   expect(transient({ status: 429, message: 'You exceeded your current quota (insufficient_quota)' })).toBe(false)
+  expect(transient({ status: 429, message: '已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。 (2056)' })).toBe(false)
+  expect(transient({ status: 429, message: 'You have reached your Token Plan usage limit' })).toBe(false)
+  expect(transient({ status: 429, message: '账户余额不足，请充值' })).toBe(false)
   expect(transient({ status: 429, message: 'Too many requests, rate limit' })).toBe(true)
+  expect(transient({ status: 529, message: '当前服务集群负载较高，请稍后重试，感谢您的耐心等待。 (2064)' })).toBe(true)
 
   // Real DSH LlmError stores HTTP status and code inside error.failure.
   expect(transient(new LlmError('Busy', 'RATE_LIMIT', { status: 429 }))).toBe(true)
   expect(transient(new LlmError('WebSocket closed', 'AUTH', { status: 401 }))).toBe(false)
   expect(transient(new LlmError('Rate limit', 'QUOTA'))).toBe(false)
+  expect(transient(new LlmError('Cannot switch to momo-custom/deepseek-v4-flash', 'MODEL_SWITCH_COMPACTION_FAILED'))).toBe(false)
   expect(formatFailureSummary(new LlmError('WebSocket closed', 'AUTH', { status: 401 }))).toContain('[code=AUTH status=401]')
 })
 
@@ -919,4 +924,49 @@ it('delivers delayed second-retry failure after resume without reusing the first
     resultOutcome: 'completed',
     text: '重试成功，已交付验证结果。',
   })
+})
+
+it('auto-rotates main session on repeated max-tokens truncations and consecutive evaluation timeouts with cooldown protection', async () => {
+  const prevCooldown = process.env.MOMO_AUTO_RECOVERY_ROTATE_COOLDOWN_MS
+  process.env.MOMO_AUTO_RECOVERY_ROTATE_COOLDOWN_MS = '600000'
+  try {
+    const initialMaster = h.runtime.masterId
+    const masterAgent = h.agents.get(initialMaster)!
+    masterAgent.status = 'idle'
+
+    // 1. First max-tokens turn alone does NOT rotate immediately.
+    h.runtime.sessionManager.observeMasterTurnEnd(initialMaster, 'max-tokens')
+    expect(h.runtime.masterId).toBe(initialMaster)
+
+    // 2. Second consecutive max-tokens turn schedules and executes automatic recovery rotation when idle.
+    h.runtime.sessionManager.observeMasterTurnEnd(initialMaster, 'max-tokens')
+    await vi.waitFor(() => expect(h.runtime.masterId).not.toBe(initialMaster))
+    const rotatedMaster = h.runtime.masterId
+    expect(h.runtime.store.get(KV.runtime.masterId)).toBe(rotatedMaster)
+
+    // 3. Cooldown prevents immediate thrashing from consecutive timeout decisions inside the 10-minute window.
+    h.runtime.sessionManager.observeDecision('unavailable', ['timeout'])
+    h.runtime.sessionManager.observeDecision('unavailable', ['timeout'])
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(h.runtime.masterId).toBe(rotatedMaster)
+
+    // 4. With cooldown lowered to 0, two consecutive eval timeouts trigger recovery rotation cleanly.
+    process.env.MOMO_AUTO_RECOVERY_ROTATE_COOLDOWN_MS = '0'
+    h.runtime.sessionManager.observeDecision('unavailable', ['timeout'])
+    h.runtime.sessionManager.observeDecision('unavailable', ['timeout'])
+    await vi.waitFor(() => expect(h.runtime.masterId).not.toBe(rotatedMaster))
+
+    // 5. Privacy-safe masterTelemetry reports structural fields without leaking user/assistant text.
+    const telemetry = h.runtime.sessionManager.masterTelemetry()
+    expect(telemetry).toMatchObject({
+      sessionId: h.runtime.masterId,
+      status: 'idle',
+      inboxPending: 0,
+      consecutiveMaxTokensTurns: 0,
+      compactionFailures: 0,
+    })
+  } finally {
+    if (prevCooldown === undefined) delete process.env.MOMO_AUTO_RECOVERY_ROTATE_COOLDOWN_MS
+    else process.env.MOMO_AUTO_RECOVERY_ROTATE_COOLDOWN_MS = prevCooldown
+  }
 })

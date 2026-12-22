@@ -9,6 +9,12 @@ enum WatchComposition {
         #if DEBUG && targetEnvironment(simulator)
         if let value = ProcessInfo.processInfo.environment["MOMO_WATCH_TEST_RUN_ID"] {
             guard let runID = UUID(uuidString: value) else { throw WatchCompositionError.invalidTestIdentity }
+            let defaults = UserDefaults.standard
+            if defaults.string(forKey: "momo.watch.lastTestRunID") != runID.uuidString {
+                defaults.set(runID.uuidString, forKey: "momo.watch.lastTestRunID")
+                defaults.removeObject(forKey: "momo.watch.faceModeEnabled")
+                defaults.removeObject(forKey: "momo.watch.faceStyle")
+            }
             return try makeSimulatorTest(runID: runID).runtime
         }
         #endif

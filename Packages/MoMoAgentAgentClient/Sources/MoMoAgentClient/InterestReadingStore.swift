@@ -191,6 +191,27 @@ public final class InterestReadingStore {
         return nil
     }
     public var day: String { selectedDay.isEmpty ? feed.day : selectedDay }
+    public var latestDay: String {
+        if let latest = availableDays.first, !latest.isEmpty {
+            return latest
+        }
+        if let currentDay = currentEdition?.day, !currentDay.isEmpty {
+            return currentDay
+        }
+        return feed.day
+    }
+
+    /// Always returns the latest (today's) todos even when the Today magazine is viewing an older day.
+    public var todayTodos: [TodayTodoItem] {
+        if isViewingLatestDay {
+            return todos
+        }
+        if let latest = availableDays.first, !latest.isEmpty,
+           let cached = cachedEdition(for: latest) {
+            return cached.todos
+        }
+        return todos
+    }
 
     public func cachedEdition(for day: String) -> TodayEdition? {
         guard !day.isEmpty else { return currentEdition }
@@ -474,6 +495,64 @@ public final class InterestReadingStore {
         }
         refreshTask = task
         await task.value
+    }
+
+    /// Refreshes today's (latest day's) edition without disturbing `selectedDay` when browsing historical days.
+    public func refreshLatestTodos(minimumInterval: TimeInterval = 20) async {
+        if isViewingLatestDay {
+            await refresh(minimumInterval: minimumInterval)
+            return
+        }
+        guard let client else { return }
+        let targetLatest = latestDay
+        if !targetLatest.isEmpty,
+           let fetchedAt = editionFetchedAt[targetLatest],
+           Date().timeIntervalSince(fetchedAt) < minimumInterval,
+           editionCache[targetLatest] != nil {
+            if hasPendingMutations {
+                _ = await flushPendingMutations()
+            }
+            return
+        }
+        let owner = revision
+        if hasPendingMutations {
+            let flushed = await flushPendingMutations()
+            guard revision == owner else { return }
+            if !flushed && editionCache[targetLatest] != nil {
+                return
+            }
+        }
+        do {
+            let edition = try await client.todayEdition(day: nil, prefetch: false)
+            guard revision == owner else { return }
+            let resolved = overlayPendingEdition(edition)
+            if !resolved.availableDays.isEmpty, availableDays != resolved.availableDays {
+                availableDays = resolved.availableDays
+            } else if !resolved.day.isEmpty, !availableDays.contains(resolved.day) {
+                availableDays = [resolved.day] + availableDays
+            }
+            if !resolved.editionSummaries.isEmpty, editionSummaries != resolved.editionSummaries {
+                setEditionSummaries(resolved.editionSummaries)
+            }
+            if !resolved.day.isEmpty {
+                setCachedEdition(resolved, for: resolved.day)
+                editionFetchedAt[resolved.day] = Date()
+            }
+            persistFeedToDisk()
+        } catch {
+            // Keep existing cached today todos on transient background refresh failures.
+        }
+    }
+
+    public func selectLatestDay() async {
+        if let latest = availableDays.first, !latest.isEmpty {
+            if selectedDay != latest {
+                await selectDay(latest)
+            }
+            return
+        }
+        selectedDay = ""
+        await refresh(minimumInterval: 0)
     }
 
     public func selectDay(_ day: String) async {

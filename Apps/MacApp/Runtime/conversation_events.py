@@ -13,6 +13,7 @@ class ConversationEvents:
         self.db, self.conversation_id = db, conversation_id
         self.listeners = set()
         self.ephemeral_listeners = {}
+        self._closing = False
         db.executescript('''
         CREATE TABLE IF NOT EXISTS conversation_events(cursor INTEGER PRIMARY KEY AUTOINCREMENT,
             kind TEXT NOT NULL, payload TEXT NOT NULL);
@@ -74,6 +75,12 @@ class ConversationEvents:
                 queue.append(event)
             wake.set()
 
+    def close(self):
+        """Wake and terminate active SSE subscribers cleanly during graceful server shutdown."""
+        self._closing = True
+        for listener in list(self.listeners):
+            listener.set()
+
     async def subscribe(self, request, authorized, heartbeat=10):
         keys = set(request.query)
         if 'after' not in keys or not keys <= {'after', 'domains'}:
@@ -102,8 +109,10 @@ class ConversationEvents:
 
         try:
             await response.prepare(request)
+            if self._closing:
+                return response
             await send(dict(conversation_id=self.conversation_id, kind='ready', head_cursor=self.cursor))
-            while True:
+            while not self._closing:
                 # Clear before reading: a commit while writing a batch cannot be lost.
                 wake.clear()
                 batch = self.after(cursor)
@@ -117,8 +126,12 @@ class ConversationEvents:
                     for value in pending:
                         await send(value)
                     continue
+                if self._closing:
+                    break
                 try: await asyncio.wait_for(wake.wait(), heartbeat)
                 except TimeoutError:
+                    if self._closing:
+                        break
                     await send(dict(conversation_id=self.conversation_id, kind='heartbeat'))
         except (ConnectionError, TimeoutError): response.force_close()
         finally:

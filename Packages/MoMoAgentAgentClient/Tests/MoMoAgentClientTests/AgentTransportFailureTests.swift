@@ -28,4 +28,16 @@ final class AgentTransportFailureTests: XCTestCase {
         XCTAssertTrue(AgentTransportFailure.isTransient(AgentClientError.http(status: 429, code: nil, message: nil, retryAfter: 30)))
         XCTAssertFalse(AgentTransportFailure.isTransient(RelayError.authentication))
     }
+
+    func testCellularHandoffAndTruncatedInvalidResponseAreTransient() {
+        for code in [URLError.dataNotAllowed, .internationalRoamingOff, .callIsActive,
+                     .cannotLoadFromNetwork, .resourceUnavailable, .zeroByteResource] {
+            XCTAssertTrue(AgentTransportFailure.isSocketOrLinkFailure(URLError(code)),
+                          "Expected \(code) to classify as transient link failure")
+            XCTAssertTrue(AgentTransportFailure.isTransient(URLError(code)),
+                          "Expected \(code) to classify as transient")
+        }
+        XCTAssertTrue(AgentTransportFailure.isTransient(AgentClientError.invalidResponse),
+                      "Truncated/non-JSON disconnect responses must remain retryable instead of stranding outbox tasks")
+    }
 }

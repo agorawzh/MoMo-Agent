@@ -8,6 +8,7 @@ import os
 import random
 import re
 import secrets
+import tempfile
 import time
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, WSMsgType
@@ -26,8 +27,14 @@ class RelayTunnel:
     CONTROL_SEND_TIMEOUT_SECONDS = 10.0
     PRUNE_INTERVAL_SECONDS = 5.0
     MAX_REQUEST_BODY_BYTES = 8 * 1024 * 1024
+    MAX_ATTACHMENT_REQUEST_BODY_BYTES = 50 * 1024 * 1024
     MAX_REQUEST_CHUNK_BYTES = 64 * 1024
     MAX_PENDING_UPLOADS_PER_ROOM = 8
+
+    def _max_request_body_bytes(self, method, path):
+        if method == 'POST' and path == '/momo/v1/conversation/attachments':
+            return self.MAX_ATTACHMENT_REQUEST_BODY_BYTES
+        return self.MAX_REQUEST_BODY_BYTES
 
     def __init__(self, directory, port, url, registration_key='', *, _allow_loopback=False, native_managed=False):
         if not isinstance(url, str) or not (url.startswith('https://') or _allow_loopback and url.startswith('http://127.0.0.1:')):
@@ -188,10 +195,19 @@ class RelayTunnel:
             async with socket_lock:
                 await asyncio.wait_for(socket.send_json(frame), self.CONTROL_SEND_TIMEOUT_SECONDS)
 
+        def close_upload(upload):
+            if upload and upload.get('spool') is not None:
+                try:
+                    upload['spool'].close()
+                except Exception:
+                    pass
+
         async def close_room(room_id):
             room = rooms.pop(room_id, None)
             self.state['active_rooms'] = len(rooms)
             if room:
+                for upload in room['uploads'].values():
+                    close_upload(upload)
                 room['uploads'].clear()
                 for task in room['tasks'].values(): task.cancel()
                 await asyncio.gather(*room['tasks'].values(), return_exceptions=True)
@@ -260,7 +276,7 @@ class RelayTunnel:
                             if not isinstance(request_id, str) or len(request_id) > 128: raise ValueError('Invalid request ID')
                             frame_type = inner.get('t')
                             if frame_type == 'hcancel':
-                                room['uploads'].pop(request_id, None)
+                                close_upload(room['uploads'].pop(request_id, None))
                                 task = room['tasks'].get(request_id)
                                 if task: task.cancel()
                             elif frame_type == 'hreq':
@@ -277,12 +293,19 @@ class RelayTunnel:
                                         or len(room['uploads']) >= self.MAX_PENDING_UPLOADS_PER_ROOM
                                         or len(room['tasks']) >= 32):
                                     raise ValueError('Upload limit')
+                                up_method = inner.get('method')
+                                up_path = inner.get('path')
+                                up_limit = self._max_request_body_bytes(up_method, up_path)
+                                use_spool = up_limit > self.MAX_REQUEST_BODY_BYTES
                                 room['uploads'][request_id] = dict(
                                     id=request_id,
-                                    method=inner.get('method'),
-                                    path=inner.get('path'),
+                                    method=up_method,
+                                    path=up_path,
                                     headers=inner.get('headers', {}),
-                                    buf=bytearray(),
+                                    limit=up_limit,
+                                    size=0,
+                                    spool=tempfile.SpooledTemporaryFile(max_size=2 * 1024 * 1024) if use_spool else None,
+                                    buf=None if use_spool else bytearray(),
                                 )
                             elif frame_type == 'hreq_chunk':
                                 upload = room['uploads'].get(request_id)
@@ -290,20 +313,30 @@ class RelayTunnel:
                                 raw_chunk = base64.b64decode(inner.get('b', ''), validate=True)
                                 if len(raw_chunk) > self.MAX_REQUEST_CHUNK_BYTES:
                                     raise ValueError('Request chunk too large')
-                                if len(upload['buf']) + len(raw_chunk) > self.MAX_REQUEST_BODY_BYTES:
+                                if upload['size'] + len(raw_chunk) > upload['limit']:
                                     raise ValueError('Request body exceeds relay limit')
-                                upload['buf'].extend(raw_chunk)
+                                upload['size'] += len(raw_chunk)
+                                if upload['spool'] is not None:
+                                    upload['spool'].write(raw_chunk)
+                                else:
+                                    upload['buf'].extend(raw_chunk)
                             elif frame_type == 'hreq_end':
                                 upload = room['uploads'].pop(request_id, None)
                                 if upload is None or request_id in room['tasks'] or len(room['tasks']) >= 32:
+                                    close_upload(upload)
                                     raise ValueError('Invalid upload completion')
                                 assembled = dict(
                                     id=request_id,
                                     method=upload['method'],
                                     path=upload['path'],
                                     headers=upload['headers'],
-                                    raw_body=bytes(upload['buf']),
                                 )
+                                if upload['spool'] is not None:
+                                    upload['spool'].seek(0)
+                                    assembled['body_spool'] = upload['spool']
+                                    assembled['body_size'] = upload['size']
+                                else:
+                                    assembled['raw_body'] = bytes(upload['buf'])
                                 task = asyncio.create_task(self.forward(socket, session, room_id, room, assembled))
                                 room['tasks'][request_id] = task
                                 def _on_done(_, target_room=room, key=request_id):
@@ -341,6 +374,7 @@ class RelayTunnel:
                     raise
                 room['last_active'] = time.monotonic()
 
+        body_spool = request.get('body_spool')
         try:
             method, path = request.get('method'), request.get('path')
             pair = isinstance(path, str) and ((method == 'POST' and path == '/pair/requests') or
@@ -349,14 +383,7 @@ class RelayTunnel:
                 raise ValueError('Invalid path')
             if not pair and permitted_route(method, path) is None:
                 raise ValueError('Route not permitted')
-            if 'raw_body' in request:
-                body = request['raw_body']
-                if len(body) > self.MAX_REQUEST_BODY_BYTES:
-                    raise ValueError('Request body exceeds relay limit')
-            else:
-                body = base64.b64decode(request.get('b', ''), validate=True)
-                if len(body) > 512 * 1024:
-                    raise ValueError('Request body exceeds relay limit')
+            body_limit = self._max_request_body_bytes(method, path)
             source = request.get('headers', {})
             if not isinstance(source, dict): raise ValueError('Invalid headers')
             allowed = {
@@ -365,9 +392,33 @@ class RelayTunnel:
             }
             headers = {k: v for k, v in source.items() if k.lower() in allowed}
             headers['Accept-Encoding'] = 'identity'
-            async with session.request(method, f'http://127.0.0.1:{self.port}' + path, data=io.BytesIO(body) if body else None,
+            if body_spool is not None:
+                body_size = int(request.get('body_size', 0))
+                if body_size > body_limit:
+                    raise ValueError('Request body exceeds relay limit')
+                headers['Content-Length'] = str(body_size)
+                async def _spool_reader():
+                    while True:
+                        chunk = body_spool.read(64 * 1024)
+                        if not chunk:
+                            break
+                        yield chunk
+                payload_data = _spool_reader() if body_size > 0 else None
+            elif 'raw_body' in request:
+                body = request['raw_body']
+                if len(body) > body_limit:
+                    raise ValueError('Request body exceeds relay limit')
+                payload_data = io.BytesIO(body) if body else None
+            else:
+                body = base64.b64decode(request.get('b', ''), validate=True)
+                if len(body) > 512 * 1024:
+                    raise ValueError('Request body exceeds relay limit')
+                payload_data = io.BytesIO(body) if body else None
+            is_attachment_route = path == '/momo/v1/conversation/attachments' or path.startswith('/momo/v1/conversation/attachments/')
+            sock_read = 300 if is_attachment_route else 125
+            async with session.request(method, f'http://127.0.0.1:{self.port}' + path, data=payload_data,
                                        headers=headers, allow_redirects=False,
-                                       timeout=ClientTimeout(total=None, sock_connect=5, sock_read=125)) as response:
+                                       timeout=ClientTimeout(total=None, sock_connect=5, sock_read=sock_read)) as response:
                 outgoing = {
                     k.lower(): v for k, v in response.headers.items()
                     if k.lower() in (
@@ -385,3 +436,9 @@ class RelayTunnel:
             # Do not echo URLs, credentials, headers or internal connection errors.
             try: await send(dict(t='herr', message='Request failed'))
             except (OSError, ClientError, asyncio.TimeoutError): pass
+        finally:
+            if body_spool is not None:
+                try:
+                    body_spool.close()
+                except Exception:
+                    pass

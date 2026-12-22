@@ -14,7 +14,6 @@ import tempfile
 for _candidate in (
     Path(__file__).resolve().parent,
     Path(__file__).resolve().parents[1] / 'Context',
-    Path(__file__).resolve().parents[3] / 'Vendor/HermesAgent',
 ):
     if _candidate.is_dir() and str(_candidate) not in sys.path:
         sys.path.insert(0, str(_candidate))
@@ -239,34 +238,25 @@ class CodexIllustrationGenerator:
             from model_setup import catalog, load_config, resolve_credentials
             config = load_config(self.data)
             model_cfg = (config.get('model') or {}) if isinstance(config, dict) else {}
-            old_profile = os.environ.get('HERMES_HOME')
-            os.environ['HERMES_HOME'] = str(credentials_directory(self.data))
-            try:
-                model_id = str(model_cfg.get('default') or '').strip()
-                creds = resolve_credentials('codex', model_id or 'gpt-5.4')
-                api_key = str(creds.get('api_key') or '').strip()
-                if not api_key:
-                    raise ValueError('Missing Codex runtime credentials; sign in to Codex first')
-                if not model_id:
-                    models = catalog('codex', creds)
-                    model_id = models[0] if models else 'gpt-5.4'
-                base_url = str(creds.get('base_url') or 'https://chatgpt.com/backend-api').strip()
-                return {
-                    'dsh_provider': 'openai-codex',
-                    'model_id': model_id,
-                    'base_url': base_url,
-                    'env': {'MOMO_LLM_API_KEY': api_key},
-                }
-            finally:
-                if old_profile is None:
-                    os.environ.pop('HERMES_HOME', None)
-                else:
-                    os.environ['HERMES_HOME'] = old_profile
+            model_id = str(model_cfg.get('default') or '').strip()
+            creds = resolve_credentials('codex', model_id or 'gpt-5.4', auth_dir=credentials_directory(self.data))
+            api_key = str(creds.get('api_key') or '').strip()
+            if not api_key:
+                raise ValueError('Missing Codex runtime credentials; sign in to Codex first')
+            if not model_id:
+                models = catalog('codex', creds)
+                model_id = models[0] if models else 'gpt-5.4'
+            base_url = str(creds.get('base_url') or 'https://chatgpt.com/backend-api').strip()
+            return {
+                'dsh_provider': 'openai-codex',
+                'model_id': model_id,
+                'base_url': base_url,
+                'env': {'MOMO_LLM_API_KEY': api_key},
+            }
 
     def client(self, llm):
         from openai import OpenAI
-        from agent.codex_headers import apply_required_codex_headers
-        from agent.process_bootstrap import build_keepalive_http_client
+        from codex_transport import apply_required_codex_headers, build_keepalive_http_client
         token = llm['env']['MOMO_LLM_API_KEY']
         # SDK retries are disabled: a disconnected image stream is not proof of non-admission.
         kwargs = dict(api_key=token, base_url=llm['base_url'], timeout=600, max_retries=0)
@@ -312,11 +302,11 @@ class CodexIllustrationGenerator:
         openai_tools, run_tool = self._memory_tool_specs_and_runner() if use_tools else (None, None)
 
         if use_tools:
-            from agent.auxiliary_client import _CodexCompletionsAdapter
+            from codex_transport import CodexCompletionsAdapter
 
             with background_provider_request(self.data, "openai-codex"), self.client(llm) as client:
                 if hasattr(client, '_client') or hasattr(client, 'post'):
-                    completions = _CodexCompletionsAdapter(client, llm['model_id'])
+                    completions = CodexCompletionsAdapter(client, llm['model_id'])
                     messages = [
                         {'role': 'system', 'content': SCENE_POLICY},
                         {'role': 'user', 'content': evidence},

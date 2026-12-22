@@ -111,7 +111,24 @@ it('exposes the master session terminal turn error on GET state and returns null
     health: { runtime: { state: 'ready', detail: 'ok' } },
     sessions: { turnError: (id: string) => id === 'master-1' ? latestError : undefined },
   })
-  expect(await call('GET', 'state')).toMatchObject({ status: 200, body: { masterId: 'master-1', orchestratorError: latestError } })
+  expect(await call('GET', 'state')).toMatchObject({ status: 200, body: { masterId: 'master-1', orchestratorError: latestError, masterSession: null } })
   latestError = undefined
-  expect(await call('GET', 'state')).toMatchObject({ status: 200, body: { masterId: 'master-1', orchestratorError: null } })
+  expect(await call('GET', 'state')).toMatchObject({ status: 200, body: { masterId: 'master-1', orchestratorError: null, masterSession: null } })
+
+  const telemetry = {
+    sessionId: 'master-1', status: 'idle' as const, inboxPending: 0, eventCount: 42, sizeBytes: 8192,
+    estimatedTokens: 32_000, contextWindow: 1_000_000, lastTurnEndReason: 'completed',
+    consecutiveMaxTokensTurns: 0, compactionFailures: 0, recentEvents: [],
+  }
+  const withTelemetry = serve({
+    masterId: 'master-1',
+    configured: () => false,
+    machine: { stateDir: '/tmp/state', promptMaxChars: { get: () => 10_000 }, admissionContextMaxPages: { get: () => 5 }, admissionContextTimeoutMs: { get: () => 5000 } },
+    store: { settings: () => SettingsSchema.parse({}), tickets: { open: () => [] } },
+    executor: { activeCount: () => 0 },
+    health: { runtime: { state: 'ready', detail: 'ok' } },
+    sessions: { turnError: () => undefined },
+    masterSession: () => telemetry,
+  })
+  expect(await withTelemetry('GET', 'state')).toMatchObject({ status: 200, body: { masterId: 'master-1', masterSession: telemetry } })
 })

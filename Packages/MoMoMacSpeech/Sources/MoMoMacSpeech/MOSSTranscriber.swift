@@ -59,20 +59,75 @@ public final class MOSSTranscriber: @unchecked Sendable {
 
     public final class CancellationToken: @unchecked Sendable {
         private let lock = NSLock()
-        private var cancelled = false
+        private var clientCancelled = false
+        private var preempted = false
+        private var cancelHandlers: [@Sendable () -> Void] = []
 
         public init() {}
 
         public var isCancelled: Bool {
             lock.lock()
             defer { lock.unlock() }
-            return cancelled
+            return clientCancelled || preempted
+        }
+
+        public var isClientCancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return clientCancelled
+        }
+
+        public var isPreempted: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return preempted
+        }
+
+        /// Registers a callback fired once when the token is cancelled or preempted.
+        /// Invoked immediately (outside the lock) if already cancelled/preempted.
+        public func onCancel(_ handler: @escaping @Sendable () -> Void) {
+            let runImmediately: Bool
+            lock.lock()
+            if clientCancelled || preempted {
+                runImmediately = true
+            } else {
+                cancelHandlers.append(handler)
+                runImmediately = false
+            }
+            lock.unlock()
+            if runImmediately {
+                handler()
+            }
         }
 
         public func cancel() {
+            transition(preempt: false)
+        }
+
+        /// Signals cooperative preemption by a higher-priority interactive request (distinct from client disconnect).
+        public func preempt() {
+            transition(preempt: true)
+        }
+
+        private func transition(preempt: Bool) {
+            let handlers: [@Sendable () -> Void]
             lock.lock()
-            cancelled = true
+            let wasAlreadyActive = clientCancelled || preempted
+            if preempt {
+                preempted = true
+            } else {
+                clientCancelled = true
+            }
+            if wasAlreadyActive {
+                handlers = []
+            } else {
+                handlers = cancelHandlers
+                cancelHandlers.removeAll()
+            }
             lock.unlock()
+            for handler in handlers {
+                handler()
+            }
         }
     }
 
@@ -87,17 +142,11 @@ public final class MOSSTranscriber: @unchecked Sendable {
     private var handle: OpaquePointer?
     private let lock = NSLock()
 
-    public var acceleratorMask: Int32 {
-        lock.lock()
-        defer { lock.unlock() }
-        return handle.map { MoMoMOSSAcceleratorMask($0) } ?? 0
-    }
-
-    public var shortKvLen: Int32 {
-        lock.lock()
-        defer { lock.unlock() }
-        return handle.map { MoMoMOSSShortKvLen($0) } ?? 0
-    }
+    /// Immutable CoreML accelerator bitmask captured once at handle creation so status/health
+    /// probes never contend with `lock` during long-running transcriptions.
+    public let acceleratorMask: Int32
+    /// Immutable short KV-slot capacity captured once at handle creation.
+    public let shortKvLen: Int32
 
     public init(bundleDirectory: URL, computeMode: ComputeMode = .auto) throws {
         self.bundleDir = bundleDirectory
@@ -156,6 +205,8 @@ public final class MOSSTranscriber: @unchecked Sendable {
             MoMoMOSSDestroy(h)
             throw error
         }
+        self.acceleratorMask = MoMoMOSSAcceleratorMask(h)
+        self.shortKvLen = MoMoMOSSShortKvLen(h)
         self.handle = h
     }
 
@@ -178,7 +229,8 @@ public final class MOSSTranscriber: @unchecked Sendable {
             samples: samples,
             hotwords: hotwords,
             languageHint: languageHint,
-            bisectDepth: allowBisectRetry ? 2 : 0,
+            bisectDepth: allowBisectRetry ? 1 : 0,
+            preSplitDepth: 3,
             cancelToken: cancelToken
         )
     }
@@ -188,6 +240,7 @@ public final class MOSSTranscriber: @unchecked Sendable {
         hotwords: [String],
         languageHint: String?,
         bisectDepth: Int,
+        preSplitDepth: Int,
         cancelToken: CancellationToken?
     ) throws -> MOSSTranscriptionResult {
         if cancelToken?.isCancelled == true {
@@ -202,15 +255,16 @@ public final class MOSSTranscriber: @unchecked Sendable {
         }
 
         let dur = Double(samples.count) / Double(config.sampleRate)
-        // Ensure prompt + reasonable decode headroom fits inside maxKvLen.
-        // At 12.5 audio tokens/sec + time markers (~13 tok/sec), 180s = ~2350 prompt tokens, leaving ~1740 decode tokens.
-        let maxSinglePassSec = max(30.0, Double(config.maxKvLen - 1200) / 13.5)
-        if dur > maxSinglePassSec && bisectDepth > 0 {
+        // Dense multi-speaker Chinese audio > 120s routinely exceeds 4096 KV tokens (~2400 prompt + ~1700 decode),
+        // burning ~30s before discarding and bisecting. Pre-split > 120s clips at quiet midpoints upfront
+        // without consuming the 1-level error-retry budget, while keeping <= 120s clips single-pass.
+        if dur > maxSinglePassSec && preSplitDepth > 0 {
             return try transcribeBisected(
                 samples: samples,
                 hotwords: hotwords,
                 languageHint: languageHint,
-                remainingDepth: bisectDepth - 1,
+                remainingDepth: bisectDepth,
+                remainingPreSplitDepth: preSplitDepth - 1,
                 cancelToken: cancelToken
             )
         }
@@ -224,21 +278,25 @@ public final class MOSSTranscriber: @unchecked Sendable {
         if cancelToken?.isCancelled == true {
             throw SpeechEngineError.cancelled
         }
-        // Avoid recursive 7x bisection storms when a single <=65s noise/cough chunk produces only empty tags.
+        // Avoid recursive bisection storms when a single <=65s noise/cough chunk produces only empty tags.
         if emptyTagLoop && first.segments.isEmpty && dur <= 65.0 {
             return first
         }
         if bisectDepth > 0 && dur >= 25.0 && (first.possiblyTruncated || detectRepetitionAnomaly(first.rawText, segments: first.segments)) {
-            let nextDepth = emptyTagLoop ? min(bisectDepth - 1, 1) : (bisectDepth - 1)
             return try transcribeBisected(
                 samples: samples,
                 hotwords: hotwords,
                 languageHint: languageHint,
-                remainingDepth: nextDepth,
+                remainingDepth: bisectDepth - 1,
+                remainingPreSplitDepth: 0,
                 cancelToken: cancelToken
             )
         }
         return first
+    }
+
+    private var maxSinglePassSec: Double {
+        min(120.0, max(30.0, Double(config.maxKvLen - 1200) / 13.5))
     }
 
     /// Lightweight short dictation mode (e.g. iPhone chat voice input <= 120s), returning clean joined text.
@@ -248,7 +306,6 @@ public final class MOSSTranscriber: @unchecked Sendable {
         cancelToken: CancellationToken? = nil
     ) throws -> (text: String, durationSec: Double, elapsedSec: Double) {
         let dur = Double(samples.count) / Double(config.sampleRate)
-        let maxSinglePassSec = max(30.0, Double(config.maxKvLen - 1200) / 13.5)
         let res = try transcribe(
             samples: samples,
             hotwords: hotwords,
@@ -432,6 +489,7 @@ public final class MOSSTranscriber: @unchecked Sendable {
         hotwords: [String],
         languageHint: String?,
         remainingDepth: Int,
+        remainingPreSplitDepth: Int,
         cancelToken: CancellationToken?
     ) throws -> MOSSTranscriptionResult {
         if cancelToken?.isCancelled == true {
@@ -447,6 +505,7 @@ public final class MOSSTranscriber: @unchecked Sendable {
             hotwords: hotwords,
             languageHint: languageHint,
             bisectDepth: remainingDepth,
+            preSplitDepth: remainingPreSplitDepth,
             cancelToken: cancelToken
         )
         let right = try transcribeInternal(
@@ -454,6 +513,7 @@ public final class MOSSTranscriber: @unchecked Sendable {
             hotwords: hotwords,
             languageHint: languageHint,
             bisectDepth: remainingDepth,
+            preSplitDepth: remainingPreSplitDepth,
             cancelToken: cancelToken
         )
 

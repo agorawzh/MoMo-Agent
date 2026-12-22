@@ -101,19 +101,19 @@ class SummaryQuotaTests(unittest.TestCase):
         req.assert_called_once_with("/v1/runs/known")
         self.assertEqual(summary.read(self.store, first["id"])["state"], "done")
 
-    def test_first_oversized_escaped_part_then_daily_budget_and_readonly_lookup(self):
+    def test_large_auto_summaries_admit_without_daily_cap_and_readonly_lookup(self):
         text = '"' * 32_000
         job_id = self.enqueue(text)["id"]
         job = summary.next_job(self.store)
         prompt = summary.prompt(job)
-        self.assertGreater(len(prompt), summary.AUTO_INPUT_CHARS_PER_DAY)
+        self.assertGreater(len(prompt), 64_000)
         with self.store.write():
             self.assertTrue(summary.reserve_admission(self.store, job, prompt, time.time()))
         self.enqueue("next", window=2)
         self.store.db.execute("UPDATE recording_summaries SET state='done',result='fixture' WHERE id=?", (job_id,))
         second = summary.next_job(self.store)
         with self.store.write():
-            self.assertFalse(summary.reserve_admission(self.store, second, "next", time.time()))
+            self.assertTrue(summary.reserve_admission(self.store, second, "next", time.time()))
         before = self.store.db.total_changes
         result = summary.completed_summaries(self.store, self.library, {digest("phone-revision"): digest(text), digest("missing"): digest("missing")})
         self.assertEqual(result, {digest(text): {"id": job_id, "text": "fixture"}})
@@ -170,45 +170,40 @@ class SummaryQuotaTests(unittest.TestCase):
         self.assertEqual(summary.read(self.store,first["id"])["state"],"superseded")
         self.assertEqual(summary.next_job(self.store)["id"],latest["id"])
 
-    def test_persistent_budgets_count_each_part_and_reduce_and_replay_only_once(self):
+    def test_per_job_budget_counts_each_part_and_reduce_and_replay_only_once(self):
         self.enqueue("长录音")
         job = summary.next_job(self.store)
         now = time.time()
-        with patch.object(summary, "AUTO_CALLS_PER_DAY", 2), patch.object(summary, "MAX_JOB_CALLS", 3):
+        with patch.object(summary, "MAX_JOB_CALLS", 3):
             def reserve(ts, text="输入"):
                 row = self.store.db.execute("SELECT * FROM recording_summaries WHERE id=?", (job["id"],)).fetchone()
                 with self.store.write():
                     return summary.reserve_admission(self.store, row, text, ts)
             self.assertTrue(reserve(now))
-            self.assertTrue(reserve(now))
+            self.assertTrue(reserve(now))  # Replaying the same operation does not double-count.
             self.store.db.execute("UPDATE recording_summaries SET part=1")
             self.assertTrue(reserve(now))
             self.store.db.execute("UPDATE recording_summaries SET stage=1,part=0")
-            self.assertFalse(reserve(now))
-            self.assertIsNone(summary.next_job(self.store,now=now+10))
-            self.assertTrue(reserve(now+86401))
+            self.assertTrue(reserve(now))
             self.store.db.execute("UPDATE recording_summaries SET attempt=1")
-            self.assertFalse(reserve(now+86402))
-            self.assertEqual(summary.read(self.store,job["id"])["error"],"summary_budget_exhausted")
+            self.assertFalse(reserve(now + 1))
+            self.assertEqual(summary.read(self.store, job["id"])["error"], "summary_budget_exhausted")
 
-    def test_rolling_character_limit_and_explicit_open(self):
-        self.enqueue("第一场", window=1)
-        job = summary.next_job(self.store)
+    def test_auto_summaries_have_no_daily_cap_and_explicit_open_upgrades_priority(self):
         now = time.time()
-        with patch.object(summary, "AUTO_INPUT_CHARS_PER_DAY", 10):
+        # More than 20 automatic summaries and >100k chars in a single day all admit without deferral.
+        for idx in range(20):
+            rec = self.enqueue(f"第{idx}场会议记录", window=idx + 1)
+            row = self.store.db.execute("SELECT * FROM recording_summaries WHERE id=?", (rec["id"],)).fetchone()
             with self.store.write():
-                self.assertTrue(summary.reserve_admission(self.store, job, "a"*8, now))
-            self.store.db.execute("UPDATE recording_summaries SET state='done' WHERE id=?", (job["id"],))
-            self.enqueue("第二场", window=2)
-            second = summary.next_job(self.store)
-            with self.store.write():
-                self.assertFalse(summary.reserve_admission(self.store, second, "b"*6, now))
-            self.assertIsNone(summary.next_job(self.store, now=now+1))
-            self.enqueue("第二场", window=2, auto=False)
-            manual = summary.next_job(self.store, now=now+2)
-            with self.store.write():
-                self.assertTrue(summary.reserve_admission(self.store, manual, "b"*6, now+2))
-            self.assertFalse(manual["auto_background"])
+                self.assertTrue(summary.reserve_admission(self.store, row, "a" * 6_000, now + idx))
+            self.store.db.execute("UPDATE recording_summaries SET state='done' WHERE id=?", (rec["id"],))
+        self.enqueue("待提升优先级", window=100)
+        self.enqueue("待提升优先级", window=100, auto=False)
+        manual = summary.next_job(self.store, now=now + 30)
+        self.assertIsNotNone(manual)
+        self.assertFalse(manual["auto_background"])
+        self.assertTrue(json.loads(manual["input"])["user_requested"])
 
     def test_upgrade_recovers_only_latest_confirmed_quota_failure(self):
         old = self.enqueue("旧")

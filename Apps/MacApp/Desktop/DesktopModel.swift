@@ -82,6 +82,9 @@ final class DesktopModel {
     var selection = "chat"
     var managingConnection = false
     var managingModel = false
+    var pendingModelRelogin = false
+    var managingSpeech = false
+    var managingDiagnostics = false
     var isPairingDevice = false
     var isPrepared: Bool { connection != nil }
     var hasBundledRuntime: Bool { FileManager.default.fileExists(atPath: repository.appendingPathComponent("runtime-manifest.json").path) }
@@ -120,15 +123,20 @@ final class DesktopModel {
     let updater = DesktopUpdater()
     @ObservationIgnored var onBeforeQuitForUpdate: (() -> Void)?
     var endpoint = ""
+    private(set) var activeModel: DesktopSavedModelSelection?
+    var activeModelProvider: DesktopModelProvider? { activeModel?.provider }
+    /// Draft provider edited in Onboarding / Settings (`ModelConnectionFields`).
+    /// Never drives global quota, Sidebar/Notch rings, or background runtime state until saved.
     var modelProvider = DesktopModelProvider.codex {
         didSet {
             guard oldValue != modelProvider else { return }
             cancelModelConnection()
             modelDrafts[oldValue] = modelName
             modelName = modelDrafts[modelProvider] ?? ""
+            providerKey = ""
             modelAccount = nil
             modelAccountCheckedAt = nil
-            lifeIllustrations.invalidateSupport()
+            reauthenticatedNoticeID = nil
             failure = nil
         }
     }
@@ -137,8 +145,16 @@ final class DesktopModel {
     @ObservationIgnored var modelAccountCheckedAt: Date?
     @ObservationIgnored var modelAccountRefreshTask: Task<Void, Never>?
     @ObservationIgnored var modelAccountRefreshID: UUID?
+    var modelQuota: ModelQuotaSnapshot?
+    var loadingModelQuota = false
+    var modelQuotaError: String?
+    var composerFocusToken: UInt64 = 0
+    @ObservationIgnored var modelQuotaCheckedAt: Date?
+    @ObservationIgnored var modelQuotaRefreshTask: Task<Void, Never>?
+    @ObservationIgnored var modelQuotaRefreshID: UUID?
     var modelConnectionCancelled = false
     var modelLogin: DesktopModelLogin?
+    var reauthenticatedNoticeID: String?
     @ObservationIgnored var modelLoginTask: Task<Void, Never>?
     @ObservationIgnored var modelProcess: Process?
     @ObservationIgnored private var modelDrafts: [DesktopModelProvider: String] = [:]
@@ -148,8 +164,12 @@ final class DesktopModel {
     var dayStartHour = TranscriptReadingBoundary.defaultHour
     var lifePulseConfig = DesktopLifePulseConfig.default
     var proactiveSnapshot: DesktopProactiveSnapshot?
+    var learnedPreferencesRefreshToken = 0
     var taskStore: RemoteTaskStore? {
         didSet {
+            if taskStore != nil, taskStore !== oldValue {
+                learnedPreferencesRefreshToken &+= 1
+            }
             taskStore?.onRunSettled = { [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
@@ -157,7 +177,10 @@ final class DesktopModel {
                     self.interestReading.markStale()
                     if self.selection == "today" {
                         await self.interestReading.refresh(minimumInterval: 0)
+                    } else {
+                        await self.interestReading.refreshLatestTodos(minimumInterval: 0)
                     }
+                    await self.refreshModelQuota(force: false)
                 }
             }
             taskStore?.onAssistantMessage = { [weak self] in
@@ -166,6 +189,28 @@ final class DesktopModel {
                     self.interestReading.markStale()
                     if self.selection == "today" {
                         await self.interestReading.refresh(minimumInterval: 0)
+                    } else {
+                        await self.interestReading.refreshLatestTodos(minimumInterval: 0)
+                    }
+                }
+            }
+            taskStore?.onResourceInvalidated = { [weak self] domain in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    switch domain {
+                    case .memories:
+                        self.learnedPreferencesRefreshToken &+= 1
+                        await self.loadContext(silent: true)
+                    case .chatFeedback:
+                        // Reaction/choice sync is handled incrementally inside RemoteTaskStore.
+                        break
+                    case .today:
+                        self.interestReading.markStale()
+                        if self.selection == "today" {
+                            await self.interestReading.refresh(minimumInterval: 0)
+                        }
+                    default:
+                        break
                     }
                 }
             }
@@ -332,7 +377,7 @@ final class DesktopModel {
                 try loadConnection()
                 let pythonPath = runtimePython.path
                 let needsPythonPrep = !FileManager.default.isExecutableFile(atPath: pythonPath)
-                let needsSuperAgentPrep = modelProvider != .agy && !isSuperAgentPreparedAndCurrent()
+                let needsSuperAgentPrep = activeModelProvider != .agy && !isSuperAgentPreparedAndCurrent()
                 if needsPythonPrep || needsSuperAgentPrep {
                     try await prepareRuntime()
                 }
@@ -573,16 +618,7 @@ final class DesktopModel {
             prepareDesktop()
         }
         loadDayBoundaryConfiguration()
-        if let model = Self.readModelConfiguration(from: profileDirectory.appendingPathComponent("config.yaml")),
-           let name = model["default"], !name.isEmpty {
-            modelProvider = switch model["provider"] {
-            case "openai-codex", "codex": .codex
-            case "anthropic", "claude": .claude
-            case "agy": .agy
-            default: .api
-            }
-            providerURL = model["base_url"] ?? ""; modelName = name
-        }
+        loadSavedModelSelection()
         // Restore the local journal before checking network availability.
         if taskStore == nil, let connection {
             try FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
@@ -669,7 +705,18 @@ final class DesktopModel {
                 guard !providerKey.contains(where: { $0.isNewline || $0 == "\"" || $0 == "'" }) else { throw DesktopError.message(String(localized: "API 密钥格式不正确。")) }
                 let file = profileDirectory.appendingPathComponent("config.yaml")
                 var config = await readProfileConfiguration(from: file)
-                config["model"] = ["provider": "custom", "default": modelName, "base_url": providerURL, "context_length": 128000]
+                var nextModel: [String: Any] = ["provider": "custom", "default": modelName, "base_url": providerURL]
+                if let existing = config["model"] as? [String: Any],
+                   existing["default"] as? String == modelName,
+                   existing["base_url"] as? String == providerURL {
+                    if let existingLength = existing["context_length"] as? Int, existingLength != 128000 {
+                        nextModel["context_length"] = existingLength
+                    }
+                    if let existingAPI = existing["api"] as? String, !existingAPI.isEmpty {
+                        nextModel["api"] = existingAPI
+                    }
+                }
+                config["model"] = nextModel
                 let probeStarted = Date()
                 try await verifyModel(url: url)
                 verified = try await modelCommand("custom-verified", provider: .api, verifiedEndpoint: (url, probeStarted))
@@ -680,13 +727,16 @@ final class DesktopModel {
                     let lines = previous.components(separatedBy: .newlines).filter { !$0.hasPrefix("OPENAI_API_KEY=") }
                     try privateWrite(Data((lines.joined(separator: "\n") + "\nOPENAI_API_KEY=" + providerKey + "\n").utf8), to: envFile); providerKey = ""
                 }
+                commitActiveModel(DesktopSavedModelSelection(provider: .api, modelName: modelName, baseURL: providerURL))
             } else {
                 verified = try await modelCommand("verify", provider: modelProvider)
-                applyModelAccount(verified, updateSelection: false)
                 guard !modelConnectionCancelled else { return }
+                commitActiveModel(DesktopSavedModelSelection(provider: modelProvider, modelName: modelName, baseURL: ""))
+                applyModelAccount(verified, updateSelection: false)
             }
             if let cleared = verified.clearedNoticeID, taskStore?.providerNotice?.id == cleared {
                 taskStore?.clearProviderNotice()
+                reauthenticatedNoticeID = nil
             }
             if agentProcess?.isRunning == true || status?.agentOnline == true {
                 stopAgent()
@@ -695,14 +745,96 @@ final class DesktopModel {
                     await refresh()
                 }
             }
-            if modelProvider != .agy && !isSuperAgentPreparedAndCurrent() {
+            if activeModelProvider != .agy && !isSuperAgentPreparedAndCurrent() {
                 try await prepareRuntime()
             }
             try startAccess()
             try launchAgent()
             UserDefaults.standard.set(true, forKey: resumeKey)
             await refresh()
-        } catch { if !modelConnectionCancelled { failure = error.localizedDescription } }
+            modelQuotaCheckedAt = nil
+            Task { [weak self] in await self?.refreshModelQuota(force: true) }
+        } catch {
+            if !modelConnectionCancelled {
+                reauthenticatedNoticeID = nil
+                failure = error.localizedDescription
+            }
+        }
+    }
+
+    private func commitActiveModel(_ selection: DesktopSavedModelSelection) {
+        let previousProvider = activeModel?.provider
+        activeModel = selection
+        modelDrafts[selection.provider] = selection.modelName
+        if previousProvider != selection.provider {
+            cancelModelQuotaRefresh()
+            modelQuota = nil
+            modelQuotaError = nil
+            modelQuotaCheckedAt = nil
+            if selection.provider != .codex {
+                lifeIllustrations.invalidateSupport()
+            } else {
+                Task { [weak self] in await self?.lifeIllustrations.refresh() }
+            }
+        } else {
+            modelQuotaCheckedAt = nil
+        }
+    }
+
+    @discardableResult
+    func loadSavedModelSelection() -> Bool {
+        guard let saved = Self.readModelConfiguration(from: profileDirectory.appendingPathComponent("config.yaml")),
+              let name = saved["default"], !name.isEmpty else {
+            activeModel = nil
+            return false
+        }
+        let selection = DesktopSavedModelSelection(
+            provider: DesktopModelProvider(configProvider: saved["provider"]),
+            modelName: name,
+            baseURL: saved["base_url"] ?? ""
+        )
+        activeModel = selection
+        modelDrafts[selection.provider] = selection.modelName
+        if modelProvider != selection.provider {
+            modelProvider = selection.provider
+        }
+        providerURL = selection.baseURL
+        modelName = selection.modelName
+        providerKey = ""
+        return true
+    }
+
+    /// Resets the Settings editor draft back to the committed `activeModel` without
+    /// touching global quota, Companion ring, or running-service state.
+    @discardableResult
+    func resetModelDraftToActive() -> Bool {
+        guard let active = activeModel else { return false }
+        if modelProvider != active.provider {
+            modelProvider = active.provider
+        }
+        providerURL = active.baseURL
+        modelName = active.modelName
+        providerKey = ""
+        return true
+    }
+
+    private static func isAnthropicCompatibleURL(_ url: URL) -> Bool {
+        if url.host?.lowercased() == "api.anthropic.com" { return true }
+        return url.pathComponents.contains { $0.lowercased() == "anthropic" }
+    }
+
+    private static func normalizedAnthropicBaseURL(_ url: URL) -> URL {
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return url }
+        var path = components.path
+        while path.hasSuffix("/") { path.removeLast() }
+        let lower = path.lowercased()
+        for suffix in ["/v1/messages", "/messages", "/v1"] where lower.hasSuffix(suffix) {
+            path.removeLast(suffix.count)
+            while path.hasSuffix("/") { path.removeLast() }
+            break
+        }
+        components.path = path
+        return components.url ?? url
     }
 
     private func verifyModel(url: URL) async throws {
@@ -712,10 +844,38 @@ final class DesktopModel {
             credential = env.components(separatedBy: .newlines).first(where: { $0.hasPrefix("OPENAI_API_KEY=") }).map { String($0.dropFirst(15)) } ?? ""
         }
         guard !credential.isEmpty, !credential.contains(where: { $0.isNewline }) else { throw DesktopError.message(String(localized: "请填写模型 API 密钥。")) }
-        var request = URLRequest(url: url.appendingPathComponent("chat/completions")); request.timeoutInterval = 30
-        request.httpMethod = "POST"; request.setValue("Bearer " + credential, forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONSerialization.data(withJSONObject: ["model":modelName,"messages":[["role":"user","content":"Reply OK."]],"max_tokens":16])
+        let isAnthropic = Self.isAnthropicCompatibleURL(url)
+        var request: URLRequest
+        if isAnthropic {
+            let base = Self.normalizedAnthropicBaseURL(url)
+            request = URLRequest(url: base.appendingPathComponent("v1/messages"))
+            request.timeoutInterval = 45
+            request.httpMethod = "POST"
+            if credential.hasPrefix("sk-ant-oat") {
+                request.setValue("Bearer " + credential, forHTTPHeaderField: "Authorization")
+            } else {
+                request.setValue(credential, forHTTPHeaderField: "x-api-key")
+            }
+            request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: [
+                "model": modelName,
+                "max_tokens": 16,
+                "messages": [["role": "user", "content": "Reply OK."]],
+            ])
+        } else {
+            let maxTokensKey = url.host?.lowercased() == "api.openai.com" ? "max_completion_tokens" : "max_tokens"
+            request = URLRequest(url: url.appendingPathComponent("chat/completions"))
+            request.timeoutInterval = 45
+            request.httpMethod = "POST"
+            request.setValue("Bearer " + credential, forHTTPHeaderField: "Authorization")
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: [
+                "model": modelName,
+                "messages": [["role": "user", "content": "Reply OK."]],
+                maxTokensKey: 16,
+            ])
+        }
         let (data, response) = try await controlSession.data(for: request, delegate: ControlNoRedirects.shared)
         let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
         if [401, 403].contains(statusCode) {
@@ -724,9 +884,17 @@ final class DesktopModel {
         if [402, 429].contains(statusCode) {
             throw DesktopError.message(String(localized: "当前 API 服务额度不足或正处于限流状态，请检查账户额度或更换服务。"))
         }
-        guard statusCode == 200,
-              let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let choices = object["choices"] as? [[String: Any]], !choices.isEmpty else {
+        let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        let validResponse: Bool
+        if isAnthropic {
+            let content = object?["content"] as? [[String: Any]]
+            let responseID = object?["id"] as? String
+            validResponse = statusCode == 200 && ((content?.isEmpty == false) || (responseID?.isEmpty == false))
+        } else {
+            let choices = object?["choices"] as? [[String: Any]]
+            validResponse = statusCode == 200 && (choices?.isEmpty == false)
+        }
+        guard validResponse else {
             throw DesktopError.message(String(localized: "模型连接验证失败，请检查地址、模型名称和密钥。"))
         }
     }
@@ -811,7 +979,14 @@ final class DesktopModel {
                              repository.appendingPathComponent(script).path] + arguments + ["--data-dir", dataDirectory.path]
         process.environment = ProcessInfo.processInfo.environment.filter {
             ["PATH", "HOME", "USER", "LANG", "TMPDIR", "SHELL", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
-             "http_proxy", "https_proxy", "all_proxy", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE"].contains($0.key)
+             "http_proxy", "https_proxy", "all_proxy", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
+             "MOMO_LOG_LEVEL", "MOMO_DIAGNOSTICS_UPLOAD_URL"].contains($0.key)
+        }
+        if let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String, !appVersion.isEmpty {
+            process.environment?["MOMO_APP_VERSION"] = appVersion
+        }
+        if let appBuild = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String, !appBuild.isEmpty {
+            process.environment?["MOMO_APP_BUILD"] = appBuild
         }
         process.environment?["PATH"] = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin").path
             + ":" + FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/pnpm").path
@@ -820,10 +995,8 @@ final class DesktopModel {
         process.currentDirectoryURL = repository
         let log = dataDirectory.appendingPathComponent("runtime/desktop-" + URL(fileURLWithPath: script).deletingPathExtension().lastPathComponent + ".log")
         try FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if let attrs = try? FileManager.default.attributesOfItem(atPath: log.path),
-           let size = attrs[.size] as? UInt64, size > 2_097_152 {
-            FileManager.default.createFile(atPath: log.path, contents: nil, attributes: [.posixPermissions: 0o600])
-        } else if !FileManager.default.fileExists(atPath: log.path) {
+        Self.rotateDesktopLogIfOversized(at: log, maxBytes: 5_242_880, backupCount: 3)
+        if !FileManager.default.fileExists(atPath: log.path) {
             FileManager.default.createFile(atPath: log.path, contents: nil, attributes: [.posixPermissions: 0o600])
         }
         let handle = try FileHandle(forWritingTo: log)
@@ -834,6 +1007,34 @@ final class DesktopModel {
             try? privateWrite(recorded, to: pidFile(for: script))
         }
         return process
+    }
+
+    private static func rotateDesktopLogIfOversized(at log: URL, maxBytes: UInt64, backupCount: Int) {
+        let fm = FileManager.default
+        guard backupCount >= 1,
+              let attrs = try? fm.attributesOfItem(atPath: log.path),
+              let size = attrs[.size] as? UInt64,
+              size >= maxBytes else {
+            return
+        }
+        let dir = log.deletingLastPathComponent()
+        let base = log.lastPathComponent
+        let oldest = dir.appendingPathComponent("\(base).\(backupCount)")
+        try? fm.removeItem(at: oldest)
+        for index in stride(from: backupCount - 1, through: 1, by: -1) {
+            let src = dir.appendingPathComponent("\(base).\(index)")
+            let dst = dir.appendingPathComponent("\(base).\(index + 1)")
+            if fm.fileExists(atPath: src.path) {
+                try? fm.removeItem(at: dst)
+                try? fm.moveItem(at: src, to: dst)
+                try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dst.path)
+            }
+        }
+        let firstBackup = dir.appendingPathComponent("\(base).1")
+        try? fm.removeItem(at: firstBackup)
+        try? fm.moveItem(at: log, to: firstBackup)
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: firstBackup.path)
+        fm.createFile(atPath: log.path, contents: nil, attributes: [.posixPermissions: 0o600])
     }
 
     private func command(_ executable: String, _ arguments: [String]) async throws {
@@ -997,7 +1198,8 @@ final class DesktopModel {
             }
             if status?.agentOnline == true {
                 Task { [weak self] in await self?.lifeIllustrations.refresh(minimumInterval: bgInterval) }
-                Task { [weak self] in await self?.interestReading.refresh(minimumInterval: 60) }
+                Task { [weak self] in await self?.interestReading.refreshLatestTodos(minimumInterval: 60) }
+                Task { [weak self] in await self?.refreshModelQuota(force: false) }
             } else if proactiveSnapshot != nil {
                 proactiveSnapshot = nil
             }
@@ -1466,6 +1668,42 @@ final class DesktopModel {
         try await requireDataClient().voiceprintProfiles()
     }
 
+    func voiceprintRoster(includeGuests: Bool = true) async throws -> VoiceprintProfilesResponse {
+        try await requireDataClient().voiceprintRoster(includeGuests: includeGuests)
+    }
+
+    func fetchAudioClip(chunkIDString: String, startMicroseconds: Int64, endMicroseconds: Int64) async throws -> Data {
+        try await requireDataClient().fetchAudioClip(
+            chunkIDString: chunkIDString,
+            startMicroseconds: startMicroseconds,
+            endMicroseconds: endMicroseconds
+        )
+    }
+
+    func claimUnclaimedGuest(
+        clusters: [VoiceprintGuestClusterRef],
+        profileID: String? = nil,
+        targetName: String? = nil,
+        isOwner: Bool = false,
+        enrollVoiceprint: Bool = true,
+        rematchHistory: Bool = true
+    ) async throws -> VoiceprintGuestClaimResponse {
+        let res = try await requireDataClient().claimUnclaimedGuest(
+            clusters: clusters,
+            profileID: profileID,
+            targetName: targetName,
+            isOwner: isOwner,
+            enrollVoiceprint: enrollVoiceprint,
+            rematchHistory: rematchHistory
+        )
+        await loadContext(silent: true)
+        return res
+    }
+
+    func dismissUnclaimedGuest(clusters: [VoiceprintGuestClusterRef]) async throws -> VoiceprintGuestDismissResponse {
+        try await requireDataClient().dismissUnclaimedGuest(clusters: clusters)
+    }
+
     func createVoiceprintProfile(name: String, isOwner: Bool, aliases: [String], memoryFile: String? = nil, notes: String = "") async throws -> VoiceprintProfile {
         try await requireDataClient().createVoiceprintProfile(name: name, isOwner: isOwner, aliases: aliases, memoryFile: memoryFile, notes: notes)
     }
@@ -1862,6 +2100,16 @@ final class DesktopModel {
             throw DesktopError.message("请求失败 (HTTP \(http.statusCode))")
         }
         return data
+    }
+
+    func dispatchTodoToChat(_ todo: TodayTodoItem) {
+        guard let store = taskStore else { return }
+        store.setDraft(TodayTodoPromptBuilder.draft(for: todo))
+        selection = "chat"
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(60))
+            self?.composerFocusToken &+= 1
+        }
     }
 
     private func privateWrite(_ data: Data, to url: URL) throws {

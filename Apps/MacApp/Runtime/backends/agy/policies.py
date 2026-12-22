@@ -1,14 +1,15 @@
 """Minimal, first-principles ACP permission policies and MCP capability tool sets for AGY.
 
-Interactive chat, proactive orchestration, and proactive workers launch `agy acp` with
+Proactive orchestration and background workers launch `agy acp` with
 `--dangerously-skip-permissions` (matching Codex / DSH SuperAgent's `danger-full-access`
 model) and default to `AllowAllPolicy` if any ACP server still sends a permission callback.
-Structured single-purpose runners (oneshots, Dream, Curator, Illustrations) may still attach
-`DenyAllPolicy`, `McpOnlyPolicy`, or `ImageGeneratorOnlyPolicy` as simple fallback gates.
+Foreground Chat Orchestrator (Router), oneshots, Dream, Curator, and Illustrations run
+without `--dangerously-skip-permissions` and enforce deterministic `McpOnlyPolicy`,
+`DenyAllPolicy`, or `ImageGeneratorOnlyPolicy` gates.
 """
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -50,6 +51,7 @@ MOMO_MCP_READONLY_TOOLS: frozenset[str] = frozenset({
     "momo_phone_context",
     "momo_recording_reference",
     "momo_list_today_todos",
+    "momo_list_scheduled_tasks",
     "momo_pim_read",
 })
 
@@ -80,7 +82,16 @@ MOMO_MCP_WRITE_TOOLS: frozenset[str] = frozenset({
     "momo_remove_notebook",
     "momo_relabel_speakers",
     "momo_manage_today_todo",
+    "momo_manage_scheduled_task",
     "momo_pim_write",
+})
+
+# Strictly scoped orchestration tools exposed ONLY to the foreground Chat Router session
+# (never to background workers, proactive triage, or Dream sessions).
+CHAT_ROUTER_MCP_TOOLS: frozenset[str] = frozenset({
+    "momo_dispatch_worker",
+    "momo_attach_worker",
+    "momo_manage_worker",
 })
 
 _MCP_TOOL_NAMES = frozenset({"call_mcp_tool", "mcp_tool", "use_mcp_tool"})
@@ -206,9 +217,18 @@ class McpOnlyPolicy:
         *,
         allowed_tools: Collection[str],
         allowed_servers: Collection[str] = ("momo",),
+        on_denied: Callable[[dict[str, Any], str], None] | None = None,
     ) -> None:
         self.allowed_tools = frozenset(str(t).strip() for t in allowed_tools if str(t).strip())
         self.allowed_servers = frozenset(str(s).strip() for s in allowed_servers if str(s).strip())
+        self._on_denied = on_denied
+
+    def _notify_denied(self, tool_call: dict[str, Any], reason: str) -> None:
+        if self._on_denied is not None:
+            try:
+                self._on_denied(tool_call, reason)
+            except Exception:
+                pass
 
     def evaluate(
         self,
@@ -224,15 +244,19 @@ class McpOnlyPolicy:
                     reason=f"Allowlisted MCP tool '{server}/{tool}' permitted.",
                     option_id=_pick_option_id(options, allow=True),
                 )
+            reason = f"MCP-only policy rejected '{server}/{tool}'."
+            self._notify_denied(tool_call, reason)
             return PermissionDecision(
                 allow=False,
-                reason=f"MCP-only policy rejected '{server}/{tool}'.",
+                reason=reason,
                 option_id=_pick_option_id(options, allow=False),
             )
         name = str(tool_call.get("name") or tool_call.get("kind") or "tool")
+        reason = f"MCP-only policy denied non-MCP tool '{name}'."
+        self._notify_denied(tool_call, reason)
         return PermissionDecision(
             allow=False,
-            reason=f"MCP-only policy denied non-MCP tool '{name}'.",
+            reason=reason,
             option_id=_pick_option_id(options, allow=False),
         )
 
@@ -317,6 +341,7 @@ class ImageGeneratorOnlyPolicy:
 
 
 __all__ = [
+    "CHAT_ROUTER_MCP_TOOLS",
     "DREAM_MCP_READ_TOOLS",
     "MOMO_MCP_NETWORK_READ_TOOLS",
     "MOMO_MCP_READONLY_TOOLS",

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import XCTest
 @testable import MoMoAgentClient
@@ -618,6 +619,65 @@ final class RemoteTaskStoreTests: XCTestCase {
         await reopened.checkAgain(id: id)
         XCTAssertEqual(state.submissions.count, 1, "Explicit checkAgain must submit the previously failed task")
     }
+
+    func testMultiImageBinaryUploadPersistsEachAssetSHA256Immediately() async throws {
+        // 1st upload succeeds, 2nd upload fails on both initial attempt (#2) and immediate retry (#3),
+        // then succeeds on explicit retry (#4). Image #1 must only ever be uploaded once.
+        let state = DeliveryScenario(
+            supportsBinaryAttachmentUpload: true,
+            failAttachmentUploadAttempts: [2, 3]
+        )
+        DeliveryProtocol.install(state)
+        let (file, connection, client, store) = try setup()
+        let firstBytes = Data(repeating: 0x11, count: 64)
+        let secondBytes = Data(repeating: 0x22, count: 96)
+        let firstDigest = SHA256.hash(data: firstBytes).map { String(format: "%02x", $0) }.joined()
+        let secondDigest = SHA256.hash(data: secondBytes).map { String(format: "%02x", $0) }.joined()
+        let firstPhoto = AgentAttachment(name: "one.png", kind: .image, mediaType: "image/png", byteCount: firstBytes.count, data: firstBytes)
+        let secondPhoto = AgentAttachment(name: "two.png", kind: .image, mediaType: "image/png", byteCount: secondBytes.count, data: secondBytes)
+        try store.addAttachments([firstPhoto, secondPhoto])
+        store.setDraft("two screenshots")
+        let id = try store.enqueue()
+        await store.refresh()
+
+        // After attempt #1 + immediate retry (where image #1 succeeded and image #2 failed twice),
+        // image #1 already has assetSHA256 written back and was NOT re-uploaded on immediate retry.
+        let afterFailure = try XCTUnwrap(store.tasks.first(where: { $0.id == id })?.attachments)
+        XCTAssertEqual(afterFailure.count, 2)
+        XCTAssertEqual(afterFailure[0].assetSHA256, firstDigest)
+        XCTAssertNil(afterFailure[0].data)
+        XCTAssertNil(afterFailure[1].assetSHA256)
+        XCTAssertEqual(afterFailure[1].data, secondBytes)
+        XCTAssertEqual(
+            state.attachmentUploadKeys,
+            [firstPhoto.id.uuidString.lowercased(), secondPhoto.id.uuidString.lowercased(), secondPhoto.id.uuidString.lowercased()],
+            "Immediate retry must skip image #1 after its assetSHA256 was persisted"
+        )
+
+        // Survives process reconstruction and explicit retry only uploads image #2.
+        store.background()
+        let reopened = try RemoteTaskStore(file: file, connection: connection, client: client)
+        let restored = try XCTUnwrap(reopened.tasks.first(where: { $0.id == id })?.attachments)
+        XCTAssertEqual(restored[0].assetSHA256, firstDigest)
+        XCTAssertNil(restored[0].data)
+        XCTAssertNil(restored[1].assetSHA256)
+
+        await reopened.checkAgain(id: id)
+        XCTAssertEqual(reopened.tasks.first(where: { $0.id == id })?.run?.runID, "run-one")
+        let afterRetry = try XCTUnwrap(reopened.tasks.first(where: { $0.id == id })?.attachments)
+        XCTAssertEqual(afterRetry[0].assetSHA256, firstDigest)
+        XCTAssertEqual(afterRetry[1].assetSHA256, secondDigest)
+        XCTAssertEqual(
+            state.attachmentUploadKeys,
+            [
+                firstPhoto.id.uuidString.lowercased(),
+                secondPhoto.id.uuidString.lowercased(),
+                secondPhoto.id.uuidString.lowercased(),
+                secondPhoto.id.uuidString.lowercased()
+            ],
+            "Image #1 must never be re-uploaded across retries or process restart"
+        )
+    }
 }
 
 private final class DeliveryScenario: @unchecked Sendable {
@@ -625,6 +685,7 @@ private final class DeliveryScenario: @unchecked Sendable {
     private let lock = NSLock()
     private var recorded: [URLRequest] = []
     private var bodies: [Data] = []
+    private var uploadedKeys: [String] = []
     private var session = ""
     private var polls = 0
     let receiptsToLose: Int
@@ -633,15 +694,21 @@ private final class DeliveryScenario: @unchecked Sendable {
     let loseFirstStatus: Bool
     let supportsRecordingReferences: Bool
     let rejectsRecordingReference: Bool
+    let supportsBinaryAttachmentUpload: Bool
+    let failAttachmentUploadAttempts: Set<Int>
     init(receiptsToLose: Int = 0, status: String = "running", missingRun: Bool = false, loseFirstStatus: Bool = false,
-         supportsRecordingReferences: Bool = false, rejectsRecordingReference: Bool = false) {
+         supportsRecordingReferences: Bool = false, rejectsRecordingReference: Bool = false,
+         supportsBinaryAttachmentUpload: Bool = false, failAttachmentUploadAttempts: Set<Int> = []) {
         self.receiptsToLose = receiptsToLose; self.status = status; self.missingRun = missingRun
         self.loseFirstStatus = loseFirstStatus
         self.supportsRecordingReferences = supportsRecordingReferences
         self.rejectsRecordingReference = rejectsRecordingReference
+        self.supportsBinaryAttachmentUpload = supportsBinaryAttachmentUpload
+        self.failAttachmentUploadAttempts = failAttachmentUploadAttempts
     }
     var requests: [URLRequest] { lock.withLock { recorded } }
     var submissions: [Data] { lock.withLock { bodies } }
+    var attachmentUploadKeys: [String] { lock.withLock { uploadedKeys } }
 
     func reply(_ request: URLRequest) throws -> Data {
         try lock.withLock {
@@ -651,7 +718,38 @@ private final class DeliveryScenario: @unchecked Sendable {
                 session = "momo-main-" + c.assistantID.uuidString.lowercased()
                 return try JSONSerialization.data(withJSONObject: ["conversation_id": "fixture", "session_id": session,
                     "assistant_id": c.assistantID.uuidString, "instance_id": c.instanceID.uuidString,
-                    "capabilities": ["shared_conversation": true, "server_owned_completion": true, "durable_steering": true, "independent_chat_while_waiting": false, "system_push": false, "recording_references": supportsRecordingReferences]])
+                    "capabilities": [
+                        "shared_conversation": true,
+                        "server_owned_completion": true,
+                        "durable_steering": true,
+                        "independent_chat_while_waiting": false,
+                        "system_push": false,
+                        "recording_references": supportsRecordingReferences,
+                        "binary_attachment_upload": supportsBinaryAttachmentUpload
+                    ]])
+            }
+            if request.httpMethod == "POST", request.url!.path == "/momo/v1/conversation/attachments" {
+                var body = request.httpBody ?? Data()
+                if body.isEmpty, let stream = request.httpBodyStream {
+                    stream.open(); defer { stream.close() }
+                    var buffer = [UInt8](repeating: 0, count: 1024)
+                    while stream.hasBytesAvailable {
+                        let count = stream.read(&buffer, maxLength: buffer.count)
+                        if count <= 0 { break }; body.append(buffer, count: count)
+                    }
+                }
+                let key = request.value(forHTTPHeaderField: "Idempotency-Key") ?? ""
+                uploadedKeys.append(key)
+                if failAttachmentUploadAttempts.contains(uploadedKeys.count) {
+                    throw URLError(.networkConnectionLost)
+                }
+                let digest = SHA256.hash(data: body).map { String(format: "%02x", $0) }.joined()
+                let mediaType = request.value(forHTTPHeaderField: "Content-Type") ?? "application/octet-stream"
+                return try JSONSerialization.data(withJSONObject: [
+                    "asset_sha256": digest,
+                    "byte_count": body.count,
+                    "media_type": mediaType
+                ])
             }
             if request.httpMethod == "GET", request.url!.path == "/momo/v1/conversation/messages" { return Data(#"{"data":[],"next_cursor":0,"has_more":false}"#.utf8) }
             if request.url!.path == "/momo/v1/conversation/runs" { return Data(#"{"data":[]}"#.utf8) }

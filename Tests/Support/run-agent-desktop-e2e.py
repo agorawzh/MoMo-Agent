@@ -16,7 +16,7 @@ import sys
 import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / 'Apps/MacApp/Runtime'), str(ROOT / 'Apps/MacApp/Access'), str(ROOT / 'Vendor/HermesAgent')]
+sys.path[:0] = [str(ROOT / 'Apps/MacApp/Runtime'), str(ROOT / 'Apps/MacApp/Access')]
 from desktop_control import DesktopLease, native_request
 
 

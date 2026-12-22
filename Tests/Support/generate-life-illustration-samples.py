@@ -16,8 +16,7 @@ import uuid
 from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / 'Apps/MacApp/Context'), str(ROOT / 'Apps/MacApp/Runtime'),
-                str(ROOT / 'Vendor/HermesAgent')]
+sys.path[:0] = [str(ROOT / 'Apps/MacApp/Context'), str(ROOT / 'Apps/MacApp/Runtime')]
 from context_store import ContextStore, digest
 from life_illustrations import LifeIllustrations
 from life_illustration_generator import CodexIllustrationGenerator, parse_scene_output

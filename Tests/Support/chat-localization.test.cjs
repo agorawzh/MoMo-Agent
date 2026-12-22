@@ -31,6 +31,11 @@ for (const [locale, thinking, read, reminder, todayPrefix, yesterdayPrefix] of [
   assert.ok(todayLabel.startsWith(todayPrefix) && todayLabel.includes('30'), `${locale}: ${todayLabel}`);
   assert.ok(yesterdayLabel.startsWith(yesterdayPrefix) && yesterdayLabel.includes('15'), `${locale}: ${yesterdayLabel}`);
   assert.equal(core.graphemes('Hello你好こんにちは안녕👨‍👩‍👧‍👦').at(-1),'👨‍👩‍👧‍👦');
+  for (const key of ['赞成', '喜欢', '不太对', '有启发', '开心', '表态', '取消表态']) {
+    const translated = l10n.text(key);
+    assert.ok(translated && translated.length > 0, `${locale}: missing ${key}`);
+    if (locale !== 'zh-Hans') assert.notEqual(translated, key, `${locale}: untranslated ${key}`);
+  }
 }
 core.setLocale('de-DE');
 assert.equal(l10n.locale,'en');

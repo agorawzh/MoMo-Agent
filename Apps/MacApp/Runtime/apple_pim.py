@@ -367,7 +367,7 @@ class ApplePIM:
 
         try:
             raw = await asyncio.to_thread(self._run_fallback_jxa, op, clean_args)
-        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
+        except (OSError, ValueError, RuntimeError, TimeoutError, subprocess.TimeoutExpired):
             if kind:
                 return _unknown_outcome(op)
             raise
@@ -380,13 +380,18 @@ class ApplePIM:
     def _run_fallback_jxa(op: str, args: dict[str, Any]) -> dict[str, Any]:
         env = dict(os.environ)
         env["MOMO_PIM_JXA_PAYLOAD"] = json.dumps({"op": op, "args": args}, ensure_ascii=False)
-        proc = subprocess.run(
-            ["/usr/bin/osascript", "-l", "JavaScript", "-e", _FALLBACK_JXA_SCRIPT],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=20,
-        )
+        try:
+            proc = subprocess.run(
+                ["/usr/bin/osascript", "-l", "JavaScript", "-e", _FALLBACK_JXA_SCRIPT],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+        except subprocess.TimeoutExpired:
+            raise TimeoutError(
+                f"Apple PIM {op} timed out after 20s（请检查 Mac 自动化权限或对应系统应用响应状态）。"
+            ) from None
         if proc.returncode != 0:
             err = (proc.stderr or "").strip()
             if "-1743" in err or "not authorized" in err.lower():

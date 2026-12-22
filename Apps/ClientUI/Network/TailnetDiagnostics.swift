@@ -226,15 +226,25 @@ final class TailnetDiagnostics: @unchecked Sendable {
         guard let path = url?.path else { return nil }
         switch path {
         case "/momo/v1/conversation/messages": return "messages"
+        case "/momo/v1/conversation/attachments": return "conversation-attachment"
         case "/momo/v1/conversation/works": return "work-overview"
+        case "/momo/v1/scheduled-tasks": return "scheduled-tasks"
         case "/momo/v1/conversation/runs": return "runs"
         case "/momo/v1/conversation/read": return "read"
         case "/momo/v1/conversation/subscribe": return "conversation-events"
         case "/momo/v1/conversation/snapshot": return "conversation-snapshot"
+        case "/momo/v1/conversation/feedback": return "conversation-feedback"
+        case "/momo/v1/conversation/choices/respond": return "choice-respond"
         case "/momo/v1/conversation": return "conversation"
+        case "/momo/v1/memories/learned-preferences": return "learned-preferences"
+        case "/momo/v1/memories/learned-preferences/decide": return "learned-preferences-decide"
+        case "/momo/v1/memories/learned-preferences/edit": return "learned-preferences-edit"
+        case "/momo/v1/memories/learned-preferences/revoke": return "learned-preferences-revoke"
         case "/momo/v1/briefing/reading": return "interest-reading"
         case "/momo/v1/briefing/editions": return "today-editions"
         case "/momo/v1/briefing/edition": return "today-edition"
+        case "/momo/v1/model/quota": return "model-quota"
+        case "/momo/v1/diagnostics/upload": return "diagnostics-upload"
         case "/v1/capabilities": return "capabilities"
         case "/pair/identity": return "identity"
         case "/context/v1/audio/chunks": return "audio-upload"
@@ -244,6 +254,10 @@ final class TailnetDiagnostics: @unchecked Sendable {
         case "/context/v1/life-illustrations/manifest": return "sticker-manifest"
         case "/context/v1/audio/stream": return "audio-stream"
         case "/context/v1/transcription/status": return "transcription-status"
+        case "/context/v1/voiceprints/profiles": return "voiceprint-profiles"
+        case "/context/v1/voiceprints/guests": return "voiceprint-guests"
+        case "/context/v1/voiceprints/guests/claim": return "voiceprint-guest-claim"
+        case "/context/v1/voiceprints/guests/dismiss": return "voiceprint-guest-dismiss"
         case "/context/v1/summaries": return "recording-summaries"
         case "/context/v1/summaries/lookup": return "recording-summaries"
         case "/context/v1/sources": return "sources"
@@ -254,7 +268,9 @@ final class TailnetDiagnostics: @unchecked Sendable {
         case "/context/v1/device-telemetry": return "device-telemetry"
         case "/context/v1/keyboard-diag": return "keyboard-diag"
         default:
+            if path.hasPrefix("/momo/v1/scheduled-tasks/") { return "scheduled-tasks-action" }
             if path.hasPrefix("/momo/v1/briefing/reading/image/") { return "interest-reading-image" }
+            if path.hasPrefix("/momo/v1/conversation/attachments/") { return "conversation-attachment" }
             if path.hasPrefix("/desktop/") {
                 return ["frame", "frames", "status"].contains(url?.lastPathComponent ?? "") ? "desktop-" + (url?.lastPathComponent ?? "") : "desktop-control"
             }

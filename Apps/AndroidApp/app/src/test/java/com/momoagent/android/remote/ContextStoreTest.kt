@@ -223,4 +223,23 @@ class ContextStoreTest {
         assertNotNull(state.searchFailure)
         assertTrue(state.searchHits.isEmpty())
     }
+
+    @Test
+    fun learnedPreferenceMutationSurfacesStructuredHttpError() = runBlocking {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(400)
+                .setBody("""{"error":{"code":"invalid_request","message":"An identical preference rule already exists"}}"""),
+        )
+        val store = ContextStore(api, this, connection(), "token")
+        var doneResult: Boolean? = null
+        store.editLearnedPreference("rule_1", "重复规则") { doneResult = it }
+        val state = withTimeout(5_000) {
+            store.state.first { it.learnedPreferencesActionError != null && "rule_1" !in it.busyPreferenceIDs }
+        }
+        assertEquals("An identical preference rule already exists", state.learnedPreferencesActionError)
+        assertEquals(false, doneResult)
+        store.clearLearnedPreferenceError()
+        assertEquals(null, store.state.value.learnedPreferencesActionError)
+    }
 }

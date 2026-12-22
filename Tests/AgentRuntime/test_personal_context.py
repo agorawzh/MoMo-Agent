@@ -8,7 +8,7 @@ import unittest
 import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / p) for p in ('Apps/MacApp/Runtime', 'Apps/MacApp/Context', 'Apps/MacApp/Access', 'Vendor/HermesAgent')]
+sys.path[:0] = [str(ROOT / p) for p in ('Apps/MacApp/Runtime', 'Apps/MacApp/Context', 'Apps/MacApp/Access')]
 from aiohttp.test_utils import TestClient, TestServer
 from context_store import ContextStore, Conflict, digest
 from phone_sources import sync_phone_source

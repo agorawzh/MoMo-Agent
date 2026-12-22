@@ -12,7 +12,6 @@ struct StorageUsageView: View {
     var body: some View {
         Form {
             Section {
-                PhoneSettingsValueRow(title: String(localized: "转录计算引擎"), value: Text("Mac Core ML（本机 0 占用）"))
                 if let policy {
                     PhoneSettingsValueRow(title: String(localized: "手机原音缓存保留"), value: Text(policy.title))
                         .accessibilityIdentifier("storage.retention.current")
@@ -21,9 +20,14 @@ struct StorageUsageView: View {
                     PhoneSettingsValueRow(title: String(localized: "原音缓存上限"), value: Text(savedLimit.formatted(.byteCount(style: .file))))
                         .accessibilityIdentifier("storage.limit.current")
                 }
-                Text("尚未上传到 Mac 的原音会被自动保护，不会提前清理；上传确认后按保留策略自动回收空间，转录文字永久保留。")
+            } header: {
+                Text("自动回收策略").phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
+            } footer: {
+                Text("尚未上传到 Mac 的录音会自动保护；上传确认后按策略回收空间，转录文字永久保留。")
                     .phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
-            }.listRowBackground(MoMoPalette.surface)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .listRowBackground(MoMoPalette.surface)
             if let usage {
                 if let available = usage.availableBytes, available == 0 {
                     Section {
@@ -37,10 +41,10 @@ struct StorageUsageView: View {
                     sizeRow(String(localized: "文字资料"), bytes: usage.textBytes, id: "storage.text")
                     sizeRow(String(localized: "录音与转录数据库"), bytes: usage.databaseBytes, id: "storage.database")
                     sizeRow(String(localized: "聊天、索引与其他资料"), bytes: usage.otherArchiveBytes, id: "storage.other")
-                    sizeRow(String(localized: "临时资料"), bytes: usage.temporaryBytes, id: "storage.temporary")
-                    sizeRow(String(localized: "已统计合计"), bytes: usage.totalBytes, id: "storage.total")
-                } header: { Text("本机文件").phoneText(.metadata).foregroundStyle(MoMoPalette.muted) } footer: {
-                    Text("按文件大小统计，不含 App 本身；语音模型运行在 Mac 端，不占用 iPhone 存储空间。")
+                    sizeRow(String(localized: "临时缓存"), bytes: usage.temporaryBytes, id: "storage.temporary")
+                    sizeRow(String(localized: "合计占用"), bytes: usage.totalBytes, id: "storage.total")
+                } header: { Text("本机占用").phoneText(.metadata).foregroundStyle(MoMoPalette.muted) } footer: {
+                    Text("语音模型运行在 Mac 上，不占用手机存储空间。")
                         .phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -49,10 +53,6 @@ struct StorageUsageView: View {
                     if let available = usage.availableBytes { sizeRow(String(localized: "当前可用"), bytes: available, id: "storage.available") }
                     else { PhoneSettingsValueRow(title: String(localized: "当前可用"), value: Text("系统未提供")) }
                     PhoneSettingsValueRow(title: String(localized: "统计时间"), value: Text(usage.measuredAt, format: .dateTime.hour().minute().second()))
-                    if usage.skippedSymbolicLinks > 0 {
-                        Text("跳过 \(usage.skippedSymbolicLinks) 个文件链接，未读取链接指向的外部内容。")
-                            .phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
-                    }
                 } header: {
                     Text("设备空间").phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
                 }

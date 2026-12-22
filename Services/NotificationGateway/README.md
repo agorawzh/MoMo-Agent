@@ -4,7 +4,7 @@ This is an operator-deployed APNs relay, not an Agent, chat server, or a user on
 
 ## Private deployment
 
-Use Python 3.11+ and this directory's independent `uv.lock` (`uv sync --locked`). Do not add dependencies to the Hermes environment.
+Use Python 3.11+ and this directory's independent `uv.lock` (`uv sync --locked`). Do not add dependencies to the MoMo runtime environment.
 
 Create a mode `0600` JSON config outside the repository:
 

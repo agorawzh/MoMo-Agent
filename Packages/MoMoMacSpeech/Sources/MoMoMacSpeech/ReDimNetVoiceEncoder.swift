@@ -52,11 +52,9 @@ public final class ReDimNetVoiceEncoder: @unchecked Sendable {
     private var handle: OpaquePointer?
     private let lock = NSLock()
 
-    public var acceleratorMask: Int32 {
-        lock.lock()
-        defer { lock.unlock() }
-        return handle.map { MoMoReDimNetAcceleratorMask($0) } ?? 0
-    }
+    /// Immutable CoreML accelerator bitmask captured once at handle creation so status/health
+    /// probes never contend with `lock` during speaker embedding extraction.
+    public let acceleratorMask: Int32
 
     public init(bundleDirectory: URL) throws {
         let cfgData = try Data(contentsOf: bundleDirectory.appendingPathComponent("redimnet2_config.json"))
@@ -73,6 +71,7 @@ public final class ReDimNetVoiceEncoder: @unchecked Sendable {
             }
             throw SpeechEngineError.inferenceFailed("MoMoReDimNetCreate failed: \(msg)")
         }
+        self.acceleratorMask = MoMoReDimNetAcceleratorMask(h)
         self.handle = h
     }
 

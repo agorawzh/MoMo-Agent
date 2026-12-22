@@ -16,7 +16,7 @@ import urllib.request
 import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT/'Apps/MacApp/Runtime'),str(ROOT/'Apps/MacApp/Context'),str(ROOT/'Vendor/HermesAgent')]
+sys.path[:0] = [str(ROOT/'Apps/MacApp/Runtime'),str(ROOT/'Apps/MacApp/Context')]
 import momo_agent
 from context_store import ContextStore,digest
 from context_server import ContextService

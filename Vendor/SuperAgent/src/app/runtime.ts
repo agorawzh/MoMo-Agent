@@ -82,6 +82,7 @@ export class Runtime extends Service implements SourceHost {
   private readonly disposers: (() => void)[] = []
   private releaseLock?: () => Promise<void>
   private closingFlag = false
+  private initializedFlag = false
   private stopping?: Promise<void>
   private readonly sourceDeps: SourceContextDeps
   private readonly toolHost: MainToolsHost & ExecutorToolsHost
@@ -123,7 +124,10 @@ export class Runtime extends Service implements SourceHost {
         feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link }
       const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), get masterId() { return runtime.masterId },
         stateDir: machine.stateDir, lifetime: this.lifetime,
-        closing: () => this.closing(), sessionBoard: () => this.sessionManager.sessionBoardPrompt(), environment,
+        closing: () => this.closing(), sessionBoard: () => this.sessionManager.sessionBoardPrompt(),
+        onMasterTurnEnd: (sessionId, reasonKind) => { this.sessionManager.observeMasterTurnEnd(sessionId, reasonKind) },
+        onMasterCompactionFailure: (failures, nearLimit) => { this.sessionManager.observeMasterCompactionFailure(failures, nearLimit) },
+        environment,
         tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
       this.sessionManager = new SessionManager({
         context: ctx,
@@ -144,6 +148,14 @@ export class Runtime extends Service implements SourceHost {
         compactMain: signal => sessions.compactMain(signal),
         modelRetry: sessionId => sessions.modelRetry(sessionId),
         turnError: sessionId => sessions.turnError(sessionId),
+        masterTelemetry: (sessionId, stat) => sessions.masterTelemetry(sessionId, stat),
+        checkMasterContextHealth: sessionId => sessions.checkMasterContextHealth(sessionId),
+        resetMasterHealth: () => sessions.resetMasterHealth(),
+        onRotated: () => {
+          if (!runtime.initializedFlag || runtime.closing()) return
+          runtime.engine.requeueInFlightEvals()
+          runtime.passes.request()
+        },
       })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
@@ -172,6 +184,14 @@ export class Runtime extends Service implements SourceHost {
           if (ended && setup.configured() && setup.deployment.repository) {
             const request = store.triggers.get(ended.origin.triggerId)?.text ?? ''
             for (const message of pullEndNotices(ended, request, setup.deployment.repository)) outbox.send(message)
+          }
+          // Feed evaluation outcomes into SessionManager so consecutive timeout storms trigger automatic main-session recovery.
+          if (event.type === 'decision.recorded') {
+            const decision = store.decisions.get(event.data.decisionId)
+            const codes = decision
+              ? decision.reason.flatMap(item => ('code' in item && typeof item.code === 'string' ? [item.code] : []))
+              : []
+            this.sessionManager.observeDecision(event.data.kind, codes)
           }
         } })
       // Update the `evals` health entry on every pass if an evaluation failed as unavailable within the last hour.
@@ -231,9 +251,15 @@ export class Runtime extends Service implements SourceHost {
     this.sessions.install()
     this.sessionManager.install()
     this.executor.install()
-    const rotated = await this.sessionManager.rotateMainIfOversizedOnStartup()
-    if (rotated) this.engine.requeueInFlightEvals()
-    else await this.sessions.ensure(this.masterId, this.machine.stateDir, 'dsh-superagent orchestrator', 'orchestrator')
+    let rotated = await this.sessionManager.rotateMainIfOversizedOnStartup()
+    if (rotated) {
+      this.engine.requeueInFlightEvals()
+    } else {
+      await this.sessions.ensure(this.masterId, this.machine.stateDir, 'dsh-superagent orchestrator', 'orchestrator')
+      rotated = await this.sessionManager.recoverMainOnStartup()
+      if (rotated) this.engine.requeueInFlightEvals()
+    }
+    this.initializedFlag = true
     for (const id of this.settings.syncable()) await this.settings.sync(id).catch(() => { /* sync() records its failure in health. */ })
     // If stop() was called while awaiting setup, session creation, or policy sync, do not start background loops.
     if (this.closing()) return
@@ -248,6 +274,7 @@ export class Runtime extends Service implements SourceHost {
     return { store, sources, prompts, sessions, settings, engine, executor, health, machine, get masterId() { return runtime.masterId }, ready, sourceLinks,
       get deployment() { return setup.deployment },
       get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem },
+      masterSession: () => runtime.sessionManager.masterTelemetry(),
       configured: () => setup.configured(), links: () => runtime.links(), ticketEnvironment: ticket => runtime.ticketEnvironment(ticket),
       checkSetup: () => { setup.check() }, requestPass: () => { passes.request() }, models: () => this.ctx.sessionController.modelCatalog() }
   }

@@ -27,6 +27,8 @@ sys.path.insert(0, str(ROOT / "Apps/MacApp/Runtime"))
 sys.path.insert(0, str(ROOT / "Apps/MacApp/Context"))
 
 from backends.agy import (
+    CHAT_ROUTER_MCP_TOOL_SPECS,
+    CHAT_ROUTER_MCP_TOOLS,
     CURATOR_MCP_TOOLS,
     DEFAULT_CURATOR_TIMEOUT,
     DREAM_MCP_READ_TOOLS,
@@ -66,7 +68,7 @@ import provider_notice
 
 # Fake stdio ACP server simulating realistic AGY responses (including real HTTP MCP calls!) for oneshot, curator, triage, worker, dream, and chat.
 SMART_FAKE_ACP_SERVER = r'''
-import json, os, pathlib, sys, threading, time, urllib.error, urllib.request
+import json, os, pathlib, re, sys, threading, time, urllib.error, urllib.request
 
 sessions = {}
 cancelled = set()
@@ -160,12 +162,44 @@ def handle_prompt(rid, params):
     sess = sessions.setdefault(sid, {"turn": 0, "sys": "", "model": "", "cwd": "", "mcp_servers": []})
     sess["turn"] += 1
     raw_text = " ".join(b.get("text", "") for b in (params.get("prompt") or []) if isinstance(b, dict))
-    text = raw_text.split("[用户本轮消息]", 1)[-1].strip() if "[用户本轮消息]" in raw_text else raw_text
     sys_prompt = sess.get("sys", "")
+    if "[用户本轮消息]" in raw_text:
+        text = raw_text.split("[用户本轮消息]", 1)[-1].strip()
+    elif "[主人本轮原始消息（完整原件）]" in raw_text:
+        scope_head = raw_text.split("触发上下文：", 1)[0]
+        orig_tail = raw_text.split("[主人本轮原始消息（完整原件）]", 1)[-1]
+        text = (scope_head + "\n" + orig_tail).strip()
+    else:
+        text = raw_text
 
     if "SLOW_DREAM_WAIT" in text:
         time.sleep(0.8)
         reply = json.dumps({"proposals": [], "memory_review": {"outcome": "no_change", "reason": "slow dream done"}}, ensure_ascii=False)
+    elif "STREAM_CHAT_ACTIVE:" in text and "主动评估与自主派发规则" not in sys_prompt:
+        parts = text.split("STREAM_CHAT_ACTIVE:", 1)[1].strip().split()[0].split(":")
+        count = int(parts[0])
+        interval_s = int(parts[1]) / 1000.0
+        for idx in range(count):
+            if sid in cancelled:
+                cancelled.discard(sid)
+                emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "cancelled"}})
+                return
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": f"chat-step-{idx}",
+                        "name": "search_web",
+                        "title": f"Step {idx}",
+                        "status": "in_progress",
+                    },
+                },
+            })
+            time.sleep(interval_s)
+        reply = f"ACTIVE_STREAM_COMPLETED={count}"
     elif "HANG_CHAT_TURN" in text and "主动评估与自主派发规则" not in sys_prompt:
         for _ in range(200):
             if sid in cancelled:
@@ -310,6 +344,40 @@ def handle_prompt(rid, params):
                 },
                 ensure_ascii=False,
             )
+        elif "THREAD_WINDOW_ECHO" in raw_text:
+            has_window = "[同场对话前序上下文（thread_window" in raw_text
+            has_chunk1 = "CHUNK1_L1_L3_XML" in raw_text
+            has_chunk2 = "CHUNK2_MARKDOWN_BOTH_REPOS" in raw_text
+            has_stale_footer = "STALE_FOOTER_SHOULD_STRIP" in raw_text
+            reply = json.dumps(
+                {
+                    "decision": "reply",
+                    "title": "线程窗口回显",
+                    "reason": "验证同场对话上下文窗口",
+                    "reply_text": f"WINDOW={has_window}|C1={has_chunk1}|C2={has_chunk2}|NO_FOOTER={not has_stale_footer}",
+                },
+                ensure_ascii=False,
+            )
+        elif "TRIAGE_STREAM_WORKER" in raw_text:
+            reply = json.dumps(
+                {
+                    "decision": "worker",
+                    "title": "流式续航核查",
+                    "reason": "测试同场录音续传给活跃 Worker",
+                    "worker_scope": "WORKER_STREAM_DEMO",
+                },
+                ensure_ascii=False,
+            )
+        elif "TRIAGE_DROPPED_WORKER" in raw_text:
+            reply = json.dumps(
+                {
+                    "decision": "worker",
+                    "title": "查证后静默结案",
+                    "reason": "测试 Worker [dropped] 静默退场",
+                    "worker_scope": "WORKER_DROPPED_DEMO",
+                },
+                ensure_ascii=False,
+            )
         elif "TRIAGE_SLOW_WORKER" in raw_text:
             reply = json.dumps(
                 {
@@ -327,6 +395,46 @@ def handle_prompt(rid, params):
                 "reason": "需要生成单文件 HTML 报告",
                 "worker_scope": "CREATE_HTML_DELIVERABLE",
             }, ensure_ascii=False)
+        elif "TRIAGE_SEMANTIC_ATTACH" in raw_text:
+            # Extract first active worker id from the injected active_workers JSON section.
+            target_wid = ""
+            m_aw = re.search(r'"id":\s*"(agy-work-[a-f0-9]+)"', text)
+            if m_aw:
+                target_wid = m_aw.group(1)
+            reply = json.dumps(
+                {
+                    "decision": "attach",
+                    "target_worker_id": target_wid,
+                    "attach_note": "跨源脉搏补充证据",
+                    "title": "跨源语义续接",
+                    "reason": "与当前活跃 Worker 为同一议题，直接语义续接",
+                },
+                ensure_ascii=False,
+            )
+        elif "TRIAGE_STALE_ATTACH" in raw_text:
+            # First time return a dead target_worker_id; after requeue, reply cleanly!
+            stale_key = "stale_attach_seen"
+            if not sess.get(stale_key):
+                sess[stale_key] = True
+                reply = json.dumps(
+                    {
+                        "decision": "attach",
+                        "target_worker_id": "agy-work-already-ended",
+                        "title": "过时目标追附",
+                        "reason": "测试目标 Worker 结束后的重排自愈",
+                    },
+                    ensure_ascii=False,
+                )
+            else:
+                reply = json.dumps(
+                    {
+                        "decision": "reply",
+                        "title": "重排后送达",
+                        "reason": "目标 Worker 已结束，重排后直接送达",
+                        "reply_text": "STALE_ATTACH_REQUEUED_OK",
+                    },
+                    ensure_ascii=False,
+                )
         elif "TRIAGE_REPLY" in raw_text:
             reply = json.dumps({"decision": "reply", "title": "会前提醒", "reason": "需要及时提醒", "reply_text": "刚听到你约了明天下午三点评审，已帮你整理好要点。"}, ensure_ascii=False)
         elif "TRIAGE_DEPOSIT" in raw_text:
@@ -338,6 +446,226 @@ def handle_prompt(rid, params):
             }, ensure_ascii=False)
         else:
             reply = json.dumps({"decision": "ignore", "title": "闲聊跳过", "reason": "无实质行动增量"}, ensure_ascii=False)
+    elif "WORKER_STREAM_DEMO" in text:
+        time.sleep(0.45)
+        reply = "初步核查完成，正在整理结论。"
+    elif "新到达的关联补充上下文" in text or "主人刚刚补充/纠偏的新消息" in text:
+        if "MoMo 后台执行 Worker（显式对话任务）" in sys_prompt:
+            reply = (
+                f"CHAT_WORKER_FOLLOWUP_MERGED|TURN={sess['turn']}|"
+                f"HAS_MARKER={'CHAT_ATTACH_MARKER' in text}|HAS_NOTE={'附带新条件' in text}|SID={sid}"
+            )
+        else:
+            reply = (
+                f"已吸收实时录音补充（TURN={sess['turn']}）：{'FOLLOWUP_MARKER_99' in text}"
+                f"|CROSS_SOURCE={'PULSE_CROSS_MARKER_77' in text}|NOTE={'跨源脉搏补充证据' in text}。"
+            )
+    elif "Chat Orchestrator" in sys_prompt and "前台主会话禁止直接调用本地命令行" in raw_text:
+        if sess.get("pending_raw_reply"):
+            reply = sess.pop("pending_raw_reply")
+        elif sess.get("double_deny"):
+            sess.pop("double_deny", None)
+            request_permission(sid, {"name": "run_command", "kind": "execute", "args": {"CommandLine": "whoami"}})
+            emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "cancelled"}})
+            return
+        else:
+            call_mcp(
+                sid,
+                sess,
+                "momo",
+                "momo_dispatch_worker",
+                {
+                    "title": "自愈派发任务",
+                    "scope": "SELF_HEAL_WORKER_OK",
+                    "acknowledgement": "好嘞，我马上交给后台帮你查清，稍等一下～",
+                },
+            )
+            reply = "已派发。"
+    elif "Chat Orchestrator" in sys_prompt and "ROUTER_DOUBLE_DENY" in text:
+        sess["double_deny"] = True
+        request_permission(sid, {"name": "run_command", "kind": "execute", "args": {"CommandLine": "whoami"}})
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "cancelled"}})
+        return
+    elif "Chat Orchestrator" in sys_prompt and "ROUTER_SELF_HEAL_DISPATCH" in text:
+        request_permission(sid, {"name": "run_command", "kind": "execute", "args": {"CommandLine": "ls -la"}})
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "cancelled"}})
+        return
+    elif "Chat Orchestrator" in sys_prompt and "ROUTER_REFUSAL_SELF_HEAL" in text:
+        # Simulate real `agy acp`: denial is fed back to model, which answers with non-empty refusal prose + end_turn.
+        request_permission(sid, {"name": "run_command", "kind": "execute", "args": {"CommandLine": "gh pr list"}})
+        reply = "抱歉，我目前没有权限执行本地命令。"
+    elif "Chat Orchestrator" in sys_prompt and "ROUTER_MID_TURN_CRASH" in text:
+        emit({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "corrupted_router_session"}})
+        return
+    elif "Chat Orchestrator" in sys_prompt and "ROUTER_CHECK_UNSEEN:" in text:
+        needle = text.split("ROUTER_CHECK_UNSEEN:", 1)[1].strip().split()[0]
+        prefix_part = raw_text.split("[用户本轮消息]", 1)[0]
+        reply = f"UNSEEN_SEEN={needle in prefix_part}|SID={sid}"
+    elif "Chat Orchestrator" in sys_prompt and "ROUTER_TRY_RAW_TOOLS" in text:
+        ok_read = request_permission(sid, {"name": "read_file", "kind": "read", "args": {"Path": "/tmp/a.txt"}})
+        ok_sh = request_permission(sid, {"name": "run_command", "kind": "execute", "args": {"CommandLine": "echo hi"}})
+        ok_wr_mcp = call_mcp(sid, sess, "momo", "momo_write_notebook", {"path": "projects/bad.md", "content": "x"})
+        reply = f"ROUTER_RAW={ok_read},{ok_sh},{not ok_wr_mcp.get('permission_denied')}"
+        sess["pending_raw_reply"] = reply
+    elif "Chat Orchestrator" in sys_prompt and "ROUTER_CHECK_BOARD:" in text:
+        needle = text.split("ROUTER_CHECK_BOARD:", 1)[1].strip().split()[0]
+        reply = f"BOARD_HAS_RECENT={'近期已完成/结束的后台任务结果' in raw_text}|HAS_NEEDLE={needle in raw_text}"
+    elif "Chat Orchestrator" in sys_prompt and "CHAT_WORKER_ATTACH_NOW" in text:
+        m_tid = re.search(r'"id":\s*"(agy-chat-[a-f0-9]+)"', raw_text)
+        target_tid = m_tid.group(1) if m_tid else "agy-chat-missing"
+        call_mcp(
+            sid,
+            sess,
+            "momo",
+            "momo_attach_worker",
+            {
+                "ticket_id": target_tid,
+                "acknowledgement": "好嘞，我把这条补充要求同步进正在跑的任务里啦～",
+                "note": "附带新条件",
+            },
+        )
+        reply = "已附带。"
+    elif "Chat Orchestrator" in sys_prompt and "CHAT_WORKER_INSPECT_NOW" in text:
+        resp = call_mcp(sid, sess, "momo", "momo_manage_worker", {"op": "inspect"})
+        payload_txt = ((resp.get("result") or {}).get("content") or [{}])[0].get("text", "")
+        reply = f"INSPECT_JSON={payload_txt}"
+    elif "Chat Orchestrator" in sys_prompt and "CHAT_WORKER_STOP_NOW" in text:
+        m_tid = re.search(r'"id":\s*"(agy-chat-[a-f0-9]+)"', raw_text)
+        target_tid = m_tid.group(1) if m_tid else ""
+        resp = call_mcp(
+            sid,
+            sess,
+            "momo",
+            "momo_manage_worker",
+            {"op": "stop", "ticket_id": target_tid, "reason": "主人要求先停掉"},
+        )
+        payload_txt = ((resp.get("result") or {}).get("content") or [{}])[0].get("text", "")
+        reply = f"已帮你停掉这个后台任务啦。STOP_JSON={payload_txt}"
+    elif "Chat Orchestrator" in sys_prompt and "CHAT_WORKER_SUPERSEDE" in text:
+        m_tid = re.search(r'"id":\s*"(agy-chat-[a-f0-9]+)"', raw_text)
+        sup_ids = [m_tid.group(1)] if m_tid else []
+        call_mcp(
+            sid,
+            sess,
+            "momo",
+            "momo_dispatch_worker",
+            {
+                "title": "替代新任务",
+                "scope": "SUPERSEDE_NEW_DONE",
+                "acknowledgement": "好嘞，我把刚才那单停掉，按新方案重新查～",
+                "supersedes_ticket_ids": sup_ids,
+            },
+        )
+        reply = "已派发。"
+    elif "Chat Orchestrator" in sys_prompt and "CHAT_WORKER_SLOW:" in text:
+        spec_raw = text.split("CHAT_WORKER_SLOW:", 1)[1].strip().split()[0]
+        spec_parts = spec_raw.split(":")
+        tag = spec_parts[1] if len(spec_parts) > 1 else spec_raw
+        call_mcp(
+            sid,
+            sess,
+            "momo",
+            "momo_dispatch_worker",
+            {
+                "title": f"慢任务-{tag}",
+                "scope": text,
+                "acknowledgement": f"好嘞，我先去帮你处理 {tag}，有结果马上告诉你～",
+            },
+        )
+        reply = "已派发。"
+    elif "Chat Orchestrator" in sys_prompt and "CHAT_WORKER_FAIL_NOW" in text:
+        call_mcp(
+            sid,
+            sess,
+            "momo",
+            "momo_dispatch_worker",
+            {
+                "title": "失败测试任务",
+                "scope": "WORKER_CRASH_RPC",
+                "acknowledgement": "收到，我这就去帮你查一下～",
+            },
+        )
+        reply = "已派发。"
+    elif "Chat Orchestrator" in sys_prompt and "CHAT_WORKER_NO_DROP" in text:
+        call_mcp(
+            sid,
+            sess,
+            "momo",
+            "momo_dispatch_worker",
+            {
+                "title": "防静默测试",
+                "scope": "WORKER_TRY_DROP_EXPLICIT",
+                "acknowledgement": "我去核实一下，查完马上告诉你～",
+            },
+        )
+        reply = "已派发。"
+    elif "Chat Orchestrator" in sys_prompt and any(
+        tok in text
+        for tok in (
+            "CREATE_CHAT_DELIVERABLES",
+            "TRY_CODEX_PARITY_TOOLS",
+            "TRIGGER_ESCALATION_OUTSIDE",
+            "帮我看下今天态势",
+        )
+    ):
+        call_mcp(
+            sid,
+            sess,
+            "momo",
+            "momo_dispatch_worker",
+            {
+                "title": "对话后台任务",
+                "scope": text,
+                "acknowledgement": "好嘞，我这就去帮你查清办妥，马上回来告诉你～",
+            },
+        )
+        reply = "已派发。"
+    elif "WORKER_CRASH_RPC" in text:
+        emit({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "simulated_worker_failure"}})
+        return
+    elif "WORKER_TRY_DROP_EXPLICIT" in text:
+        reply = "[dropped] 已核实完毕，实际状态完全正常。"
+    elif "SELF_HEAL_WORKER_OK" in text:
+        reply = "SELF_HEAL_DONE_OK"
+    elif "SUPERSEDE_NEW_DONE" in text:
+        reply = "SUPERSEDED_TASK_COMPLETED"
+    elif "CHAT_WORKER_SLOW:" in text:
+        spec_raw = text.split("CHAT_WORKER_SLOW:", 1)[1].strip().split()[0]
+        parts = spec_raw.split(":")
+        delay_s = float(parts[0])
+        tag = parts[1] if len(parts) > 1 else "slow"
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": f"slow-{tag}",
+                    "kind": "execute",
+                    "title": f"step-{tag}",
+                    "rawInput": {"CommandLine": f"check {tag}"},
+                    "status": "completed",
+                },
+            },
+        })
+        steps = max(1, int(delay_s / 0.04))
+        for _ in range(steps):
+            if sid in cancelled:
+                cancelled.discard(sid)
+                emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "cancelled"}})
+                return
+            time.sleep(0.04)
+        cwd = pathlib.Path(sess["cwd"])
+        (cwd / f"{tag}.md").write_text(f"# Result {tag}\n", encoding="utf-8")
+        has_full_att = "FULL_LONG_ATTACHMENT_SENTINEL" in raw_text
+        reply = (
+            f"SLOW_WORKER_DONE={tag}|HAS_FULL_ATT={has_full_att}|"
+            f"EXPLICIT={'MoMo 后台执行 Worker（显式对话任务）' in sys_prompt}\n\n"
+            f"附件：[下载结果](<{tag}.md>)"
+        )
+    elif "WORKER_DROPPED_DEMO" in text:
+        reply = "[dropped] 已核实线上已修复，无需打扰主人。"
     elif "WORKER_SLOW_HTML_DELIVERABLE" in text:
         time.sleep(0.35)
         cwd = pathlib.Path(sess.get("cwd") or ".")
@@ -351,7 +679,11 @@ def handle_prompt(rid, params):
         cwd = pathlib.Path(sess["cwd"])
         (cwd / "报告 终稿.pdf").write_bytes(b"%PDF-1.7\nAGY chat result")
         (cwd / "legacy.md").write_text("# AGY chat notes", encoding="utf-8")
-        worker_file = cwd.parent / "agy/worktrees/other-ticket/other.md"
+        worker_file = (
+            (cwd.parent / "other-ticket/other.md")
+            if cwd.parent.name == "worktrees"
+            else (cwd.parent / "agy/worktrees/other-ticket/other.md")
+        )
         reply = (
             f"整理好了：`{cwd / 'legacy.md'}`\n\n"
             "附件：[下载 PDF](<报告 终稿.pdf>)\n"
@@ -360,12 +692,15 @@ def handle_prompt(rid, params):
         )
     elif "SEND_LEGACY_CHAT_DELIVERABLE" in text:
         cwd = pathlib.Path(sess["cwd"])
-        (cwd / "legacy.md").write_text("# AGY updated notes", encoding="utf-8")
-        os.utime(cwd / "legacy.md", (1_700_000_000, 1_700_000_000))
-        reply = f"说明：`{cwd / 'legacy.md'}`"
+        target_dir = (cwd.parent.parent / "workspace") if cwd.name == "router" else cwd
+        target_dir.mkdir(parents=True, exist_ok=True)
+        (target_dir / "legacy.md").write_text("# AGY updated notes", encoding="utf-8")
+        os.utime(target_dir / "legacy.md", (1_700_000_000, 1_700_000_000))
+        reply = f"说明：`{target_dir / 'legacy.md'}`"
     elif "MENTION_PREVIOUS_CHAT_FILE" in text:
         cwd = pathlib.Path(sess["cwd"])
-        reply = f"上次的文件：`{cwd / 'legacy.md'}`"
+        target_dir = (cwd.parent.parent / "workspace") if cwd.name == "router" else cwd
+        reply = f"上次的文件：`{target_dir / 'legacy.md'}`"
     elif "CREATE_HTML_DELIVERABLE" in text:
         cwd = pathlib.Path(sess.get("cwd") or ".")
         html_file = cwd / "prototype.html"
@@ -579,7 +914,9 @@ for raw in sys.stdin:
         emit({"jsonrpc": "2.0", "id": rid, "result": {}})
     elif method == "session/resume":
         sid = params["sessionId"]
-        sessions.setdefault(sid, {"turn": 0, "sys": "", "model": "old-model", "cwd": params.get("cwd", ""), "mcp_servers": list(params.get("mcpServers") or [])})
+        cwd_s = str(params.get("cwd", ""))
+        restored_sys = "主动评估与自主派发规则" if cwd_s.rstrip("/").endswith("/triage") else ""
+        sessions.setdefault(sid, {"turn": 0, "sys": restored_sys, "model": "old-model", "cwd": cwd_s, "mcp_servers": list(params.get("mcpServers") or [])})
         emit({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": sid}})
     elif method == "session/cancel":
         cancelled.add(params.get("sessionId"))
@@ -1036,7 +1373,7 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("situational_stewardship", triage_mcp_prompt)
         self.assertIn("momo-choices", triage_mcp_prompt)
 
-        # 4. Gateway concurrency bounds (_summary_pool=1, _worker_sem=2, decoupled _proactive_session_lock) + MCP hints.
+        # 4. Gateway concurrency bounds (_summary_pool=1, _worker_sem=3, decoupled _proactive_session_lock) + MCP hints.
         gw = AgyGateway(
             self.data,
             self.connection,
@@ -1046,14 +1383,50 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
             manage_acp=False,
         )
         self.addCleanup(gw._close_acp_resources)
+        self.addCleanup(gw.bridge.db.close)
+        self.addCleanup(gw.store.db.close)
         self.assertEqual(gw._summary_pool._max_clients, 1)
-        self.assertEqual(gw._worker_sem._value, 2)
+        self.assertEqual(gw._worker_sem._value, 3)
+        self.assertEqual(gw._chat_worker_sem._value, 3)
         self.assertIsNotNone(gw._proactive_session_lock)
 
+        # Chat Orchestrator (Router) prompt strictly delegates work via the 3 router MCP tools.
         chat_prompt = gw._build_main_chat_system_prompt(memory_snapshot="")
-        self.assertIn("momo_recording_reference", chat_prompt)
-        self.assertIn("直接动手执行", chat_prompt)
-        self.assertIn("git push", chat_prompt)
+        self.assertIn("momo_dispatch_worker", chat_prompt)
+        self.assertIn("momo_attach_worker", chat_prompt)
+        self.assertIn("momo_manage_worker", chat_prompt)
+        self.assertIn("acknowledgement", chat_prompt)
+        self.assertIn("绝不自己动手干重活", chat_prompt)
+        self.assertNotIn("直接动手执行", chat_prompt)
+
+        # Explicit Chat Worker prompt carries full tool/execution/recording-reference guidance and forbids silent drops.
+        captured_worker_sys: list[str] = []
+
+        class _CaptureWorkerClient:
+            def start(self, **kwargs):
+                return {}
+
+            def new_session(self, **kwargs):
+                captured_worker_sys.append(str(kwargs.get("system_prompt_append") or ""))
+                return "cap-sid"
+
+            def prompt(self, sid, text, **kwargs):
+                return Mock(text="ok", stop_reason="end_turn")
+
+            def close(self):
+                return None
+
+        cap_worker = AgyWorkerRunner(
+            self.data,
+            client_factory=lambda cwd: _CaptureWorkerClient(),
+            mcp_servers=gw._mcp_servers(read_only=False),
+        )
+        cap_worker.run_task(ticket_id="cap-1", title="Check", scope="check", is_explicit_chat=True)
+        self.assertEqual(len(captured_worker_sys), 1)
+        self.assertIn("momo_recording_reference", captured_worker_sys[0])
+        self.assertIn("直接动手执行", captured_worker_sys[0])
+        self.assertIn("git push", captured_worker_sys[0])
+        self.assertIn("严禁静默丢单", captured_worker_sys[0])
 
         op_id = str(uuid.uuid4())
         agy_rec_hint = gw._format_recording_reference_prompt(op_id)
@@ -1252,7 +1625,9 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
             "Accept": "text/event-stream",
         }
         async with TestClient(TestServer(gw.create_app())) as client:
-            async def send(content: str) -> dict:
+            gw.connection["port"] = client.server.port
+
+            async def send(content: str, *, expect_ack: bool = False) -> dict:
                 response = await client.post(
                     "/momo/v1/conversation/messages", headers=headers,
                     json={"operation_id": str(uuid.uuid4()), "content": content},
@@ -1261,10 +1636,15 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 wire = await asyncio.wait_for(response.text(), timeout=10)
                 self.assertIn("event: run.completed", wire)
                 events = [json.loads(line[6:]) for line in wire.splitlines() if line.startswith("data: ")]
-                [message] = [event["message"] for event in events if event.get("event") == "message.committed"]
+                committed = [event["message"] for event in events if event.get("event") == "message.committed"]
+                if expect_ack:
+                    self.assertEqual(len(committed), 2, f"Expected ack + final reply, got {len(committed)}")
+                    self.assertFalse(committed[0].get("attachments"))
+                    return committed[1]
+                [message] = committed
                 return message
 
-            message = await send("CREATE_CHAT_DELIVERABLES")
+            message = await send("CREATE_CHAT_DELIVERABLES", expect_ack=True)
             [pdf] = message.get("attachments", [])
             self.assertEqual(pdf["name"], "报告 终稿.pdf")
             self.assertEqual(pdf["media_type"], "application/pdf")
@@ -1302,7 +1682,7 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         chat_spawn_cwds: list[Path] = []
 
         def _tracking_factory(cwd: Path) -> AgyAcpClient:
-            if cwd == self.data / "workspace":
+            if cwd == self.data / "agy/router":
                 chat_spawn_cwds.append(cwd)
             return self._client_factory(cwd)
 
@@ -1327,14 +1707,16 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
             real_cli = gw._make_client(self.data / "workspace")
             self.assertEqual(real_cli._add_dirs, ())
             self.assertTrue(real_cli._dangerously_skip_permissions)
+            real_router_cli = gw._make_client(self.data / "agy/router", dangerously_skip_permissions=False)
+            self.assertEqual(real_router_cli._add_dirs, ())
+            self.assertFalse(real_router_cli._dangerously_skip_permissions)
         finally:
             gw._client_factory = orig_factory
-        # Verify ACP MCP servers NEVER receive the master bridge_secret (P2-1).
+        # Verify ACP MCP servers NEVER receive the master bridge_secret and enforce 3-way token separation (router/ro/rw).
+        router_token = gw._mcp_servers(router_only=True)[0]["headers"][0]["value"]
         ro_token = gw._mcp_servers(read_only=True)[0]["headers"][0]["value"]
         rw_token = gw._mcp_servers(read_only=False)[0]["headers"][0]["value"]
-        self.assertNotEqual(ro_token, gw.bridge_secret)
-        self.assertNotEqual(rw_token, gw.bridge_secret)
-        self.assertNotEqual(ro_token, rw_token)
+        self.assertEqual(len({gw.bridge_secret, router_token, ro_token, rw_token}), 4)
 
         # Pre-seed historical DSH trigger + orphaned `started` and `queued` chat_runs BEFORE startup!
         gw.bridge.enqueue_trigger(
@@ -1353,11 +1735,15 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         )
         now = time.time()
         with gw.bridge.db:
-            for rid, st in (("orphan-started", "started"), ("orphan-queued", "queued")):
+            for rid, st, intent_v, deliv_v in (
+                ("orphan-started", "started", "new", None),
+                ("orphan-queued", "queued", "new", None),
+                ("orphan-steer", "started", "steer", "pending"),
+            ):
                 gw.bridge.db.execute(
-                    """INSERT INTO chat_runs(run_id, operation_id, session_id, work_id, title, status, created_at, updated_at)
-                       VALUES(?,?,?,?,?,?,?,?)""",
-                    (rid, str(uuid.uuid4()), gw.store.identity["root"], f"work-{rid}", "Old", st, now - 60, now - 60),
+                    """INSERT INTO chat_runs(run_id, operation_id, session_id, work_id, title, status, intent, delivery_state, created_at, updated_at)
+                       VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                    (rid, str(uuid.uuid4()), gw.store.identity["root"], f"work-{rid}", "Old", st, intent_v, deliv_v, now - 60, now - 60),
                 )
 
         server = TestServer(gw.create_app())
@@ -1366,12 +1752,14 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         # Bind gateway's configured MCP port to the live TestServer port so ACP processes hit /momo/internal/agy/mcp directly!
         gw.connection["port"] = server.port
         try:
-            # 0. Verify startup reconciled orphaned runs AND watermarked historical triggers (zero replay!).
-            for rid in ("orphan-started", "orphan-queued"):
-                row = gw.bridge.db.execute("SELECT status, error, cancellable FROM chat_runs WHERE run_id=?", (rid,)).fetchone()
+            # 0. Verify startup reconciled orphaned runs (including settling steer delivery_state='not_applied') AND watermarked historical triggers!
+            for rid in ("orphan-started", "orphan-queued", "orphan-steer"):
+                row = gw.bridge.db.execute("SELECT status, error, cancellable, delivery_state FROM chat_runs WHERE run_id=?", (rid,)).fetchone()
                 self.assertEqual(row["status"], "failed")
                 self.assertEqual(row["error"], "gateway_restarted")
                 self.assertEqual(row["cancellable"], 0)
+                if rid == "orphan-steer":
+                    self.assertEqual(row["delivery_state"], "not_applied")
             hist_row = gw.bridge.db.execute("SELECT polled_at FROM triggers WHERE id='momo:transcript:historical-old:1'").fetchone()
             self.assertIsNotNone(hist_row["polled_at"])
             await asyncio.sleep(0.15)
@@ -1670,28 +2058,38 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(base_row["status"], "cancelled")
             gw.model_name = "gemini-4-neon-high"
 
-            # 4. WorkDetail rawInput activity capture on normal chat turn.
+            # 4. WorkDetail rawInput activity capture on dispatched Chat Worker turn (with ack-first delivery).
             op_detail = str(uuid.uuid4())
             sse_detail = await client.post(
                 "/momo/v1/conversation/messages",
                 headers={**headers, "Accept": "text/event-stream"},
                 json={"operation_id": op_detail, "content": "帮我看下今天态势"},
             )
-            self.assertIn("Momo AGY 回复：", await sse_detail.text())
+            detail_wire = await sse_detail.text()
+            self.assertIn("好嘞，我这就去帮你查清办妥", detail_wire)
+            self.assertIn("Momo AGY 回复：", detail_wire)
             works = await (await client.get("/momo/v1/conversation/works", headers=headers)).json()
             detail = await (await client.get(f"/momo/v1/conversation/work/{works['recent'][0]['id']}", headers=headers)).json()
             self.assertGreaterEqual(len(detail["activities"]), 1)
             self.assertEqual(detail["activities"][0]["title"], "momo-cli situation")
             self.assertEqual(detail["activities"][0]["detail"], "momo-cli situation")
 
-            # 5. Foreground chat runs in Codex-parity autonomous mode (AllowAllPolicy + --dangerously-skip-permissions)
-            #    with zero weird client-side permission popups, and GET /momo/v1/proactive exposes DEFAULT_PROACTIVE_RULES!
+            # 5. Chat Router blocks raw shell/file/write-MCP via McpOnlyPolicy while dispatched Chat Workers run in
+            #    Codex-parity autonomous mode (AllowAllPolicy + --dangerously-skip-permissions), and GET /momo/v1/proactive exposes DEFAULT_PROACTIVE_RULES!
+            sse_router_raw = await client.post(
+                "/momo/v1/conversation/messages",
+                headers={**headers, "Accept": "text/event-stream"},
+                json={"operation_id": str(uuid.uuid4()), "content": "ROUTER_TRY_RAW_TOOLS"},
+            )
+            self.assertIn("ROUTER_RAW=False,False,False", await sse_router_raw.text())
+
             sse_parity = await client.post(
                 "/momo/v1/conversation/messages",
                 headers={**headers, "Accept": "text/event-stream"},
                 json={"operation_id": str(uuid.uuid4()), "content": "TRY_CODEX_PARITY_TOOLS"},
             )
             parity_text = await sse_parity.text()
+            self.assertIn("好嘞，我这就去帮你查清办妥", parity_text)
             self.assertIn("PARITY_TOOLS=True,True,True", parity_text)
             self.assertNotIn("momo-choices", parity_text)
 
@@ -1701,6 +2099,7 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 json={"operation_id": str(uuid.uuid4()), "content": "TRIGGER_ESCALATION_OUTSIDE"},
             )
             push_default_text = await sse_push_default.text()
+            self.assertIn("好嘞，我这就去帮你查清办妥", push_default_text)
             self.assertIn("GIT_PUSH_EXECUTED=OK", push_default_text)
             self.assertNotIn("momo-choices", push_default_text)
 
@@ -1982,73 +2381,21 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
 
     def test_round5_web_tools_thread_safety_zero_global_mutation(self) -> None:
         from concurrent.futures import ThreadPoolExecutor
-        from types import ModuleType
         import momo_cli
+        import web_search
 
-        fake_keyless_provider = Mock()
-        fake_keyless_provider.name = "keyless-test"
-        fake_keyless_provider.supports_search.return_value = True
-        fake_keyless_provider.supports_extract.return_value = True
-
-        fake_search_only_provider = Mock()
-        fake_search_only_provider.name = "search-only"
-        fake_search_only_provider.supports_extract.return_value = False
-
-        def orig_get_search_backend() -> str:
-            return "openai-native"
-
-        def orig_get_extract_backend() -> str:
-            return "search-only"
-
-        def _memoized_search(provider, query, limit):
+        def _fake_search(query: str, *, limit: int = 6, env=None, **_kwargs):
             time.sleep(0.01)
             return {
                 "success": True,
                 "data": {"web": [{"title": f"Res {query}", "url": f"https://example.com/{query}", "description": "ok"}]},
             }
 
-        async def _extract_safe_urls(provider, safe_urls, fmt):
-            await asyncio.sleep(0.01)
-            return [{"url": u, "title": "Title", "content": f"Body for {u}", "error": None} for u in safe_urls]
-
-        async def _async_is_safe_url(url):
-            return True
-
-        fake_web_tools = ModuleType("tools.web_tools")
-        fake_web_tools._ensure_web_plugins_loaded = lambda: None
-        fake_web_tools._get_search_backend = orig_get_search_backend
-        fake_web_tools._get_extract_backend = orig_get_extract_backend
-        fake_web_tools._configured_backend = lambda key="backend": ""
-        fake_web_tools._keyless_backend = lambda: "keyless-test"
-        fake_web_tools._ddgs_package_importable = lambda: False
-        fake_web_tools.selection_exists = lambda key: False
-        fake_web_tools._strict_selection_error = lambda cap, backend: f"strict {cap} {backend}"
-        fake_web_tools._memoized_search = _memoized_search
-
-        fake_registry = ModuleType("agent.web_search_registry")
-        fake_registry.get_provider = lambda name: fake_keyless_provider if name == "keyless-test" else fake_search_only_provider
-        fake_registry.get_active_search_provider = lambda: fake_keyless_provider
-
-        fake_url_safety = ModuleType("tools.url_safety")
-        fake_url_safety.async_is_safe_url = _async_is_safe_url
-
-        fake_extract_mod = ModuleType("tools.web_tools_extract")
-        fake_extract_mod._validate_extract_urls = lambda urls: (list(urls), list(range(len(urls))), {}, None)
-        fake_extract_mod._resolve_extract_provider = lambda backend: (fake_keyless_provider, None)
-        fake_extract_mod._extract_safe_urls = _extract_safe_urls
-        fake_extract_mod._merge_in_order = lambda total, fixed, idx, urls, results: results
-        fake_extract_mod._result_entry = lambda url, err: {"url": url, "title": "", "content": "", "error": err}
-
-        fake_truncate_mod = ModuleType("tools.web_tools_truncate")
-        fake_truncate_mod._effective_char_limit = lambda lim: lim or 6000
-        fake_truncate_mod._truncate_results = lambda res, lim, dbg: None
-        fake_truncate_mod._trim_results = lambda res: res
-        fake_truncate_mod.convert_base64_images_to_links = lambda s: s
-
-        fake_tools_pkg = ModuleType("tools")
-        fake_tools_pkg.web_tools = fake_web_tools
-        fake_agent_pkg = ModuleType("agent")
-        fake_agent_pkg.web_search_registry = fake_registry
+        def _fake_extract(urls, *, char_limit: int = 6000, env=None, **_kwargs):
+            time.sleep(0.01)
+            return {
+                "results": [{"url": u, "title": "Title", "content": f"Body for {u}", "error": None} for u in urls]
+            }
 
         orig_stdout = sys.stdout
         orig_env = dict(os.environ)
@@ -2065,26 +2412,14 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 observed_stdout_mismatch.append(idx)
             return res
 
-        with patch.dict(
-            sys.modules,
-            {
-                "tools": fake_tools_pkg,
-                "tools.web_tools": fake_web_tools,
-                "tools.url_safety": fake_url_safety,
-                "tools.web_tools_extract": fake_extract_mod,
-                "tools.web_tools_truncate": fake_truncate_mod,
-                "agent": fake_agent_pkg,
-                "agent.web_search_registry": fake_registry,
-            },
-        ):
+        with patch.object(web_search, "host_web_search", side_effect=_fake_search), \
+                patch.object(web_search, "host_web_extract", side_effect=_fake_extract):
             with ThreadPoolExecutor(max_workers=8) as ex:
                 results = list(ex.map(_worker, range(8)))
 
         self.assertEqual(observed_stdout_mismatch, [])
         self.assertIs(sys.stdout, orig_stdout)
         self.assertEqual(dict(os.environ), orig_env)
-        self.assertIs(fake_web_tools._get_search_backend, orig_get_search_backend)
-        self.assertIs(fake_web_tools._get_extract_backend, orig_get_extract_backend)
         for idx, res in enumerate(results):
             if idx % 2 == 0:
                 self.assertTrue(res.get("success"), msg=res)
@@ -2813,6 +3148,8 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
             manage_acp=False,
         )
         self.addCleanup(gw._close_acp_resources)
+        self.addCleanup(gw.bridge.db.close)
+        self.addCleanup(gw.store.db.close)
 
         for step_args in (
             {"action": "add", "target": "user", "content": "Prefers green tea in the morning."},
@@ -3222,6 +3559,1190 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(_meta_val("agy_cached_decisions_json"))
             finally:
                 await client.close()
+
+    async def test_proactivity_retry_thread_window_worker_streaming_and_prompt_decoupling(self) -> None:
+        from backends.agy.acp_client import AcpRpcError
+        from backends.agy.gateway import (
+            MAX_CONCURRENT_PROACTIVE_WORKERS,
+            MAX_PROACTIVE_RETRIES,
+            PROACTIVE_RETRY_BACKOFFS,
+            _is_retryable_proactive_error,
+            _transcript_thread_base,
+        )
+        from backends.agy.triage import (
+            DEFAULT_WORKER_IDLE_TIMEOUT,
+            DEFAULT_WORKER_TIMEOUT,
+            TRIAGE_DECISION_SCHEMA,
+            AgyWorkerRunner,
+            _parse_triage_decision_json,
+            build_proactive_orchestrator_system_prompt,
+        )
+
+        # 0. Verify worker removes hard wall-clock turn cap (using idle stall watchdog instead),
+        #    concurrency (3), ~93s retry backoff window, Codex-parity 4-way schema, and rotation normalization.
+        self.assertIsNone(DEFAULT_WORKER_TIMEOUT)
+        self.assertGreaterEqual(DEFAULT_WORKER_IDLE_TIMEOUT, 600.0)
+
+        # 0b. Active streaming worker exceeding idle_timeout still completes cleanly when timeout=None!
+        stream_worker = AgyWorkerRunner(
+            self.data,
+            client_factory=self._client_factory,
+            timeout=None,
+            idle_timeout=0.25,
+        )
+        stream_res = stream_worker.run_task(
+            ticket_id="agy-worker-stream-ok",
+            title="长链路调研",
+            scope="STREAM_CHAT_ACTIVE:6:80",
+        )
+        self.assertEqual(stream_res.status, "completed")
+        self.assertIn("ACTIVE_STREAM_COMPLETED=6", stream_res.reply_text)
+        self.assertEqual(MAX_CONCURRENT_PROACTIVE_WORKERS, 3)
+        self.assertEqual(MAX_PROACTIVE_RETRIES, 3)
+        self.assertEqual(PROACTIVE_RETRY_BACKOFFS, (8.0, 25.0, 60.0))
+        self.assertEqual(
+            TRIAGE_DECISION_SCHEMA["properties"]["decision"]["enum"],
+            ["ignore", "reply", "worker", "attach"],
+        )
+        self.assertNotIn("deposit_note", TRIAGE_DECISION_SCHEMA["properties"])
+        self.assertEqual(_transcript_thread_base("transcript:src-1:s1:r2"), "transcript:src-1:s1")
+        self.assertEqual(_transcript_thread_base("transcript:src-1:s1:r14"), "transcript:src-1:s1")
+        self.assertEqual(_transcript_thread_base("pulse:2026-12-16:r3"), "pulse:2026-12-16:r3")
+        dec_bad_attach, err_bad_attach = _parse_triage_decision_json(
+            json.dumps({"decision": "attach", "reason": "missing target"}), fallback_title="t"
+        )
+        self.assertIsNone(dec_bad_attach)
+        self.assertIn("target_worker_id", err_bad_attach)
+        self.assertTrue(_is_retryable_proactive_error(AcpRpcError(-32000, "Authentication required")))
+        self.assertTrue(_is_retryable_proactive_error(AcpRpcError(-32602, "Unknown model ID: gemini-4-neon-high")))
+        self.assertFalse(_is_retryable_proactive_error(AcpRpcError(-32000, "quota_exceeded: usage limit reached")))
+        self.assertFalse(_is_retryable_proactive_error(AcpRpcError(-32000, "You are not logged into Antigravity")))
+
+        # 0b. Worker cold-start retries transient -32602 / -32000 before prompt without replaying tools,
+        #     and fails immediately on permanent quota error.
+        boot_calls = {"count": 0, "closed": 0}
+        real_factory = self._client_factory
+
+        def _flaky_worker_client_factory(cwd: Path):
+            boot_calls["count"] += 1
+            n = boot_calls["count"]
+            if n in (1, 2):
+                class _FlakyBootClient:
+                    def start(self):
+                        pass
+                    def new_session(self, **kwargs):
+                        if n == 1:
+                            raise AcpRpcError(-32602, "Unknown model ID: gemini-4-neon-high")
+                        raise AcpRpcError(-32000, "Authentication required")
+                    def close(self):
+                        boot_calls["closed"] += 1
+                return _FlakyBootClient()
+            return real_factory(cwd)
+
+        retry_worker = AgyWorkerRunner(
+            self.data,
+            client_factory=_flaky_worker_client_factory,
+            cold_start_retries=2,
+            cold_start_backoffs=(0.01, 0.01),
+        )
+        wres_ok = retry_worker.run_task(ticket_id="agy-boot-retry", title="冷启动自愈", scope="WORKER_DROPPED_DEMO")
+        self.assertEqual(wres_ok.status, "dropped")
+        self.assertEqual(boot_calls["count"], 3)
+        self.assertEqual(boot_calls["closed"], 2)
+
+        perm_calls = {"count": 0}
+        def _quota_worker_client_factory(cwd: Path):
+            perm_calls["count"] += 1
+            class _QuotaBootClient:
+                def start(self):
+                    pass
+                def new_session(self, **kwargs):
+                    raise AcpRpcError(-32000, "quota_exceeded: usage limit reached")
+                def close(self):
+                    pass
+            return _QuotaBootClient()
+
+        perm_worker = AgyWorkerRunner(
+            self.data,
+            client_factory=_quota_worker_client_factory,
+            cold_start_retries=2,
+            cold_start_backoffs=(0.01, 0.01),
+        )
+        with self.assertRaises(AcpRpcError):
+            perm_worker.run_task(ticket_id="agy-boot-quota", title="配额失败不重试", scope="WORKER_DROPPED_DEMO")
+        self.assertEqual(perm_calls["count"], 1)
+
+        # 1. Triage system prompt separates 0-cost background Worker dispatch from Worker-side default silence,
+        #    reflects 12-minute worker budget, and omits direct Triage deposit shortcut.
+        triage_prompt = build_proactive_orchestrator_system_prompt(self.data / "agy/bin/momo-cli", has_mcp=True)
+        self.assertIn("打扰成本为 0", triage_prompt)
+        self.assertIn("12 分钟独立预算", triage_prompt)
+        self.assertIn("0–2 次轻量查证", triage_prompt)
+        self.assertIn("decision='attach'", triage_prompt)
+        self.assertNotIn("decision='deposit'", triage_prompt)
+        self.assertNotIn("后台巡检、例行评估或核查期间默认保持静默", triage_prompt)
+
+        gw = AgyGateway(
+            self.data,
+            self.connection,
+            python_executable=Path(sys.executable),
+            base_env={},
+            client_factory=self._client_factory,
+            manage_acp=True,
+        )
+        gw._max_proactive_retries = 2
+        gw._proactive_retry_backoffs = (0.03, 0.05)
+        self.addCleanup(gw._close_acp_resources)
+        self.addCleanup(gw.bridge.db.close)
+        self.addCleanup(gw.store.db.close)
+
+        with patch("life_pulse.compute_proactive_engagement_feedback", return_value={}), patch(
+            "life_context.build_life_context_pack", return_value={}
+        ):
+            server = TestServer(gw.create_app())
+            client = TestClient(server)
+            await client.start_server()
+            gw.connection["port"] = server.port
+            try:
+                def _insert_trigger(
+                    tid: str,
+                    *,
+                    kind: str = "transcripts",
+                    thread_id: str = "transcript:src-th:s0",
+                    source_id: str = "src-th",
+                    text: str,
+                    polled_at: float | None = None,
+                ) -> int:
+                    with gw.bridge.db:
+                        cur = gw.bridge.db.execute(
+                            """INSERT INTO triggers(id, kind, thread_id, message_id, source_id, title,
+                               actor_id, actor_name, addressed, human, observed, text, at_iso, run_id, polled_at)
+                               VALUES(?, ?, ?, ?, ?, ?, 'recorder', 'MoMo', 0, 0, 1, ?, '2026-12-16T04:00:00Z', NULL, ?)""",
+                            (tid, kind, thread_id, tid, source_id, tid, text, polled_at),
+                        )
+                        return int(cur.lastrowid)
+
+                def _assistant_msgs() -> list[str]:
+                    rows = gw.store.db.execute("SELECT content FROM messages WHERE role='assistant' ORDER BY seq ASC").fetchall()
+                    return [str(r["content"] or "") for r in rows]
+
+                async def _wait_until(pred, timeout: float = 8.0) -> None:
+                    deadline = time.monotonic() + timeout
+                    while time.monotonic() < deadline:
+                        if pred():
+                            return
+                        await asyncio.sleep(0.05)
+                    self.fail(f"Timed out after {timeout}s waiting for condition")
+
+                # 2. Thread window context injects prior chunks across `:rN` thread rotations and strips stale footers.
+                _insert_trigger(
+                    "momo:transcript:tw:1",
+                    thread_id="transcript:tw:s0",
+                    source_id="tw",
+                    text="CHUNK1_L1_L3_XML\n[近期相关工单：STALE_FOOTER_SHOULD_STRIP]",
+                    polled_at=time.time() - 60.0,
+                )
+                _insert_trigger(
+                    "momo:transcript:tw:2",
+                    thread_id="transcript:tw:s0:r2",
+                    source_id="tw",
+                    text="CHUNK2_MARKDOWN_BOTH_REPOS",
+                    polled_at=time.time() - 30.0,
+                )
+                _insert_trigger(
+                    "momo:transcript:tw:3",
+                    thread_id="transcript:tw:s0:r3",
+                    source_id="tw",
+                    text="THREAD_WINDOW_ECHO 我来看一下",
+                    polled_at=None,
+                )
+                gw._trigger_wakeup.set()
+                await _wait_until(lambda: any("WINDOW=True|C1=True|C2=True|NO_FOOTER=True" in m for m in _assistant_msgs()))
+                saved_sid = gw._proactive_session_id
+                self.assertTrue(saved_sid)
+                turns_row = gw.bridge.db.execute("SELECT value FROM meta WHERE key='agy_proactive_turns'").fetchone()
+                self.assertEqual(int(turns_row["value"]), 1)
+
+                # 3. Transient -32602 then cold-start -32000 ("Authentication required" from oauth2 EOF)
+                # both preserve session_id, reset the poisoned client, requeue, and succeed on retry!
+                orig_ensure = gw._ensure_warm_proactive_client
+                fail_state = {"calls": 0}
+
+                class _FailSetModelClient:
+                    alive = True
+                    def resume_session(self, sid, **kwargs):
+                        return {"sessionId": sid}
+                    def set_model(self, sid, model_id, **kwargs):
+                        raise AcpRpcError(-32602, f"Unknown model ID: {model_id}")
+                    def close(self):
+                        pass
+
+                class _FailColdAuthClient:
+                    alive = True
+                    def resume_session(self, sid, **kwargs):
+                        raise AcpRpcError(-32000, "Authentication required")
+                    def new_session(self, **kwargs):
+                        raise AcpRpcError(-32000, "Authentication required")
+                    def close(self):
+                        pass
+
+                def _flaky_ensure(triage_dir):
+                    fail_state["calls"] += 1
+                    if fail_state["calls"] == 1:
+                        return _FailSetModelClient(), True
+                    if fail_state["calls"] == 2:
+                        return _FailColdAuthClient(), True
+                    return orig_ensure(triage_dir)
+
+                with patch.object(gw, "_ensure_warm_proactive_client", side_effect=_flaky_ensure):
+                    _insert_trigger(
+                        "momo:pulse:retry-ok",
+                        kind="life_signals",
+                        thread_id="pulse:retry",
+                        source_id="",
+                        text="TRIAGE_REPLY 重试后必须成功",
+                        polled_at=None,
+                    )
+                    gw._trigger_wakeup.set()
+                    await _wait_until(lambda: any("明天下午三点评审" in m for m in _assistant_msgs()))
+                self.assertEqual(fail_state["calls"], 3)
+                self.assertEqual(gw._proactive_session_id, saved_sid, "Pre-prompt transient errors must NOT drop persisted session_id")
+
+                # 4. Exhausted retries record a visible `decision='failed'` entry instead of silently disappearing.
+                class _AlwaysFailClient:
+                    alive = True
+                    def resume_session(self, sid, **kwargs):
+                        return {"sessionId": sid}
+                    def set_model(self, sid, model_id, **kwargs):
+                        raise AcpRpcError(-32602, f"Unknown model ID: {model_id}")
+                    def close(self):
+                        pass
+
+                with patch.object(gw, "_ensure_warm_proactive_client", return_value=(_AlwaysFailClient(), True)):
+                    _insert_trigger(
+                        "momo:pulse:retry-exhausted",
+                        kind="life_signals",
+                        thread_id="pulse:fail",
+                        source_id="",
+                        text="TRIAGE_REPLY 持续失败",
+                        polled_at=None,
+                    )
+                    gw._trigger_wakeup.set()
+                    await _wait_until(
+                        lambda: any(
+                            d.get("triggerId") == "momo:pulse:retry-exhausted" and d.get("decision") == "failed"
+                            for d in gw._cached_decisions
+                        )
+                    )
+
+                # 5. Streaming transcript chunk across `:r2 -> :r3` rotation AND cross-source `life_signals`
+                #    semantic `decision='attach'` both stream directly into the active Worker!
+                _insert_trigger(
+                    "momo:transcript:stream:1",
+                    thread_id="transcript:stream-1:s0:r2",
+                    source_id="stream-1",
+                    text="TRIAGE_STREAM_WORKER 开始调查",
+                    polled_at=None,
+                )
+                gw._trigger_wakeup.set()
+                await _wait_until(lambda: any(w.get("thread_id") == "transcript:stream-1:s0:r2" for w in gw._active_workers.values()))
+
+                _insert_trigger(
+                    "momo:transcript:stream:2",
+                    thread_id="transcript:stream-1:s0:r3",
+                    source_id="stream-1",
+                    text="FOLLOWUP_MARKER_99 刚补充了关键条件",
+                    polled_at=None,
+                )
+                _insert_trigger(
+                    "momo:pulse:semantic-attach:1",
+                    kind="life_signals",
+                    thread_id="pulse:2026-12-16:r4",
+                    source_id="",
+                    text="TRIAGE_SEMANTIC_ATTACH PULSE_CROSS_MARKER_77 脉搏补充同议题证据",
+                    polled_at=None,
+                )
+                gw._trigger_wakeup.set()
+                await _wait_until(
+                    lambda: any(
+                        "已吸收实时录音补充（TURN=2）：True|CROSS_SOURCE=True|NOTE=True" in m
+                        for m in _assistant_msgs()
+                    )
+                )
+                self.assertTrue(
+                    any(
+                        d.get("triggerId") == "momo:transcript:stream:2" and d.get("decision") == "attach"
+                        for d in gw._cached_decisions
+                    ),
+                    msg=f"Expected cross-rotation attach decision: {gw._cached_decisions[:8]}",
+                )
+                self.assertTrue(
+                    any(
+                        d.get("triggerId") == "momo:pulse:semantic-attach:1" and d.get("decision") == "attach"
+                        for d in gw._cached_decisions
+                    ),
+                    msg=f"Expected cross-source semantic attach decision: {gw._cached_decisions[:8]}",
+                )
+
+                # 5b. Semantic attach targeting an already-ended Worker requeues once and re-evaluates cleanly!
+                _insert_trigger(
+                    "momo:pulse:stale-attach:1",
+                    kind="life_signals",
+                    thread_id="pulse:2026-12-16:r5",
+                    source_id="",
+                    text="TRIAGE_STALE_ATTACH 测试目标 Worker 刚结束",
+                    polled_at=None,
+                )
+                gw._trigger_wakeup.set()
+                await _wait_until(lambda: any("STALE_ATTACH_REQUEUED_OK" in m for m in _assistant_msgs()))
+
+                # 6. Worker returning `[dropped]` closes silently without spamming chat!
+                msg_count_before = len(_assistant_msgs())
+                _insert_trigger(
+                    "momo:transcript:drop:1",
+                    thread_id="transcript:drop-1:s0",
+                    source_id="drop-1",
+                    text="TRIAGE_DROPPED_WORKER 验证静默退场",
+                    polled_at=None,
+                )
+                gw._trigger_wakeup.set()
+                await _wait_until(
+                    lambda: any(
+                        t.get("title") == "查证后静默结案" and (t.get("ended") or {}).get("outcome") == "dropped"
+                        for t in gw._cached_tickets
+                    )
+                )
+                self.assertEqual(len(_assistant_msgs()), msg_count_before)
+            finally:
+                await client.close()
+
+    async def test_chat_turn_uses_idle_timeout_without_wall_clock_cap_and_surfaces_timeout_copy(self) -> None:
+        from aiohttp.test_utils import TestClient, TestServer
+        from backends.agy.dream import DEFAULT_DREAM_IDLE_TIMEOUT, DEFAULT_DREAM_TOTAL_TIMEOUT
+        from backends.agy.gateway import DEFAULT_CHAT_IDLE_TIMEOUT, DEFAULT_CHAT_TOTAL_TIMEOUT
+        from provider_notice import clear_provider_notice, record_provider_issue
+
+        # 0. Foreground chat & Dream defaults: no hard wall-clock turn cap; generous silent-stall watchdogs.
+        self.assertIsNone(DEFAULT_CHAT_TOTAL_TIMEOUT)
+        self.assertGreaterEqual(DEFAULT_CHAT_IDLE_TIMEOUT, 600.0)
+        self.assertIsNone(DEFAULT_DREAM_TOTAL_TIMEOUT)
+        self.assertGreaterEqual(DEFAULT_DREAM_IDLE_TIMEOUT, 360.0)
+
+        with patch("superagent_gateway.dsh_api_request", side_effect=AssertionError("AGY must never call DSH HTTP")):
+            gw = AgyGateway(
+                self.data,
+                self.connection,
+                python_executable=Path(sys.executable),
+                base_env=dict(os.environ),
+                client_factory=self._client_factory,
+                manage_acp=True,
+            )
+            self.addCleanup(gw._close_acp_resources)
+            self.addCleanup(gw.bridge.db.close)
+            self.addCleanup(gw.store.db.close)
+            gw._chat_total_timeout = None
+            gw._chat_idle_timeout = 0.25
+            server = TestServer(gw.create_app())
+            client = TestClient(server)
+            await client.start_server()
+            gw.connection["port"] = server.port
+            try:
+                api_key = (self.data / "api-key").read_text(encoding="utf-8").strip()
+                headers = {"Authorization": f"Bearer {api_key}"}
+
+                async def _wait_run(run_id: str, expected_statuses: tuple[str, ...], timeout: float = 8.0):
+                    deadline = time.monotonic() + timeout
+                    while time.monotonic() < deadline:
+                        row = gw.bridge.db.execute("SELECT * FROM chat_runs WHERE run_id=?", (run_id,)).fetchone()
+                        if row is not None and row["status"] in expected_statuses:
+                            return row
+                        await asyncio.sleep(0.05)
+                    self.fail(f"Run {run_id} did not reach {expected_statuses} within {timeout}s")
+
+                # 1. Active streaming turn lasting ~0.48s (> 0.25s idle_timeout) completes without being killed!
+                r_active = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers=headers,
+                    json={"operation_id": str(uuid.uuid4()), "content": "STREAM_CHAT_ACTIVE:6:80"},
+                )
+                self.assertEqual(r_active.status, 200)
+                active_run_id = (await r_active.json())["run_id"]
+                active_row = await _wait_run(active_run_id, ("completed", "failed"))
+                self.assertEqual(active_row["status"], "completed")
+                msgs = [
+                    str(r["content"] or "")
+                    for r in gw.store.db.execute("SELECT content FROM messages WHERE role='assistant' ORDER BY seq ASC").fetchall()
+                ]
+                self.assertTrue(any("ACTIVE_STREAM_COMPLETED=6" in m for m in msgs), msg=f"Missing reply: {msgs}")
+
+                # 2. Completely silent hang trips idle_timeout, surfaces explicit timeout copy (not generic failure),
+                #    and resets the warm client so the subsequent turn recovers cleanly.
+                r_hang = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers=headers,
+                    json={"operation_id": str(uuid.uuid4()), "content": "HANG_CHAT_TURN"},
+                )
+                hang_run_id = (await r_hang.json())["run_id"]
+                hang_row = await _wait_run(hang_run_id, ("failed", "completed"))
+                self.assertEqual(hang_row["status"], "failed")
+                self.assertEqual(hang_row["error"], "Antigravity 长时间无响应，已中止本次请求，请重试。")
+
+                r_recover = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers=headers,
+                    json={"operation_id": str(uuid.uuid4()), "content": "WHOAMI_SESSION after-idle-timeout"},
+                )
+                rec_run_id = (await r_recover.json())["run_id"]
+                rec_row = await _wait_run(rec_run_id, ("completed", "failed"))
+                self.assertEqual(rec_row["status"], "completed")
+
+                # 3. If an active AGY quota notice exists when timeout fires, surface the quota notice instead of masking it.
+                quota_notice = record_provider_issue(self.data, "quota_exceeded: usage limit reached", provider="agy")
+                self.assertIsNotNone(quota_notice)
+                try:
+                    r_quota = await client.post(
+                        "/momo/v1/conversation/messages",
+                        headers=headers,
+                        json={"operation_id": str(uuid.uuid4()), "content": "HANG_CHAT_TURN"},
+                    )
+                    quota_run_id = (await r_quota.json())["run_id"]
+                    quota_row = await _wait_run(quota_run_id, ("failed", "completed"))
+                    self.assertEqual(quota_row["status"], "failed")
+                    self.assertEqual(quota_row["error"], quota_notice["short_error"])
+                finally:
+                    clear_provider_notice(self.data, provider="agy")
+            finally:
+                await client.close()
+
+    async def test_chat_router_ack_first_concurrent_workers_attach_manage_and_self_heal(self) -> None:
+        with patch("superagent_gateway.dsh_api_request", side_effect=AssertionError("AGY must never call DSH HTTP")):
+            gw = AgyGateway(
+                self.data,
+                self.connection,
+                python_executable=Path(sys.executable),
+                base_env=dict(os.environ),
+                client_factory=self._client_factory,
+                manage_acp=True,
+            )
+            self.addCleanup(gw._close_acp_resources)
+            self.addCleanup(gw.bridge.db.close)
+            self.addCleanup(gw.store.db.close)
+            server = TestServer(gw.create_app())
+            client = TestClient(server)
+            await client.start_server()
+            gw.connection["port"] = server.port
+            try:
+                api_key = (self.data / "api-key").read_text(encoding="utf-8").strip()
+                headers = {"Authorization": f"Bearer {api_key}"}
+
+                async def _wait_until(pred, *, timeout: float = 8.0, label: str = "condition") -> None:
+                    deadline = time.monotonic() + timeout
+                    while time.monotonic() < deadline:
+                        if pred():
+                            return
+                        await asyncio.sleep(0.03)
+                    self.fail(f"Timed out waiting for {label}")
+
+                def _assistant_rows() -> list[dict]:
+                    return [
+                        dict(r)
+                        for r in gw.store.db.execute(
+                            "SELECT id, run_id, content, attachments_json FROM messages WHERE role='assistant' ORDER BY seq ASC"
+                        ).fetchall()
+                    ]
+
+                # 1. Strict 3-way MCP capability isolation: router vs ro vs rw.
+                router_token = gw._mcp_servers(router_only=True)[0]["headers"][0]["value"]
+                ro_token = gw._mcp_servers(read_only=True)[0]["headers"][0]["value"]
+                rw_token = gw._mcp_servers(read_only=False)[0]["headers"][0]["value"]
+
+                router_list = await client.post(
+                    "/momo/internal/agy/mcp",
+                    headers={"X-MoMo-Bridge": router_token},
+                    json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+                )
+                self.assertEqual(router_list.status, 200)
+                router_tools = {t["name"] for t in (await router_list.json())["result"]["tools"]}
+                self.assertEqual(router_tools, CHAT_ROUTER_MCP_TOOLS)
+                self.assertEqual({s["name"] for s in CHAT_ROUTER_MCP_TOOL_SPECS}, CHAT_ROUTER_MCP_TOOLS)
+
+                # Router token cannot invoke general read/write tools (-32003) and rejects memory-review header (403).
+                router_denied_write = await client.post(
+                    "/momo/internal/agy/mcp",
+                    headers={"X-MoMo-Bridge": router_token},
+                    json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "momo_situation", "arguments": {}}},
+                )
+                self.assertEqual((await router_denied_write.json())["error"]["code"], -32003)
+                router_bad_review = await client.post(
+                    "/momo/internal/agy/mcp",
+                    headers={"X-MoMo-Bridge": router_token, "X-MoMo-Memory-Session": "momo-review-x"},
+                    json={"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}},
+                )
+                self.assertEqual(router_bad_review.status, 403)
+
+                # Neither RO nor RW workers can list or invoke Chat Router tools (-32003).
+                for tok_name, tok in (("ro", ro_token), ("rw", rw_token)):
+                    tlist = await client.post(
+                        "/momo/internal/agy/mcp",
+                        headers={"X-MoMo-Bridge": tok},
+                        json={"jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {}},
+                    )
+                    names = {t["name"] for t in (await tlist.json())["result"]["tools"]}
+                    self.assertTrue(names.isdisjoint(CHAT_ROUTER_MCP_TOOLS), f"{tok_name} leaked router tools: {names}")
+                    denied = await client.post(
+                        "/momo/internal/agy/mcp",
+                        headers={"X-MoMo-Bridge": tok},
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 5,
+                            "method": "tools/call",
+                            "params": {"name": "momo_dispatch_worker", "arguments": {"title": "x", "scope": "y", "acknowledgement": "z"}},
+                        },
+                    )
+                    self.assertEqual((await denied.json())["error"]["code"], -32003)
+
+                # 2. Immediate acknowledgement BEFORE slow worker completes + non-blocking concurrent greeting
+                #    + full attachment forwarding + 2 concurrent Chat Workers under _chat_worker_sem!
+                long_attachment = "CHAT_WORKER_SLOW:0.60:ALPHA\n\n[附件文件: spec.md]\n" + ("A" * 2400) + "\nFULL_LONG_ATTACHMENT_SENTINEL"
+                r_alpha = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers=headers,
+                    json={"operation_id": str(uuid.uuid4()), "content": long_attachment},
+                )
+                self.assertEqual(r_alpha.status, 200)
+                alpha_run_id = (await r_alpha.json())["run_id"]
+
+                # Wait for immediate warm ack while ALPHA worker is STILL running!
+                await _wait_until(
+                    lambda: any("先去帮你处理 ALPHA" in r["content"] for r in _assistant_rows()),
+                    label="ALPHA immediate acknowledgement",
+                )
+                alpha_row_mid = gw.bridge.db.execute("SELECT status, ticket_id FROM chat_runs WHERE run_id=?", (alpha_run_id,)).fetchone()
+                self.assertEqual(alpha_row_mid["status"], "started")
+                alpha_tid = str(alpha_row_mid["ticket_id"] or "")
+                self.assertTrue(alpha_tid.startswith("agy-chat-"))
+                self.assertIn(alpha_tid, gw._active_workers)
+                self.assertFalse(any("SLOW_WORKER_DONE=ALPHA" in r["content"] for r in _assistant_rows()))
+
+                # While ALPHA is still running, start a SECOND slow worker BETA AND answer a direct greeting immediately!
+                r_beta = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers=headers,
+                    json={"operation_id": str(uuid.uuid4()), "content": "CHAT_WORKER_SLOW:0.55:BETA"},
+                )
+                beta_run_id = (await r_beta.json())["run_id"]
+                await _wait_until(
+                    lambda: sum(1 for w in gw._active_workers.values() if w.get("kind") == "chat") >= 2,
+                    label="two concurrent chat workers active",
+                )
+
+                t_greet = time.monotonic()
+                sse_greet = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers={**headers, "Accept": "text/event-stream"},
+                    json={"operation_id": str(uuid.uuid4()), "content": "WHOAMI_SESSION hi-while-busy"},
+                )
+                greet_wire = await sse_greet.text()
+                greet_elapsed = time.monotonic() - t_greet
+                self.assertIn("hi-while-busy", greet_wire)
+                self.assertLess(greet_elapsed, 0.45, f"Greeting was blocked by running workers ({greet_elapsed:.2f}s)")
+
+                # Wait for both concurrent workers to finish and verify isolated worktree deliverables + full attachment forwarding.
+                await _wait_until(
+                    lambda: (
+                        gw.bridge.db.execute("SELECT status FROM chat_runs WHERE run_id=?", (alpha_run_id,)).fetchone()["status"] == "completed"
+                        and gw.bridge.db.execute("SELECT status FROM chat_runs WHERE run_id=?", (beta_run_id,)).fetchone()["status"] == "completed"
+                    ),
+                    label="ALPHA and BETA completion",
+                )
+                rows_after = _assistant_rows()
+                alpha_final = next(r for r in rows_after if "SLOW_WORKER_DONE=ALPHA" in r["content"])
+                self.assertIn("HAS_FULL_ATT=True", alpha_final["content"])
+                self.assertIn("EXPLICIT=True", alpha_final["content"])
+                alpha_atts = json.loads(alpha_final["attachments_json"] or "[]")
+                self.assertEqual([a["name"] for a in alpha_atts], ["ALPHA.md"])
+
+                beta_final = next(r for r in rows_after if "SLOW_WORKER_DONE=BETA" in r["content"])
+                beta_atts = json.loads(beta_final["attachments_json"] or "[]")
+                self.assertEqual([a["name"] for a in beta_atts], ["BETA.md"])
+
+                # 3. Recent Workers Board continuity on the next Router turn.
+                sse_board = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers={**headers, "Accept": "text/event-stream"},
+                    json={"operation_id": str(uuid.uuid4()), "content": "ROUTER_CHECK_BOARD:ALPHA"},
+                )
+                self.assertIn("BOARD_HAS_RECENT=True|HAS_NEEDLE=True", await sse_board.text())
+
+                # 4. Explicit UI `intent="steer"` preserves active Chat Worker and attaches follow-up via momo_attach_worker!
+                r_gamma = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers=headers,
+                    json={"operation_id": str(uuid.uuid4()), "content": "CHAT_WORKER_SLOW:0.55:GAMMA"},
+                )
+                gamma_run_id = (await r_gamma.json())["run_id"]
+                await _wait_until(
+                    lambda: any(w.get("run_id") == gamma_run_id for w in gw._active_workers.values()),
+                    label="GAMMA active worker",
+                )
+                r_steer = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers=headers,
+                    json={
+                        "operation_id": str(uuid.uuid4()),
+                        "intent": "steer",
+                        "target_run_id": gamma_run_id,
+                        "execution_generation": 1,
+                        "content": "CHAT_WORKER_ATTACH_NOW CHAT_ATTACH_MARKER",
+                    },
+                )
+                self.assertEqual(r_steer.status, 200)
+                steer_run_id = (await r_steer.json())["run_id"]
+
+                await _wait_until(
+                    lambda: (
+                        gw.bridge.db.execute("SELECT status FROM chat_runs WHERE run_id=?", (gamma_run_id,)).fetchone()["status"] == "completed"
+                        and gw.bridge.db.execute("SELECT status FROM chat_runs WHERE run_id=?", (steer_run_id,)).fetchone()["status"] == "completed"
+                    ),
+                    label="GAMMA + attached steer completion",
+                )
+                rows_gamma = _assistant_rows()
+                self.assertTrue(any("同步进正在跑的任务里啦" in r["content"] for r in rows_gamma))
+                self.assertTrue(
+                    any("CHAT_WORKER_FOLLOWUP_MERGED|TURN=2|HAS_MARKER=True|HAS_NOTE=True" in r["content"] for r in rows_gamma),
+                    msg=[r["content"] for r in rows_gamma[-4:]],
+                )
+
+                # 5. momo_manage_worker(inspect & stop) and supersedes_ticket_ids cleanly control active Chat Workers.
+                r_delta = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers=headers,
+                    json={"operation_id": str(uuid.uuid4()), "content": "CHAT_WORKER_SLOW:1.5:DELTA"},
+                )
+                delta_run_id = (await r_delta.json())["run_id"]
+                await _wait_until(
+                    lambda: any(w.get("run_id") == delta_run_id for w in gw._active_workers.values()),
+                    label="DELTA active worker",
+                )
+                sse_inspect = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers={**headers, "Accept": "text/event-stream"},
+                    json={"operation_id": str(uuid.uuid4()), "content": "CHAT_WORKER_INSPECT_NOW"},
+                )
+                inspect_wire = await sse_inspect.text()
+                self.assertIn("INSPECT_JSON=", inspect_wire)
+                self.assertIn("DELTA", inspect_wire)
+
+                sse_stop = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers={**headers, "Accept": "text/event-stream"},
+                    json={"operation_id": str(uuid.uuid4()), "content": "CHAT_WORKER_STOP_NOW"},
+                )
+                stop_wire = await sse_stop.text()
+                self.assertIn("已帮你停掉这个后台任务啦", stop_wire)
+                await _wait_until(
+                    lambda: gw.bridge.db.execute("SELECT status FROM chat_runs WHERE run_id=?", (delta_run_id,)).fetchone()["status"] == "cancelled",
+                    label="DELTA cancelled via momo_manage_worker(stop)",
+                )
+
+                # supersedes_ticket_ids stops old worker and runs replacement worker cleanly.
+                r_eps = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers=headers,
+                    json={"operation_id": str(uuid.uuid4()), "content": "CHAT_WORKER_SLOW:1.5:EPSILON"},
+                )
+                eps_run_id = (await r_eps.json())["run_id"]
+                await _wait_until(
+                    lambda: any(w.get("run_id") == eps_run_id for w in gw._active_workers.values()),
+                    label="EPSILON active worker",
+                )
+                sse_sup = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers={**headers, "Accept": "text/event-stream"},
+                    json={"operation_id": str(uuid.uuid4()), "content": "CHAT_WORKER_SUPERSEDE"},
+                )
+                sup_wire = await sse_sup.text()
+                self.assertIn("按新方案重新查", sup_wire)
+                self.assertIn("SUPERSEDED_TASK_COMPLETED", sup_wire)
+                self.assertEqual(
+                    gw.bridge.db.execute("SELECT status FROM chat_runs WHERE run_id=?", (eps_run_id,)).fetchone()["status"],
+                    "cancelled",
+                )
+
+                # 6. Self-healing nudge when Router tries a forbidden built-in tool.
+                sse_heal = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers={**headers, "Accept": "text/event-stream"},
+                    json={"operation_id": str(uuid.uuid4()), "content": "ROUTER_SELF_HEAL_DISPATCH"},
+                )
+                heal_wire = await sse_heal.text()
+                self.assertIn("交给后台帮你查清", heal_wire)
+                self.assertIn("SELF_HEAL_DONE_OK", heal_wire)
+
+                # 7. Explicit Chat Worker NEVER silently drops `[dropped]` replies.
+                sse_nodrop = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers={**headers, "Accept": "text/event-stream"},
+                    json={"operation_id": str(uuid.uuid4()), "content": "CHAT_WORKER_NO_DROP"},
+                )
+                nodrop_wire = await sse_nodrop.text()
+                self.assertIn("已核实完毕，实际状态完全正常", nodrop_wire)
+
+                # 8. Honest post-ack failure delivery when background Chat Worker crashes.
+                r_fail = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers=headers,
+                    json={"operation_id": str(uuid.uuid4()), "content": "CHAT_WORKER_FAIL_NOW"},
+                )
+                fail_run_id = (await r_fail.json())["run_id"]
+                await _wait_until(
+                    lambda: gw.bridge.db.execute("SELECT status FROM chat_runs WHERE run_id=?", (fail_run_id,)).fetchone()["status"] == "failed",
+                    label="CHAT_WORKER_FAIL_NOW failed settlement",
+                )
+                fail_row = gw.bridge.db.execute("SELECT status, error FROM chat_runs WHERE run_id=?", (fail_run_id,)).fetchone()
+                self.assertEqual(fail_row["status"], "failed")
+                # Keep chat_runs.error=NULL when assistant failure bubble already carries the explanation
+                # so RemoteTaskStore.swift does NOT render a duplicate system failure banner underneath!
+                self.assertIsNone(fail_row["error"])
+                self.assertTrue(
+                    any("抱歉，刚才交办的任务执行中断了" in r["content"] for r in _assistant_rows()),
+                    "Post-ack worker crash must deliver an honest failure message to the user",
+                )
+
+                # 9. Prompt-hash upgrade rollover creates a fresh Router session and persists agy_chat_prompt_hash.
+                old_sid = gw._main_chat_session_id
+                self.assertTrue(old_sid)
+                gw._chat_prompt_hash = "legacy-pre-router-hash"
+                sse_upgrade = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers={**headers, "Accept": "text/event-stream"},
+                    json={"operation_id": str(uuid.uuid4()), "content": "WHOAMI_SESSION after-upgrade"},
+                )
+                upgrade_wire = await sse_upgrade.text()
+                new_sid = gw._main_chat_session_id
+                self.assertTrue(new_sid)
+                self.assertNotEqual(new_sid, old_sid)
+                self.assertIn(f"SID={new_sid}", upgrade_wire)
+                persisted_hash = gw.bridge.db.execute(
+                    "SELECT value FROM meta WHERE key='agy_chat_prompt_hash'"
+                ).fetchone()
+                self.assertIsNotNone(persisted_hash)
+                self.assertEqual(persisted_hash[0], gw._chat_prompt_hash)
+
+                # 10. Non-empty refusal prose after McpOnlyPolicy denial STILL triggers self-healing nudge!
+                sse_refusal = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers={**headers, "Accept": "text/event-stream"},
+                    json={"operation_id": str(uuid.uuid4()), "content": "ROUTER_REFUSAL_SELF_HEAL"},
+                )
+                refusal_wire = await sse_refusal.text()
+                self.assertIn("交给后台帮你查清", refusal_wire)
+                self.assertIn("SELF_HEAL_DONE_OK", refusal_wire)
+                self.assertNotIn("没有权限执行本地命令", refusal_wire)
+
+                # 11. Unseen proactive/worker assistant messages are injected into warm Router turns once!
+                warm_sid = gw._main_chat_session_id
+                gw.store.append_assistant(
+                    "superagent:agy-worker-pro-card-1",
+                    "刚听完周会，整理了两个方案：PROACTIVE_CHOICE_TOKEN_42",
+                    time.time(),
+                    run_id="run_proactive_card_1",
+                )
+                sse_unseen_1 = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers={**headers, "Accept": "text/event-stream"},
+                    json={"operation_id": str(uuid.uuid4()), "content": "ROUTER_CHECK_UNSEEN:PROACTIVE_CHOICE_TOKEN_42"},
+                )
+                u1_wire = await sse_unseen_1.text()
+                self.assertIn(f"UNSEEN_SEEN=True|SID={warm_sid}", u1_wire)
+                # Next warm turn does NOT redundantly re-inject the already-seen proactive card.
+                sse_unseen_2 = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers={**headers, "Accept": "text/event-stream"},
+                    json={"operation_id": str(uuid.uuid4()), "content": "ROUTER_CHECK_UNSEEN:PROACTIVE_CHOICE_TOKEN_42"},
+                )
+                self.assertIn("UNSEEN_SEEN=False", await sse_unseen_2.text())
+
+                # 12. Direct-reply steer (e.g. inspect while worker runs) settles delivery_state='applied';
+                #     failing steer settles delivery_state='not_applied' AND drops poisoned Router session!
+                r_zeta = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers=headers,
+                    json={"operation_id": str(uuid.uuid4()), "content": "CHAT_WORKER_SLOW:1.2:ZETA"},
+                )
+                zeta_run_id = (await r_zeta.json())["run_id"]
+                await _wait_until(
+                    lambda: any(w.get("run_id") == zeta_run_id for w in gw._active_workers.values()),
+                    label="ZETA active worker",
+                )
+                zeta_tid = gw.bridge.db.execute("SELECT ticket_id FROM chat_runs WHERE run_id=?", (zeta_run_id,)).fetchone()["ticket_id"]
+
+                # Steer with direct inspect reply -> must settle delivery_state='applied' (never stuck pending)!
+                sse_steer_inspect = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers={**headers, "Accept": "text/event-stream"},
+                    json={
+                        "operation_id": str(uuid.uuid4()),
+                        "intent": "steer",
+                        "target_run_id": zeta_run_id,
+                        "execution_generation": 1,
+                        "content": "CHAT_WORKER_INSPECT_NOW",
+                    },
+                )
+                si_wire = await sse_steer_inspect.text()
+                self.assertIn("INSPECT_JSON=", si_wire)
+                si_events = [json.loads(l[6:]) for l in si_wire.splitlines() if l.startswith("data: ")]
+                si_run_id = si_events[0]["run_id"]
+                si_row = gw.bridge.db.execute("SELECT status, delivery_state FROM chat_runs WHERE run_id=?", (si_run_id,)).fetchone()
+                self.assertEqual(si_row["status"], "completed")
+                self.assertEqual(si_row["delivery_state"], "applied")
+
+                # Steer that hits a mid-turn Router crash settles delivery_state='not_applied' & drops poisoned session!
+                pre_crash_sid = gw._main_chat_session_id
+                self.assertTrue(pre_crash_sid)
+                r_crash_steer = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers=headers,
+                    json={
+                        "operation_id": str(uuid.uuid4()),
+                        "intent": "steer",
+                        "target_run_id": zeta_run_id,
+                        "execution_generation": 1,
+                        "content": "ROUTER_MID_TURN_CRASH",
+                    },
+                )
+                self.assertEqual(r_crash_steer.status, 200)
+                crash_run_id = (await r_crash_steer.json())["run_id"]
+                await _wait_until(
+                    lambda: gw.bridge.db.execute("SELECT status FROM chat_runs WHERE run_id=?", (crash_run_id,)).fetchone()["status"] == "failed",
+                    label="ROUTER_MID_TURN_CRASH failed",
+                )
+                crash_row = gw.bridge.db.execute("SELECT status, delivery_state FROM chat_runs WHERE run_id=?", (crash_run_id,)).fetchone()
+                self.assertEqual(crash_row["delivery_state"], "not_applied")
+                self.assertEqual(gw._main_chat_session_id, "")
+
+                # While ZETA is STILL running after a direct-replied steer on the SAME work_id:
+                # GET /work/{W1} must STILL project ZETA's active worker (not the direct-replied steer),
+                # AND POST /work/{W1}/cancel (without target_run_id) must cancel ZETA instead of 409!
+                zeta_work_id = gw.bridge.db.execute("SELECT work_id FROM chat_runs WHERE run_id=?", (zeta_run_id,)).fetchone()["work_id"]
+                work_detail_live = await (await client.get(f"/momo/v1/conversation/work/{zeta_work_id}", headers=headers)).json()
+                self.assertEqual(work_detail_live["status"], "running")
+                self.assertEqual(work_detail_live["ticket_id"], zeta_tid)
+
+                # Stop ZETA via /work/{W1}/cancel without target_run_id -> must cancel ZETA (not 409 on direct steer)!
+                cancel_zeta = await client.post(
+                    f"/momo/v1/conversation/work/{zeta_work_id}/cancel",
+                    headers=headers,
+                    json={"operation_id": str(uuid.uuid4()), "execution_generation": 1},
+                )
+                self.assertEqual(cancel_zeta.status, 200)
+                await _wait_until(
+                    lambda: gw.bridge.db.execute("SELECT status FROM chat_runs WHERE run_id=?", (zeta_run_id,)).fetchone()["status"] == "cancelled",
+                    label="ZETA cancelled via /work/{W1}/cancel after direct steer",
+                )
+
+                # Also verify /momo/v1/proactive stop_ticket_id sibling sweep cancels a live Chat Worker's chat_runs!
+                r_eta = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers=headers,
+                    json={"operation_id": str(uuid.uuid4()), "content": "CHAT_WORKER_SLOW:1.2:ETA"},
+                )
+                eta_run_id = (await r_eta.json())["run_id"]
+                await _wait_until(
+                    lambda: any(w.get("run_id") == eta_run_id for w in gw._active_workers.values()),
+                    label="ETA active worker",
+                )
+                eta_tid = gw.bridge.db.execute("SELECT ticket_id FROM chat_runs WHERE run_id=?", (eta_run_id,)).fetchone()["ticket_id"]
+                pro_stop = await client.post("/momo/v1/proactive", headers=headers, json={"stop_ticket_id": eta_tid})
+                self.assertEqual(pro_stop.status, 200)
+                await _wait_until(
+                    lambda: gw.bridge.db.execute("SELECT status FROM chat_runs WHERE run_id=?", (eta_run_id,)).fetchone()["status"] == "cancelled",
+                    label="ETA cancelled via /momo/v1/proactive stop_ticket_id",
+                )
+
+                # Next turn recovers cleanly with a brand-new Router session.
+                sse_after_crash = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers={**headers, "Accept": "text/event-stream"},
+                    json={"operation_id": str(uuid.uuid4()), "content": "WHOAMI_SESSION recovered-from-crash"},
+                )
+                after_crash_wire = await sse_after_crash.text()
+                self.assertIn("recovered-from-crash", after_crash_wire)
+                self.assertTrue(gw._main_chat_session_id)
+                self.assertNotEqual(gw._main_chat_session_id, pre_crash_sid)
+
+                # 13. Racing cancel/stop MUST NOT clobber an already-completed run or ticket (both return 409)!
+                alpha_row_done = gw.bridge.db.execute("SELECT work_id, ticket_id, execution_generation FROM chat_runs WHERE run_id=?", (alpha_run_id,)).fetchone()
+                stop_done = await client.post(f"/v1/runs/{alpha_run_id}/stop", headers=headers)
+                self.assertEqual(stop_done.status, 409)
+                cancel_done = await client.post(
+                    f"/momo/v1/conversation/work/{alpha_row_done['work_id']}/cancel",
+                    headers=headers,
+                    json={
+                        "operation_id": str(uuid.uuid4()),
+                        "execution_generation": int(alpha_row_done["execution_generation"]),
+                        "target_run_id": alpha_run_id,
+                    },
+                )
+                self.assertEqual(cancel_done.status, 409)
+                self.assertEqual(
+                    gw.bridge.db.execute("SELECT status FROM chat_runs WHERE run_id=?", (alpha_run_id,)).fetchone()["status"],
+                    "completed",
+                )
+                alpha_ticket = next(t for t in gw._cached_tickets if t.get("id") == alpha_row_done["ticket_id"])
+                self.assertEqual((alpha_ticket.get("ended") or {}).get("outcome"), "completed")
+
+                # 14. Steering a cross-work_id attached follow-up (`W2`) MUST find & preserve Worker `T1` (NOT kill it)!
+                r_theta_1 = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers=headers,
+                    json={"operation_id": str(uuid.uuid4()), "content": "CHAT_WORKER_SLOW:0.80:THETA"},
+                )
+                theta_r1 = (await r_theta_1.json())["run_id"]
+                await _wait_until(
+                    lambda: any(w.get("run_id") == theta_r1 for w in gw._active_workers.values()),
+                    label="THETA active worker",
+                )
+                r_theta_2 = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers=headers,
+                    json={"operation_id": str(uuid.uuid4()), "content": "CHAT_WORKER_ATTACH_NOW CHAT_ATTACH_MARKER"},
+                )
+                theta_r2 = (await r_theta_2.json())["run_id"]
+                await _wait_until(
+                    lambda: gw.bridge.db.execute("SELECT ticket_id FROM chat_runs WHERE run_id=?", (theta_r2,)).fetchone()["ticket_id"] is not None,
+                    label="THETA R2 attached",
+                )
+                # Steer R2 (work_id=W2) with inspect -> must NOT kill T1!
+                sse_steer_r2 = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers={**headers, "Accept": "text/event-stream"},
+                    json={
+                        "operation_id": str(uuid.uuid4()),
+                        "intent": "steer",
+                        "target_run_id": theta_r2,
+                        "execution_generation": 1,
+                        "content": "CHAT_WORKER_INSPECT_NOW",
+                    },
+                )
+                self.assertIn("INSPECT_JSON=", await sse_steer_r2.text())
+                await _wait_until(
+                    lambda: (
+                        gw.bridge.db.execute("SELECT status FROM chat_runs WHERE run_id=?", (theta_r1,)).fetchone()["status"] == "completed"
+                        and gw.bridge.db.execute("SELECT status FROM chat_runs WHERE run_id=?", (theta_r2,)).fetchone()["status"] == "completed"
+                    ),
+                    label="THETA R1+R2 completed cleanly after steering R2",
+                )
+
+                # 15. Double policy denial after nudge auto-dispatches a background Worker instead of silently cancelling!
+                sse_double_deny = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers={**headers, "Accept": "text/event-stream"},
+                    json={"operation_id": str(uuid.uuid4()), "content": "ROUTER_DOUBLE_DENY"},
+                )
+                dd_wire = await sse_double_deny.text()
+                self.assertIn("好嘞，我这就帮你去查实处理", dd_wire)
+                self.assertIn("event: run.completed", dd_wire)
+
+                # 16. Prompt summarization preserves trailing recording/image blocks, _clip_with_choices_tail preserves
+                #     trailing momo-choices JSON, and WorkerTrace caps activities to 40 + normalizes inactive running steps!
+                long_with_media = (
+                    "请结合这些资料帮我分析\n\n[附件文件: report.txt]\n"
+                    + ("X" * 2600)
+                    + "\n\n[用户选中的录音转录：rec-99]\n[用户附带图片: /tmp/shot.png]"
+                )
+                summarized = gw._summarize_prompt_for_router(long_with_media)
+                self.assertIn("[用户选中的录音转录：rec-99]", summarized)
+                self.assertIn("[用户附带图片: /tmp/shot.png]", summarized)
+                self.assertLess(len(summarized), 1800)
+
+                long_choices_reply = ("详细分析正文。" * 300) + '\n\n```momo-choices\n{"title":"选一个","multi":false,"options":[{"label":"方案二","reply":"按方案二办"}]}\n```'
+                clipped_choices = gw._clip_with_choices_tail(long_choices_reply, 600)
+                self.assertIn("```momo-choices", clipped_choices)
+                self.assertIn("按方案二办", clipped_choices)
+                self.assertLessEqual(len(clipped_choices), 610)
+
+                bounded_trace = WorkerTrace(ticket_id="bounded-act-check", worktree_path=str(self.data))
+                self.assertFalse(bounded_trace.record_acp_update({"sessionUpdate": "agent_message_chunk"}))
+                for i in range(55):
+                    self.assertTrue(
+                        bounded_trace.record_acp_update(
+                            {"sessionUpdate": "tool_call", "toolCallId": f"tc-{i}", "title": f"step-{i}", "status": "in_progress"}
+                        )
+                    )
+                gw._record_worker_trace("bounded-act-check", bounded_trace)
+                _, steps_n, _, _, active_acts = gw._parse_worker_session("bounded-act-check", is_active=True)
+                _, _, _, _, ended_acts = gw._parse_worker_session("bounded-act-check", is_active=False)
+                self.assertEqual(steps_n, 55)
+                self.assertEqual(len(active_acts), 40)
+                self.assertEqual(active_acts[-1]["status"], "running")
+                self.assertEqual(ended_acts[-1]["status"], "completed")
+                await _wait_until(lambda: not gw._active_workers, label="all workers settled")
+                self.assertEqual(gw._active_work_turns, {})
+            finally:
+                await client.close()
+
+    def test_bridge_triggers_unpolled_queries_use_partial_index(self):
+        from superagent_gateway import BridgeStore
+
+        db_path = self.data / "superagent" / "bridge_index_check.sqlite"
+        bridge = BridgeStore(db_path)
+        try:
+            now = time.time()
+            for i in range(200):
+                bridge.db.execute(
+                    """INSERT INTO triggers(id,kind,thread_id,message_id,source_id,title,actor_id,actor_name,
+                                            addressed,human,observed,text,at_iso,run_id,polled_at)
+                       VALUES(?,?,?,?,?,?,?,?,1,1,0,?,?,?,?)""",
+                    (
+                        f"momo:polled-{i}",
+                        "transcripts" if i % 2 == 0 else "chat",
+                        f"thread-{i % 5}",
+                        f"msg-{i}",
+                        f"src-{i % 3}",
+                        "title",
+                        "user",
+                        "User",
+                        "x" * 2048,
+                        "2026-12-19T00:00:00Z",
+                        None,
+                        now - 60,
+                    ),
+                )
+            bridge.db.execute(
+                """INSERT INTO triggers(id,kind,thread_id,message_id,source_id,title,actor_id,actor_name,
+                                        addressed,human,observed,text,at_iso,run_id,polled_at)
+                   VALUES('momo:live-chat','chat','t1','m1',NULL,NULL,'user','User',1,1,0,'hi','2026-12-19T00:01:00Z','run-1',NULL)"""
+            )
+            bridge.db.commit()
+
+            queries = [
+                (
+                    "coalesce_unpolled_transcripts",
+                    "SELECT seq, thread_id, source_id, actor_id, title, text FROM triggers "
+                    "WHERE polled_at IS NULL AND kind='transcripts' AND source_id IS NOT NULL ORDER BY seq ASC",
+                ),
+                (
+                    "poll_chat",
+                    "SELECT * FROM triggers WHERE polled_at IS NULL AND kind='chat' ORDER BY seq ASC LIMIT 20",
+                ),
+                (
+                    "poll_proactive",
+                    "SELECT * FROM triggers WHERE polled_at IS NULL AND kind != 'chat' ORDER BY seq ASC LIMIT 20",
+                ),
+                (
+                    "min_unpolled_seq",
+                    "SELECT MIN(seq) FROM triggers WHERE polled_at IS NULL",
+                ),
+            ]
+            for label, sql in queries:
+                plan_rows = bridge.db.execute("EXPLAIN QUERY PLAN " + sql).fetchall()
+                plan_text = " | ".join(str(r[3]) for r in plan_rows)
+                self.assertRegex(
+                    plan_text,
+                    r"USING (?:COVERING )?INDEX triggers_unpolled_seq",
+                    f"{label} did not use partial index triggers_unpolled_seq: {plan_text}",
+                )
+                self.assertNotIn(
+                    "USE TEMP B-TREE",
+                    plan_text,
+                    f"{label} unexpectedly created a temp B-tree: {plan_text}",
+                )
+        finally:
+            bridge.db.close()
+
+    def test_agy_acp_pool_evicts_idle_client_after_timeout(self):
+        spawned = []
+
+        class _FakeClient:
+            def __init__(self, cwd: Path):
+                self.cwd = cwd
+                self.alive = False
+                self.closed = False
+                self.sessions = 0
+                spawned.append(self)
+
+            def start(self):
+                self.alive = True
+
+            def new_session(self, **_kwargs):
+                self.sessions += 1
+                return f"sid-{self.sessions}"
+
+            def close_session(self, _sid, timeout=3.0):
+                pass
+
+            def close(self):
+                self.alive = False
+                self.closed = True
+
+        pool = AgyAcpPool(client_factory=_FakeClient, max_clients=1, idle_timeout=0.12)
+        try:
+            r1 = pool.run_ephemeral(lambda _c, sid: sid)
+            r2 = pool.run_ephemeral(lambda _c, sid: sid)
+            self.assertEqual((r1, r2), ("sid-1", "sid-2"))
+            self.assertEqual(len(spawned), 1)
+            self.assertTrue(spawned[0].alive)
+
+            deadline = time.monotonic() + 1.5
+            while spawned[0].alive and time.monotonic() < deadline:
+                time.sleep(0.03)
+            self.assertFalse(spawned[0].alive, "Idle pooled ACP client was not evicted after idle_timeout")
+            self.assertTrue(spawned[0].closed)
+
+            r3 = pool.run_ephemeral(lambda _c, sid: sid)
+            self.assertEqual(r3, "sid-1")
+            self.assertEqual(len(spawned), 2)
+            self.assertTrue(spawned[1].alive)
+        finally:
+            pool.close()
+
+    async def test_agy_gateway_reaps_idle_warm_clients_preserving_sessions_and_skipping_active(self):
+        gw = AgyGateway(
+            self.data,
+            self.connection,
+            python_executable=Path(sys.executable),
+            base_env={},
+            client_factory=self._client_factory,
+            manage_acp=False,
+        )
+        self.addCleanup(gw._close_acp_resources)
+        self.addCleanup(gw.bridge.db.close)
+        self.addCleanup(gw.store.db.close)
+        try:
+            chat_cli = Mock()
+            chat_cli.alive = True
+            pro_cli = Mock()
+            pro_cli.alive = True
+
+            gw._chat_client = chat_cli
+            gw._main_chat_session_id = "sess-chat-keep"
+            gw._chat_client_last_used_at = time.monotonic() - 100.0
+            gw._warm_chat_idle_timeout = 0.05
+
+            gw._proactive_client = pro_cli
+            gw._proactive_session_id = "sess-pro-keep"
+            gw._proactive_client_last_used_at = time.monotonic() - 100.0
+            gw._warm_proactive_idle_timeout = 0.05
+
+            # Positive control: while chat turn lock is held, chat client must NOT be evicted; idle proactive client IS evicted.
+            async with gw._main_session_lock:
+                reaped = await gw._reap_idle_warm_clients()
+                self.assertEqual(reaped, 1)
+                self.assertIs(gw._chat_client, chat_cli)
+                chat_cli.close.assert_not_called()
+                self.assertIsNone(gw._proactive_client)
+                pro_cli.close.assert_called_once()
+                self.assertEqual(gw._proactive_session_id, "sess-pro-keep")
+
+            # Once idle and unlocked, chat client IS evicted while preserving its persisted session ID for resume_session.
+            reaped2 = await gw._reap_idle_warm_clients()
+            self.assertEqual(reaped2, 1)
+            self.assertIsNone(gw._chat_client)
+            chat_cli.close.assert_called_once()
+            self.assertEqual(gw._main_chat_session_id, "sess-chat-keep")
+        finally:
+            gw._close_acp_resources()
 
 
 if __name__ == "__main__":

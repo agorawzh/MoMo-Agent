@@ -1,99 +1,147 @@
 import Foundation
 import MoMoAgentClient
 
-struct DesktopCompanionState: Equatable {
-    enum Phase: Int, Comparable {
-        case reporting, queued, running, stopping, waiting, attention
-        static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
-        var label: String {
-            switch self {
-            case .reporting: String(localized: "正在汇总")
-            case .queued: String(localized: "排队中")
-            case .running: String(localized: "进行中")
-            case .stopping: String(localized: "正在停止")
-            case .waiting: String(localized: "等你确认")
-            case .attention: String(localized: "需要查看")
-            }
-        }
-        var symbol: String {
-            switch self {
-            case .reporting: "text.bubble"
-            case .queued: "clock"
-            case .running: "ellipsis"
-            case .stopping: "stop"
-            case .waiting: "hand.raised"
-            case .attention: "exclamationmark"
-            }
-        }
-    }
-    struct Item: Identifiable, Equatable {
-        let id: String
-        var title: String
-        var phase: Phase
-    }
-    let prepared: Bool
-    let online: Bool
-    let items: [Item]
-    var needsAttention: Bool { items.contains { $0.phase >= .waiting } }
-    var working: Bool { online && items.contains { $0.phase == .running || $0.phase == .reporting } }
-    var badge: String? { online && !items.isEmpty ? (items.count > 9 ? "9+" : String(items.count)) : nil }
-    var subtitle: String {
-        if !prepared { return String(localized: "开始设置") }
-        if !online { return String(localized: "暂时离线") }
-        if needsAttention { return String(localized: "有事等你看看") }
-        if !items.isEmpty { return String(localized: "\(items.count) 项任务进行中") }
-        return String(localized: "我在，随时找我")
+struct DesktopCompanionQuotaRing: Equatable {
+    enum Severity: Equatable {
+        case healthy
+        case warning
+        case urgent
     }
 
-    init(prepared: Bool, online: Bool, runs: [AgentRun] = [], work: [ConversationWork] = [], tasks: [RemoteTask] = []) {
+    enum Kind: Equatable {
+        case unavailable
+        case loading
+        case percent(fraction: Double, usedPercent: Int, displayedPercent: Int, severity: Severity)
+        case balance(severity: Severity)
+    }
+
+    static let unavailable = DesktopCompanionQuotaRing(kind: .unavailable, tooltip: "")
+
+    let kind: Kind
+    let tooltip: String
+
+    init(kind: Kind, tooltip: String) {
+        self.kind = kind
+        self.tooltip = tooltip
+    }
+
+    init(snapshot: ModelQuotaSnapshot?, loading: Bool, showingRemaining: Bool) {
+        guard let snapshot else {
+            if loading {
+                self.kind = .loading
+                self.tooltip = String(localized: "正在获取模型额度…")
+            } else {
+                self.kind = .unavailable
+                self.tooltip = ""
+            }
+            return
+        }
+
+        guard snapshot.supported else {
+            self.kind = .unavailable
+            self.tooltip = ""
+            return
+        }
+
+        let maxUsed = snapshot.maxUsedPercent
+        let severity: Severity
+        if snapshot.exhausted || maxUsed >= 90 {
+            severity = .urgent
+        } else if maxUsed >= 80 {
+            severity = .warning
+        } else {
+            severity = .healthy
+        }
+
+        let provider = snapshot.displayProviderLabel.isEmpty
+            ? String(localized: "模型额度")
+            : snapshot.displayProviderLabel
+
+        if let bucket = snapshot.primaryBucket {
+            let displayed = bucket.displayedPercent(showingRemaining: showingRemaining)
+            let fraction: Double = displayed > 0 ? max(0.05, min(1.0, Double(displayed) / 100.0)) : 0
+            let prefix = showingRemaining ? String(localized: "剩余") : String(localized: "已用")
+            let parts = snapshot.buckets.prefix(3).map { item -> String in
+                let label = item.name.isEmpty ? item.window : item.name
+                let pct = item.displayedPercent(showingRemaining: showingRemaining)
+                return label.isEmpty ? "\(prefix) \(pct)%" : "\(label) \(prefix) \(pct)%"
+            }
+            self.kind = .percent(
+                fraction: fraction,
+                usedPercent: maxUsed,
+                displayedPercent: displayed,
+                severity: severity
+            )
+            self.tooltip = parts.isEmpty ? provider : "\(provider) · \(parts.joined(separator: " · "))"
+        } else if !snapshot.balanceText.isEmpty {
+            self.kind = .balance(severity: severity)
+            self.tooltip = "\(provider) · \(snapshot.balanceText)"
+        } else {
+            self.kind = .unavailable
+            self.tooltip = ""
+        }
+    }
+}
+
+struct DesktopCompanionState: Equatable {
+    static let defaultVisibleOpenLimit = 4
+
+    let prepared: Bool
+    let online: Bool
+    let openTodos: [TodayTodoItem]
+    let completedTodos: [TodayTodoItem]
+    let quotaRing: DesktopCompanionQuotaRing
+
+    var totalCount: Int { openTodos.count + completedTodos.count }
+    var openCount: Int { openTodos.count }
+    var completedCount: Int { completedTodos.count }
+
+    var subtitle: String {
+        if !prepared { return String(localized: "开始设置") }
+        if !online && totalCount == 0 { return String(localized: "暂时离线") }
+        if totalCount == 0 { return String(localized: "今日暂无待办") }
+        if openCount == 0 { return String(localized: "今日 \(totalCount) 项已全部完成") }
+        if !online {
+            return String(localized: "离线 · 剩 \(openCount) 项（\(completedCount)/\(totalCount)）")
+        }
+        return String(localized: "今日待办 · 剩 \(openCount) 项（\(completedCount)/\(totalCount)）")
+    }
+
+    init(
+        prepared: Bool,
+        online: Bool,
+        todos: [TodayTodoItem] = [],
+        pendingDismissID: String? = nil,
+        quotaRing: DesktopCompanionQuotaRing = .unavailable
+    ) {
         self.prepared = prepared
         self.online = online
-        var merged: [String: Item] = [:]
-        func insert(id: String, title: String, phase: Phase) {
-            if let previous = merged[id] {
-                merged[id]?.phase = max(previous.phase, phase)
-            } else { merged[id] = Item(id: id, title: title, phase: phase) }
+        self.quotaRing = quotaRing
+
+        var open: [TodayTodoItem] = []
+        var completed: [TodayTodoItem] = []
+        open.reserveCapacity(todos.count)
+        for item in todos {
+            if let pendingDismissID, item.id == pendingDismissID { continue }
+            if item.completed {
+                completed.append(item)
+            } else {
+                open.append(item)
+            }
         }
-        for run in runs where !run.isTerminal {
-            let phase: Phase = run.cancelRequested == true ? .stopping
-                : run.pendingControls?.isEmpty == false || run.waitReason == "computer_human" ? .waiting
-                : run.status == "queued" || run.waitReason == "computer_task" ? .queued
-                : ["running", "started"].contains(run.status) ? .running : .attention
-            insert(id: run.workID ?? run.runID, title: run.title ?? String(localized: "正在处理你的消息"), phase: phase)
-        }
-        for child in work where child.isPending {
-            let parent = runs.first { (child.workID != nil && $0.workID == child.workID) || $0.runID == child.originRunID }
-            let phase: Phase
-            if child.cancelRequested == true && !["completed", "failed", "cancelled", "unknown"].contains(child.state) { phase = .stopping }
-            else if child.waitReason == "computer_human" { phase = .waiting }
-            else if ["failed", "unknown"].contains(child.state) || ["failed", "unknown", "blocked"].contains(child.reportState) { phase = .attention }
-            else if child.waitReason == "computer_task" || child.state == "queued" { phase = .queued }
-            else if ["running", "finalizing", "stalling"].contains(child.state) { phase = .running }
-            else { phase = .reporting }
-            // A run, its shell process and its delegated workers are one user task.
-            let resolvedTitle: String = {
-                if let parentTitle = parent?.title, !parentTitle.isEmpty, parentTitle != "之前的任务" {
-                    return parentTitle
-                }
-                if let childTitle = child.title, !childTitle.isEmpty, !childTitle.hasPrefix("/") {
-                    return childTitle
-                }
-                return String(localized: "后台任务")
-            }()
-            insert(id: child.workID ?? parent?.workID ?? child.originRunID ?? child.id,
-                   title: resolvedTitle, phase: phase)
-        }
-        for task in tasks where task.isPending {
-            if let runID = task.run?.runID, runs.contains(where: { $0.runID == runID }) { continue }
-            let id = task.run?.workID ?? task.run?.runID ?? task.id.uuidString
-            guard merged[id] == nil else { continue }
-            let phase: Phase = task.deliveryFailed || task.needsReview || task.lastError != nil ? .attention
-                : task.stopRequested || task.run?.cancelRequested == true ? .stopping
-                : task.run?.pendingControls?.isEmpty == false || task.run?.waitReason == "computer_human" ? .waiting
-                : task.run?.status == "running" ? .running
-                : task.run == nil || task.run?.status == "queued" ? .queued : .attention
-            insert(id: id, title: task.input, phase: phase)
-        }
-        items = merged.values.sorted { $0.phase == $1.phase ? $0.id < $1.id : $0.phase > $1.phase }
+        self.openTodos = open
+        self.completedTodos = completed
+    }
+
+    func visibleOpenTodos(showAll: Bool, limit: Int = Self.defaultVisibleOpenLimit) -> [TodayTodoItem] {
+        showAll ? openTodos : Array(openTodos.prefix(max(0, limit)))
+    }
+
+    func hiddenOpenCount(limit: Int = Self.defaultVisibleOpenLimit) -> Int {
+        max(0, openTodos.count - max(0, limit))
+    }
+
+    func hasOverflowOrCompleted(limit: Int = Self.defaultVisibleOpenLimit) -> Bool {
+        hiddenOpenCount(limit: limit) > 0 || !completedTodos.isEmpty
     }
 }

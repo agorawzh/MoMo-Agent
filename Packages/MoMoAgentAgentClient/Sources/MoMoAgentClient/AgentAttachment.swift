@@ -2,6 +2,16 @@ import Foundation
 
 /// A locally prepared attachment. Only explicit send admits its content to the selected provider.
 public struct AgentAttachment: Codable, Equatable, Sendable, Identifiable {
+    public static let maxAttachmentCount = 9
+    public static let maxAttachmentBytes = 50 * 1_048_576
+    public static let maxTotalAttachmentBytes = 100 * 1_048_576
+    public static let maxInlineLegacyImageBytes = 4 * 1_048_576
+    public static let maxInlineLegacyTotalImageBytes = 5 * 1_048_576
+    public static let maxUploadImageBytes = maxAttachmentBytes
+    public static let maxUploadTotalImageBytes = maxTotalAttachmentBytes
+    public static let supportedImageMediaTypes: Set<String> = [
+        "image/jpeg", "image/png", "image/webp", "image/heic", "image/heif", "image/gif",
+    ]
     public enum Kind: String, Codable, Sendable { case image, document }
     public struct RecordingReference: Codable, Equatable, Sendable {
         public struct Session: Codable, Equatable, Sendable {
@@ -48,16 +58,19 @@ public struct AgentAttachment: Codable, Equatable, Sendable, Identifiable {
     public let text: String?
     public let preview: Data?
     public let recording: RecordingReference?
+    public let assetSHA256: String?
 
     public init(id: UUID = UUID(), name: String, kind: Kind, mediaType: String, byteCount: Int,
-                data: Data? = nil, text: String? = nil, preview: Data? = nil, recording: RecordingReference? = nil) {
+                data: Data? = nil, text: String? = nil, preview: Data? = nil, recording: RecordingReference? = nil,
+                assetSHA256: String? = nil) {
         self.id = id; self.name = name; self.kind = kind; self.mediaType = mediaType
         self.byteCount = byteCount; self.data = data; self.text = text; self.preview = preview
-        self.recording = recording
+        self.recording = recording; self.assetSHA256 = assetSHA256
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, name, kind, mediaType, media_type, byteCount, byte_count, data, text, preview, recording
+        case assetSHA256, asset_sha256
     }
 
     public init(from decoder: Decoder) throws {
@@ -79,6 +92,11 @@ public struct AgentAttachment: Codable, Equatable, Sendable, Identifiable {
         text = try container.decodeIfPresent(String.self, forKey: .text)
         preview = try container.decodeIfPresent(Data.self, forKey: .preview)
         recording = try container.decodeIfPresent(RecordingReference.self, forKey: .recording)
+        if let value = try container.decodeIfPresent(String.self, forKey: .assetSHA256) {
+            assetSHA256 = value
+        } else {
+            assetSHA256 = try container.decodeIfPresent(String.self, forKey: .asset_sha256)
+        }
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -92,11 +110,13 @@ public struct AgentAttachment: Codable, Equatable, Sendable, Identifiable {
         try container.encodeIfPresent(text, forKey: .text)
         try container.encodeIfPresent(preview, forKey: .preview)
         try container.encodeIfPresent(recording, forKey: .recording)
+        try container.encodeIfPresent(assetSHA256, forKey: .assetSHA256)
     }
 
     public static func validate(_ attachments: [Self]) throws {
-        guard attachments.count <= 4, Set(attachments.map(\.id)).count == attachments.count,
+        guard attachments.count <= Self.maxAttachmentCount, Set(attachments.map(\.id)).count == attachments.count,
               attachments.compactMap(\.recording).count <= 1 else { throw AttachmentError.invalid }
+        var totalAttachmentBytes = 0
         for item in attachments {
             guard !item.name.isEmpty, item.name.utf8.count <= 256,
                   !item.name.contains(where: { $0.isNewline || $0 == "\0" }),
@@ -104,19 +124,71 @@ public struct AgentAttachment: Codable, Equatable, Sendable, Identifiable {
                   (item.preview?.count ?? 0) <= 64_000 else { throw AttachmentError.invalid }
             if let recording = item.recording {
                 guard item.kind == .document, item.data == nil, item.text == nil, item.preview == nil,
-                      recording.isValid else { throw AttachmentError.invalid }
+                      item.assetSHA256 == nil, recording.isValid else { throw AttachmentError.invalid }
+                continue
+            }
+            if let sha = item.assetSHA256 {
+                guard sha.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+                      item.data == nil, item.text == nil,
+                      item.byteCount <= Self.maxAttachmentBytes else { throw AttachmentError.invalid }
+                if item.kind == .image {
+                    guard Self.supportedImageMediaTypes.contains(item.mediaType.lowercased()) else {
+                        throw AttachmentError.invalid
+                    }
+                }
+                totalAttachmentBytes += item.byteCount
+                guard totalAttachmentBytes <= Self.maxTotalAttachmentBytes else { throw AttachmentError.invalid }
                 continue
             }
             switch item.kind {
             case .image:
-                guard ["image/jpeg", "image/png"].contains(item.mediaType), let data = item.data,
-                      !data.isEmpty, data.count <= 1_048_576, item.text == nil else { throw AttachmentError.invalid }
+                guard Self.supportedImageMediaTypes.contains(item.mediaType.lowercased()), let data = item.data,
+                      !data.isEmpty, data.count <= Self.maxAttachmentBytes,
+                      item.byteCount == data.count, item.text == nil else { throw AttachmentError.invalid }
+                totalAttachmentBytes += data.count
+                guard totalAttachmentBytes <= Self.maxTotalAttachmentBytes else { throw AttachmentError.invalid }
             case .document:
-                guard item.data == nil, let text = item.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                      text.utf8.count <= 256_000 else { throw AttachmentError.invalid }
+                if let text = item.text {
+                    guard item.data == nil, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                          text.utf8.count <= 256_000 else { throw AttachmentError.invalid }
+                    totalAttachmentBytes += text.utf8.count
+                    guard totalAttachmentBytes <= Self.maxTotalAttachmentBytes else { throw AttachmentError.invalid }
+                } else if let data = item.data {
+                    guard !data.isEmpty, data.count <= Self.maxAttachmentBytes,
+                          item.byteCount == data.count else { throw AttachmentError.invalid }
+                    totalAttachmentBytes += data.count
+                    guard totalAttachmentBytes <= Self.maxTotalAttachmentBytes else { throw AttachmentError.invalid }
+                } else {
+                    throw AttachmentError.invalid
+                }
             }
         }
         guard attachments.reduce(0, { $0 + ($1.text?.utf8.count ?? 0) }) <= 256_000 else { throw AttachmentError.invalid }
+    }
+
+    public func withUploadedAsset(sha256: String) -> Self {
+        Self(id: id, name: name, kind: kind, mediaType: mediaType, byteCount: byteCount,
+             data: nil, text: text, preview: preview, recording: recording, assetSHA256: sha256)
+    }
+
+    public var needsRemotePayload: Bool {
+        data == nil && text == nil && recording == nil && assetSHA256 != nil
+    }
+
+    public var isTextDocumentMediaType: Bool {
+        guard kind == .document else { return false }
+        let mime = mediaType.lowercased()
+        if mime.hasPrefix("text/") || mime == "application/json" { return true }
+        return isHTMLDocument || isMarkdownDocument
+    }
+
+    public func withResolvedPayload(_ rawData: Data) -> Self {
+        if isTextDocumentMediaType, let decoded = String(data: rawData, encoding: .utf8) {
+            return Self(id: id, name: name, kind: kind, mediaType: mediaType, byteCount: byteCount,
+                        data: nil, text: decoded, preview: preview, recording: recording, assetSHA256: assetSHA256)
+        }
+        return Self(id: id, name: name, kind: kind, mediaType: mediaType, byteCount: byteCount,
+                    data: rawData, text: text, preview: preview, recording: recording, assetSHA256: assetSHA256)
     }
 
     public var isHTMLDocument: Bool {
@@ -148,7 +220,7 @@ public struct AgentAttachment: Codable, Equatable, Sendable, Identifiable {
     func strippingRawPayload() -> Self {
         guard data != nil else { return self }
         return Self(id: id, name: name, kind: kind, mediaType: mediaType, byteCount: byteCount,
-                    data: nil, text: text, preview: preview)
+                    data: nil, text: text, preview: preview, recording: recording, assetSHA256: assetSHA256)
     }
 }
 

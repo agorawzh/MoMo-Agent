@@ -44,6 +44,13 @@ private struct PhoneOAuthSessionURL: Identifiable {
 }
 
 struct PhoneConnectorsView: View {
+    private enum CategoryFilter: String, CaseIterable, Identifiable {
+        case all = "全部"
+        case mail = "邮箱"
+        case collab = "办公协作"
+        var id: Self { self }
+    }
+
     let remoteAgent: PhoneRemoteAgent
 
     @State private var snapshot: ConnectorsStatusSnapshot?
@@ -56,16 +63,25 @@ struct PhoneConnectorsView: View {
     @State private var feishuNotice: String?
     @State private var setupRequest: PhoneEmailKeySetupRequest?
     @State private var managingProvider: PhoneMailProvider?
+    @State private var showingFeishuManage = false
     @State private var disconnectingConnector: String?
     @State private var oauthSession: PhoneOAuthSessionURL?
     @State private var polling = true
+    @State private var categoryFilter: CategoryFilter = .all
+    @State private var connectedOnly = false
     @Environment(\.scenePhase) private var scenePhase
 
-    private static let syncTimeFormatter: DateFormatter = {
-        let fmt = DateFormatter()
-        fmt.dateFormat = "MM-dd HH:mm"
-        return fmt
-    }()
+    private var showMailSection: Bool {
+        guard categoryFilter == .all || categoryFilter == .mail else { return false }
+        if !connectedOnly { return true }
+        return emailStatus == nil || activeMailProvider != nil
+    }
+
+    private var showCollabSection: Bool {
+        guard categoryFilter == .all || categoryFilter == .collab else { return false }
+        if !connectedOnly { return true }
+        return feishuStatus?.connected == true
+    }
 
     private var dataClient: AgentClient? {
         remoteAgent.backendDataClient
@@ -100,8 +116,24 @@ struct PhoneConnectorsView: View {
                 .phonePageSurface()
             } else {
                 List {
-                    mailSection
-                    feishuSection
+                    Section {
+                        filterBar
+                    }
+                    if showMailSection {
+                        mailSection
+                    }
+                    if showCollabSection {
+                        feishuSection
+                    }
+                    if connectedOnly && !showMailSection && !showCollabSection {
+                        Section {
+                            Text("暂无已连接的应用")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .center)
+                                .padding(.vertical, 12)
+                        }
+                    }
                     if let loadError, !loadError.isEmpty {
                         Section {
                             Text(loadError)
@@ -188,6 +220,24 @@ struct PhoneConnectorsView: View {
             PhoneSafariAuthSheet(url: session.url)
                 .ignoresSafeArea()
         }
+        .sheet(isPresented: $showingFeishuManage) {
+            PhoneFeishuManageSheet(
+                status: feishuStatus,
+                syncing: syncingConnector == "feishu",
+                canAskMoMo: remoteAgent.store != nil,
+                notice: feishuNotice,
+                onAskMoMo: { reconnect in
+                    askMoMoForFeishu(reconnect: reconnect)
+                },
+                onSync: {
+                    Task { await syncConnector("feishu") }
+                },
+                onRequestDisconnect: {
+                    showingFeishuManage = false
+                    disconnectingConnector = "feishu"
+                }
+            )
+        }
         .confirmationDialog(
             "断开账号连接？",
             isPresented: Binding(
@@ -219,10 +269,51 @@ struct PhoneConnectorsView: View {
         }
     }
 
+    // MARK: - Linger-Style Filter Bar
+
+    private var filterBar: some View {
+        HStack(spacing: 8) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(CategoryFilter.allCases) { item in
+                        let selected = categoryFilter == item
+                        Button {
+                            categoryFilter = item
+                        } label: {
+                            Text(LocalizedStringKey(item.rawValue))
+                                .font(.footnote.weight(selected ? .medium : .regular))
+                                .foregroundStyle(selected ? MoMoPalette.ink : .secondary)
+                                .padding(.horizontal, 10)
+                                .frame(height: 28)
+                                .background(
+                                    selected ? MoMoPalette.ink.opacity(0.09) : Color.clear,
+                                    in: Capsule()
+                                )
+                                .overlay {
+                                    if !selected {
+                                        Capsule()
+                                            .strokeBorder(MoMoPalette.line, lineWidth: 0.75)
+                                    }
+                                }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            Toggle("已连接", isOn: $connectedOnly)
+                .labelsHidden()
+                .tint(MoMoPalette.ink)
+                .accessibilityLabel("仅看已连接")
+                .accessibilityIdentifier("connectors.filter.connectedOnly")
+        }
+        .padding(.vertical, 2)
+    }
+
     // MARK: - Mail Section (Linger-Style Gmail & Outlook Cards)
 
     private var mailSection: some View {
-        Section {
+        Section("邮箱") {
             if emailStatus == nil {
                 HStack(spacing: 12) {
                     ProgressView().controlSize(.small)
@@ -237,7 +328,10 @@ struct PhoneConnectorsView: View {
                 }
                 .padding(.vertical, 4)
             } else {
-                ForEach(PhoneMailProvider.allCases) { provider in
+                let providers = connectedOnly
+                    ? PhoneMailProvider.allCases.filter { activeMailProvider == $0 }
+                    : PhoneMailProvider.allCases
+                ForEach(providers) { provider in
                     mailProviderRow(for: provider)
                 }
 
@@ -262,18 +356,6 @@ struct PhoneConnectorsView: View {
                             .foregroundStyle(MoMoPalette.failure)
                     }
                     .padding(.vertical, 2)
-                }
-            }
-        } header: {
-            Text("邮件")
-        } footer: {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("由 Mac 后端只读同步近 7 天收件箱邮件，用于记忆与每日回顾。")
-                if emailStatus?.hasApiKey == true {
-                    Button("更换 Composio 密钥") {
-                        setupRequest = PhoneEmailKeySetupRequest(mode: .replaceKey, keyRejected: false)
-                    }
-                    .font(.footnote.weight(.medium))
                 }
             }
         }
@@ -335,12 +417,12 @@ struct PhoneConnectorsView: View {
         otherConnected: Bool,
         isStartingThis: Bool
     ) -> some View {
-        if isConnected, let status = emailStatus {
+        if isConnected {
             HStack(spacing: 5) {
                 Circle()
                     .fill(MoMoPalette.success)
                     .frame(width: 6, height: 6)
-                Text(mailMeta(status))
+                Text("已连接")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -374,38 +456,22 @@ struct PhoneConnectorsView: View {
         isStartingThis: Bool
     ) -> some View {
         if isConnected {
-            HStack(spacing: 8) {
-                Button {
-                    Task { await syncConnector("email") }
-                } label: {
-                    if syncingConnector == "email" {
-                        ProgressView().controlSize(.mini)
-                    } else {
-                        Text("同步")
-                            .font(.subheadline.weight(.medium))
-                    }
+            Menu {
+                Button("管理") { managingProvider = provider }
+                Button("更换 Composio 密钥") {
+                    setupRequest = PhoneEmailKeySetupRequest(mode: .replaceKey, keyRejected: false)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(syncingConnector != nil || busyProvider != nil)
-
-                Menu {
-                    Button("管理") { managingProvider = provider }
-                    Button("更换 Composio 密钥") {
-                        setupRequest = PhoneEmailKeySetupRequest(mode: .replaceKey, keyRejected: false)
-                    }
-                    Divider()
-                    Button("断开连接", role: .destructive) {
-                        disconnectingConnector = "email"
-                    }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .font(.body)
-                        .foregroundStyle(.secondary)
-                        .frame(minWidth: 28, minHeight: 32)
+                Divider()
+                Button("断开连接", role: .destructive) {
+                    disconnectingConnector = "email"
                 }
-                .accessibilityLabel("\(provider.displayName) 操作")
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .font(.body)
+                    .foregroundStyle(.secondary)
+                    .frame(minWidth: 28, minHeight: 32)
             }
+            .accessibilityLabel("\(provider.displayName) 操作")
         } else if isPending {
             HStack(spacing: 8) {
                 Button("继续授权") {
@@ -450,78 +516,70 @@ struct PhoneConnectorsView: View {
         }
     }
 
-    // MARK: - Feishu Section
+    // MARK: - Feishu Section (Linger-Style Clean Card Row)
 
     private var feishuSection: some View {
-        Section {
+        Section("办公协作") {
             let connected = feishuStatus?.connected == true
             HStack(spacing: 12) {
-                PhoneFeishuBrandIcon(connected: connected, size: 32)
+                Button {
+                    showingFeishuManage = true
+                } label: {
+                    HStack(spacing: 12) {
+                        PhoneFeishuBrandIcon(connected: connected, size: 32)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("飞书")
-                        .font(.body.weight(.medium))
-                        .foregroundStyle(MoMoPalette.ink)
-                    if connected, let fs = feishuStatus {
-                        HStack(spacing: 5) {
-                            Circle()
-                                .fill(MoMoPalette.success)
-                                .frame(width: 6, height: 6)
-                            Text(feishuMeta(fs))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("飞书")
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(MoMoPalette.ink)
+                            if connected {
+                                HStack(spacing: 5) {
+                                    Circle()
+                                        .fill(MoMoPalette.success)
+                                        .frame(width: 6, height: 6)
+                                    Text("已连接")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            } else if let err = feishuStatus?.lastError, !err.isEmpty {
+                                Text(err)
+                                    .font(.caption)
+                                    .foregroundStyle(MoMoPalette.failure)
+                                    .lineLimit(1)
+                            } else {
+                                Text("消息与文档")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
-                    } else if let err = feishuStatus?.lastError, !err.isEmpty {
-                        Text(err)
-                            .font(.caption)
-                            .foregroundStyle(MoMoPalette.failure)
-                            .lineLimit(1)
-                    } else {
-                        Text("群聊消息与云文档")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
+                    .contentShape(Rectangle())
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .buttonStyle(.plain)
 
                 if connected {
-                    HStack(spacing: 8) {
-                        Button {
-                            Task { await syncConnector("feishu") }
-                        } label: {
-                            if syncingConnector == "feishu" {
-                                ProgressView().controlSize(.mini)
-                            } else {
-                                Text("同步")
-                                    .font(.subheadline.weight(.medium))
-                            }
+                    Menu {
+                        Button("管理") { showingFeishuManage = true }
+                        Button("让 MoMo 排查") { askMoMoForFeishu(reconnect: true) }
+                        Divider()
+                        Button("断开连接", role: .destructive) {
+                            disconnectingConnector = "feishu"
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(syncingConnector != nil)
-
-                        Menu {
-                            Button("让 MoMo 排查") { askMoMoForFeishu(reconnect: true) }
-                            Divider()
-                            Button("断开连接", role: .destructive) {
-                                disconnectingConnector = "feishu"
-                            }
-                        } label: {
-                            Image(systemName: "ellipsis.circle")
-                                .font(.body)
-                                .foregroundStyle(.secondary)
-                                .frame(minWidth: 28, minHeight: 32)
-                        }
-                        .accessibilityLabel("飞书操作")
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .font(.body)
+                            .foregroundStyle(.secondary)
+                            .frame(minWidth: 28, minHeight: 32)
                     }
+                    .accessibilityLabel("飞书操作")
                 } else {
-                    Button("让 MoMo 配") {
-                        askMoMoForFeishu(reconnect: false)
+                    Button("连接") {
+                        showingFeishuManage = true
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(remoteAgent.store == nil)
                 }
             }
             .padding(.vertical, 2)
@@ -531,32 +589,10 @@ struct PhoneConnectorsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
-        } header: {
-            Text("协作")
-        } footer: {
-            Text("飞书个人 OAuth 回调运行在 Mac 本机，可直接交给 MoMo 协助配置或同步。")
         }
     }
 
-    // MARK: - Helpers & Actions
-
-    private func mailMeta(_ status: ConnectorsStatusSnapshot.EmailStatus) -> String {
-        var parts: [String] = []
-        parts.append(status.accountLabel.isEmpty ? "已连接" : status.accountLabel)
-        if status.itemCount > 0 { parts.append("\(status.itemCount) 封") }
-        if let synced = status.lastSynced {
-            parts.append(Self.syncTimeFormatter.string(from: Date(timeIntervalSince1970: synced)))
-        }
-        return parts.joined(separator: " · ")
-    }
-
-    private func feishuMeta(_ fs: ConnectorsStatusSnapshot.FeishuStatus) -> String {
-        var parts = [fs.accountLabel.isEmpty ? fs.appId : fs.accountLabel, "\(fs.itemCount) 条"]
-        if let synced = fs.lastSynced {
-            parts.append(Self.syncTimeFormatter.string(from: Date(timeIntervalSince1970: synced)))
-        }
-        return parts.joined(separator: " · ")
-    }
+    // MARK: - Actions
 
     private func handleConnectTap(for provider: PhoneMailProvider) {
         emailError = nil
@@ -951,6 +987,129 @@ private struct PhoneEmailConnectSetupSheet: View {
 }
 
 // MARK: - Linger-Style Account Manage Sheet (iOS)
+
+private struct PhoneFeishuManageSheet: View {
+    let status: ConnectorsStatusSnapshot.FeishuStatus?
+    let syncing: Bool
+    let canAskMoMo: Bool
+    let notice: String?
+    let onAskMoMo: (Bool) -> Void
+    let onSync: () -> Void
+    let onRequestDisconnect: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    private static let syncFormatter: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "MM-dd HH:mm"
+        return fmt
+    }()
+
+    private var isConnected: Bool { status?.connected == true }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    HStack(spacing: 12) {
+                        PhoneFeishuBrandIcon(connected: isConnected, size: 36)
+                        Text("只读同步飞书群聊消息与云文档，帮助 MoMo 整理记忆与主动提醒。")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                if isConnected, let fs = status {
+                    Section("已连接账号") {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(fs.accountLabel.isEmpty ? (fs.appId.isEmpty ? "飞书" : fs.appId) : fs.accountLabel)
+                                .font(.body.weight(.medium))
+                                .textSelection(.enabled)
+                            HStack(spacing: 8) {
+                                Text("正常")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(MoMoPalette.success)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 2)
+                                    .background(MoMoPalette.successBackground, in: Capsule())
+
+                                Text(syncSummary(fs))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            if let err = fs.lastError, !err.isEmpty {
+                                Text(err)
+                                    .font(.caption)
+                                    .foregroundStyle(MoMoPalette.failure)
+                            }
+                        }
+                        .padding(.vertical, 2)
+
+                        Button {
+                            onSync()
+                        } label: {
+                            HStack {
+                                Label("立即同步", systemImage: "arrow.clockwise")
+                                Spacer()
+                                if syncing { ProgressView().controlSize(.small) }
+                            }
+                        }
+                        .disabled(syncing)
+
+                        Button {
+                            onAskMoMo(true)
+                        } label: {
+                            Label("让 MoMo 排查", systemImage: "sparkles")
+                        }
+                        .disabled(!canAskMoMo)
+
+                        Button(role: .destructive) {
+                            onRequestDisconnect()
+                        } label: {
+                            Label("断开连接", systemImage: "trash")
+                        }
+                    }
+                } else {
+                    Section {
+                        Button {
+                            onAskMoMo(false)
+                        } label: {
+                            Label("让 MoMo 帮我配置", systemImage: "plus.circle")
+                        }
+                        .disabled(!canAskMoMo)
+                    } footer: {
+                        Text("飞书个人 OAuth 回调运行在 Mac 本机，交给 MoMo 对话引导或在 Mac「设置 → 连接器」手动配置均可。")
+                    }
+                }
+
+                if let notice, !notice.isEmpty {
+                    Section {
+                        Text(notice)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle("飞书")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func syncSummary(_ fs: ConnectorsStatusSnapshot.FeishuStatus) -> String {
+        var parts = ["\(fs.itemCount) 条"]
+        if let synced = fs.lastSynced {
+            parts.append("同步于 \(Self.syncFormatter.string(from: Date(timeIntervalSince1970: synced)))")
+        }
+        return parts.joined(separator: " · ")
+    }
+}
 
 private struct PhoneEmailManageSheet: View {
     let provider: PhoneMailProvider

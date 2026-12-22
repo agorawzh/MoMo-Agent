@@ -19,10 +19,12 @@ private final class MacSampleClipDelegate: NSObject, AVAudioPlayerDelegate, @unc
 struct DesktopVoiceprintsAndSpeechView: View {
     @Bindable var model: DesktopModel
     @State private var profiles: [VoiceprintProfile] = []
+    @State private var unclaimedGuests: [VoiceprintUnclaimedGuest] = []
     @State private var txStatus: MacTranscriptionStatus?
     @State private var settings = MacSpeechSettings()
     @State private var hotwordsText = ""
     @State private var showAdvanced = false
+    @State private var showUnclaimedGuests = false
     @State private var busyMessage: String?
     @State private var statusBanner: String?
     @State private var saveGeneration = 0
@@ -30,6 +32,7 @@ struct DesktopVoiceprintsAndSpeechView: View {
 
     @State private var showingNewProfileSheet = false
     @State private var editingProfile: VoiceprintProfile?
+    @State private var claimingGuest: VoiceprintUnclaimedGuest?
     @State private var playingProfileID: String?
     @State private var loadingProfileID: String?
     @State private var playGeneration: UInt64 = 0
@@ -44,6 +47,9 @@ struct DesktopVoiceprintsAndSpeechView: View {
     var body: some View {
         Form {
             peopleSection
+            if !unclaimedGuests.isEmpty {
+                unclaimedGuestsSection
+            }
             transcriptionSection
             advancedSection
         }
@@ -60,14 +66,24 @@ struct DesktopVoiceprintsAndSpeechView: View {
                 Task { await reloadAll() }
             }
         }
+        .sheet(item: $claimingGuest) { guest in
+            ClaimUnclaimedGuestSheet(
+                model: model,
+                guest: guest,
+                profiles: sortedProfiles
+            ) { banner in
+                statusBanner = banner
+                Task { await reloadAll() }
+            }
+        }
     }
 
     // MARK: - 1. People (Clean management + playback; mic recording lives on iPhone)
 
     private var peopleSection: some View {
-        Section("人物") {
+        Section("人物声纹") {
             if sortedProfiles.isEmpty {
-                Label("在 iPhone 录下本人声音，或在转录中点击说话人", systemImage: "iphone")
+                Label("在 iPhone 录下本人声音，或在转录中点击说话人标注", systemImage: "iphone")
                     .foregroundStyle(.secondary)
             } else {
                 ForEach(sortedProfiles) { profile in
@@ -125,6 +141,13 @@ struct DesktopVoiceprintsAndSpeechView: View {
                         .padding(.horizontal, 5.5)
                         .padding(.vertical, 1)
                         .background(MoMoPalette.successBackground, in: Capsule())
+                } else if profile.autoClaimed {
+                    Text("自动")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5.5)
+                        .padding(.vertical, 1)
+                        .background(MoMoPalette.ink.opacity(0.06), in: Capsule())
                 }
             }
 
@@ -172,10 +195,93 @@ struct DesktopVoiceprintsAndSpeechView: View {
         .padding(.vertical, 2)
     }
 
+    // MARK: - 1b. Recurring Unclaimed Voices
+
+    private var unclaimedGuestsSection: some View {
+        Section {
+            DisclosureGroup("未命名的常见声音（\(unclaimedGuests.count)）", isExpanded: $showUnclaimedGuests) {
+                ForEach(unclaimedGuests) { guest in
+                    unclaimedGuestRow(guest)
+                }
+            }
+        }
+    }
+
+    private func unclaimedGuestRow(_ guest: VoiceprintUnclaimedGuest) -> some View {
+        let playKey = "guest:\(guest.id)"
+        let isActive = (playingProfileID == playKey || loadingProfileID == playKey)
+        return HStack(spacing: 10) {
+            Circle()
+                .fill(MoMoPalette.ink.opacity(0.06))
+                .frame(width: 30, height: 30)
+                .overlay {
+                    Image(systemName: "waveform")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(guestSummaryTitle(guest))
+                        .font(.callout.weight(.medium))
+                    Text(String(format: "%.0fs", max(1, guest.totalCleanSeconds)))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                }
+                if !guest.sampleExcerpt.isEmpty {
+                    Text("“\(guest.sampleExcerpt)”")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            if let clip = guest.previewClip {
+                Button {
+                    togglePlayGuestClip(guestID: guest.id, clip: clip)
+                } label: {
+                    Image(systemName: isActive ? "stop.circle.fill" : "play.circle.fill")
+                        .font(.system(size: 16))
+                        .foregroundStyle(isActive ? MoMoPalette.success : .secondary)
+                }
+                .buttonStyle(.plain)
+                .help(isActive ? "停止试听" : "试听声音")
+            }
+
+            Button("认领") {
+                stopPlayback()
+                claimingGuest = guest
+            }
+            .controlSize(.small)
+
+            Button {
+                Task { await dismissGuest(guest) }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.tertiary)
+                    .frame(width: 20, height: 20)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("忽略这个声音")
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func guestSummaryTitle(_ guest: VoiceprintUnclaimedGuest) -> String {
+        if guest.dayCount >= 2 {
+            return "\(guest.recordingCount) 段录音 · \(guest.dayCount) 天"
+        }
+        return "\(guest.recordingCount) 段录音"
+    }
+
     // MARK: - 2. Transcription (Auto-saving, clean, zero jargon)
 
     private var transcriptionSection: some View {
-        Section("转录") {
+        Section("本地转录") {
             if model.speechHost.hasMissingModels || model.speechHost.downloadState != .idle {
                 modelDownloadRow
             }
@@ -187,32 +293,44 @@ struct DesktopVoiceprintsAndSpeechView: View {
                     Task { await saveSettings(silent: true) }
                 }
             )) {
-                HStack(spacing: 6) {
-                    Text("自动转录")
-                    if let pending = txStatus?.queue.pending, pending > 0 {
-                        Text("处理中 · \(pending)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text("自动转录新录音")
+                        if let pending = txStatus?.queue.pending, pending > 0 {
+                            Text("队列中 · \(pending)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
+                    Text("手机或手表同步录音到 Mac 后自动在本地转为文字。")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
                 }
             }
+            .toggleStyle(.switch)
+            .controlSize(.small)
 
-            Picker("语言", selection: Binding(
+            Picker("主要语言", selection: Binding(
                 get: { settings.languageHint },
                 set: { val in
                     settings.languageHint = val
                     Task { await saveSettings(silent: true) }
                 }
             )) {
-                Text("自动").tag("auto")
+                Text("自动识别").tag("auto")
                 Text("中文").tag("中文")
                 Text("English").tag("English")
                 Text("日本語").tag("日本語")
                 Text("한국어").tag("한국어")
             }
 
-            TextField("热词", text: $hotwordsText, prompt: Text("人名、专有名词，逗号分隔"))
-                .onSubmit { Task { await saveSettings(silent: false) } }
+            VStack(alignment: .leading, spacing: 4) {
+                TextField("自定义热词", text: $hotwordsText, prompt: Text("人名、专有名词，逗号分隔"))
+                    .onSubmit { Task { await saveSettings(silent: false) } }
+                Text("帮助本地模型更准确地识别常见人名、项目与专有名词。")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -281,9 +399,9 @@ struct DesktopVoiceprintsAndSpeechView: View {
             case .idle:
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("缺少 Mac CoreML 语音模型")
+                        Text("需下载本地语音模型")
                             .font(.callout.weight(.medium))
-                        Text("缺少：\(model.speechHost.missingModelNames.joined(separator: "、"))（约 \(Self.formatByteCount(model.speechHost.catalogTotalBytes))，下载后自动启用本地转录与声纹）")
+                        Text("约 \(Self.formatByteCount(model.speechHost.catalogTotalBytes))，下载后即可离线进行语音转录与说话人识别。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -294,13 +412,13 @@ struct DesktopVoiceprintsAndSpeechView: View {
                 }
             }
 
-            Picker("下载源", selection: Binding(
+            Picker("下载线路", selection: Binding(
                 get: { model.speechHost.downloadSource },
                 set: { next in model.speechHost.selectDownloadSource(next) }
             )) {
-                Text("自动（优先可用源）").tag(MacSpeechModelDownloadSource.automatic)
-                Text("国内镜像（魔搭 / hf-mirror）").tag(MacSpeechModelDownloadSource.chinaMirror)
-                Text("Hugging Face 官方").tag(MacSpeechModelDownloadSource.official)
+                Text("自动（优先最快线路）").tag(MacSpeechModelDownloadSource.automatic)
+                Text("国内加速线路").tag(MacSpeechModelDownloadSource.chinaMirror)
+                Text("官方直连").tag(MacSpeechModelDownloadSource.official)
             }
             .controlSize(.small)
         }
@@ -316,58 +434,136 @@ struct DesktopVoiceprintsAndSpeechView: View {
     private var advancedSection: some View {
         Section {
             DisclosureGroup("高级", isExpanded: $showAdvanced) {
-                HStack {
-                    Text("语音灵敏度")
-                    Spacer()
-                    Slider(value: $settings.vadThreshold, in: 0.15...0.85, step: 0.05) { editing in
-                        if !editing { Task { await saveSettings(silent: true) } }
+                VStack(alignment: .leading, spacing: 4) {
+                    Picker("原音保留时长", selection: Binding(
+                        get: { settings.audioRetentionDays },
+                        set: { val in
+                            settings.audioRetentionDays = val
+                            Task { await saveSettings(silent: true) }
+                        }
+                    )) {
+                        Text("7 天").tag(7)
+                        Text("30 天").tag(30)
+                        Text("90 天").tag(90)
+                        Text("1 年").tag(365)
+                        Text("永久").tag(0)
                     }
-                    .frame(width: 160)
-                    Text(String(format: "%.2f", settings.vadThreshold))
-                        .font(.caption.monospacedDigit())
+                    Text("到期后仅清理原始音频文件，转录文字与记忆永久保留。")
+                        .font(.system(size: 12))
                         .foregroundStyle(.secondary)
-                        .frame(width: 32, alignment: .trailing)
-                }
-
-                HStack {
-                    Text("声纹严格度")
-                    Spacer()
-                    Slider(value: $settings.speakerLockThreshold, in: 0.40...0.80, step: 0.02) { editing in
-                        if !editing { Task { await saveSettings(silent: true) } }
-                    }
-                    .frame(width: 160)
-                    Text(String(format: "%.2f", settings.speakerLockThreshold))
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .frame(width: 32, alignment: .trailing)
-                }
-
-                Picker("原音保留", selection: Binding(
-                    get: { settings.audioRetentionDays },
-                    set: { val in
-                        settings.audioRetentionDays = val
-                        Task { await saveSettings(silent: true) }
-                    }
-                )) {
-                    Text("7 天").tag(7)
-                    Text("30 天").tag(30)
-                    Text("90 天").tag(90)
-                    Text("1 年").tag(365)
-                    Text("永久").tag(0)
                 }
 
                 if let st = txStatus?.storage {
-                    LabeledContent("原音缓存") {
+                    LabeledContent("当前原音占用") {
                         Text(String(format: "%.1f MB", st.totalMb))
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
                     }
                 }
 
-                HStack(spacing: 10) {
-                    Button("重新匹配历史") { Task { await triggerRematch() } }
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text("人声判定阈值")
+                        Spacer()
+                        Text("\(String(format: "%.2f", settings.vadThreshold))（默认 0.45）")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack(spacing: 8) {
+                        Text("灵敏")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Slider(value: $settings.vadThreshold, in: 0.15...0.85, step: 0.05) { editing in
+                            if !editing { Task { await saveSettings(silent: true) } }
+                        }
+                        Text("抗噪")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Text("阈值越低越容易收进轻声说话；环境嘈杂常误录背景音时往右调高。")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text("声纹匹配严格度")
+                        Spacer()
+                        Text("\(String(format: "%.2f", settings.speakerLockThreshold))（默认 0.56）")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack(spacing: 8) {
+                        Text("宽松")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Slider(value: $settings.speakerLockThreshold, in: 0.40...0.80, step: 0.02) { editing in
+                            if !editing { Task { await saveSettings(silent: true) } }
+                        }
+                        Text("严格")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Text("调高可减少认错人，但声音沙哑或距离较远时可能识别为未知说话人。")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+
+                Toggle(isOn: Binding(
+                    get: { settings.autoAdaptVoiceprints },
+                    set: { val in
+                        settings.autoAdaptVoiceprints = val
+                        Task { await saveSettings(silent: true) }
+                    }
+                )) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("自动优化声纹")
+                        Text("在高质量清晰录音中自动吸收新的环境与设备声学样本。")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .toggleStyle(.switch)
+                .controlSize(.small)
+
+                Toggle(isOn: Binding(
+                    get: { settings.autoClaimGuests },
+                    set: { val in
+                        settings.autoClaimGuests = val
+                        Task { await saveSettings(silent: true) }
+                    }
+                )) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("自动认领常见声音")
+                        Text("跨多段录音自动汇总并归属反复出现的说话人。")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .toggleStyle(.switch)
+                .controlSize(.small)
+
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("重新识别历史录音")
+                        Text("按最新的人物声纹重新匹配过往转录中的说话人。")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("重新识别") { Task { await triggerRematch() } }
                         .disabled(profiles.isEmpty || busyMessage != nil)
-                    Button("释放模型内存") {
+                }
+
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("释放语音模型内存")
+                        Text("立即回收本地模型内存；下次有新录音时自动重新加载，无需重新下载。")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("释放") {
                         model.speechHost.unloadHeavyModels()
                         statusBanner = "已释放内存"
                     }
@@ -380,16 +576,21 @@ struct DesktopVoiceprintsAndSpeechView: View {
 
     private func reloadAll() async {
         error = nil
-        model.speechHost.refreshStatus()
+        async let statusRefresh: SpeechBundleStatus? = model.speechHost.refreshStatusAsync()
         do {
-            async let p = model.voiceprintProfiles()
+            async let roster = model.voiceprintRoster(includeGuests: true)
             async let st = model.transcriptionStatus()
-            let (fetchedProfiles, fetchedStatus) = try await (p, st)
-            profiles = fetchedProfiles
+            let (fetchedRoster, fetchedStatus, _) = try await (roster, st, statusRefresh)
+            profiles = fetchedRoster.profiles
+            unclaimedGuests = fetchedRoster.unclaimedGuests ?? []
             txStatus = fetchedStatus
             settings = fetchedStatus.settings
             hotwordsText = settings.customHotwords.joined(separator: ", ")
+        } catch is CancellationError {
+            _ = await statusRefresh
+            return
         } catch {
+            _ = await statusRefresh
             self.error = error.localizedDescription
         }
     }
@@ -487,6 +688,60 @@ struct DesktopVoiceprintsAndSpeechView: View {
                 loadingProfileID = nil
                 self.error = error.localizedDescription
             }
+        }
+    }
+
+    private func togglePlayGuestClip(guestID: String, clip: VoiceprintGuestPreviewClip) {
+        let playKey = "guest:\(guestID)"
+        if playingProfileID == playKey || loadingProfileID == playKey {
+            stopPlayback()
+            return
+        }
+        stopPlayback()
+        playGeneration &+= 1
+        let generation = playGeneration
+        loadingProfileID = playKey
+        playTask = Task {
+            do {
+                let data = try await model.fetchAudioClip(
+                    chunkIDString: clip.chunkId,
+                    startMicroseconds: clip.startUs,
+                    endMicroseconds: clip.endUs
+                )
+                guard !Task.isCancelled, generation == playGeneration else { return }
+                let p = try await EnhancedPlaybackAudioRenderer.makeEnhancedAudioPlayer(fromRawData: data)
+                guard !Task.isCancelled, generation == playGeneration else { return }
+                clipDelegate.onFinish = {
+                    Task { @MainActor in
+                        if generation == playGeneration && playingProfileID == playKey {
+                            playingProfileID = nil
+                            clipPlayer = nil
+                        }
+                    }
+                }
+                p.delegate = clipDelegate
+                p.play()
+                clipPlayer = p
+                loadingProfileID = nil
+                playingProfileID = playKey
+            } catch is CancellationError {
+                return
+            } catch {
+                guard generation == playGeneration else { return }
+                loadingProfileID = nil
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    private func dismissGuest(_ guest: VoiceprintUnclaimedGuest) async {
+        stopPlayback()
+        error = nil
+        do {
+            _ = try await model.dismissUnclaimedGuest(clusters: guest.clusters)
+            unclaimedGuests.removeAll { $0.id == guest.id }
+        } catch {
+            self.error = error.localizedDescription
         }
     }
 
@@ -676,6 +931,8 @@ private struct EditVoiceprintProfileSheet: View {
     }
 
     private func friendlySource(_ s: VoiceprintSample) -> String {
+        if s.sourceKind == "auto_claim" { return "自动认领" }
+        if s.sourceKind == "auto_adapt" { return "自动优化" }
         if s.sourceKind == "transcript_bind" || s.sourceKind == "transcript_confirm" { return "录音" }
         if s.sourceDevice.contains("iphone") { return "iPhone" }
         if s.sourceDevice.contains("mac") { return "Mac" }
@@ -761,6 +1018,136 @@ private struct EditVoiceprintProfileSheet: View {
             )
             onSaved()
             dismiss()
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+}
+
+private struct ClaimUnclaimedGuestSheet: View {
+    let model: DesktopModel
+    let guest: VoiceprintUnclaimedGuest
+    let profiles: [VoiceprintProfile]
+    let onClaimed: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var name = ""
+    @State private var isOwner = false
+    @State private var saving = false
+    @State private var error: String?
+    @FocusState private var nameFocused: Bool
+
+    private var hasOwner: Bool { profiles.contains(where: \.isOwner) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("认领声音").font(.headline)
+                if !guest.sampleExcerpt.isEmpty {
+                    Text("“\(guest.sampleExcerpt)”")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+            }
+
+            Form {
+                Section("新建人物") {
+                    TextField("姓名", text: $name)
+                        .focused($nameFocused)
+                    if !hasOwner {
+                        Toggle("这是我本人", isOn: $isOwner)
+                    }
+                }
+
+                if !profiles.isEmpty {
+                    Section("或合并到已有的人物") {
+                        ForEach(profiles) { profile in
+                            Button {
+                                Task { await claimInto(profile: profile) }
+                            } label: {
+                                HStack {
+                                    Text(profile.name)
+                                    if profile.isOwner {
+                                        Text("本人")
+                                            .font(.caption2.weight(.medium))
+                                            .foregroundStyle(MoMoPalette.success)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(MoMoPalette.successBackground, in: Capsule())
+                                    }
+                                    Spacer()
+                                    Text("合并")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(saving)
+                        }
+                    }
+                }
+            }
+            .formStyle(.grouped)
+
+            if let error {
+                Text(error).font(.caption).foregroundStyle(MoMoPalette.failure)
+            }
+
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+                    .disabled(saving)
+                Button("认领并记住声纹") { Task { await claimAsNew() } }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(saving || (!isOwner && name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+            }
+        }
+        .padding(18)
+        .frame(width: 380, height: profiles.isEmpty ? 250 : 360)
+        .onAppear { nameFocused = true }
+    }
+
+    private func claimAsNew() async {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isOwner || !trimmed.isEmpty, !saving else { return }
+        saving = true; error = nil
+        defer { saving = false }
+        do {
+            let res = try await model.claimUnclaimedGuest(
+                clusters: guest.clusters,
+                targetName: trimmed.isEmpty && isOwner ? "我" : trimmed,
+                isOwner: isOwner,
+                enrollVoiceprint: true,
+                rematchHistory: true
+            )
+            let total = res.updatedSpanCount + (res.rematch?.updatedSpans ?? 0)
+            let banner = total > 0 ? "已认领「\(res.targetName)」· 更新 \(total) 处" : "已认领「\(res.targetName)」"
+            dismiss()
+            onClaimed(banner)
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func claimInto(profile: VoiceprintProfile) async {
+        guard !saving else { return }
+        saving = true; error = nil
+        defer { saving = false }
+        do {
+            let res = try await model.claimUnclaimedGuest(
+                clusters: guest.clusters,
+                profileID: profile.id,
+                targetName: profile.name,
+                isOwner: profile.isOwner,
+                enrollVoiceprint: true,
+                rematchHistory: true
+            )
+            let total = res.updatedSpanCount + (res.rematch?.updatedSpans ?? 0)
+            let banner = total > 0 ? "已合并到「\(res.targetName)」· 更新 \(total) 处" : "已合并到「\(res.targetName)」"
+            dismiss()
+            onClaimed(banner)
         } catch {
             self.error = error.localizedDescription
         }

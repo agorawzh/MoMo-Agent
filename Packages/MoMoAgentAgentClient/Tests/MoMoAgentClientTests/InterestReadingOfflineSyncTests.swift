@@ -659,6 +659,69 @@ final class InterestReadingOfflineSyncTests: XCTestCase, @unchecked Sendable {
         XCTAssertFalse(todayEditionInvalidated.value, "Mutating 2026-12-07 EditionSlot must never invalidate 2026-12-08 EditionSlot")
     }
 
+    @MainActor
+    func testTodayTodosStayOnLatestDayWhileViewingOlderDay() async throws {
+        let dir = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let initial = [
+            TodayTodoItem(id: "t1", day: "2026-12-03", category: .work, title: "今日待办一", completed: false),
+            TodayTodoItem(id: "t2", day: "2026-12-03", category: .life, title: "今日待办二", completed: false),
+        ]
+        let transport = TodaySyncMockTransport(
+            initialTodos: initial,
+            embedSummariesInEdition: true,
+            availableDays: ["2026-12-03", "2026-12-02"]
+        )
+        let client = try makeClient(transport: transport)
+        let store = InterestReadingStore(directory: dir)
+        store.configure(client: client, scope: "ws-latest-todos")
+        await store.refresh(minimumInterval: 0)
+
+        let latestDay = store.latestDay
+        let initialTodayIDs = store.todayTodos.map(\.id)
+        XCTAssertEqual(latestDay, "2026-12-03")
+        XCTAssertEqual(initialTodayIDs, ["t1", "t2"])
+
+        // Browse an older day in Today Magazine; `todos` reflects the older day while `todayTodos` remains on latest day.
+        await store.selectDay("2026-12-02")
+        let selectedOlderDay = store.selectedDay
+        let olderDayTodos = store.todos
+        let latestWhileViewingOlder = store.todayTodos.map(\.id)
+        XCTAssertEqual(selectedOlderDay, "2026-12-02")
+        XCTAssertTrue(olderDayTodos.isEmpty)
+        XCTAssertEqual(latestWhileViewingOlder, ["t1", "t2"])
+
+        // Toggle a today todo from the notch while Today Magazine stays on the historical day.
+        let maybeFirstToday = store.todayTodos.first(where: { $0.id == "t1" })
+        let firstToday = try XCTUnwrap(maybeFirstToday)
+        store.toggleTodo(firstToday)
+        let selectedAfterToggle = store.selectedDay
+        let toggledCompleted = store.todayTodos.first(where: { $0.id == "t1" })?.completed
+        XCTAssertEqual(selectedAfterToggle, "2026-12-02")
+        XCTAssertEqual(toggledCompleted, true)
+        _ = await store.flushPendingMutations()
+
+        // Server adds a new todo on today; refreshLatestTodos updates `todayTodos` without hijacking `selectedDay`.
+        await transport.setServerTodos([
+            TodayTodoItem(id: "t1", day: "2026-12-03", category: .work, title: "今日待办一", completed: true),
+            TodayTodoItem(id: "t2", day: "2026-12-03", category: .life, title: "今日待办二", completed: false),
+            TodayTodoItem(id: "t3", day: "2026-12-03", category: .work, title: "新增今日待办", completed: false),
+        ])
+        await store.refreshLatestTodos(minimumInterval: 0)
+        let selectedAfterRefresh = store.selectedDay
+        let refreshedTodayIDs = Set(store.todayTodos.map(\.id))
+        XCTAssertEqual(selectedAfterRefresh, "2026-12-02")
+        XCTAssertEqual(refreshedTodayIDs, Set(["t1", "t2", "t3"]))
+
+        // Jumping back to latest day aligns selectedDay with today.
+        await store.selectLatestDay()
+        let selectedAfterJump = store.selectedDay
+        let jumpedTodoIDs = Set(store.todos.map(\.id))
+        XCTAssertEqual(selectedAfterJump, "2026-12-03")
+        XCTAssertEqual(jumpedTodoIDs, Set(["t1", "t2", "t3"]))
+    }
+
     // MARK: - Helpers
 
     private func makeTestJPEGData() -> Data {

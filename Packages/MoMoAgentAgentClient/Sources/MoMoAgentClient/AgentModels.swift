@@ -43,6 +43,7 @@ public struct AgentCapabilities: Codable, Sendable {
         public let runStop: Bool?
         public let sessionResources: Bool?
         public let runsIdempotency: Idempotency?
+        public let chatFeedback: Bool?
 
         public struct Idempotency: Codable, Sendable, Equatable {
             public let supported: Bool?
@@ -60,6 +61,7 @@ public struct AgentCapabilities: Codable, Sendable {
             case runStop = "run_stop"
             case sessionResources = "session_resources"
             case runsIdempotency = "runs_idempotency"
+            case chatFeedback = "chat_feedback"
         }
     }
 }

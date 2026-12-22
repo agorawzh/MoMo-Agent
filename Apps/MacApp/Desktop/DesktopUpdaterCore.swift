@@ -76,7 +76,7 @@ enum DesktopAutomaticUpdateMode: String, CaseIterable, Identifiable, Sendable {
     var shortLabel: String {
         switch self {
         case .off:
-            return String(localized: "关闭")
+            return String(localized: "手动")
         case .notify:
             return String(localized: "仅提醒")
         case .auto:
@@ -87,11 +87,11 @@ enum DesktopAutomaticUpdateMode: String, CaseIterable, Identifiable, Sendable {
     var modeDescription: String {
         switch self {
         case .off:
-            return String(localized: "不自动后台检查，随时可手动检查更新。")
+            return String(localized: "不自动后台检查，需要时可手动检查更新。")
         case .notify:
-            return String(localized: "后台自动检查更新，有新版本时提醒你下载。")
+            return String(localized: "后台自动检查新版本，有更新时提醒你下载。")
         case .auto:
-            return String(localized: "后台自动下载并校验新版本，就绪后提示重启安装（不会中断进行中的任务）。")
+            return String(localized: "后台自动下载并校验新版本，就绪后提示重启，不会中断进行中的任务。")
         }
     }
 }

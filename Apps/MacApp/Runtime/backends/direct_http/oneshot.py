@@ -7,12 +7,38 @@ from __future__ import annotations
 from collections.abc import Callable
 import concurrent.futures
 import json
+import logging
 from pathlib import Path
 import threading
+import time
 from typing import Any
 import urllib.parse
 
 from backends.protocols import OneshotRequest, OneshotResponse
+from llm_usage_ledger import record_llm_usage, record_response_usage
+from runtime_logging import safe_endpoint_host
+
+log = logging.getLogger("momo.direct_http")
+
+
+def _str_attr(obj: Any, attr: str) -> str:
+    val = getattr(obj, attr, None)
+    return val.strip() if isinstance(val, str) else ""
+
+
+def _is_timeout_exc(exc: BaseException) -> bool:
+    return isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower()
+
+
+def _resolve_wire_api(llm: dict[str, Any], provider: str) -> str:
+    explicit = str(llm.get("wire_api") or "").strip().lower()
+    if explicit:
+        return explicit
+    if provider == "openai-codex":
+        return "openai-codex-responses"
+    if provider == "anthropic":
+        return "anthropic-messages"
+    return "openai-completions"
 
 
 def _usage(response) -> dict[str, int] | None:
@@ -47,13 +73,75 @@ def run_direct_http_oneshot(
     scope = provider_scope(data, provider, base_url=llm["base_url"])
     require_background_provider(data, scope)
     model_id = request.model or llm["model_id"]
-    timeout = float(request.timeout_seconds or 60.0)
+    timeout = float(request.timeout_seconds or 90.0)
     instructions = request.instructions or request.system_prompt or "Follow the user prompt accurately."
+    endpoint_host = safe_endpoint_host(llm.get("base_url")) or "-"
+    wire_api = _resolve_wire_api(llm, provider)
+    usage_source = request.usage_source or "oneshot"
+    t0 = time.monotonic()
+
+    try:
+        return _execute_direct_http_oneshot(
+            data=data,
+            llm=llm,
+            provider=provider,
+            scope=scope,
+            model_id=model_id,
+            wire_api=wire_api,
+            usage_source=usage_source,
+            timeout=timeout,
+            instructions=instructions,
+            request=request,
+            background_provider_request=background_provider_request,
+            check_stream_failure=check_stream_failure,
+        )
+    except Exception as exc:
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        http_status = getattr(exc, "status_code", None)
+        if http_status is None:
+            resp_obj = getattr(exc, "response", None)
+            http_status = getattr(resp_obj, "status_code", None)
+        record_llm_usage(
+            data,
+            source=usage_source,
+            model=model_id,
+            wire_api=wire_api,
+            calls=1,
+            timeout=_is_timeout_exc(exc),
+            error=True,
+        )
+        log.warning(
+            "llm.oneshot_failed provider=%s model=%s host=%s status=%s elapsed_ms=%d error_type=%s detail=%s",
+            provider,
+            model_id,
+            endpoint_host,
+            http_status if http_status is not None else "-",
+            elapsed_ms,
+            type(exc).__name__,
+            str(exc)[:240],
+        )
+        raise
+
+
+def _execute_direct_http_oneshot(
+    *,
+    data: Path,
+    llm: dict[str, Any],
+    provider: str,
+    scope: str,
+    model_id: str,
+    wire_api: str,
+    usage_source: str,
+    timeout: float,
+    instructions: str,
+    request: OneshotRequest,
+    background_provider_request: Any,
+    check_stream_failure: Any,
+) -> OneshotResponse:
 
     if provider == "openai-codex":
         from openai import OpenAI
-        from agent.codex_headers import apply_required_codex_headers
-        from agent.process_bootstrap import build_keepalive_http_client
+        from codex_transport import apply_required_codex_headers, build_keepalive_http_client
 
         token = llm["env"]["MOMO_LLM_API_KEY"]
         kwargs: dict[str, Any] = dict(api_key=token, base_url=llm["base_url"], timeout=timeout, max_retries=0)
@@ -74,21 +162,43 @@ def run_direct_http_oneshot(
             with client.responses.create(**create_kwargs) as stream:
                 chunks: list[str] = []
                 usage = None
+                completed_resp = None
+                finish_reason = ""
                 for event in stream:
                     if request.stop is not None and request.stop.is_set():
                         raise InterruptedError("cancelled")
                     check_stream_failure(event)
-                    if event.type == "response.completed":
-                        usage = _usage(event.response)
+                    if event.type in ("response.completed", "response.incomplete"):
+                        completed_resp = event.response
+                        usage = _usage(completed_resp)
+                        inc = getattr(completed_resp, "incomplete_details", None)
+                        inc_reason = _str_attr(inc, "reason")
+                        if inc_reason == "max_output_tokens":
+                            finish_reason = "length"
+                        else:
+                            finish_reason = _str_attr(completed_resp, "status")
                     if event.type == "response.output_text.delta":
                         chunks.append(event.delta)
-                return OneshotResponse(text="".join(chunks).strip(), model=model_id, usage=usage)
+                record_response_usage(
+                    data,
+                    source=usage_source,
+                    model=model_id,
+                    wire_api=wire_api,
+                    response=completed_resp,
+                )
+                return OneshotResponse(
+                    text="".join(chunks).strip(),
+                    model=model_id,
+                    usage=usage,
+                    finish_reason=finish_reason,
+                )
 
-    if provider == "anthropic":
-        from agent.anthropic_adapter import build_anthropic_client, build_anthropic_kwargs
-        from agent.anthropic_credentials import _is_oauth_token
+    if provider == "anthropic" or wire_api == "anthropic-messages":
+        from anthropic_transport import build_anthropic_client, build_anthropic_kwargs, is_oauth_token
+        from model_catalog import normalize_anthropic_base_url
 
         token = llm["env"].get("ANTHROPIC_OAUTH_TOKEN") or llm["env"]["MOMO_LLM_API_KEY"]
+        anthropic_base = normalize_anthropic_base_url(str(llm.get("base_url") or "")) or llm["base_url"]
         messages: list[dict[str, Any]] = []
         if request.system_prompt:
             messages.append({"role": "system", "content": request.system_prompt})
@@ -99,13 +209,29 @@ def run_direct_http_oneshot(
             tools=None,
             max_tokens=int(request.max_tokens or 4096),
             reasoning_config={"enabled": False},
-            is_oauth=_is_oauth_token(token),
-            base_url=llm["base_url"],
+            is_oauth=is_oauth_token(token),
+            base_url=anthropic_base,
         )
-        with background_provider_request(data, scope), build_anthropic_client(token, llm["base_url"], timeout=timeout) as client:
+        with background_provider_request(data, scope), build_anthropic_client(token, anthropic_base, timeout=timeout) as client:
             resp = client.messages.create(**kwargs)
-        text = "".join(getattr(block, "text", "") for block in resp.content).strip()
-        return OneshotResponse(text=text, model=model_id, usage=_usage(resp))
+        record_response_usage(
+            data,
+            source=usage_source,
+            model=model_id,
+            wire_api="anthropic-messages",
+            response=resp,
+        )
+        text = "".join(
+            t for block in resp.content
+            if getattr(block, "type", None) != "thinking"
+            and isinstance((t := getattr(block, "text", None)), str)
+        ).strip()
+        return OneshotResponse(
+            text=text,
+            model=model_id,
+            usage=_usage(resp),
+            finish_reason=_str_attr(resp, "stop_reason"),
+        )
 
     from openai import OpenAI
 
@@ -113,18 +239,38 @@ def run_direct_http_oneshot(
     if request.system_prompt:
         messages.append({"role": "system", "content": request.system_prompt})
     messages.append({"role": "user", "content": request.prompt})
+    host = (urllib.parse.urlsplit(str(llm.get("base_url") or "")).hostname or "").lower()
+    provider_cfg = (llm.get("providers_config") or {}).get(provider) or {}
+    compat = provider_cfg.get("compat") if isinstance(provider_cfg, dict) else {}
+    chat_kwargs: dict[str, Any] = dict(model=model_id, messages=messages)
+    if isinstance(request.max_tokens, int) and not isinstance(request.max_tokens, bool) and request.max_tokens > 0:
+        chat_kwargs["max_tokens"] = request.max_tokens
+    if request.reasoning_effort and (
+        host == "api.openai.com"
+        or (isinstance(compat, dict) and compat.get("supportsReasoningEffort") is True)
+    ):
+        chat_kwargs["reasoning_effort"] = request.reasoning_effort
     with background_provider_request(data, scope), OpenAI(
         api_key=llm["env"]["MOMO_LLM_API_KEY"],
         base_url=llm["base_url"],
         timeout=timeout,
         max_retries=0,
     ) as client:
-        resp = client.chat.completions.create(
+        resp = client.chat.completions.create(**chat_kwargs)
+        record_response_usage(
+            data,
+            source=usage_source,
             model=model_id,
-            messages=messages,
-            **({"max_tokens": request.max_tokens} if request.max_tokens < 4096 else {}),
+            wire_api=wire_api,
+            response=resp,
         )
-        return OneshotResponse(text=(resp.choices[0].message.content or "").strip(), model=model_id, usage=_usage(resp))
+        choice = resp.choices[0]
+        return OneshotResponse(
+            text=(choice.message.content or "").strip(),
+            model=model_id,
+            usage=_usage(resp),
+            finish_reason=_str_attr(choice, "finish_reason"),
+        )
 
 
 def run_direct_http_curator_loop(
@@ -187,7 +333,10 @@ def run_direct_http_curator_loop(
                                 "url": u,
                                 "snippet": str(item.get("description") or item.get("snippet") or "")[:500],
                             })
-                return json.dumps({"success": bool(compact), "results": compact}, ensure_ascii=False)
+                payload: dict[str, Any] = {"success": bool(compact), "results": compact}
+                if not compact and isinstance(res, dict) and res.get("error"):
+                    payload["error"] = str(res["error"])[:300]
+                return json.dumps(payload, ensure_ascii=False)
 
             if clean_name == "web_extract":
                 urls = args.get("urls") or []
@@ -237,13 +386,20 @@ def run_direct_http_curator_loop(
         if stop is not None and stop.is_set():
             raise RuntimeError("interest reading generation cancelled")
 
-    if provider == "anthropic":
-        from agent.anthropic_adapter import build_anthropic_client, build_anthropic_kwargs, create_anthropic_message
-        from agent.anthropic_credentials import _is_oauth_token
+    wire_api = str(llm.get("wire_api") or "").strip().lower()
+    if provider == "anthropic" or wire_api == "anthropic-messages":
+        from anthropic_transport import (
+            build_anthropic_client,
+            build_anthropic_kwargs,
+            create_anthropic_message,
+            is_oauth_token,
+        )
+        from model_catalog import normalize_anthropic_base_url
 
         token = llm["env"].get("ANTHROPIC_OAUTH_TOKEN") or llm["env"]["MOMO_LLM_API_KEY"]
-        is_oauth = _is_oauth_token(token)
-        with background_provider_request(data, scope), build_anthropic_client(token, llm["base_url"], timeout=90) as client:
+        anthropic_base = normalize_anthropic_base_url(str(llm.get("base_url") or "")) or llm["base_url"]
+        is_oauth = is_oauth_token(token)
+        with background_provider_request(data, scope), build_anthropic_client(token, anthropic_base, timeout=90) as client:
             for round_idx in range(max_rounds):
                 check_stop()
                 tools_for_turn = tools if round_idx < max_rounds - 1 else None
@@ -254,9 +410,16 @@ def run_direct_http_curator_loop(
                     max_tokens=4096,
                     reasoning_config={"enabled": False},
                     is_oauth=is_oauth,
-                    base_url=llm["base_url"],
+                    base_url=anthropic_base,
                 )
                 resp = create_anthropic_message(client, kwargs)
+                record_response_usage(
+                    data,
+                    source="curator",
+                    model=model_id,
+                    wire_api="anthropic-messages",
+                    response=resp,
+                )
                 text_blocks = [getattr(b, "text", "") for b in resp.content if getattr(b, "type", None) == "text"]
                 tool_uses = [b for b in resp.content if getattr(b, "type", None) == "tool_use"]
                 if not tool_uses or round_idx == max_rounds - 1:
@@ -289,8 +452,7 @@ def run_direct_http_curator_loop(
     from openai import OpenAI
 
     if provider == "openai-codex":
-        from agent.codex_headers import apply_required_codex_headers
-        from agent.process_bootstrap import build_keepalive_http_client
+        from codex_transport import apply_required_codex_headers, build_keepalive_http_client
 
         token = llm["env"]["MOMO_LLM_API_KEY"]
         client_kwargs: dict[str, Any] = dict(api_key=token, base_url=llm["base_url"], timeout=90, max_retries=0)
@@ -308,9 +470,9 @@ def run_direct_http_curator_loop(
     )
     with background_provider_request(data, scope), client_ctx as client:
         if use_responses_api:
-            from agent.auxiliary_client import _CodexCompletionsAdapter
+            from codex_transport import CodexCompletionsAdapter
 
-            completions = _CodexCompletionsAdapter(client, model_id)
+            completions = CodexCompletionsAdapter(client, model_id)
         else:
             completions = client.chat.completions
 
@@ -321,6 +483,13 @@ def run_direct_http_curator_loop(
             if tools_for_turn:
                 create_kwargs["tools"] = tools_for_turn
             resp = completions.create(**create_kwargs)
+            record_response_usage(
+                data,
+                source="curator",
+                model=model_id,
+                wire_api=_resolve_wire_api(llm, provider),
+                response=resp,
+            )
             msg = resp.choices[0].message
             tool_calls = getattr(msg, "tool_calls", None) or []
             if not tool_calls or round_idx == max_rounds - 1:

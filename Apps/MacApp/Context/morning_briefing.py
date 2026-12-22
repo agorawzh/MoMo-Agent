@@ -9,8 +9,9 @@ import re
 import time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from chat_feedback_sources import PROACTIVE_PREFERENCES_HOT_MAX_CHARS
 from context_store import ContextStore, canonical, read_day_start_hour
-from mac_audio_pipeline import format_acoustic_cue, parse_acoustic_tags_json
+from audio_pipeline import format_acoustic_cue, parse_acoustic_tags_json
 from momo_memory import memory_home
 from situational_context import read_situational_context
 from transcript_speakers import classify_transcript_span
@@ -292,7 +293,7 @@ def build_holistic_briefing_pack(data: Path, chat_db, *, now: float | None = Non
         prefs_file = vault / "PROACTIVE_PREFERENCES.md"
         if prefs_file.is_file():
             try:
-                proactive_prefs = prefs_file.read_text(encoding="utf-8").strip()[:1200]
+                proactive_prefs = prefs_file.read_text(encoding="utf-8").strip()[:PROACTIVE_PREFERENCES_HOT_MAX_CHARS]
             except OSError:
                 pass
 

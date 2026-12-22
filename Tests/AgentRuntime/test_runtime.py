@@ -66,6 +66,9 @@ class BundledRuntimeTests(unittest.TestCase):
             installed_bundle = root / "superagent/node_modules/dsh-superagent/lib/index.js"
             installed_bundle.parent.mkdir(parents=True)
             installed_bundle.write_bytes(bundle_src.read_bytes())
+            preset_src = ROOT / "Vendor/SuperAgent/cordis.patch.yml"
+            installed_preset = root / "superagent/node_modules/dsh-superagent/cordis.patch.yml"
+            installed_preset.write_bytes(preset_src.read_bytes())
             fp = sa_runtime.superagent_fingerprint()
             marker = {k: v for k, v in fp.items() if k != "source"}
             (root / "superagent/prepared.json").write_text(json.dumps(marker))
@@ -80,8 +83,53 @@ class BundledRuntimeTests(unittest.TestCase):
                 env = sa_runtime.node_environment({"PATH": "/usr/bin:/bin"})
                 self.assertTrue(env["PATH"].startswith(str(node_bin.parent) + ":"))
                 run_mock.assert_not_called()
+                installed_preset.write_text("# stale preset\n", encoding="utf-8")
+                self.assertIsNone(sa_runtime.bundled_superagent_dir())
             self.assertEqual(phases, ["ready"])
             self.assertFalse((data / "runtime/superagent").exists())
+
+    def test_bundle_copy_sources_ships_native_runtime_without_hermes(self):
+        bundle_spec = importlib.util.spec_from_file_location(
+            "bundle_mac_runtime", ROOT / "Scripts/bundle-mac-runtime.py"
+        )
+        bundle_mod = importlib.util.module_from_spec(bundle_spec)
+        bundle_spec.loader.exec_module(bundle_mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp) / "AgentRuntime"
+            stage.mkdir()
+            bundle_mod.copy_sources(stage)
+
+            runtime_root = stage / "Apps/MacApp/Runtime"
+            self.assertTrue((runtime_root / "web_search.py").is_file())
+            self.assertTrue((runtime_root / "codex_auth.py").is_file())
+            self.assertTrue((runtime_root / "codex_transport.py").is_file())
+            self.assertTrue((runtime_root / "anthropic_transport.py").is_file())
+            self.assertFalse((stage / "Vendor/HermesAgent").exists())
+            self.assertFalse((stage / "Vendor/HermesAgent.UPSTREAM.json").exists())
+
+            # Importing standalone runtime modules WITHOUT Vendor/HermesAgent on sys.path must succeed.
+            import subprocess
+            import sys
+            probe = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    "-c",
+                    (
+                        "import sys; sys.path.insert(0, sys.argv[1]); "
+                        "import web_search, codex_transport, anthropic_transport; "
+                        "assert web_search.KEYLESS_VENDORS == ('parallel', 'exa', 'keenable'); "
+                        "assert 'tools.web_tools' not in sys.modules"
+                    ),
+                    str(runtime_root),
+                ],
+                env={"PATH": "/usr/bin:/bin", "HOME": tmp},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(probe.returncode, 0, msg=f"stderr={probe.stderr}\nstdout={probe.stdout}")
 
 
 class RuntimeTests(unittest.TestCase):
@@ -124,12 +172,14 @@ class RuntimeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             runtime.read_connection(self.data)
 
-    def test_environment_does_not_adopt_another_hermes_or_provider(self):
-        with patch.dict(os.environ, {"HERMES_HOME": "/elsewhere", "HERMES_RUNTIME_DIR": "/other-tools",
+    def test_environment_does_not_adopt_another_profile_or_provider(self):
+        with patch.dict(os.environ, {"MOMO_PROFILE_DIR": "/elsewhere", "HERMES_HOME": "/elsewhere",
+                                     "HERMES_RUNTIME_DIR": "/other-tools",
                                      "OPENAI_API_KEY": "unrelated-secret", "PYTHONPATH": "/unrelated"}):
             child = runtime.child_environment(self.data)
-        self.assertEqual(child["HERMES_HOME"], str(self.data / "profile"))
-        self.assertEqual(child["HERMES_RUNTIME_DIR"], str(self.data / "runtime/tools"))
+        self.assertEqual(child["MOMO_PROFILE_DIR"], str(self.data / "profile"))
+        self.assertNotIn("HERMES_HOME", child)
+        self.assertNotIn("HERMES_RUNTIME_DIR", child)
         self.assertNotIn("OPENAI_API_KEY", child)
         self.assertNotIn("PYTHONPATH", child)
         self.assertEqual(child["PYTHONPYCACHEPREFIX"], str(self.data / "runtime/bytecode"))
@@ -167,7 +217,7 @@ class RuntimeTests(unittest.TestCase):
         executable.parent.mkdir(parents=True)
         executable.write_bytes(b'existing interpreter')
         record = runtime.fingerprint()
-        record['source'] = '/removed/MoMoAgent-deliveries/main-1.36.0/runtime-source/Vendor/HermesAgent'
+        record['source'] = '/removed/MoMoAgent-deliveries/main-1.36.0/runtime-source/Apps/MacApp/Runtime'
         marker = self.data / 'runtime/prepared.json'
         marker.write_text(json.dumps(record))
         return executable, marker, record
@@ -188,17 +238,18 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(0o600, marker.stat().st_mode & 0o777)
         self.assertEqual(preserved, {p: p.read_bytes() for p in preserved})
 
-    def test_upstream_commit_change_rejects_stale_source_venv(self):
-        _, marker, record = self.prepared_fixture()
-        changed = dict(record, upstream_commit='different')
-        marker.write_text(json.dumps(changed))
+    def test_legacy_prepared_marker_with_upstream_commit_reuses_venv_without_reinstall(self):
+        executable, marker, record = self.prepared_fixture()
+        legacy = dict(record, upstream_commit='legacy-hermes-sha')
+        marker.write_text(json.dumps(legacy))
+        # Source builds upgrading past Hermes removal keep working immediately with the existing venv.
+        self.assertEqual(executable, runtime.prepared_python(self.data))
+        phases = []
         with patch.object(runtime, 'prepare_python_packages') as install:
-            with self.assertRaises(ValueError):
-                runtime.prepared_python(self.data)
-            with self.assertRaisesRegex(ValueError, 'Agent dependencies changed'):
-                runtime._prepare_base_python(self.data)
+            runtime._prepare_base_python(self.data, progress=phases.append)
             install.assert_not_called()
-        self.assertEqual(changed, json.loads(marker.read_text()))
+        self.assertEqual(['ready'], phases)
+        self.assertEqual(runtime.fingerprint(), json.loads(marker.read_text()))
 
     def test_runtime_lock_upgrade_in_place_keeps_failure_retryable(self):
         executable, marker, record = self.prepared_fixture()

@@ -18,7 +18,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'Apps/MacApp/Context'), str(ROOT / 'Apps/MacApp/Runtime'),
-                str(ROOT / 'Apps/MacApp/Access'), str(ROOT / 'Vendor/HermesAgent')]
+                str(ROOT / 'Apps/MacApp/Access')]
 from context_store import ContextStore, digest
 from context_server import ContextService
 from life_illustrations import LifeIllustrations, evidence_for, is_dense_conversation, visit_evidence, trajectory_evidence, window_at
@@ -291,6 +291,29 @@ class IllustrationTests(unittest.TestCase):
             other.recover(); other.scan(self.context, self.start + 5 * 3600); other.advance(self.generator, self.context)
             self.assertEqual(1, len(self.generator.generated))
         finally: other.close()
+
+    def test_pending_and_running_recording_summaries_do_not_block_illustrations(self):
+        import recording_summary
+        job = recording_summary.enqueue(
+            self.context,
+            dict(library_id=self.payload['library_id'], window_id=f'{int(self.start)}-0', revision=digest(TEXT), text=TEXT),
+            auto_background=True,
+            window_end_at=self.start + 120,
+        )
+        self.assertEqual('pending', job['state'])
+        ev, _, _, pending = evidence_for(self.context, self.start, self.start + 600)
+        self.assertFalse(pending)
+        self.assertIsNone(ev['passages'][0]['summary'])
+        self.scan()
+        self.assertIsNotNone(self.row())
+        self.assertEqual('pending', self.row()['state'])
+        # Even while a summary is actively running, illustration generation proceeds from raw transcripts.
+        with self.context.write():
+            self.context.db.execute("UPDATE recording_summaries SET state='running' WHERE id=?", (job['id'],))
+        self.assertTrue(self.queue.advance(self.generator, self.context))
+        self.assertEqual('ready', self.row()['state'])
+        self.assertEqual(TEXT, self.generator.prepared[0]['passages'][0]['spans'][0]['text'])
+        self.assertIsNone(self.generator.prepared[0]['passages'][0]['summary'])
 
     def test_transparent_png_builds_kiss_cut_sticker_with_transparent_corners(self):
         from PIL import Image, ImageDraw

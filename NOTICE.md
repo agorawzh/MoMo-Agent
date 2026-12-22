@@ -10,7 +10,7 @@ Keep the license and attribution files supplied with each component when redistr
 
 - [Bible Strong Avatar Lab](Vendor/BibleStrongAvatar/README.md), by Stéphane Montlouis-Calixte: [AGPL-3.0-only](Vendor/BibleStrongAvatar/upstream/LICENSE). MoMo integrates the procedural avatar engine; its source and build instructions are included.
 - SuperAgent (`dsh-superagent-prototype`), by DeepSeek Harness Team and contributors: [MIT](Vendor/SuperAgent/LICENSE).
-- Hermes Agent, by Nous Research and contributors: [MIT](Vendor/HermesAgent/LICENSE).
+- Portions of keyless web search and Codex/Anthropic OAuth transport helpers were originally adapted from Hermes Agent (Nous Research and contributors, MIT License).
 - TailscaleKit, by Tailscale and contributors: [BSD-3-Clause](Vendor/TailscaleKit/LICENSE).
 - MOSS-Transcribe-Diarize (`OpenMOSS-Team/MOSS-Transcribe-Diarize`), by OpenMOSS Team: Apache-2.0. Converted to Apple Core ML on Mac for joint ASR and speaker diarization.
 - ReDimNet2+ (`lab260/redimnet2-plus`), by Lab260: MIT. Converted to Apple Core ML on Mac for 192-d speaker voiceprint embeddings.

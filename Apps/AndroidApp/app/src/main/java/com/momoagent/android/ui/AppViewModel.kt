@@ -238,6 +238,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun createStores(saved: StoredPairing) {
         conversationStore?.stop()
+        val createdContext = ContextStore(api, viewModelScope, saved.connection, saved.credential)
+        contextStore = createdContext
         conversationStore = ConversationStore(
             api = api,
             scope = viewModelScope,
@@ -247,10 +249,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             checkpointSend = { id, payload -> store.checkpointSend(saved.connection, id, payload) },
             loadReadingPosition = { store.loadReadingPosition(saved.connection.assistantID) },
             saveReadingPosition = { value -> store.saveReadingPosition(saved.connection.assistantID, value) },
+            onResourceInvalidated = { resource ->
+                when (resource) {
+                    "memories" -> {
+                        createdContext.loadMemories()
+                        createdContext.loadLearnedPreferences()
+                    }
+                    "transcripts" -> createdContext.loadSources()
+                }
+            },
         )
-        contextStore = ContextStore(api, viewModelScope, saved.connection, saved.credential)
         conversationStore?.start()
-        contextStore?.loadAll()
+        createdContext.loadAll()
     }
 
     private fun deviceName(): String = "Android · ${Build.MODEL}"

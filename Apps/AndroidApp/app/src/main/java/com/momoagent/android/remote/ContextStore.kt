@@ -8,9 +8,12 @@ import com.momoagent.android.data.ContextMemory
 import com.momoagent.android.data.ContextSource
 import com.momoagent.android.data.ContextSpan
 import com.momoagent.android.data.ContextWindow
+import com.momoagent.android.data.LearnedPreferencesCounts
+import com.momoagent.android.data.LearnedPreferencesResponse
 import com.momoagent.android.data.RecordingLink
 import com.momoagent.android.data.parseAgentLink
 import java.io.IOException
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -25,6 +28,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 
 data class TranscriptDetail(
     val source: ContextSource,
@@ -72,6 +78,13 @@ data class ContextState(
     val searchHits: List<TranscriptSearchHit> = emptyList(),
     val searchLoading: Boolean = false,
     val searchFailure: String? = null,
+    val learnedPreferences: LearnedPreferencesResponse = LearnedPreferencesResponse(),
+    val learnedPreferencesLoading: Boolean = false,
+    val learnedPreferencesLoaded: Boolean = false,
+    val learnedPreferencesFailure: String? = null,
+    val learnedPreferencesActionError: String? = null,
+    val locallyRevokedPreferenceIDs: Set<String> = emptySet(),
+    val busyPreferenceIDs: Set<String> = emptySet(),
 )
 
 /** Read-only view of the Mac context APIs used by the Memory and Transcripts tabs. */
@@ -84,6 +97,7 @@ class ContextStore(
     private val _state = MutableStateFlow(ContextState())
     val state: StateFlow<ContextState> = _state
     private var memoriesJob: Job? = null
+    private var learnedPreferencesJob: Job? = null
     private var sourcesJob: Job? = null
     private var detailJob: Job? = null
     private var searchJob: Job? = null
@@ -93,6 +107,7 @@ class ContextStore(
 
     fun loadAll() {
         loadMemories()
+        loadLearnedPreferences()
         loadSources()
     }
 
@@ -111,6 +126,199 @@ class ContextStore(
                 throw error
             } catch (error: Exception) {
                 _state.update { it.copy(memoriesLoading = false, memoriesFailure = error.message) }
+            }
+        }
+    }
+
+    fun loadLearnedPreferences() {
+        learnedPreferencesJob?.cancel()
+        learnedPreferencesJob = scope.launch {
+            _state.update { it.copy(learnedPreferencesLoading = true, learnedPreferencesFailure = null) }
+            try {
+                val fetched = withContext(Dispatchers.IO) {
+                    api.fetchLearnedPreferences(connection, credential)
+                }
+                _state.update { current ->
+                    val fetchedIDs = fetched.items.map { it.id }.toSet()
+                    val keptRevoked = current.learnedPreferences.items.filter {
+                        it.id in current.locallyRevokedPreferenceIDs && it.id !in fetchedIDs
+                    }
+                    current.copy(
+                        learnedPreferences = fetched.copy(items = fetched.items + keptRevoked),
+                        learnedPreferencesLoading = false,
+                        learnedPreferencesLoaded = true,
+                        learnedPreferencesFailure = null,
+                        learnedPreferencesActionError = null,
+                    )
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                _state.update {
+                    it.copy(
+                        learnedPreferencesLoading = false,
+                        learnedPreferencesFailure = error.message,
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearLearnedPreferenceError() {
+        _state.update { it.copy(learnedPreferencesActionError = null) }
+    }
+
+    private fun extractPreferenceActionError(error: Exception): String {
+        if (error is AgentHttpException) {
+            val raw = error.message.orEmpty().substringAfter("HTTP ${error.status}: ", "").trim()
+            val parsed = runCatching {
+                val root = Json.parseToJsonElement(raw).jsonObject
+                root["error"]?.jsonObject?.get("message")?.jsonPrimitive?.content
+                    ?: root["message"]?.jsonPrimitive?.content
+            }.getOrNull()?.trim()
+            if (!parsed.isNullOrEmpty()) return parsed
+        }
+        return ""
+    }
+
+    fun decideLearnedPreferenceProposal(proposalID: String, action: String) {
+        if (proposalID.isBlank() || action !in setOf("approve", "reject")) return
+        if (proposalID in _state.value.busyPreferenceIDs) return
+        _state.update {
+            it.copy(
+                busyPreferenceIDs = it.busyPreferenceIDs + proposalID,
+                learnedPreferencesActionError = null,
+            )
+        }
+        val operationID = UUID.randomUUID().toString().lowercase()
+        scope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    api.decideLearnedPreferenceProposal(connection, credential, proposalID, action, operationID)
+                }
+                _state.update { current ->
+                    val nextProposals = current.learnedPreferences.pendingProposals.filterNot { it.id == proposalID }
+                    val nextItems = buildList {
+                        result.item?.let { add(it) }
+                        current.learnedPreferences.items
+                            .filterNot { it.id == result.item?.id }
+                            .forEach { add(it) }
+                    }
+                    val nextRevoked = result.item?.let { current.locallyRevokedPreferenceIDs - it.id }
+                        ?: current.locallyRevokedPreferenceIDs
+                    val nextCounts = LearnedPreferencesCounts(
+                        pending = nextProposals.size,
+                        active = nextItems.count { it.id !in nextRevoked && it.status == "active" },
+                        observing = nextItems.count { it.id !in nextRevoked && it.status == "observing" },
+                    )
+                    current.copy(
+                        learnedPreferences = LearnedPreferencesResponse(nextProposals, nextItems, nextCounts),
+                        locallyRevokedPreferenceIDs = nextRevoked,
+                        learnedPreferencesActionError = null,
+                    )
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                val msg = extractPreferenceActionError(error)
+                _state.update { it.copy(learnedPreferencesActionError = msg) }
+            } finally {
+                _state.update { it.copy(busyPreferenceIDs = it.busyPreferenceIDs - proposalID) }
+            }
+        }
+    }
+
+    fun editLearnedPreference(ruleID: String, ruleText: String, onDone: (Boolean) -> Unit = {}) {
+        val trimmed = ruleText.trim()
+        if (ruleID.isBlank() || trimmed.isEmpty() || trimmed.length > 400) {
+            onDone(false)
+            return
+        }
+        if (ruleID in _state.value.busyPreferenceIDs) {
+            onDone(false)
+            return
+        }
+        _state.update {
+            it.copy(
+                busyPreferenceIDs = it.busyPreferenceIDs + ruleID,
+                learnedPreferencesActionError = null,
+            )
+        }
+        val operationID = UUID.randomUUID().toString().lowercase()
+        scope.launch {
+            var succeeded = false
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    api.editLearnedPreference(connection, credential, ruleID, trimmed, operationID)
+                }
+                _state.update { current ->
+                    val nextItems = current.learnedPreferences.items.map { item ->
+                        if (item.id == ruleID) {
+                            result.item ?: item.copy(ruleText = trimmed, userEdited = true)
+                        } else {
+                            item
+                        }
+                    }
+                    current.copy(
+                        learnedPreferences = current.learnedPreferences.copy(items = nextItems),
+                        learnedPreferencesActionError = null,
+                    )
+                }
+                succeeded = true
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                succeeded = false
+                val msg = extractPreferenceActionError(error)
+                _state.update { it.copy(learnedPreferencesActionError = msg) }
+            } finally {
+                _state.update { it.copy(busyPreferenceIDs = it.busyPreferenceIDs - ruleID) }
+                onDone(succeeded)
+            }
+        }
+    }
+
+    fun revokeLearnedPreference(ruleID: String, restore: Boolean) {
+        if (ruleID.isBlank() || ruleID in _state.value.busyPreferenceIDs) return
+        _state.update {
+            it.copy(
+                busyPreferenceIDs = it.busyPreferenceIDs + ruleID,
+                learnedPreferencesActionError = null,
+            )
+        }
+        val operationID = UUID.randomUUID().toString().lowercase()
+        scope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    api.revokeLearnedPreference(connection, credential, ruleID, restore, operationID)
+                }
+                _state.update { current ->
+                    val nextRevoked = if (restore) {
+                        current.locallyRevokedPreferenceIDs - ruleID
+                    } else {
+                        current.locallyRevokedPreferenceIDs + ruleID
+                    }
+                    val nextItems = current.learnedPreferences.items.map { item ->
+                        if (item.id == ruleID) result.item ?: item else item
+                    }
+                    val nextCounts = LearnedPreferencesCounts(
+                        pending = current.learnedPreferences.pendingProposals.size,
+                        active = nextItems.count { it.id !in nextRevoked && it.status == "active" },
+                        observing = nextItems.count { it.id !in nextRevoked && it.status == "observing" },
+                    )
+                    current.copy(
+                        learnedPreferences = current.learnedPreferences.copy(items = nextItems, counts = nextCounts),
+                        locallyRevokedPreferenceIDs = nextRevoked,
+                        learnedPreferencesActionError = null,
+                    )
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                val msg = extractPreferenceActionError(error)
+                _state.update { it.copy(learnedPreferencesActionError = msg) }
+            } finally {
+                _state.update { it.copy(busyPreferenceIDs = it.busyPreferenceIDs - ruleID) }
             }
         }
     }

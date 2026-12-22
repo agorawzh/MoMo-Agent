@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import importlib.util
 import json
 from pathlib import Path
@@ -8,6 +9,7 @@ import tempfile
 import time
 import unittest
 import uuid
+import warnings
 from unittest.mock import AsyncMock
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
@@ -208,6 +210,19 @@ class OutboxTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual('disabled',self.store.db.execute('SELECT state FROM notification_deliveries').fetchone()[0])
         self.assertFalse(self.out.status(a)['configured'])
         with self.assertRaises(ValueError): self.out.register(a,dict(token='a'*64,topic='another.app',environment='development',registration_id=str(uuid.uuid4())))
+
+    def test_paired_closes_readonly_sqlite_connection_without_resource_warning(self):
+        approved = self.device()
+        unknown = str(uuid.uuid4())
+        gc.collect()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always', ResourceWarning)
+            for _ in range(10):
+                self.assertTrue(self.out.paired(approved))
+                self.assertFalse(self.out.paired(unknown))
+            gc.collect()
+        unclosed = [w for w in caught if 'unclosed database' in str(w.message)]
+        self.assertEqual([], unclosed, f"Expected PushOutbox.paired() to close sqlite connections, got: {unclosed}")
 
 class GatewayTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):

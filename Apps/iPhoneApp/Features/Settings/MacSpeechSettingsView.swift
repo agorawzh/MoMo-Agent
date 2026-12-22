@@ -24,7 +24,7 @@ struct MacSpeechSettingsView: View {
                 advancedSection
             }
         }
-        .navigationTitle("Mac 转录设置")
+        .navigationTitle("转录设置")
         .navigationBarTitleDisplayMode(.inline)
         .onChange(of: connectionManager.restorationCount) {
             if case .failed = probe?.state { retryGeneration += 1 }
@@ -55,7 +55,7 @@ struct MacSpeechSettingsView: View {
                         retryButton
                     } else if status.engine?.mossAvailable == false || status.engine?.redimnetAvailable == false {
                         LabeledContent("语音模型", value: String(localized: "未就绪"))
-                        Text("Mac 正在下载或尚未安装 CoreML 语音模型，请在 Mac「设置 → 声纹与转录」查看下载进度。")
+                        Text("Mac 正在下载或尚未安装本地语音模型，请在 Mac「设置 → 声纹与转录」查看进度。")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                         retryButton
@@ -102,28 +102,28 @@ struct MacSpeechSettingsView: View {
 
     private var preferencesSection: some View {
         Section {
-            Toggle("自动转录", isOn: Binding(
+            Toggle("自动转录新录音", isOn: Binding(
                 get: { !settings.paused },
                 set: { active in
                     settings.paused = !active
                     Task { await save() }
                 }
             ))
-            Picker("语言", selection: Binding(
+            Picker("主要语言", selection: Binding(
                 get: { settings.languageHint },
                 set: { val in
                     settings.languageHint = val
                     Task { await save() }
                 }
             )) {
-                Text("自动").tag("auto")
+                Text("自动识别").tag("auto")
                 Text("中文").tag("中文")
                 Text("English").tag("English")
                 Text("日本語").tag("日本語")
                 Text("한국어").tag("한국어")
             }
-            LabeledContent("热词") {
-                TextField("逗号分隔", text: $hotwordsText)
+            LabeledContent("自定义热词") {
+                TextField("人名、专有名词，逗号分隔", text: $hotwordsText)
                     .multilineTextAlignment(.trailing)
                     .submitLabel(.done)
                     .onSubmit { Task { await save() } }
@@ -134,54 +134,83 @@ struct MacSpeechSettingsView: View {
     private var advancedSection: some View {
         Section {
             DisclosureGroup("高级", isExpanded: $showAdvanced) {
-                Picker("原音保留", selection: Binding(
-                    get: { settings.audioRetentionDays },
-                    set: { val in
-                        settings.audioRetentionDays = val
-                        Task { await save() }
+                VStack(alignment: .leading, spacing: 4) {
+                    Picker("原音保留时长", selection: Binding(
+                        get: { settings.audioRetentionDays },
+                        set: { val in
+                            settings.audioRetentionDays = val
+                            Task { await save() }
+                        }
+                    )) {
+                        Text("7 天").tag(7)
+                        Text("30 天").tag(30)
+                        Text("90 天").tag(90)
+                        Text("1 年").tag(365)
+                        Text("永久").tag(0)
                     }
-                )) {
-                    Text("7 天").tag(7)
-                    Text("30 天").tag(30)
-                    Text("90 天").tag(90)
-                    Text("1 年").tag(365)
-                    Text("永久").tag(0)
+                    Text("到期后仅清理原始音频文件，转录文字与记忆永久保留。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text("语音灵敏度")
+                        Text("人声判定阈值")
                         Spacer()
-                        Text(String(format: "%.2f", settings.vadThreshold))
-                            .monospacedDigit()
+                        Text("\(String(format: "%.2f", settings.vadThreshold))（默认 0.45）")
+                            .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
-                    Slider(value: $settings.vadThreshold, in: 0.15...0.85, step: 0.05) { editing in
-                        if !editing { Task { await save() } }
+                    HStack(spacing: 8) {
+                        Text("灵敏")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Slider(value: $settings.vadThreshold, in: 0.15...0.85, step: 0.05) { editing in
+                            if !editing { Task { await save() } }
+                        }
+                        Text("抗噪")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
+                    Text("阈值越低越容易收进轻声说话；环境嘈杂常误录背景音时往右调高。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text("声纹严格度")
+                        Text("声纹匹配严格度")
                         Spacer()
-                        Text(String(format: "%.2f", settings.speakerLockThreshold))
-                            .monospacedDigit()
+                        Text("\(String(format: "%.2f", settings.speakerLockThreshold))（默认 0.56）")
+                            .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
-                    Slider(value: $settings.speakerLockThreshold, in: 0.40...0.80, step: 0.02) { editing in
-                        if !editing { Task { await save() } }
+                    HStack(spacing: 8) {
+                        Text("宽松")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Slider(value: $settings.speakerLockThreshold, in: 0.40...0.80, step: 0.02) { editing in
+                            if !editing { Task { await save() } }
+                        }
+                        Text("严格")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
+                    Text("调高可减少认错人，但声音沙哑或距离较远时可能识别为未知说话人。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
 
                 if case .connected(let status) = probe?.state {
-                    LabeledContent("原音缓存") {
+                    LabeledContent("Mac 原音占用") {
                         Text(String(format: "%.1f MB", status.storage.totalMb))
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
                     }
                 }
             }
+        } footer: {
+            Text("这些设置保存在 Mac 端，双端修改实时同步。")
         }
     }
 

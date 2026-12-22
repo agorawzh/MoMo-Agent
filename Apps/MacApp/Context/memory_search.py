@@ -98,7 +98,7 @@ class MemorySearch:
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("PRAGMA synchronous=NORMAL")
             schema_key = (str(self.path.resolve()), self.path.stat().st_ino)
-            if schema_key not in _SCHEMA_READY_KEYS:
+            if schema_key not in _SCHEMA_READY_KEYS or db.execute("PRAGMA user_version").fetchone()[0] == 0:
                 db.executescript("""
                     CREATE TABLE IF NOT EXISTS groups(id TEXT PRIMARY KEY, signature TEXT NOT NULL);
                     CREATE TABLE IF NOT EXISTS documents(
@@ -113,6 +113,7 @@ class MemorySearch:
                     CREATE TRIGGER IF NOT EXISTS delete_passage AFTER DELETE ON passages BEGIN
                         DELETE FROM recall WHERE rowid=old.id;
                     END;
+                    PRAGMA user_version=1;
                 """)
                 _SCHEMA_READY_KEYS.add(schema_key)
             with db:

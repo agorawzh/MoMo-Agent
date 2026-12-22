@@ -2,6 +2,7 @@
 import datetime
 import json
 import re
+import sqlite3
 import time
 import unicodedata
 
@@ -32,7 +33,19 @@ def _worth_asking(store, item):
         times = [s["recorded_at"] for s in spans if s.get("recorded_at")]
         if times:
             days.add(datetime.datetime.fromtimestamp(min(times)).date())
-    return len(days) >= 2
+    if len(days) >= 2:
+        return True
+    args = item.get("args") or {}
+    source_id = str(args.get("source_id") or "").strip()
+    span_ids = args.get("span_ids") or []
+    if source_id and span_ids:
+        try:
+            from voiceprint_store import has_acoustic_cross_day_recurrence_readonly
+
+            return has_acoustic_cross_day_recurrence_readonly(store.db, source_id, span_ids, days)
+        except (ImportError, sqlite3.OperationalError):
+            return False
+    return False
 
 
 def _snapshot(store, source_id):
@@ -106,11 +119,104 @@ def propose(store, source_id, target_speaker, *, is_owner=False, from_speaker=No
             promoted = eligible and IMPORTANCE[importance] > IMPORTANCE.get(previous_importance, 0)
             store.db.execute("UPDATE speaker_proposals SET payload=?,created=? WHERE id=?",
                              (canonical(display), time.time() if promoted else proposal["created"], proposal["id"]))
-    return {"success": True, "changed": False, "proposal_id": proposal["id"], "state": proposal["state"],
+        proposal_id = proposal["id"]
+        proposal_state = proposal["state"]
+
+    if proposal_state == "pending":
+        auto_claimed = _try_auto_claim_after_proposal(store, proposal_id)
+        if auto_claimed is not None:
+            return auto_claimed
+
+    return {"success": True, "changed": False, "proposal_id": proposal_id, "state": proposal_state,
             "eligible_for_question": eligible,
             "guidance": "No labels or voiceprints changed. Candidates are quiet by default. Only a useful recurring person "
                         "or an identity needed for a real current task may be selected for one concise question; at most once per 24 hours. "
                         "Do not ask separately, list every candidate in a briefing, or treat pending as consent. No answer means stop asking."}
+
+
+def _auto_claim_setting_enabled(store) -> bool:
+    try:
+        row = store.db.execute(
+            "SELECT value FROM speech_settings WHERE key='auto_claim_guests'"
+        ).fetchone()
+        if row is not None:
+            return bool(json.loads(row["value"]))
+    except (sqlite3.OperationalError, ValueError, TypeError):
+        pass
+    return True
+
+
+def _try_auto_claim_after_proposal(store, proposal_id: int) -> dict | None:
+    """Attempts cross-recording semantic + acoustic consensus auto-claim when enabled."""
+    if not _auto_claim_setting_enabled(store):
+        return None
+    try:
+        if not store.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_speaker_clusters'"
+        ).fetchone():
+            return None
+        from voiceprint_store import VoiceprintStore
+
+        VoiceprintStore(store).auto_claim_recurring_voices(auto_claim_enabled=True)
+        row = store.db.execute(
+            "SELECT state, result FROM speaker_proposals WHERE id=?", (proposal_id,)
+        ).fetchone()
+        if row and row["state"] == "auto_applied":
+            parsed = json.loads(row["result"] or "{}")
+            return {
+                "success": True,
+                "changed": True,
+                "proposal_id": proposal_id,
+                "state": "auto_applied",
+                "auto_claimed": True,
+                "eligible_for_question": False,
+                "profile_id": parsed.get("profile_id"),
+                "target_speaker": parsed.get("target_speaker"),
+                "enrolled_samples": parsed.get("enrolled_samples", 0),
+                "guidance": "Cross-recording semantic and voiceprint consensus automatically claimed this speaker and updated matching history. The user can override or reject any attribution at any time.",
+            }
+    except Exception:
+        return None
+    return None
+
+
+def _try_sync_mac_voiceprint_after_decision(store, args: dict) -> dict | None:
+    """Syncs a user-approved chat speaker confirmation into Mac VoiceprintStore & historical rematch."""
+    try:
+        if not store.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_speaker_clusters'"
+        ).fetchone():
+            return None
+        source_id = str(args.get("source_id") or "").strip()
+        span_ids = [str(s).lower() for s in (args.get("span_ids") or []) if str(s).strip()]
+        if not source_id or not span_ids:
+            return None
+        # Only bind into Mac voiceprint bank when the recording has Mac speaker cluster embeddings.
+        has_cluster = False
+        wanted = set(span_ids)
+        for crow in store.db.execute(
+            "SELECT span_ids FROM session_speaker_clusters WHERE source_id=? AND embedding IS NOT NULL",
+            (source_id,),
+        ).fetchall():
+            if {str(s).lower() for s in json.loads(crow["span_ids"] or "[]")} & wanted:
+                has_cluster = True
+                break
+        if not has_cluster:
+            return None
+        from voiceprint_store import VoiceprintStore
+
+        return VoiceprintStore(store).bind_transcript_speaker(
+            source_id=source_id,
+            span_ids=span_ids,
+            target_name=args.get("target_speaker"),
+            is_owner=bool(args.get("is_owner", False)),
+            enroll_voiceprint=True,
+            rematch_history=True,
+            scope="cluster",
+            reason=str(args.get("reason") or "User confirmed chat speaker proposal"),
+        )
+    except Exception:
+        return None
 
 
 def _current(store, proposal):
@@ -162,11 +268,12 @@ def next_question(store, now=None):
 
 def decide(store, proposal_id, approve, operation_id):
     """Called by chat ingress, never exposed as a model tool or CLI command."""
+    applied_args = None
     with store.write():
         row = store.db.execute("SELECT * FROM speaker_proposals WHERE id=?", (proposal_id,)).fetchone()
         if not row or row["delivered"] is None:
             raise Conflict("标注建议尚未展示，请先查看具体人物和录音范围。")
-        if row["state"] in ("applied", "rejected"):
+        if row["state"] in ("applied", "rejected", "auto_applied"):
             return json.loads(row["result"])
         if row["state"] != "pending" or not _current(store, row):
             store.db.execute("UPDATE speaker_proposals SET state='obsolete' WHERE id=?", (proposal_id,))
@@ -174,9 +281,26 @@ def decide(store, proposal_id, approve, operation_id):
         elif not approve:
             result = {"success": True, "changed": False, "state": "rejected", "message": "已保留原标注，不会重复询问这条建议。"}
         else:
-            result = store._relabel_speakers(**json.loads(row["payload"])["args"])
+            applied_args = json.loads(row["payload"])["args"]
+            result = store._relabel_speakers(**applied_args)
             result["state"] = "applied" if result.get("success") else "obsolete"
             result["message"] = (f"已标注 {result.get('updated_span_count', 0)} 段发言；手机同步待确认。" if result.get("success") else "未能应用标注，请重新核对录音。")
         store.db.execute("UPDATE speaker_proposals SET state=?,result=?,decision_operation=? WHERE id=?",
                          (result["state"], canonical(result), operation_id, proposal_id))
-        return result
+
+    if applied_args and result.get("state") == "applied":
+        vp_sync = _try_sync_mac_voiceprint_after_decision(store, applied_args)
+        if vp_sync and vp_sync.get("enrolled_voiceprint"):
+            extra = int((vp_sync.get("rematch") or {}).get("updated_spans") or 0)
+            result["mac_voiceprint_enrolled"] = True
+            result["profile_id"] = vp_sync.get("profile_id")
+            if extra > 0:
+                result["message"] = f"已标注 {result.get('updated_span_count', 0)} 段发言，已学习声纹并自动回填历史 {extra} 处。"
+            else:
+                result["message"] = f"已标注 {result.get('updated_span_count', 0)} 段发言，并已学习声纹。"
+            with store.write():
+                store.db.execute(
+                    "UPDATE speaker_proposals SET result=? WHERE id=?",
+                    (canonical(result), proposal_id),
+                )
+    return result

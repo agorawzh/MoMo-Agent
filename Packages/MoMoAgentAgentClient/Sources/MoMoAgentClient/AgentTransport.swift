@@ -13,7 +13,9 @@ public enum AgentTransportFailure {
     // Validated SOCKS endpoints can report a cold proxy connection as badURL.
     private static let linkURLCodes: Set<URLError.Code> = [
         .badURL, .timedOut, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed,
-        .networkConnectionLost, .notConnectedToInternet
+        .networkConnectionLost, .notConnectedToInternet,
+        .dataNotAllowed, .internationalRoamingOff, .callIsActive,
+        .cannotLoadFromNetwork, .resourceUnavailable, .zeroByteResource
     ]
     private static let configurationURLCodes: Set<URLError.Code> = [
         .unsupportedURL, .appTransportSecurityRequiresSecureConnection, .secureConnectionFailed,
@@ -50,6 +52,7 @@ public enum AgentTransportFailure {
 
     public static func isTransient(_ error: Error) -> Bool {
         if isSocketOrLinkFailure(error) { return true }
+        if case AgentClientError.invalidResponse = error { return true }
         if case AgentClientError.http(let status, _, _, _) = error {
             return status == 408 || status == 429 || ((500...599).contains(status) && status != 501)
         }

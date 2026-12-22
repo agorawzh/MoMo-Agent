@@ -1,0 +1,39 @@
+#!/bin/sh
+# User-facing launcher for MoMo Agent CLI (`Apps/MacApp/Runtime/momo_cli.py`).
+# Resolves symlinks cleanly (e.g. ~/.local/bin/momo -> Scripts/momo) and selects
+# a Python interpreter with MoMo Agent runtime dependencies installed.
+set -eu
+
+SOURCE="$0"
+while [ -L "$SOURCE" ]; do
+    DIR="$(CDPATH= cd -P -- "$(dirname -- "$SOURCE")" && pwd)"
+    TARGET="$(readlink "$SOURCE")"
+    case "$TARGET" in
+        /*) SOURCE="$TARGET" ;;
+        *)  SOURCE="$DIR/$TARGET" ;;
+    esac
+done
+SCRIPT_DIR="$(CDPATH= cd -P -- "$(dirname -- "$SOURCE")" && pwd)"
+REPO_ROOT="$(CDPATH= cd -P -- "$SCRIPT_DIR/.." && pwd)"
+CLI_SCRIPT="$REPO_ROOT/Apps/MacApp/Runtime/momo_cli.py"
+
+if [ ! -f "$CLI_SCRIPT" ]; then
+    echo "momo: missing CLI script at $CLI_SCRIPT" >&2
+    exit 1
+fi
+
+PYTHON=""
+if [ -n "${MOMO_PYTHON:-}" ] && [ -x "${MOMO_PYTHON}" ]; then
+    PYTHON="$MOMO_PYTHON"
+elif [ -x "$HOME/Library/Application Support/MoMoAgent/Agent/runtime/venv/bin/python3" ]; then
+    PYTHON="$HOME/Library/Application Support/MoMoAgent/Agent/runtime/venv/bin/python3"
+elif [ -x "/Applications/MoMo Agent.app/Contents/Resources/AgentRuntime/python/bin/python3.14" ]; then
+    PYTHON="/Applications/MoMo Agent.app/Contents/Resources/AgentRuntime/python/bin/python3.14"
+elif command -v python3 >/dev/null 2>&1; then
+    PYTHON="$(command -v python3)"
+else
+    echo "momo: python3 not found" >&2
+    exit 1
+fi
+
+exec "$PYTHON" -B "$CLI_SCRIPT" "$@"

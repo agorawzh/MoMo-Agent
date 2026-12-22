@@ -187,18 +187,93 @@ class DeliverableAttachmentTests(unittest.TestCase):
         self.assertTrue(all('未发送' in error for error in errors))
 
     def test_production_binary_limit_and_message_budget(self):
-        limit = 3 * 1024 * 1024
+        limit = 4 * 1024 * 1024
         self.file('large.zip', b'a' * (limit + 1))
         self.file('first.zip', b'b' * limit)
         self.file('second.zip', b'c' * limit)
         errors = []
         items = self.collect('附件：`large.zip`\n附件：`first.zip`\n附件：`second.zip`', delivery_errors=errors)
         self.assertEqual([(item['name'], item['byte_count']) for item in items], [('first.zip', limit)])
-        self.assertTrue(any('3 MiB' in error for error in errors))
+        self.assertTrue(any('4 MiB' in error for error in errors))
         self.assertTrue(any('拆开发送' in error for error in errors))
 
+    def test_images_above_one_mib_deliver_inline_up_to_four_mib(self):
+        dream_png = b'\x89PNG\r\n\x1a\n' + (b'p' * (1_800_000 - 8))
+        four_mib_png = b'\x89PNG\r\n\x1a\n' + (b'q' * (4 * 1024 * 1024 - 8))
+        self.file('dream.png', dream_png)
+        self.file('max-inline.png', four_mib_png)
+        errors = []
+        [dream_item] = self.collect('附件：`dream.png`', delivery_errors=errors)
+        self.assertEqual(errors, [])
+        self.assertEqual(dream_item['kind'], 'image')
+        self.assertEqual(dream_item['media_type'], 'image/png')
+        self.assertEqual(dream_item['byte_count'], len(dream_png))
+        self.assertEqual(base64.b64decode(dream_item['data'], validate=True), dream_png)
+        [four_item] = self.collect('附件：`max-inline.png`', delivery_errors=errors)
+        self.assertEqual(errors, [])
+        self.assertEqual(four_item['byte_count'], len(four_mib_png))
+        self.assertEqual(base64.b64decode(four_item['data'], validate=True), four_mib_png)
+
+    def test_asset_directory_offloads_large_files_and_multi_file_overflow_up_to_50_mib(self):
+        assets = self.root / 'assets'
+        large_png = b'\x89PNG\r\n\x1a\n' + (b'x' * (5 * 1024 * 1024))
+        max_zip = b'z' * (50 * 1024 * 1024)
+        too_big = b'o' * (50 * 1024 * 1024 + 1)
+        large_html = ('<!doctype html><html><body>' + ('a' * 600_000) + '</body></html>').encode('utf-8')
+        self.file('poster.png', large_png)
+        self.file('bundle.zip', max_zip)
+        self.file('huge.mp4', too_big)
+        self.file('report.html', large_html)
+        errors = []
+        items = self.collect(
+            '附件：`poster.png`\n附件：`bundle.zip`\n附件：`huge.mp4`\n附件：`report.html`',
+            asset_directory=assets,
+            delivery_errors=errors,
+        )
+        self.assertEqual([item['name'] for item in items], ['poster.png', 'bundle.zip', 'report.html'])
+        self.assertEqual(len(errors), 1)
+        self.assertIn('50 MiB', errors[0])
+        self.assertIn('huge.mp4', errors[0])
+        for item, expected in zip(items, (large_png, max_zip, large_html)):
+            self.assertNotIn('data', item)
+            self.assertNotIn('text', item)
+            digest = item['asset_sha256']
+            self.assertEqual(len(digest), 64)
+            self.assertEqual((assets / digest).read_bytes(), expected)
+
+        # Two 40 MiB files + one 30 MiB file in one message: first two succeed (80 MiB), third hits 100 MiB total limit.
+        forty_a = b'A' * (40 * 1024 * 1024)
+        forty_b = b'B' * (40 * 1024 * 1024)
+        thirty_c = b'C' * (30 * 1024 * 1024)
+        self.file('part-a.zip', forty_a)
+        self.file('part-b.zip', forty_b)
+        self.file('part-c.zip', thirty_c)
+        total_errors = []
+        total_items = self.collect(
+            '附件：`part-a.zip`\n附件：`part-b.zip`\n附件：`part-c.zip`',
+            asset_directory=assets,
+            delivery_errors=total_errors,
+        )
+        self.assertEqual([item['name'] for item in total_items], ['part-a.zip', 'part-b.zip'])
+        self.assertEqual(len(total_errors), 1)
+        self.assertIn('100 MiB', total_errors[0])
+        self.assertIn('part-c.zip', total_errors[0])
+
+        # Two 3.5 MiB images in one message: first fits inline, second spills to asset_sha256 cleanly.
+        part_a = b'\x89PNG\r\n\x1a\n' + (b'1' * (3_500_000 - 8))
+        part_b = b'\x89PNG\r\n\x1a\n' + (b'2' * (3_500_000 - 8))
+        self.file('a.png', part_a)
+        self.file('b.png', part_b)
+        pair_errors = []
+        pair = self.collect('附件：`a.png`\n附件：`b.png`', asset_directory=assets, delivery_errors=pair_errors)
+        self.assertEqual(pair_errors, [])
+        self.assertEqual([item['name'] for item in pair], ['a.png', 'b.png'])
+        self.assertIn('data', pair[0])
+        self.assertNotIn('data', pair[1])
+        self.assertEqual((assets / pair[1]['asset_sha256']).read_bytes(), part_b)
+
     def test_history_pages_respect_wire_budget_in_both_directions(self):
-        payload = b'a' * (3 * 1024 * 1024)
+        payload = b'a' * (4 * 1024 * 1024)
         self.file('report.zip', payload)
         items = self.collect('附件：`report.zip`')
         store = ProductStore(self.root / 'conversation.sqlite', {'assistant_id': 'delivery-test'})

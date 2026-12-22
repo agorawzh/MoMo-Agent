@@ -16,7 +16,6 @@ for extra in (
     ROOT / "Apps/MacApp/Runtime",
     ROOT / "Apps/MacApp/Context",
     ROOT / "Apps/MacApp/Access",
-    ROOT / "Vendor/HermesAgent",
 ):
     if str(extra) not in sys.path:
         sys.path.insert(0, str(extra))
@@ -328,7 +327,7 @@ class HolisticLifeContextTests(unittest.TestCase):
         }
         with patch.object(gen, "resolve", return_value=fake_llm), patch.object(
             gen, "client", return_value=_FakeClient()
-        ), patch("agent.auxiliary_client._CodexCompletionsAdapter", _FakeAdapter):
+        ), patch("codex_transport.CodexCompletionsAdapter", _FakeAdapter):
             out = gen.prepare(evidence)
 
         self.assertIn("猫咪“皮皮”", out)
@@ -344,6 +343,22 @@ class HolisticLifeContextTests(unittest.TestCase):
         # When interest_reading.sqlite does not exist yet, situational context stays clean and does not create it.
         store = ContextStore(self.data / "context")
         try:
+            # Seed the user's device timezone so logical_today_day resolves Asia/Shanghai
+            # deterministically even when tests run on a UTC host (e.g. Linux CI).
+            sync_phone_source(
+                store,
+                {
+                    "device_id": str(uuid.uuid4()),
+                    "kind": "calendar",
+                    "revision": 1,
+                    "state": "enabled",
+                    "observed_at": self.now_ts - 60,
+                    "window_start": self.now_ts - 3600,
+                    "window_end": self.now_ts + 3600,
+                    "timezone": "Asia/Shanghai",
+                    "records": [],
+                },
+            )
             sit_empty = read_situational_context(store, data_dir=self.data, now=self.now_ts)
             self.assertEqual(sit_empty["schedule"]["today_todos"], [])
             self.assertFalse((self.data / "runtime/interest_reading.sqlite").exists())

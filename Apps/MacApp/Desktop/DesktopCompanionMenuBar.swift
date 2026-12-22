@@ -1,12 +1,15 @@
 import AppKit
 import Observation
 import SwiftUI
+import MoMoAgentClient
 
 @MainActor
 final class DesktopCompanionMenuBar: NSObject, NSPopoverDelegate {
     private var item: NSStatusItem?
     private let popover = NSPopover()
     private var tracking: NSTrackingArea?
+    private weak var model: DesktopModel?
+    private var undo: DesktopCompanionDismissUndo?
     private var makeContent: (() -> NSViewController)?
     private var hoverTask: Task<Void, Never>?
     private var dismissTask: Task<Void, Never>?
@@ -14,8 +17,16 @@ final class DesktopCompanionMenuBar: NSObject, NSPopoverDelegate {
     private var inside = false
     private var generation = 0
 
-    func install(model: DesktopModel, openChat: @escaping () -> Void, openSettings: @escaping () -> Void) {
+    func install(
+        model: DesktopModel,
+        undo: DesktopCompanionDismissUndo,
+        openChat: @escaping () -> Void,
+        openToday: @escaping () -> Void,
+        dispatchTodo: @escaping (TodayTodoItem) -> Void
+    ) {
         guard item == nil else { return }
+        self.model = model
+        self.undo = undo
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         self.item = item
         if let button = item.button {
@@ -31,30 +42,44 @@ final class DesktopCompanionMenuBar: NSObject, NSPopoverDelegate {
         popover.delegate = self; popover.behavior = .transient
         popover.appearance = NSAppearance(named: .darkAqua)
         makeContent = { [weak self] in
-            NSHostingController(rootView: DesktopCompanionCard(model: model,
-                openChat: { self?.close(); openChat() }, openSettings: { self?.close(); openSettings() },
-                quit: { model.shutdown(); NSApplication.shared.terminate(nil) },
-                pin: { self?.pinned = true; self?.dismissTask?.cancel() })
+            NSHostingController(
+                rootView: DesktopCompanionCard(
+                    model: model,
+                    undo: undo,
+                    openChat: { self?.close(); openChat() },
+                    openToday: { self?.close(); openToday() },
+                    dispatchTodo: { item in self?.close(); dispatchTodo(item) },
+                    pin: { self?.pinned = true; self?.dismissTask?.cancel() }
+                )
                 .frame(width: 360)
                 .onHover { self?.hover($0) }
                 .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
                     if size.height > 0 { self?.popover.contentSize = size }
-                })
+                }
+            )
         }
-        observe(model, generation: generation)
+        observe(model, undo: undo, generation: generation)
     }
 
-    private func observe(_ model: DesktopModel, generation: Int) {
+    private func observe(_ model: DesktopModel, undo: DesktopCompanionDismissUndo, generation: Int) {
         guard item != nil, generation == self.generation else { return }
         withObservationTracking {
-            let state = model.companionState
-            item?.button?.title = state.badge.map { " \($0)" } ?? ""
-            item?.button?.toolTip = "MoMo Agent · \(state.subtitle)"
+            let mode = ModelQuotaDisplayMode(rawValue: UserDefaults.standard.string(forKey: ModelQuotaDisplayMode.storageKey) ?? "") ?? .used
+            let state = model.companionState(
+                pendingDismissID: undo.pendingItem?.id,
+                showingRemainingQuota: mode.showingRemaining
+            )
+            item?.button?.title = ""
+            if !state.quotaRing.tooltip.isEmpty {
+                item?.button?.toolTip = "MoMo Agent · \(state.subtitle) · \(state.quotaRing.tooltip)"
+            } else {
+                item?.button?.toolTip = "MoMo Agent · \(state.subtitle)"
+            }
             item?.button?.setAccessibilityLabel("MoMo Agent，\(state.subtitle)")
-        } onChange: { [weak self, weak model] in
+        } onChange: { [weak self, weak model, weak undo] in
             Task { @MainActor in
-                guard let self, let model else { return }
-                self.observe(model, generation: generation)
+                guard let self, let model, let undo else { return }
+                self.observe(model, undo: undo, generation: generation)
             }
         }
     }
@@ -92,6 +117,7 @@ final class DesktopCompanionMenuBar: NSObject, NSPopoverDelegate {
         // macOS can overflow a menu item offscreen on narrow displays. Keyboard
         // access then anchors to the app window, never to an invisible (0, 0) item.
         guard visibleAnchor || fallback?.window?.isVisible == true else { return }
+        model?.refreshCompanionData()
         let content = makeContent()
         popover.contentViewController = content
         // Measure before AppKit chooses an anchor, rather than opening a zero-size popover.
@@ -105,19 +131,29 @@ final class DesktopCompanionMenuBar: NSObject, NSPopoverDelegate {
             popover.show(relativeTo: rect, of: fallback, preferredEdge: fallback.isFlipped ? .maxY : .minY)
         }
     }
+
     private func close() {
         hoverTask?.cancel(); dismissTask?.cancel(); pinned = false
+        if let model {
+            undo?.commitNow(using: model.interestReading)
+        }
         popover.performClose(nil)
     }
+
     func popoverDidClose(_ notification: Notification) {
         hoverTask?.cancel(); dismissTask?.cancel(); pinned = false; inside = false
+        if let model {
+            undo?.commitNow(using: model.interestReading)
+        }
         // Release the animated avatar and its WebView while the menu is closed.
         popover.contentViewController = nil
     }
+
     func remove() {
         generation += 1; close()
         if let tracking { item?.button?.removeTrackingArea(tracking) }; tracking = nil
         if let item { NSStatusBar.system.removeStatusItem(item) }; item = nil
         makeContent = nil; popover.contentViewController = nil
+        model = nil; undo = nil
     }
 }

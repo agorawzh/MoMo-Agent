@@ -44,6 +44,7 @@ class PrepareFailed extends Error {}
 const NON_TRANSIENT_CODES = new Set([
   'AUTH', 'QUOTA', 'ACCOUNT_QUOTA', 'ACCOUNT_SIGN_IN_REQUIRED', 'ACCOUNT_TOKEN_INVALID',
   'INVALID_CREDENTIAL', 'MISSING_CREDENTIAL', 'INVALID_REQUEST', 'CONTEXT_WINDOW_EXCEEDED',
+  'MODEL_SWITCH_COMPACTION_FAILED',
   'CONTENT_REFUSED', 'NO_ADAPTER', 'UNKNOWN_MODEL', 'MODEL_UNSUPPORTED', 'UNSUPPORTED_CONTENT',
   'UNSUPPORTED_OPTION', 'UNSUPPORTED_REASONING_EFFORT', 'INVALID_CONFIG', 'CLIENT_UPGRADE_REQUIRED',
   'ABORTED', 'INVALID_ADAPTER', 'INVALID_CATALOG', 'INVALID_PREPARED_CALL', 'INVALID_REPLAY_STATE',
@@ -53,8 +54,17 @@ const TRANSIENT_CODES = new Set([
 ])
 const NON_TRANSIENT = new RegExp([
   '\\b(?:401|403)\\b', 'invalid[\\s_-]*api[\\s_-]*key', 'token.*expired', 'please try signing in',
-  'unauthorized', 'unauthenticated', 'no credits? remaining', 'insufficient[\\s_-]*(?:quota|credits?|balance)',
-  'usage limit has been reached', 'quota[\\s_-]*exceeded', 'billing[\\s_-]*hard[\\s_-]*limit',
+  'unauthorized', 'unauthenticated', 'no credits? remaining', 'insufficient[\\s_-]*(?:quota|credits?|balance|funds)',
+  'credit balance is too low', 'budget[\\s_-]*exceeded', 'budget has been exceeded',
+  'out of (?:credits?|quota)', 'payment[\\s_-]*required', 'account[\\s_-]*quota',
+  'usage limit has been reached', 'usage[\\s_-]*limit(?:[\\s_-]*reached)?', 'quota[\\s_-]*exceeded', 'billing[\\s_-]*hard[\\s_-]*limit',
+  '(?:reached|exceeded|hit)\\s+(?:your|the)\\s+(?:[\\w-]+\\s+){0,3}(?:usage|plan|model|credit|quota|billing|spending|daily|weekly|monthly|account|subscription)\\s+limit',
+  '(?:usage|plan|token\\s+plan|coding\\s+plan|subscription|billing|spending|credit|free\\s+tier)\\s+(?:usage\\s+)?(?:limit|quota|cap)\\s+(?:reached|exceeded|exhausted|hit)',
+  '(?:quota|credits?|balance|allowance)\\s+(?:has\\s+been\\s+|is\\s+)?(?:exhausted|depleted|used\\s+up)',
+  '(?:额度|配额|余额|积分|点数|算力|资源包|套餐(?:用量|额度|配额)?)(?:已)?(?:不足|用完|用尽|耗尽|超限|用罄|归零|为\\s*0)',
+  '(?:用量|额度|配额|积分|套餐)(?:已)?(?:达|达到|到达|超出|超过|触及)上限',
+  '(?:已)?(?:达到|到达|超出|超过|触及)[^。\\n]{0,24}(?:用量|额度|配额|套餐|积分|消费|账单)(?:上限|限额)',
+  '欠费',
 ].join('|'), 'i')
 const PASSING = new RegExp([
   'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EAI_AGAIN', 'ENOTFOUND', 'EPIPE', 'UND_ERR',

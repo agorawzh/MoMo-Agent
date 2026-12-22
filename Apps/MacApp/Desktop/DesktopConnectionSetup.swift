@@ -193,14 +193,20 @@ struct DesktopConnectionSetup: View {
                 }
                 Button { relaySelected = true } label: {
                     HStack {
-                        Text("加密中继").font(.system(size: 14, weight: .medium))
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("加密中继").font(.system(size: 14, weight: .medium))
+                            Text("无需登录 Tailscale，通过端到端加密中继转发").font(.system(size: 12)).foregroundStyle(.secondary)
+                        }
                         Spacer()
                         Image(systemName: "chevron.right").font(.system(size: 12)).foregroundStyle(.secondary).accessibilityHidden(true)
                     }.desktopSettingsRow().contentShape(Rectangle())
                 }.buttonStyle(.plain).disabled(loginLoading).accessibilityIdentifier("connection.relay")
                 Button { customAddress = true } label: {
                     HStack {
-                        Text("自建服务器").font(.system(size: 14, weight: .medium))
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("自建服务器").font(.system(size: 14, weight: .medium))
+                            Text("通过自己的 HTTPS 域名转发到这台 Mac").font(.system(size: 12)).foregroundStyle(.secondary)
+                        }
                         Spacer()
                         Image(systemName: "chevron.right").font(.system(size: 12)).foregroundStyle(.secondary).accessibilityHidden(true)
                     }.desktopSettingsRow().contentShape(Rectangle())
@@ -224,7 +230,7 @@ struct DesktopConnectionSetup: View {
     private var relaySettings: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("加密中继").font(.system(size: 14, weight: .medium))
-            Text("支持 Alma Relay 与 relay-kit，手机无需登录 Tailscale。")
+            Text("无需登录 Tailscale，通过端到端加密中继连接这台 Mac（兼容 Alma Relay / relay-kit）。")
                 .font(.system(size: 12)).foregroundStyle(.secondary)
             TextField("https://relay.example.com", text: $relayAddress)
                 .textFieldStyle(.roundedBorder).accessibilityLabel("中继 HTTPS 地址")

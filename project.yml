@@ -43,7 +43,7 @@ targets:
     platform: macOS
     sources:
       - path: Apps/MacApp/Desktop
-        excludes: [MemoryWeb, MacAppIcon.icon]
+        excludes: [MacAppIcon.icon]
       - path: Vendor/OpenDive/Sources/OpenDive/InkOverlay.swift
       - path: Vendor/OpenDive/Sources/OpenDive/Companion.swift
       - path: Vendor/OpenDive/Sources/OpenDive/Overlays.swift
@@ -59,9 +59,6 @@ targets:
             subpath: OpenDiveLicenses
       - path: Apps/MacApp/Desktop/MacAppIcon.icon
         type: file
-        buildPhase: resources
-      - path: Apps/MacApp/Desktop/MemoryWeb
-        type: folder
         buildPhase: resources
       - Apps/ClientUI
       - path: Vendor/TailscaleKit/LICENSE

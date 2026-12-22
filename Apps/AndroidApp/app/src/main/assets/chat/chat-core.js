@@ -3,10 +3,8 @@
   'use strict';
   const t = (key, ...args) => globalThis.MoMoChatLocalization ? MoMoChatLocalization.text(key, ...args) : key.replace(/\{(\d+)\}/g, (_, i) => String(args[Number(i)] ?? ''));
   let currentLocale = 'zh-Hans';
-  const makeSegmenter = locale => typeof Intl.Segmenter === 'function'
-    ? new Intl.Segmenter(locale, { granularity: 'grapheme' }) : null;
-  let segmenter = makeSegmenter('zh');
-  const graphemes = text => segmenter ? [...segmenter.segment(text)].map(item => item.segment) : Array.from(text);
+  let segmenter = new Intl.Segmenter('zh', { granularity: 'grapheme' });
+  const graphemes = text => [...segmenter.segment(text)].map(item => item.segment);
   const TIMESTAMP_GROUP_WINDOW_MS = 30 * 60 * 1000;
 
   function sameCalendarDay(first, second) {
@@ -76,7 +74,7 @@
   // Text is never queued: only the newly received tail fades for 100 ms in the DOM.
   function advance(shown, target) { return { text: target, delay: 0 }; }
   function stablePrefix(previous, next) {
-    if (!segmenter || !next.startsWith(previous)) return '';
+    if (!next.startsWith(previous)) return '';
     let end = 0;
     for (const item of segmenter.segment(next)) {
       const boundary = item.index + item.segment.length;
@@ -277,7 +275,8 @@
       }
       turn.messageIDs.push(message.id);
       turn.state = message.state; turn.messageID = message.id;
-      turn.delivery = message.delivery; turn.deliveryError = message.deliveryError;
+      turn.reaction = message.reaction || null;
+      turn.delivery = message.delivery; turn.deliveryError = message.deliveryError; turn.deliveryAction = message.deliveryAction;
       let messageText = '';
       message.blocks.forEach((block, index) => {
         if (block.type === 'text') {
@@ -286,7 +285,17 @@
           const previous = turn.parts.at(-1);
           if (previous?.type === 'text' && previous.messageID === message.id) {
             previous.text += block.text; previous.streaming = streaming;
-          } else turn.parts.push({ ...block, messageID:message.id, streaming });
+            previous.messageState = message.state;
+            previous.reaction = message.reaction || null;
+          } else {
+            turn.parts.push({
+              ...block,
+              messageID: message.id,
+              messageState: message.state,
+              reaction: message.reaction || null,
+              streaming
+            });
+          }
           messageText += block.text;
         } else if (block.type === 'attachment' && (message.role === 'user' || message.role === 'assistant')) {
           if (!block.attachmentID || !turn.attachments.some(item => item.attachmentID === block.attachmentID)) {
@@ -347,12 +356,169 @@
     }
   }
 
+  const MEMORY_ROOT_NOTES = new Set([
+    'BRIEFING.MD', 'MEMORY.MD', 'USER.MD', 'PROACTIVE_PREFERENCES.MD', 'LEARNINGS.MD'
+  ]);
+  function isMemoryNotePath(raw) {
+    if (typeof raw !== 'string') return false;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith('/') || trimmed.includes('\\') || trimmed.includes('..')) return false;
+    if (MEMORY_ROOT_NOTES.has(trimmed.toUpperCase())) return true;
+    if (!/\.md$/i.test(trimmed)) return false;
+    const segments = trimmed.split('/');
+    if (segments.length < 2) return false;
+    return segments.every(seg => seg && seg !== '.' && seg !== '..' && /^[\p{L}\p{N}_.-]+$/u.test(seg));
+  }
+
+  function choiceCardId(spec) {
+    const raw = JSON.stringify([spec.mode || 'choice', spec.title || '', spec.detail || '', !!spec.multi, (spec.options || []).map(o => [o.id, o.label, o.detail, o.reply])]);
+    let hash = 2166136261;
+    for (let i = 0; i < raw.length; i++) {
+      hash ^= raw.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    return 'choice-' + (hash >>> 0).toString(36);
+  }
+
+  function parseChoiceSpec(rawText) {
+    if (typeof rawText !== 'string' || !rawText.trim()) return null;
+    let parsed;
+    try { parsed = JSON.parse(rawText.trim()); } catch { return null; }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const rawOptions = Array.isArray(parsed.options) ? parsed.options : [];
+    const options = [];
+    for (const entry of rawOptions) {
+      if (options.length >= 12) break;
+      if (typeof entry === 'string') {
+        const label = entry.trim();
+        if (label) options.push({ id: `opt-${options.length}`, label, detail: '', reply: label, disposition: '' });
+      } else if (entry && typeof entry === 'object') {
+        const label = String(entry.label || entry.title || entry.text || '').trim();
+        if (!label) continue;
+        const id = String(entry.id || '').trim() || `opt-${options.length}`;
+        const detail = String(entry.detail || entry.subtitle || entry.meta || '').trim();
+        const reply = String(entry.reply || label).trim() || label;
+        const disposition = String(entry.disposition || '').trim().toLowerCase();
+        options.push({ id, label, detail, reply, disposition });
+      }
+    }
+    const rawKind = String(parsed.kind || '').trim().toLowerCase();
+    const title = String(parsed.title || parsed.question || '').trim();
+    const detail = String(parsed.detail || parsed.summary || '').trim();
+    const isBinary = rawKind === 'decision';
+    if (!isBinary && options.length === 0) return null;
+    const explicitBinaryReply = String(parsed.reply || '').trim()
+      || options.find(opt => opt.disposition !== 'decline')?.reply
+      || '';
+    if (isBinary && !explicitBinaryReply) return null;
+    const kind = isBinary ? 'decision' : (rawKind === 'action_confirm' ? 'action_confirm' : 'choice');
+    const explicitID = String(parsed.id || parsed.card_id || parsed.cardID || '').trim();
+    const topic = String(parsed.topic || parsed.card_topic || '').trim();
+    const submitLabel = String(parsed.submit_label || parsed.submitLabel || '').trim()
+      || (isBinary ? t('推进') : t('确认执行'));
+    const dismissLabel = String(parsed.dismiss_label || parsed.dismissLabel || '').trim()
+      || (isBinary ? t('不推进') : t('先不用'));
+    const spec = {
+      mode: isBinary ? 'binary' : 'choice',
+      kind,
+      cardID: explicitID,
+      topic,
+      title,
+      detail,
+      multi: isBinary ? false : (parsed.multi !== false && parsed.multi_select !== false && parsed.single !== true),
+      options: isBinary ? [] : options,
+      reply: isBinary ? explicitBinaryReply : '',
+      submitLabel,
+      dismissLabel,
+      doneSubmitBadge: isBinary ? t('已推进') : t('已确认'),
+      doneDismissBadge: dismissLabel
+    };
+    spec.id = explicitID || choiceCardId(spec);
+    return spec;
+  }
+
+  function resolveChoiceCardKey(spec, cardIndex = 0) {
+    const explicit = String(spec?.cardID || '').trim();
+    if (explicit) return explicit;
+    const index = Number.isInteger(cardIndex) && cardIndex >= 0 ? cardIndex : 0;
+    return `card-${index}`;
+  }
+
+  function choiceStateKey(messageID, cardKey) {
+    const msg = String(messageID || '').trim();
+    const key = String(cardKey || '').trim();
+    return msg ? `${msg}:${key}` : key;
+  }
+
+  function formatChoiceReply(spec, indices) {
+    if (!spec) return '';
+    if (spec.mode === 'binary') return spec.reply || spec.title || spec.submitLabel || '';
+    if (!Array.isArray(spec.options)) return '';
+    const picked = [...new Set((indices || []).map(Number))]
+      .filter(i => Number.isInteger(i) && i >= 0 && i < spec.options.length)
+      .sort((a, b) => a - b)
+      .map(i => spec.options[i]);
+    if (!picked.length) return '';
+    if (picked.length === 1) return picked[0].reply || picked[0].label;
+    return picked.map((opt, idx) => `${idx + 1}. ${opt.reply || opt.label}`).join('\n');
+  }
+
+  function buildChoiceDecisionPayload(spec, opts = {}) {
+    if (!spec) return null;
+    const disposition = opts.disposition === 'proceed' ? 'proceed' : (opts.disposition === 'defer' ? 'defer' : 'decline');
+    const isBinary = spec.mode === 'binary';
+    let selectedOptionIDs = [];
+    let selectedLabels = [];
+    let unselectedLabels = [];
+    let replyText = '';
+    if (disposition === 'proceed') {
+      if (isBinary) {
+        selectedOptionIDs = ['proceed'];
+        selectedLabels = [spec.submitLabel];
+        replyText = formatChoiceReply(spec, []);
+      } else {
+        const pickedIndices = [...new Set((opts.selectedIndices || []).map(Number))]
+          .filter(i => Number.isInteger(i) && i >= 0 && i < spec.options.length)
+          .sort((a, b) => a - b);
+        const pickedSet = new Set(pickedIndices);
+        selectedOptionIDs = pickedIndices.map(i => spec.options[i].id || `opt-${i}`);
+        selectedLabels = pickedIndices.map(i => spec.options[i].label);
+        unselectedLabels = spec.options.filter((_, i) => !pickedSet.has(i)).map(o => o.label);
+        replyText = formatChoiceReply(spec, pickedIndices);
+      }
+    } else {
+      selectedOptionIDs = [];
+      selectedLabels = [spec.dismissLabel];
+      unselectedLabels = isBinary ? [] : (spec.options || []).map(o => o.label);
+      replyText = '';
+    }
+    const updateReason = disposition !== 'proceed' && Boolean(opts.updateReason);
+    const sendReply = disposition === 'proceed' && opts.sendReply !== false;
+    return {
+      sessionID: String(opts.sessionID || ''),
+      messageID: String(opts.messageID || ''),
+      cardKey: String(opts.cardKey || resolveChoiceCardKey(spec, opts.cardIndex || 0)),
+      cardID: String(spec.cardID || ''),
+      cardKind: String(spec.kind || (isBinary ? 'decision' : 'choice')),
+      cardTopic: String(spec.topic || ''),
+      cardTitle: String(spec.title || ''),
+      disposition,
+      selectedOptionIDs,
+      selectedLabels,
+      unselectedLabels,
+      replyText,
+      reason: String(opts.reason || '').trim(),
+      sendReply,
+      updateReason
+    };
+  }
+
   function setLocale(locale) {
     globalThis.MoMoChatLocalization?.setLocale(locale);
     const language = String(locale || 'en').toLowerCase().split(/[-_]/)[0];
     currentLocale = globalThis.MoMoChatLocalization?.locale ||
       (language === 'zh' ? 'zh-Hans' : ['en', 'ja', 'ko'].includes(language) ? language : 'en');
-    segmenter = makeSegmenter(locale || 'en');
+    segmenter = new Intl.Segmenter(locale || 'en', {granularity:'grapheme'});
   }
-  globalThis.MoMoChatCore = { setLocale, advance, stablePrefix, graphemes, PinState, turns, shouldShowTimestampMarker, formatTimestampMarker, toolLabel, toolPreview, toolOutcome, responseActivity, contextActivityLabel, actionReceipt, actionCard, toolDisplayState, processSummary, replyFinished, MarkdownStream, isRecordingSourceURL, installRecordingSourceLinks };
+  globalThis.MoMoChatCore = { setLocale, advance, stablePrefix, graphemes, PinState, turns, shouldShowTimestampMarker, formatTimestampMarker, toolLabel, toolPreview, toolOutcome, responseActivity, contextActivityLabel, actionReceipt, actionCard, toolDisplayState, processSummary, replyFinished, MarkdownStream, isRecordingSourceURL, installRecordingSourceLinks, isMemoryNotePath, parseChoiceSpec, resolveChoiceCardKey, choiceStateKey, formatChoiceReply, buildChoiceDecisionPayload, choiceCardId };
 })();

@@ -59,8 +59,8 @@ enum ClientAttachmentImportError: LocalizedError {
     case tooLarge, imageTooLarge, unreadable, unsupported, noText, tooMuchText
     var errorDescription: String? {
         switch self {
-        case .tooLarge: String(localized: "这个文件超过 20 MB，请选择较小的文件。")
-        case .imageTooLarge: String(localized: "照片压缩后仍然过大，请裁剪后再添加。")
+        case .tooLarge: String(localized: "这个文件超过 50 MB，请选择较小的文件。")
+        case .imageTooLarge: String(localized: "图片超过 50 MB 上限，请选择较小的图片。")
         case .unreadable: String(localized: "无法读取这个文件，请重新选择。")
         case .unsupported: String(localized: "目前支持照片、PDF、HTML、Markdown 和文本文件，请选择这些格式。")
         case .noText: String(localized: "这个 PDF 没有可提取的文字。请将需要阅读的页面作为照片添加。")
@@ -83,12 +83,12 @@ enum ClientAttachmentImporter {
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
         let properties = try url.resourceValues(forKeys: [.fileSizeKey, .contentTypeKey, .isRegularFileKey])
         guard properties.isRegularFile == true, let size = properties.fileSize, size > 0 else { throw ClientAttachmentImportError.unreadable }
-        guard size <= 20 * 1_048_576 else { throw ClientAttachmentImportError.tooLarge }
+        guard size <= AgentAttachment.maxAttachmentBytes else { throw ClientAttachmentImportError.tooLarge }
         let ext = url.pathExtension.lowercased()
         let type = properties.contentType ?? UTType(filenameExtension: ext)
         if type?.conforms(to: .image) == true { return try image(at: url, name: url.lastPathComponent) }
         let data = try Data(contentsOf: url, options: .mappedIfSafe)
-        guard data.count <= 20 * 1_048_576 else { throw ClientAttachmentImportError.tooLarge }
+        guard data.count <= AgentAttachment.maxAttachmentBytes else { throw ClientAttachmentImportError.tooLarge }
         let text: String
         if type?.conforms(to: .pdf) == true {
             guard let document = PDFDocument(data: data), !document.isLocked else { throw ClientAttachmentImportError.unreadable }
@@ -123,37 +123,118 @@ enum ClientAttachmentImporter {
         return AgentAttachment(name: url.lastPathComponent, kind: .document, mediaType: mediaType, byteCount: data.count, text: text)
     }
 
-    nonisolated static func image(at url: URL, name: String = String(localized: "照片.jpg")) throws -> AgentAttachment {
+    nonisolated static func image(at url: URL, name: String? = nil) throws -> AgentAttachment {
         let properties = try? url.resourceValues(forKeys: [.fileSizeKey])
-        if let size = properties?.fileSize, size > 20 * 1_048_576 {
-            throw ClientAttachmentImportError.tooLarge
+        if let size = properties?.fileSize {
+            guard size > 0 else { throw ClientAttachmentImportError.unreadable }
+            guard size <= AgentAttachment.maxAttachmentBytes else { throw ClientAttachmentImportError.tooLarge }
         }
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+        let rawData = try Data(contentsOf: url, options: .mappedIfSafe)
+        let resolvedName = name ?? (url.lastPathComponent.isEmpty ? nil : url.lastPathComponent)
+        return try image(rawData, name: resolvedName)
+    }
+
+    nonisolated static func image(_ data: Data, name: String? = nil) throws -> AgentAttachment {
+        guard !data.isEmpty else { throw ClientAttachmentImportError.unreadable }
+        guard data.count <= AgentAttachment.maxAttachmentBytes else { throw ClientAttachmentImportError.imageTooLarge }
+        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              CGImageSourceGetCount(source) > 0 else {
             throw ClientAttachmentImportError.unreadable
         }
-        let encoded = try jpeg(source, maximumPixels: 1_536, quality: 0.72)
-        return try attachment(encoded, name: name)
-    }
-
-    nonisolated static func image(_ data: Data, name: String = String(localized: "照片.jpg")) throws -> AgentAttachment {
-        guard data.count <= 20 * 1_048_576 else { throw ClientAttachmentImportError.tooLarge }
-        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else { throw ClientAttachmentImportError.unreadable }
-        let encoded = try jpeg(source, maximumPixels: 1_536, quality: 0.72)
-        return try attachment(encoded, name: name)
-    }
-
-    nonisolated private static func attachment(_ encoded: Data, name: String) throws -> AgentAttachment {
-        guard encoded.count <= 1_048_576 else { throw ClientAttachmentImportError.imageTooLarge }
-        // Derive the 160px preview from the already-downscaled 1536px JPEG instead of decoding
-        // a 48MP HEIC/ProRAW source a second time.
-        let preview: Data
-        if let encodedSource = CGImageSourceCreateWithData(encoded as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) {
-            preview = try jpeg(encodedSource, maximumPixels: 160, quality: 0.6)
+        let payload: Data
+        let mediaType: String
+        let defaultExt: String
+        let transcoded: Bool
+        if let passthrough = passthroughFormat(for: source) {
+            // Preserve the original image bytes untouched (no forced downscale or lossy re-encode).
+            payload = data
+            mediaType = passthrough.mediaType
+            defaultExt = passthrough.ext
+            transcoded = false
         } else {
-            preview = encoded
+            // Exotic format (e.g. TIFF/BMP/RAW): convert at full native resolution without downscaling.
+            let converted = try fullResolutionFallback(from: source)
+            guard converted.data.count <= AgentAttachment.maxAttachmentBytes else {
+                throw ClientAttachmentImportError.imageTooLarge
+            }
+            payload = converted.data
+            mediaType = converted.mediaType
+            defaultExt = converted.ext
+            transcoded = true
         }
-        return AgentAttachment(name: name, kind: .image, mediaType: "image/jpeg", byteCount: encoded.count,
-            data: encoded, preview: preview)
+        let finalName: String
+        if let name, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if (trimmed as NSString).pathExtension.isEmpty {
+                finalName = "\(trimmed).\(defaultExt)"
+            } else if transcoded {
+                let stem = (trimmed as NSString).deletingPathExtension
+                finalName = stem.isEmpty ? "\(String(localized: "照片")).\(defaultExt)" : "\(stem).\(defaultExt)"
+            } else {
+                finalName = trimmed
+            }
+        } else {
+            finalName = String(localized: "照片") + ".\(defaultExt)"
+        }
+        let preview = try makePreviewThumbnail(from: source)
+        return AgentAttachment(
+            name: finalName,
+            kind: .image,
+            mediaType: mediaType,
+            byteCount: payload.count,
+            data: payload,
+            preview: preview
+        )
+    }
+
+    nonisolated private static func passthroughFormat(for source: CGImageSource) -> (mediaType: String, ext: String)? {
+        guard let rawType = CGImageSourceGetType(source) as String?,
+              let utType = UTType(rawType) else { return nil }
+        if utType.conforms(to: .jpeg) { return ("image/jpeg", "jpg") }
+        if utType.conforms(to: .png) { return ("image/png", "png") }
+        if utType.conforms(to: .webP) { return ("image/webp", "webp") }
+        if utType.conforms(to: .heic) { return ("image/heic", "heic") }
+        if utType.conforms(to: .heif) { return ("image/heif", "heif") }
+        if utType.conforms(to: .gif) { return ("image/gif", "gif") }
+        return nil
+    }
+
+    nonisolated private static func fullResolutionFallback(from source: CGImageSource) throws -> (data: Data, mediaType: String, ext: String) {
+        let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let width = (props?[kCGImagePropertyPixelWidth] as? Int) ?? 0
+        let height = (props?[kCGImagePropertyPixelHeight] as? Int) ?? 0
+        let maxSide = max(width, height)
+        let hasAlpha = (props?[kCGImagePropertyHasAlpha] as? Bool) == true
+        let targetType: UTType = hasAlpha ? .png : .jpeg
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(1, maxSide > 0 ? maxSide : 16_384),
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            throw ClientAttachmentImportError.unreadable
+        }
+        let output = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(output, targetType.identifier as CFString, 1, nil) else {
+            throw ClientAttachmentImportError.unreadable
+        }
+        let destOptions: CFDictionary? = targetType == .jpeg
+            ? [kCGImageDestinationLossyCompressionQuality: 0.92] as CFDictionary
+            : nil
+        CGImageDestinationAddImage(destination, image, destOptions)
+        guard CGImageDestinationFinalize(destination) else { throw ClientAttachmentImportError.unreadable }
+        return (output as Data, targetType == .png ? "image/png" : "image/jpeg", targetType == .png ? "png" : "jpg")
+    }
+
+    nonisolated private static func makePreviewThumbnail(from source: CGImageSource) throws -> Data {
+        for (pixels, quality) in [(320, 0.72), (240, 0.60), (160, 0.55)] {
+            let thumb = try jpeg(source, maximumPixels: pixels, quality: quality)
+            if thumb.count <= 64_000 {
+                return thumb
+            }
+        }
+        return try jpeg(source, maximumPixels: 120, quality: 0.45)
     }
 
     nonisolated private static func jpeg(_ source: CGImageSource, maximumPixels: Int, quality: Double) throws -> Data {
@@ -266,18 +347,34 @@ struct ClientAttachmentPreview: View {
     #endif
 
     let attachment: AgentAttachment
+    var loadAttachment: (@MainActor (AgentAttachment) async throws -> AgentAttachment)? = nil
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.openURL) private var openURL
     @State private var displayMode: DocumentDisplayMode = .preview
+    @State private var loadedAttachment: AgentAttachment?
+    @State private var loadingRemote = false
+    @State private var remoteLoadFailed = false
+    @State private var loadNonce = 0
     @State private var exportURL: URL?
     @State private var exportFailed = false
     #if os(iOS)
     @State private var storyShareItem: StoryShareSheetItem?
     #endif
 
+    private var activeAttachment: AgentAttachment {
+        if let loadedAttachment, loadedAttachment.id == attachment.id {
+            return loadedAttachment
+        }
+        return attachment
+    }
+
+    private var loadTaskID: String {
+        "\(attachment.id.uuidString)-\(loadNonce)"
+    }
+
     var body: some View {
-        if attachment.isImmersiveStory, let html = attachment.text {
+        if activeAttachment.isImmersiveStory, let html = activeAttachment.text {
             immersiveStoryBody(html)
         } else {
             standardPreviewBody
@@ -380,15 +477,16 @@ struct ClientAttachmentPreview: View {
 
     @ViewBuilder
     private var standardPreviewBody: some View {
+        let current = activeAttachment
         #if os(macOS)
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                Text(attachment.name).font(.headline).lineLimit(1).truncationMode(.middle)
-                Text(attachment.displaySize)
+                Text(current.name).font(.headline).lineLimit(1).truncationMode(.middle)
+                Text(current.displaySize)
                     .font(.caption)
                     .foregroundStyle(MoMoPalette.muted)
                 Spacer(minLength: 8)
-                if attachment.supportsRichDocumentPreview {
+                if current.supportsRichDocumentPreview {
                     Picker("显示方式", selection: $displayMode) {
                         Text("预览").tag(DocumentDisplayMode.preview)
                         Text("源码").tag(DocumentDisplayMode.source)
@@ -413,19 +511,19 @@ struct ClientAttachmentPreview: View {
             Divider()
             content
                 .frame(
-                    minWidth: attachment.supportsRichDocumentPreview ? 760 : 520,
-                    idealWidth: attachment.supportsRichDocumentPreview ? 860 : 600,
-                    minHeight: attachment.supportsRichDocumentPreview ? 560 : 400,
-                    idealHeight: attachment.supportsRichDocumentPreview ? 680 : 460
+                    minWidth: current.supportsRichDocumentPreview ? 760 : 520,
+                    idealWidth: current.supportsRichDocumentPreview ? 860 : 600,
+                    minHeight: current.supportsRichDocumentPreview ? 560 : 400,
+                    idealHeight: current.supportsRichDocumentPreview ? 680 : 460
                 )
         }
         .background(MoMoPalette.canvas)
-        .task(id: attachment.id) { await prepareExportFile() }
+        .task(id: loadTaskID) { await loadAndPrepareAttachment() }
         .onDisappear { cleanupExportFile() }
         #else
         NavigationStack {
             VStack(spacing: 0) {
-                if attachment.supportsRichDocumentPreview {
+                if current.supportsRichDocumentPreview {
                     HStack(spacing: 12) {
                         Picker("显示方式", selection: $displayMode) {
                             Text("预览").tag(DocumentDisplayMode.preview)
@@ -443,7 +541,7 @@ struct ClientAttachmentPreview: View {
             }
             .background(MoMoPalette.canvas)
             .phoneSoftTopEdge()
-            .navigationTitle(attachment.name)
+            .navigationTitle(current.name)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 if let exportURL {
@@ -462,7 +560,7 @@ struct ClientAttachmentPreview: View {
                 }
             }
         }
-        .task(id: attachment.id) { await prepareExportFile() }
+        .task(id: loadTaskID) { await loadAndPrepareAttachment() }
         .onDisappear { cleanupExportFile() }
         #endif
     }
@@ -475,11 +573,40 @@ struct ClientAttachmentPreview: View {
         }
     }
 
-    private func prepareExportFile() async {
+    private func loadAndPrepareAttachment() async {
         guard !Task.isCancelled else { return }
         cleanupExportFile()
         exportFailed = false
-        let item = attachment
+        remoteLoadFailed = false
+        var item = activeAttachment
+        if item.needsRemotePayload {
+            guard let loadAttachment else {
+                remoteLoadFailed = true
+                exportFailed = true
+                return
+            }
+            loadingRemote = true
+            do {
+                let resolved = try await loadAttachment(item)
+                guard !Task.isCancelled else { return }
+                loadedAttachment = resolved
+                loadingRemote = false
+                item = resolved
+            } catch {
+                guard !Task.isCancelled else { return }
+                loadingRemote = false
+                remoteLoadFailed = true
+                exportFailed = true
+                return
+            }
+        }
+        await prepareExportFile(for: item)
+    }
+
+    private func prepareExportFile(for item: AgentAttachment) async {
+        guard !Task.isCancelled else { return }
+        cleanupExportFile()
+        exportFailed = false
         guard let url = await Task.detached(priority: .utility, operation: {
             item.writeTemporaryExportFile()
         }).value else {
@@ -501,14 +628,27 @@ struct ClientAttachmentPreview: View {
     }
 
     @ViewBuilder private var content: some View {
-        if attachment.kind == .image, let data = attachment.data ?? attachment.preview, let image = platformImage(from: data) {
+        let current = activeAttachment
+        if loadingRemote {
+            VStack(spacing: 10) {
+                ProgressView()
+                Text("正在加载附件…").phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if remoteLoadFailed {
+            VStack(spacing: 10) {
+                Text(current.name).phoneText(.heading)
+                Text("附件暂时无法加载，请检查连接后重试").phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
+                Button("重试") { loadNonce &+= 1 }
+                    .buttonStyle(.bordered)
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if current.kind == .image, let data = current.data ?? current.preview, let image = platformImage(from: data) {
             GeometryReader { geometry in
                 image.resizable().scaledToFit()
                     .frame(width: geometry.size.width, height: geometry.size.height)
             }
-        } else if let text = attachment.text {
-            if attachment.supportsRichDocumentPreview && displayMode == .preview {
-                if attachment.isHTMLDocument {
+        } else if let text = current.text {
+            if current.supportsRichDocumentPreview && displayMode == .preview {
+                if current.isHTMLDocument {
                     SandboxedDocumentWebView(
                         mode: .html(SandboxedDocumentWebView.normalizedHTML(text)),
                         dark: colorScheme == .dark,
@@ -526,13 +666,13 @@ struct ClientAttachmentPreview: View {
                     sourceTextScrollView(text, monospaced: false)
                 }
             } else {
-                sourceTextScrollView(text, monospaced: attachment.supportsRichDocumentPreview)
+                sourceTextScrollView(text, monospaced: current.supportsRichDocumentPreview)
             }
         } else {
             VStack(spacing: 8) {
-                Text(attachment.name).phoneText(.heading)
-                Text(attachment.displaySize).phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
-                if attachment.data != nil && exportURL != nil {
+                Text(current.name).phoneText(.heading)
+                Text(current.displaySize).phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
+                if current.data != nil && exportURL != nil {
                     Text("可分享或导出原文件").phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -584,7 +724,10 @@ extension View {
     /// Presents immersive Story HTML attachments full-screen on iOS and borderless-chrome on macOS,
     /// while presenting standard documents and images in the regular preview sheet.
     @ViewBuilder
-    func clientAttachmentPreviewPresenter(_ attachment: Binding<AgentAttachment?>) -> some View {
+    func clientAttachmentPreviewPresenter(
+        _ attachment: Binding<AgentAttachment?>,
+        loadAttachment: (@MainActor (AgentAttachment) async throws -> AgentAttachment)? = nil
+    ) -> some View {
         #if os(iOS)
         let storyBinding = Binding<AgentAttachment?>(
             get: { attachment.wrappedValue?.isImmersiveStory == true ? attachment.wrappedValue : nil },
@@ -607,10 +750,10 @@ extension View {
             }
         )
         self
-            .fullScreenCover(item: storyBinding) { ClientAttachmentPreview(attachment: $0) }
-            .sheet(item: sheetBinding) { ClientAttachmentPreview(attachment: $0) }
+            .fullScreenCover(item: storyBinding) { ClientAttachmentPreview(attachment: $0, loadAttachment: loadAttachment) }
+            .sheet(item: sheetBinding) { ClientAttachmentPreview(attachment: $0, loadAttachment: loadAttachment) }
         #else
-        self.sheet(item: attachment) { ClientAttachmentPreview(attachment: $0) }
+        self.sheet(item: attachment) { ClientAttachmentPreview(attachment: $0, loadAttachment: loadAttachment) }
         #endif
     }
 }

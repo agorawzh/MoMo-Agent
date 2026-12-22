@@ -51,7 +51,7 @@ final class SettingsHierarchyTests: XCTestCase {
         if exerciseMode {
             let picker = app.segmentedControls["settings.chatMode"]
             XCTAssertTrue(picker.waitForExistence(timeout: 10), app.debugDescription)
-            let chat = picker.buttons["聊天模式"], creator = picker.buttons["创作模式"]
+            let chat = picker.buttons["日常对话"], creator = picker.buttons["扩展创作"]
             XCTAssertTrue(chat.isSelected)
             creator.tap()
             XCTAssertTrue(creator.isSelected)
@@ -80,8 +80,23 @@ final class SettingsHierarchyTests: XCTestCase {
             capture(app, "通知")
             back(app)
         }
-        for (identifier, title) in [("health", "健康"), ("visits", "到访地点"), ("calendar", "日历"), ("reminders", "提醒事项"),
-                                    ("speech.mac", "Mac 转录设置"), ("speakers", "人物与声纹"), ("storage", "储存空间")] {
+        let contextRow = app.buttons["settings.phoneContext"]
+        for _ in 0..<5 where !contextRow.isHittable { app.swipeUp() }
+        XCTAssertTrue(contextRow.isHittable, "phoneContext")
+        contextRow.tap()
+        XCTAssertTrue(app.navigationBars["手机上下文"].waitForExistence(timeout: 10))
+        capture(app, "手机上下文")
+        for (identifier, title) in [("health", "健康数据"), ("visits", "到访地点"), ("calendar", "日历"), ("reminders", "提醒事项")] {
+            let row = app.buttons["settings." + identifier]
+            for _ in 0..<5 where !row.isHittable { app.swipeUp() }
+            XCTAssertTrue(row.isHittable, identifier)
+            row.tap()
+            XCTAssertTrue(app.navigationBars[title].waitForExistence(timeout: 10), title)
+            capture(app, title)
+            back(app)
+        }
+        back(app)
+        for (identifier, title) in [("speech.mac", "转录设置"), ("speakers", "人物声纹"), ("storage", "储存空间")] {
             let row = app.buttons["settings." + identifier]
             for _ in 0..<5 where !row.isHittable { app.swipeUp() }
             XCTAssertTrue(row.isHittable, identifier)
@@ -208,7 +223,7 @@ final class VoiceprintUIJourneyTests: XCTestCase {
             app.buttons["onboarding.finish"].tap()
         }
 
-        // 1. Open Settings -> Mac 转录设置 & 人物与声纹
+        // 1. Open Settings -> 转录设置 & 人物声纹
         if app.tabBars.buttons["聊天"].exists { app.tabBars.buttons["聊天"].tap() }
         let settingsBtn = app.buttons["remote.settings"]
         XCTAssertTrue(settingsBtn.waitForExistence(timeout: 25), app.debugDescription)
@@ -218,7 +233,7 @@ final class VoiceprintUIJourneyTests: XCTestCase {
         for _ in 0..<4 where !macSpeechRow.isHittable { app.swipeUp() }
         XCTAssertTrue(macSpeechRow.waitForExistence(timeout: 8))
         macSpeechRow.tap()
-        XCTAssertTrue(app.navigationBars["Mac 转录设置"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.navigationBars["转录设置"].waitForExistence(timeout: 8))
         sleep(1)
         snap(app, "ios_03_mac_speech_settings")
         app.navigationBars.buttons.element(boundBy: 0).tap()
@@ -227,7 +242,7 @@ final class VoiceprintUIJourneyTests: XCTestCase {
         for _ in 0..<4 where !speakersRow.isHittable { app.swipeUp() }
         XCTAssertTrue(speakersRow.waitForExistence(timeout: 8))
         speakersRow.tap()
-        XCTAssertTrue(app.navigationBars["人物与声纹"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.navigationBars["人物声纹"].waitForExistence(timeout: 8))
         let alexCell = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Alex")).firstMatch
         XCTAssertTrue(alexCell.waitForExistence(timeout: 10), app.debugDescription)
         sleep(1)

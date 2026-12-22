@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import json
 from pathlib import Path
@@ -23,7 +24,6 @@ for extra in (
     REPOSITORY / "Apps/MacApp/Runtime",
     REPOSITORY / "Apps/MacApp/Context",
     REPOSITORY / "Apps/MacApp/Access",
-    REPOSITORY / "Vendor/HermesAgent",
 ):
     if str(extra) not in sys.path:
         sys.path.insert(0, str(extra))
@@ -370,6 +370,185 @@ class RecordingTriageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.triage.status()["pending"], 0)
         self.assertIn("先到的承诺", self.gateway.bridge.list_triggers(0)[0][-1]["text"])
 
+    async def test_truncated_screen_backs_off_instead_of_failing_open(self):
+        self.ingest("会议继续讨论方案细节")
+        self.ingest("另一段讨论预算")
+        with patch("recording_triage._prior_evidence") as lookup, patch(
+            "recording_triage._screen",
+            side_effect=[
+                Mock(text="", finish_reason="length", usage={"total_tokens": 1024}),
+                Mock(text="<think>正在反复思考这段录音是否重要但还没想完", finish_reason="", usage=None),
+            ],
+        ):
+            self.assertEqual(await self.triage.step(), 0)
+            self.assertGreater(await self.triage.step(), 0)
+            lookup.assert_not_called()
+        self.assertEqual(self.gateway.bridge.list_triggers(0)[0], [])
+        status = self.triage.status()
+        self.assertEqual(status["handoffs"], 0)
+        self.assertEqual(status["failures"], 2)
+        self.assertEqual(status["pending"], 2)
+        self.assertGreater(status["tokens"], 1024)
+        self.assertEqual(status["estimated_calls"], 1)
+
+    async def test_triage_run_wakes_immediately_for_now_while_defer_buffered_and_handles_422_and_multipart_defer(self):
+        from recording_triage import DEFER_FLUSH_CHARS, READ_HISTORY, _merge_deferred_events
+
+        # 1. _merge_deferred_events preserves old + new metadata notes cleanly.
+        m1 = {"trigger_id": "t1", "text": "[MoMo 同步录音转写 | source_id=s1 | 标题=会议]\n第一句\n[日期参考：2026-12-21]"}
+        m2 = {"trigger_id": "t2", "text": "[MoMo 同步录音转写 | source_id=s1 | 标题=会议]\n第二句\n[近期相关工单：tk-1]"}
+        merged = _merge_deferred_events(m1, m2)
+        self.assertIn("第一句", merged["text"])
+        self.assertIn("第二句", merged["text"])
+        self.assertIn("[日期参考：2026-12-21]", merged["text"])
+        self.assertIn("[近期相关工单：tk-1]", merged["text"])
+
+        # 2. run() does NOT blind-sleep 30s when a DEFER item is buffered and an urgent NOW arrives.
+        self.ingest("先聊聊长期想法")
+        with patch("recording_triage._screen", return_value=Mock(text="DEFER", usage=None)):
+            await self.triage.step()
+        self.assertEqual(self.triage.status()["deferred_buffered"], 1)
+
+        loop = asyncio.get_running_loop()
+        woke = asyncio.Event()
+        def fast_screen(_data, _prompt):
+            loop.call_soon_threadsafe(woke.set)
+            return Mock(text="NOW", usage=None)
+
+        with patch("recording_triage._screen", side_effect=fast_screen):
+            task = asyncio.create_task(self.triage.run(lambda: False))
+            try:
+                await asyncio.sleep(0.05)  # enter deferred timer wait
+                self.ingest("紧急通知：会议提前到十分钟后！")
+                await asyncio.wait_for(woke.wait(), timeout=2.0)
+                for _ in range(40):
+                    if self.triage.status()["pending"] == 0:
+                        break
+                    await asyncio.sleep(0.01)
+                self.assertEqual(self.triage.status()["pending"], 0)
+            finally:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+
+        # 3. Deterministic 422 content rejection drops poisoned item without retrying or blocking.
+        self.ingest("触发内容安全审核的敏感片段")
+        with patch(
+            "recording_triage._screen",
+            side_effect=RuntimeError("Error code: 422 - {'error': {'type': 'unprocessable_entity_error', 'message': 'input new_sensitive (1026)'}}"),
+        ):
+            self.assertEqual(await self.triage.step(), 0)
+        self.assertEqual(self.triage.status()["pending"], 0)
+        self.assertEqual(self.triage.status()["failures"], 0)
+
+        # 4. Backpressure overflow does NOT bypass active inferred ticket; stays bounded <= DEFER_FLUSH_CHARS.
+        bp_payload = make_source_payload("长会背压", [])
+        bp_sid = f"{bp_payload['library_id']}/{bp_payload['session_id']}"
+        self.gateway._cached_tickets = [
+            {"id": "tk-bp", "state": "running", "strength": "inferred", "threads": [f"momo:transcript:{bp_sid}:s0"]}
+        ]
+        base_ts = time.time() - 4000
+        self.append_window(bp_payload, base_ts, "背景讨论" * 350)
+        self.append_window(bp_payload, base_ts + 1200, "第二段很长的补充内容" * 200)
+        before_trigs = len(self.gateway.bridge.list_triggers(0)[0])
+        with patch("recording_triage._screen", return_value=Mock(text="DEFER", usage=None)):
+            await self.triage.step()
+            await self.triage.step()
+        self.assertEqual(len(self.gateway.bridge.list_triggers(0)[0]), before_trigs)
+        buf_row = self.triage.db.execute("SELECT payload FROM recording_deferred WHERE source_id=?", (bp_sid,)).fetchone()
+        self.assertIsNotNone(buf_row)
+        self.assertLessEqual(len(json.loads(buf_row["payload"])["text"]), DEFER_FLUSH_CHARS)
+
+        # 5. Multi-part long recording with DEFER on chunk 0 still screens chunk 1 and promotes NOW.
+        self.gateway._cached_tickets = []
+        long_speech = ("平淡讨论" * 1800) + "\n紧接着线上告警，马上回滚！"
+        self.ingest(long_speech)
+        seen_parts: list[str] = []
+
+        def screen_parts(_data, prompt):
+            part = json.loads(prompt)["recording"]
+            seen_parts.append(part)
+            return Mock(text="NOW" if "线上告警" in part else "DEFER", usage=None)
+
+        before_now = len(self.gateway.bridge.list_triggers(0)[0])
+        with patch("recording_triage.load_config", return_value={"model": {"context_length": 8192}}), patch(
+            "recording_triage._screen", side_effect=screen_parts
+        ):
+            while self.triage.status()["pending"]:
+                await self.triage.step()
+        self.assertGreaterEqual(len(seen_parts), 2)
+        new_triggers = self.gateway.bridge.list_triggers(0)[0][before_now:]
+        self.assertGreater(len(new_triggers), 0)
+        self.assertTrue(any("线上告警" in ev["text"] for ev in new_triggers))
+        _ = READ_HISTORY
+
+    async def test_fast_slow_defer_coalesces_piggybacks_and_applies_same_source_backpressure(self):
+        from recording_triage import DEFER_SILENCE_FLUSH_SECONDS
+
+        payload = make_source_payload("产品讨论", [])
+        start = time.time() - 600
+        self.append_window(payload, start, "大家先聊聊 Q3 的几个备选方向。")
+        self.append_window(payload, start + 60, "方向 A 偏向稳定性，方向 B 偏向速度。")
+
+        # 1. DEFER chunks buffer & coalesce into recording_deferred without waking Master immediately.
+        with patch("recording_triage._screen", return_value=Mock(text="DEFER", usage={"total_tokens": 200})):
+            await self.triage.step()
+            await self.triage.step()
+        self.assertEqual(self.gateway.bridge.list_triggers(0)[0], [])
+        self.assertEqual(self.triage.status()["deferred"], 2)
+        self.assertEqual(self.triage.status()["deferred_buffered"], 1)
+
+        # 2. Silence >= DEFER_SILENCE_FLUSH_SECONDS flushes ONE merged card.
+        flushed = self.triage.flush_deferred(now=time.time() + DEFER_SILENCE_FLUSH_SECONDS + 1.0)
+        self.assertEqual(flushed, 1)
+        triggers = self.gateway.bridge.list_triggers(0)[0]
+        self.assertEqual(len(triggers), 1)
+        self.assertIn("方向 A 偏向稳定性", triggers[0]["text"])
+        self.assertIn("Q3 的几个备选方向", triggers[0]["text"])
+
+        # 3. NOW breaks through immediately and piggybacks another deferred recording onto the warm Master wake.
+        sid_other = self.ingest("长远规划的零散想法")
+        sid_urgent = self.ingest("等下三点会改到四点了，赶紧改日历")
+        with patch(
+            "recording_triage._screen",
+            side_effect=[Mock(text="DEFER", usage=None), Mock(text="NOW", usage=None)],
+        ):
+            await self.triage.step()
+            self.assertEqual(self.triage.status()["deferred_buffered"], 1)
+            await self.triage.step()
+        self.assertEqual(self.triage.status()["deferred_buffered"], 0)
+        texts = "\n".join(ev["text"] for ev in self.gateway.bridge.list_triggers(0)[0])
+        self.assertIn("三点会改到四点", texts)
+        self.assertIn("长远规划的零散想法", texts)
+        self.assertTrue(sid_other and sid_urgent)
+
+        # 4. Same-source backpressure: an active inferred ticket on source_id defers KEEP, while NOW still passes.
+        bp_payload = make_source_payload("同场评审", [])
+        self.append_window(bp_payload, start + 120, "补充一条背景说明。")
+        bp_sid = f"{bp_payload['library_id']}/{bp_payload['session_id']}"
+        self.gateway._cached_tickets = [
+            {
+                "id": "tk-active",
+                "state": "running",
+                "strength": "inferred",
+                "threads": [f"momo:transcript:{bp_sid}:s0"],
+            }
+        ]
+        # New session segment (different thread, same source_id) triggers triage while tk-active is open.
+        self.append_window(bp_payload, start + 2200, "这里有个非紧急的顺带补充。")
+        with patch("recording_triage._screen", return_value=Mock(text="KEEP", usage=None)):
+            await self.triage.step()  # earlier segment
+            await self.triage.step()  # second segment under active inferred ticket -> backpressured
+        self.assertGreaterEqual(self.triage.status()["deferred_buffered"], 1)
+
+        self.append_window(bp_payload, start + 3500, "等等，线上刚刚报警了，立刻回滚！")
+        before_count = len(self.gateway.bridge.list_triggers(0)[0])
+        with patch("recording_triage._screen", return_value=Mock(text="NOW", usage=None)):
+            await self.triage.step()
+        after_triggers = self.gateway.bridge.list_triggers(0)[0]
+        self.assertEqual(len(after_triggers), before_count + 1)
+        self.assertIn("线上刚刚报警了", after_triggers[-1]["text"])
+
 
 class RuntimeEngineConfigTests(unittest.TestCase):
     def test_upgrades_stock_prompt_parts_without_overwriting_custom_parts(self) -> None:
@@ -571,11 +750,11 @@ class ResolveSuperAgentLLMTests(unittest.TestCase):
 
     def test_third_party_openai_compatible_endpoints_disable_store_compat(self) -> None:
         endpoints = [
-            ("https://api.deepseek.com/v1", "deepseek-chat"),
-            ("https://openrouter.ai/api/v1", "google/gemini-2.5-pro"),
-            ("http://127.0.0.1:11434/v1", "qwen3:32b"),
+            ("https://api.deepseek.com/v1", "deepseek-chat", 128_000),
+            ("https://openrouter.ai/api/v1", "google/gemini-2.5-pro", 1_048_576),
+            ("http://127.0.0.1:11434/v1", "qwen3:32b", None),
         ]
-        for base_url, model_id in endpoints:
+        for base_url, model_id, expected_ctx in endpoints:
             with self.subTest(base_url=base_url), tempfile.TemporaryDirectory() as tmp:
                 data = self._init_profile(
                     tmp,
@@ -584,11 +763,222 @@ class ResolveSuperAgentLLMTests(unittest.TestCase):
                 llm = resolve_superagent_llm(data)
                 self.assertEqual(llm["dsh_provider"], "momo-custom")
                 self.assertEqual(llm["base_url"], base_url)
+                self.assertEqual(llm["wire_api"], "openai-completions")
                 provider_cfg = llm["providers_config"]["momo-custom"]
                 self.assertEqual(provider_cfg["api"], "openai-completions")
                 self.assertEqual(provider_cfg["baseURL"], base_url)
                 self.assertEqual(provider_cfg["compat"], {"supportsStore": False})
-                self.assertEqual(provider_cfg["models"], [{"id": model_id, "input": ["text", "image"]}])
+                self.assertEqual(provider_cfg["streamIdleTimeoutMs"], 120_000)
+                expected_model = {"id": model_id, "input": ["text", "image"]}
+                if expected_ctx is not None:
+                    expected_model["contextWindow"] = expected_ctx
+                self.assertEqual(provider_cfg["models"], [expected_model])
+
+    def test_catalog_backed_model_adaptation_and_legacy_128k_upgrade(self) -> None:
+        from backends.direct_http.oneshot import run_direct_http_oneshot
+        from backends.protocols import OneshotRequest
+        from model_catalog import resolve_custom_model_profile
+
+        # 1. Direct MiniMax `/v1` auto-upgrades to native `anthropic-messages` (`/anthropic`) with 1M context and 65,536 maxTokens cap.
+        with tempfile.TemporaryDirectory() as tmp:
+            from provider_notice import provider_scope
+
+            data = self._init_profile(
+                tmp,
+                {
+                    "provider": "custom",
+                    "default": "MiniMax-M3.1-Flash",
+                    "base_url": "https://api.minimaxi.com/v1",
+                    "context_length": 128000,
+                },
+            )
+            llm = resolve_superagent_llm(data)
+            self.assertEqual(llm["dsh_provider"], "momo-custom")
+            self.assertEqual(llm["wire_api"], "anthropic-messages")
+            self.assertEqual(llm["base_url"], "https://api.minimaxi.com/anthropic")
+            self.assertEqual(llm["context_window"], 1_000_000)
+            provider_cfg = llm["providers_config"]["momo-custom"]
+            self.assertEqual(provider_cfg["api"], "anthropic-messages")
+            self.assertEqual(provider_cfg["baseURL"], "https://api.minimaxi.com/anthropic")
+            self.assertEqual(provider_cfg["models"][0]["contextWindow"], 1_000_000)
+            self.assertNotIn("supportsStore", provider_cfg.get("compat", {}))
+            self.assertEqual(provider_cfg["defaultMaxTokens"], 65_536)
+
+            # Provider scope hashes `/v1`, `/anthropic`, and `/anthropic/v1` identically (no split-brain holds).
+            scope_cfg = provider_scope(data)
+            scope_v1 = provider_scope(data, "custom", base_url="https://api.minimaxi.com/v1")
+            scope_ant = provider_scope(data, "custom", base_url="https://api.minimaxi.com/anthropic")
+            scope_ant_v1 = provider_scope(data, "custom", base_url="https://api.minimaxi.com/anthropic/v1")
+            self.assertEqual(scope_cfg, scope_v1)
+            self.assertEqual(scope_v1, scope_ant)
+            self.assertEqual(scope_ant, scope_ant_v1)
+
+            # Overseas `api.minimax.io/v1` also upgrades to `https://api.minimax.io/anthropic`.
+            io_profile = resolve_custom_model_profile(
+                "MiniMax-M3.1-Flash",
+                base_url="https://api.minimax.io/v1",
+                model_cfg={"default": "MiniMax-M3.1-Flash"},
+            )
+            self.assertEqual(io_profile.wire_api, "anthropic-messages")
+            self.assertEqual(io_profile.dsh_base_url, "https://api.minimax.io/anthropic")
+            self.assertEqual(io_profile.default_max_tokens, 65_536)
+
+        # 1b. Explicit `api: "openai-completions"` opt-out stays on OpenAI Chat Completions and honors maxTokens cap.
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._init_profile(
+                tmp,
+                {
+                    "provider": "custom",
+                    "default": "MiniMax-M3.1-Flash",
+                    "base_url": "https://api.minimaxi.com/v1",
+                    "api": "openai-completions",
+                    "context_length": 128000,
+                },
+            )
+            llm = resolve_superagent_llm(data)
+            self.assertEqual(llm["wire_api"], "openai-completions")
+            self.assertEqual(llm["base_url"], "https://api.minimaxi.com/v1")
+            provider_cfg = llm["providers_config"]["momo-custom"]
+            self.assertEqual(provider_cfg["compat"], {"supportsStore": False})
+            self.assertEqual(provider_cfg["defaultMaxTokens"], 65_536)
+
+            # OpenAI Chat Completions oneshot always forwards max_tokens (even >= 4096) and captures finish_reason.
+            fake_openai_resp = Mock(
+                choices=[Mock(message=Mock(content="DONE"), finish_reason="length")],
+                usage=Mock(prompt_tokens=100, completion_tokens=4096, total_tokens=4196, prompt_tokens_details=None),
+            )
+            fake_openai_client = Mock()
+            fake_openai_client.__enter__ = Mock(return_value=fake_openai_client)
+            fake_openai_client.__exit__ = Mock(return_value=False)
+            fake_openai_client.chat.completions.create.return_value = fake_openai_resp
+            with patch("openai.OpenAI", return_value=fake_openai_client):
+                res = run_direct_http_oneshot(data, OneshotRequest(prompt="summarize", max_tokens=4096, usage_source="summary"))
+            self.assertEqual(res.text, "DONE")
+            self.assertEqual(res.finish_reason, "length")
+            self.assertEqual(fake_openai_client.chat.completions.create.call_args.kwargs["max_tokens"], 4096)
+
+        # 2. Explicit `context_length_explicit: True` honors 128000 without upgrading.
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._init_profile(
+                tmp,
+                {
+                    "provider": "custom",
+                    "default": "MiniMax-M3.1-Flash",
+                    "base_url": "https://api.minimaxi.com/v1",
+                    "context_length": 128000,
+                    "context_length_explicit": True,
+                },
+            )
+            llm = resolve_superagent_llm(data)
+            self.assertEqual(llm["providers_config"]["momo-custom"]["models"][0]["contextWindow"], 128_000)
+
+        # 3. Custom `/anthropic` endpoints detect `anthropic-messages`, strip trailing `/v1`, skip thinking blocks, and capture stop_reason.
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._init_profile(
+                tmp,
+                {
+                    "provider": "custom",
+                    "default": "MiniMax-M3.1-Flash",
+                    "base_url": "https://api.minimaxi.com/anthropic/v1",
+                    "context_length": 128000,
+                },
+            )
+            llm = resolve_superagent_llm(data)
+            self.assertEqual(llm["dsh_provider"], "momo-custom")
+            self.assertEqual(llm["wire_api"], "anthropic-messages")
+            self.assertEqual(llm["base_url"], "https://api.minimaxi.com/anthropic")
+            provider_cfg = llm["providers_config"]["momo-custom"]
+            self.assertEqual(provider_cfg["api"], "anthropic-messages")
+            self.assertEqual(provider_cfg["baseURL"], "https://api.minimaxi.com/anthropic")
+            self.assertEqual(provider_cfg["models"][0]["contextWindow"], 1_000_000)
+            self.assertNotIn("supportsStore", provider_cfg.get("compat", {}))
+
+            fake_resp = Mock(
+                content=[Mock(type="thinking", thinking="internal chain"), Mock(type="text", text="OK")],
+                stop_reason="end_turn",
+                usage=Mock(input_tokens=10, output_tokens=2, cache_read_input_tokens=80, cache_creation_input_tokens=0),
+            )
+            fake_client = Mock()
+            fake_client.__enter__ = Mock(return_value=fake_client)
+            fake_client.__exit__ = Mock(return_value=False)
+            fake_client.messages.create.return_value = fake_resp
+            with patch("anthropic_transport.build_anthropic_client", return_value=fake_client) as mock_client, \
+                 patch("anthropic_transport.build_anthropic_kwargs", return_value={"model": "MiniMax-M3.1-Flash", "messages": [], "max_tokens": 256}):
+                res = run_direct_http_oneshot(data, OneshotRequest(prompt="ping", max_tokens=256, usage_source="triage"))
+            self.assertEqual(res.text, "OK")
+            self.assertEqual(res.finish_reason, "end_turn")
+            mock_client.assert_called_once()
+            self.assertEqual(mock_client.call_args.args[1], "https://api.minimaxi.com/anthropic")
+            self.assertEqual(mock_client.call_args.kwargs["timeout"], 90.0)
+
+        # 4. Bundled pi-ai catalog lookup inherits offered compat fields and strips withheld DSH fields.
+        with tempfile.TemporaryDirectory() as tmp:
+            cat_dir = Path(tmp) / "providers_data"
+            cat_dir.mkdir()
+            (cat_dir / "zai-coding-cn.json").write_text(json.dumps({
+                "openai-completions": {
+                    "chat:glm-5.3": {
+                        "id": "glm-5.3",
+                        "api": "openai-completions",
+                        "baseUrl": "https://open.bigmodel.cn/api/coding/paas/v4",
+                        "contextWindow": 1_000_000,
+                        "maxTokens": 131_072,
+                        "type": "chat",
+                        "compat": {
+                            "supportsStore": False,
+                            "maxTokensField": "max_tokens",
+                            "thinkingFormat": "zai",
+                            "supportsStrictMode": True,
+                            "zaiToolStream": True,
+                            "sendSessionAffinityHeaders": True,
+                        },
+                    }
+                }
+            }), encoding="utf-8")
+            resolved = resolve_custom_model_profile(
+                "glm-5.3",
+                base_url="https://open.bigmodel.cn/api/coding/paas/v4",
+                model_cfg={"provider": "custom", "default": "glm-5.3", "context_length": 128000},
+                catalog_dirs=[cat_dir],
+            )
+            self.assertEqual(resolved.context_window, 1_000_000)
+            self.assertEqual(resolved.default_max_tokens, 65_536)
+            self.assertEqual(resolved.compat, {
+                "supportsStore": False,
+                "maxTokensField": "max_tokens",
+                "thinkingFormat": "zai",
+                "supportsStrictMode": True,
+            })
+            # Same model behind a generic relay inherits contextWindow/maxTokens, NOT vendor-specific compat.
+            relayed = resolve_custom_model_profile(
+                "z-ai/glm-5.3",
+                base_url="https://my-relay.example/v1",
+                model_cfg={"provider": "custom", "default": "z-ai/glm-5.3"},
+                catalog_dirs=[cat_dir],
+            )
+            self.assertEqual(relayed.context_window, 1_000_000)
+            self.assertEqual(relayed.compat, {"supportsStore": False})
+
+    def test_superagent_runtime_loads_standalone_via_spec_from_file_location(self) -> None:
+        # Mirrors Scripts/bundle-mac-runtime.py loading superagent_runtime.py in an isolated
+        # interpreter without Apps/MacApp/Runtime pre-added to sys.path.
+        probe = (
+            "import importlib.util, pathlib, sys; "
+            "repo = pathlib.Path(sys.argv[1]); "
+            "bundle_spec = importlib.util.spec_from_file_location('bundle_mac_runtime', repo / 'Scripts/bundle-mac-runtime.py'); "
+            "bundle_mod = importlib.util.module_from_spec(bundle_spec); "
+            "bundle_spec.loader.exec_module(bundle_mod); "
+            "sa = bundle_mod.load_module('bundle_superagent_runtime', repo / 'Apps/MacApp/Runtime/superagent_runtime.py'); "
+            "assert callable(sa.resolve_superagent_llm); "
+            "assert sa.model_context_window({'default': 'MiniMax-M3.1-Flash', 'context_length': 128000}) == 1_000_000"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", probe, str(REPOSITORY)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"Standalone load failed:\nstdout={proc.stdout}\nstderr={proc.stderr}")
 
     def test_official_openai_custom_api_keeps_openai_responses_without_compat(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -624,6 +1014,11 @@ class ResolveSuperAgentLLMTests(unittest.TestCase):
             patch_entries = json.loads((instance["state_dir"] / "momo-runtime.patch.yml").read_text(encoding="utf-8"))
             pi_ai_cfg = next(e for e in patch_entries if e["id"] == "llm-pi-ai")["config"]
             self.assertEqual(pi_ai_cfg["providers"]["momo-custom"]["models"][0]["contextWindow"], 128000)
+            compaction_cfg = next(e for e in patch_entries if e["id"] == "compaction-basic")["config"]
+            self.assertEqual(
+                compaction_cfg,
+                {"summarizationProvider": "momo-custom", "summarizationModel": "deepseek-chat"},
+            )
 
         with tempfile.TemporaryDirectory() as tmp:
             data = self._init_profile(
@@ -3135,7 +3530,11 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("<h1>合同审阅 Agent 方案对比</h1>", latest_assistant["attachments"][0]["text"])
                 self.assertEqual(latest_assistant["attachments"][1]["media_type"], "text/markdown")
 
-                (deliverable_dir / "clip.mp4").write_bytes(b"x" * (3 * 1024 * 1024 + 1))
+                dream_png = b"\x89PNG\r\n\x1a\n" + (b"d" * (1_800_000 - 8))
+                poster_png = b"\x89PNG\r\n\x1a\n" + (b"p" * (5 * 1024 * 1024 - 8))
+                (deliverable_dir / "dream.png").write_bytes(dream_png)
+                (deliverable_dir / "poster.png").write_bytes(poster_png)
+                (deliverable_dir / "clip.mp4").write_bytes(b"x" * (50 * 1024 * 1024 + 1))
                 (deliverable_dir / "notes.pdf").write_bytes(b"%PDF-1.7")
                 async with client.post(
                     "/momo/internal/superagent/outbound",
@@ -3145,16 +3544,173 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                         "kind": "reply",
                         "channel": {"source": "momo", "id": seg_poll_1["events"][0]["thread_id"]},
                         "ticket_id": "tkt_startup123456",
-                        "text": "附件：[下载](notes.pdf)\n附件：[下载](clip.mp4)",
+                        "text": "附件：[下载](notes.pdf)\n附件：[下载](dream.png)\n附件：[下载](poster.png)\n附件：[下载](clip.mp4)",
                     },
                 ) as reply:
                     self.assertEqual(reply.status, 200)
                 messages = await (await client.get("/momo/v1/conversation/messages", headers=auth)).json()
                 delivery = messages['data'][-1]
-                self.assertIn('单文件超过 3 MiB', delivery['content'])
+                self.assertIn('单文件超过 50 MiB', delivery['content'])
                 self.assertIn('clip.mp4', delivery['content'])
                 self.assertNotIn('附件：[下载]', delivery['content'])
-                self.assertEqual([item['name'] for item in delivery['attachments']], ['notes.pdf'])
+                self.assertEqual([item['name'] for item in delivery['attachments']], ['notes.pdf', 'dream.png', 'poster.png'])
+                self.assertIn('data', delivery['attachments'][1])
+                poster_att = delivery['attachments'][2]
+                self.assertNotIn('data', poster_att)
+                poster_sha = poster_att['asset_sha256']
+                async with client.get(f"/momo/v1/conversation/attachments/{poster_sha}", headers=auth) as raw_resp:
+                    self.assertEqual(raw_resp.status, 200)
+                    self.assertEqual(raw_resp.headers.get("X-Content-Type-Options"), "nosniff")
+                    self.assertEqual(await raw_resp.read(), poster_png)
+                async with client.get("/momo/v1/conversation/attachments/not-a-digest", headers=auth) as bad_resp:
+                    self.assertEqual(bad_resp.status, 400)
+                async with client.get(f"/momo/v1/conversation/attachments/{'0' * 64}", headers=auth) as miss_resp:
+                    self.assertEqual(miss_resp.status, 404)
+                from rtc_transport import permitted_route
+                self.assertIsNotNone(permitted_route("GET", f"/momo/v1/conversation/attachments/{poster_sha}"))
+                self.assertIsNotNone(permitted_route("POST", "/momo/v1/conversation/attachments"))
+                self.assertIsNone(permitted_route("POST", "/momo/v1/conversation/attachments?foo=1"))
+                self.assertIsNone(permitted_route("GET", "/momo/v1/conversation/attachments/../etc/passwd"))
+
+                # Independent binary upload endpoint: advertises capability, stores lossless original up to 50 MiB,
+                # enforces 100 MiB per-message total, and materializes original bytes on disk for the Agent.
+                conv_meta = await (await client.get("/momo/v1/conversation", headers=auth)).json()
+                self.assertTrue(conv_meta["capabilities"]["binary_attachment_upload"])
+                raw_screenshot = b"\x89PNG\r\n\x1a\n" + (b"S" * (6 * 1024 * 1024 - 8))
+                expected_sha = hashlib.sha256(raw_screenshot).hexdigest()
+                async with client.post(
+                    "/momo/v1/conversation/attachments",
+                    headers={**auth, "Content-Type": "image/png", "Idempotency-Key": "66666666-6666-6666-6666-666666666666", "X-MoMo-Filename": "retina.png"},
+                    data=raw_screenshot,
+                ) as up_resp:
+                    self.assertEqual(up_resp.status, 200)
+                    up_body = await up_resp.json()
+                    self.assertEqual(up_body["asset_sha256"], expected_sha)
+                    self.assertEqual(up_body["byte_count"], len(raw_screenshot))
+                    self.assertEqual(up_body["media_type"], "image/png")
+                async with client.post(
+                    "/momo/v1/conversation/attachments",
+                    headers={**auth, "Content-Type": "image/png"},
+                    data=b"",
+                ) as empty_resp:
+                    self.assertEqual(empty_resp.status, 400)
+                async with client.post(
+                    "/momo/v1/conversation/attachments",
+                    headers={**auth, "Content-Type": "image/png"},
+                    data=b"Z" * (50 * 1024 * 1024 + 1),
+                ) as huge_up_resp:
+                    self.assertEqual(huge_up_resp.status, 413)
+                async with client.get(f"/momo/v1/conversation/attachments/{expected_sha}", headers=auth) as dl_resp:
+                    self.assertEqual(dl_resp.status, 200)
+                    self.assertEqual(await dl_resp.read(), raw_screenshot)
+
+                import base64 as _b64
+                thumb_b64 = _b64.b64encode(b"\xff\xd8\xff\xe0thumb").decode("ascii")
+                msg_op = "77777777-7777-7777-7777-777777777777"
+                att_id = "88888888-8888-8888-8888-888888888888"
+                async with client.post(
+                    "/momo/v1/conversation/messages",
+                    headers={**auth, "Idempotency-Key": msg_op},
+                    json={
+                        "operation_id": msg_op,
+                        "content": "帮我看下这张高清截图",
+                        "intent": "new",
+                        "attachments": [
+                            {
+                                "id": att_id,
+                                "name": "retina.png",
+                                "kind": "image",
+                                "media_type": "image/png",
+                                "byte_count": len(raw_screenshot),
+                                "asset_sha256": expected_sha,
+                                "preview": thumb_b64,
+                            }
+                        ],
+                    },
+                ) as msg_resp:
+                    self.assertEqual(msg_resp.status, 200)
+                saved_original = gateway.data / "workspace/attachments" / f"{att_id[:8]}_retina.png"
+                self.assertTrue(saved_original.is_file())
+                self.assertEqual(saved_original.read_bytes(), raw_screenshot)
+
+                # Uploaded asset references enforce 100 MiB total per message (e.g. 3 x 40 MiB rejected).
+                forty_mib_sha = hashlib.sha256(b"forty").hexdigest()
+                forty_path = gateway.attachment_assets / forty_mib_sha
+                with forty_path.open("wb") as fh:
+                    fh.truncate(40 * 1024 * 1024)
+                try:
+                    two_ok = gateway._validate_attachments([
+                        {"id": "99999999-9999-9999-9999-999999999991", "name": "1.webp", "kind": "image",
+                         "media_type": "image/webp", "byte_count": 40 * 1024 * 1024, "asset_sha256": forty_mib_sha},
+                        {"id": "99999999-9999-9999-9999-999999999992", "name": "2.heic", "kind": "image",
+                         "media_type": "image/heic", "byte_count": 40 * 1024 * 1024, "asset_sha256": forty_mib_sha},
+                    ])
+                    self.assertEqual(len(two_ok), 2)
+                    with self.assertRaises(ValueError):
+                        gateway._validate_attachments([
+                            {"id": "99999999-9999-9999-9999-999999999993", "name": "1.webp", "kind": "image",
+                             "media_type": "image/webp", "byte_count": 40 * 1024 * 1024, "asset_sha256": forty_mib_sha},
+                            {"id": "99999999-9999-9999-9999-999999999994", "name": "2.webp", "kind": "image",
+                             "media_type": "image/webp", "byte_count": 40 * 1024 * 1024, "asset_sha256": forty_mib_sha},
+                            {"id": "99999999-9999-9999-9999-999999999995", "name": "3.webp", "kind": "image",
+                             "media_type": "image/webp", "byte_count": 40 * 1024 * 1024, "asset_sha256": forty_mib_sha},
+                        ])
+                finally:
+                    forty_path.unlink(missing_ok=True)
+
+                # Per-message attachment count limit allows up to 9 items and rejects 10.
+                tiny_sha = hashlib.sha256(b"tiny-png").hexdigest()
+                tiny_path = gateway.attachment_assets / tiny_sha
+                tiny_path.write_bytes(b"tiny-png")
+                try:
+                    nine_items = [
+                        {
+                            "id": f"88888888-8888-8888-8888-88888888880{idx}",
+                            "name": f"img-{idx}.png",
+                            "kind": "image",
+                            "media_type": "image/png",
+                            "byte_count": 8,
+                            "asset_sha256": tiny_sha,
+                        }
+                        for idx in range(1, 10)
+                    ]
+                    self.assertEqual(len(gateway._validate_attachments(nine_items)), 9)
+                    ten_items = nine_items + [
+                        {
+                            "id": "88888888-8888-8888-8888-888888888810",
+                            "name": "img-10.png",
+                            "kind": "image",
+                            "media_type": "image/png",
+                            "byte_count": 8,
+                            "asset_sha256": tiny_sha,
+                        }
+                    ]
+                    with self.assertRaises(ValueError):
+                        gateway._validate_attachments(ten_items)
+                finally:
+                    tiny_path.unlink(missing_ok=True)
+
+                # Legacy inline user-uploaded image validation still allows up to 4 MiB single and 5 MiB total.
+                ok_img = _b64.b64encode(b"i" * (2 * 1024 * 1024)).decode("ascii")
+                validated = gateway._validate_attachments([
+                    {"id": "11111111-1111-1111-1111-111111111111", "name": "photo.png", "kind": "image",
+                     "media_type": "image/png", "byte_count": 2 * 1024 * 1024, "data": ok_img}
+                ])
+                self.assertEqual(len(validated), 1)
+                too_large_img = _b64.b64encode(b"j" * (4 * 1024 * 1024 + 1)).decode("ascii")
+                with self.assertRaises(ValueError):
+                    gateway._validate_attachments([
+                        {"id": "22222222-2222-2222-2222-222222222222", "name": "huge.png", "kind": "image",
+                         "media_type": "image/png", "byte_count": 4 * 1024 * 1024 + 1, "data": too_large_img}
+                    ])
+                three_mib = _b64.b64encode(b"k" * (3 * 1024 * 1024)).decode("ascii")
+                with self.assertRaises(ValueError):
+                    gateway._validate_attachments([
+                        {"id": "33333333-3333-3333-3333-333333333333", "name": "a.png", "kind": "image",
+                         "media_type": "image/png", "byte_count": 3 * 1024 * 1024, "data": three_mib},
+                        {"id": "44444444-4444-4444-4444-444444444444", "name": "b.png", "kind": "image",
+                         "media_type": "image/png", "byte_count": 3 * 1024 * 1024, "data": three_mib},
+                    ])
 
                 (deliverable_dir / "notes.pdf").write_bytes(b'%PDF-1.7 replaced')
                 startup_detail = await (
@@ -3791,7 +4347,9 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 receipt_frame = await asyncio.wait_for(sse_resp.content.readuntil(b"\n\n"), timeout=2.0)
                 receipt_ev = json.loads(receipt_frame.split(b"\ndata: ", 1)[1])
                 self.assertEqual((receipt_ev["event"], receipt_ev["run_id"]), ("message.committed", run6))
-                self.assertEqual(receipt_ev["message"]["content"], "这条请求未能确认受理，请重新发送。")
+                self.assertEqual(receipt_ev["message"]["content"], gateway.current_provider_notice()["short_error"])
+                self.assertIn("当前额度已用完", receipt_ev["message"]["content"])
+                self.assertNotIn("insufficient_quota", receipt_ev["message"]["content"])
                 fail_frame = await asyncio.wait_for(sse_resp.content.readuntil(b"\n\n"), timeout=2.0)
                 fail_ev = json.loads(fail_frame.split(b"\ndata: ", 1)[1])
                 sse_resp.close()
@@ -3846,6 +4404,29 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                     )
                 )
 
+                # 10. MODEL_SWITCH_COMPACTION_FAILED must fail fast (non-retryable) and must NOT be
+                # misclassified as a context-window overflow just because its hint mentions "larger context window".
+                switch_err = {
+                    "code": "MODEL_SWITCH_COMPACTION_FAILED",
+                    "status": None,
+                    "provider": "momo-custom",
+                    "message": (
+                        'Cannot switch to momo-custom/deepseek-v4-flash: context compaction failed: '
+                        'pi-ai provider "momo-custom" has no configured model "MiniMax-M3.1-Flash". '
+                        'The previous request model is preserved; retry or select a model with a larger context window.'
+                    ),
+                }
+                self.assertTrue(gateway._is_non_retryable_orchestrator_error(switch_err, None))
+                formatted_turn = gateway._format_orchestrator_turn_error(switch_err, None)
+                self.assertIn("切换模型后压缩历史上下文失败", formatted_turn)
+                self.assertNotIn("超出模型长度限制", formatted_turn)
+                formatted_unaccepted = gateway._format_unaccepted_chat_failure_reply(
+                    {"intent": "chat"},
+                    orch_error=switch_err,
+                )
+                self.assertIn("切换模型后压缩历史上下文失败", formatted_unaccepted)
+                self.assertNotIn("超出模型长度限制", formatted_unaccepted)
+
                 # Statusless token errors must name the active service and its recovery action.
                 cases = (
                     ("openai-codex", "Codex 登录状态已过期"),
@@ -3876,6 +4457,273 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(failed["execution_generation"], 1)
                         self.assertIn(expected, failed["error"])
                         self.assertIn("「设置 → 模型」", failed["error"])
+                        receipt = gateway.store.db.execute(
+                            "SELECT content FROM messages WHERE role='assistant' AND run_id=?",
+                            (expired_run["run_id"],),
+                        ).fetchone()
+                        self.assertIsNotNone(receipt)
+                        self.assertIn(expected, receipt[0])
+                        self.assertNotIn("Provided authentication token", receipt[0])
+
+    async def test_chat_failure_receipts_surface_provider_quota_auth_and_timeout_generically(self) -> None:
+        from aiohttp.test_utils import TestClient, TestServer
+        from datetime import datetime, timezone
+        import provider_notice as pn
+
+        def iso_at(epoch: float) -> str:
+            return datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "Agent"
+            conn = momo_agent.initialize(data, 19835)
+            gateway = SuperAgentGateway(
+                data,
+                conn,
+                python_executable=Path(sys.executable),
+                base_env=momo_agent.child_environment(data),
+                manage_dsh=False,
+            )
+            gateway.dsh_provider = "custom"
+            app = gateway.create_app()
+            idle = {"state": "ready", "detail": "Nothing waiting"}
+            base_health = {"assessment": idle, "relay": idle}
+
+            async with TestClient(TestServer(app)) as client:
+                auth = {"Authorization": f"Bearer {gateway.api_key}"}
+                bridge = {"X-MoMo-Bridge": gateway.bridge_secret}
+                cursor = 0
+
+                def run_row(run_id: str):
+                    return gateway.bridge.db.execute("SELECT * FROM chat_runs WHERE run_id=?", (run_id,)).fetchone()
+
+                def trig_row(run_id: str):
+                    return gateway.bridge.db.execute(
+                        "SELECT * FROM triggers WHERE run_id=? ORDER BY seq DESC LIMIT 1", (run_id,)
+                    ).fetchone()
+
+                def assistant_reply(run_id: str) -> str | None:
+                    r = gateway.store.db.execute(
+                        "SELECT content FROM messages WHERE role='assistant' AND run_id=? ORDER BY seq DESC LIMIT 1",
+                        (run_id,),
+                    ).fetchone()
+                    return r[0] if r else None
+
+                async def submit_and_poll(content: str) -> tuple[str, sqlite3.Row]:
+                    nonlocal cursor
+                    turn = await (await client.post(
+                        "/momo/v1/conversation/messages",
+                        headers=auth,
+                        json={"operation_id": str(uuid.uuid4()), "content": content},
+                    )).json()
+                    polled = await (await client.get(
+                        f"/momo/internal/superagent/triggers?after={cursor}", headers=bridge
+                    )).json()
+                    cursor = int(polled["next_cursor"])
+                    return turn["run_id"], trig_row(turn["run_id"])
+
+                # 1. Chinese 429 Token Plan cap on orchestratorError fails fast (gen=1) with app-owned quota copy.
+                run_quota, t_quota = await submit_and_poll("帮我看下今天的日程")
+                gateway._apply_dsh_projections(
+                    {
+                        "masterId": "orch",
+                        "paused": False,
+                        "health": base_health,
+                        "orchestratorError": {
+                            "sessionId": "orch",
+                            "turn": 1,
+                            "seq": 3,
+                            "at": iso_at(float(t_quota["polled_at"]) + 0.5),
+                            "code": "RATE_LIMIT",
+                            "status": 429,
+                            "message": "已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。 (2056) /private/secret.key",
+                            "provider": "custom",
+                            "triggerIds": [t_quota["id"]],
+                        },
+                    },
+                    [],
+                    [],
+                )
+                self.assertEqual(run_row(run_quota)["status"], "failed")
+                self.assertEqual(run_row(run_quota)["execution_generation"], 1)
+                self.assertEqual(gateway.current_provider_notice()["kind"], "quota")
+                quota_reply = assistant_reply(run_quota)
+                self.assertIn("当前额度已用完", quota_reply)
+                self.assertNotIn("未能确认受理", quota_reply)
+                self.assertNotIn("/private/secret.key", quota_reply)
+
+                # Clear notice before testing pure timeout path.
+                pn.clear_provider_notice(data)
+
+                # 2. Orchestrator TIMEOUT error retries once, then emits app-owned timeout copy without leaking raw text.
+                run_to, t_to = await submit_and_poll("超时测试")
+                gateway._apply_dsh_projections(
+                    {
+                        "masterId": "orch",
+                        "paused": False,
+                        "health": base_health,
+                        "orchestratorError": {
+                            "sessionId": "orch",
+                            "turn": 2,
+                            "seq": 6,
+                            "at": iso_at(float(t_to["polled_at"]) + 0.5),
+                            "code": "TIMEOUT",
+                            "message": "Request timed out after 120s at https://api.internal.example/v1",
+                            "provider": "custom",
+                            "triggerIds": [t_to["id"]],
+                        },
+                    },
+                    [],
+                    [],
+                )
+                self.assertEqual(run_row(run_to)["status"], "queued")
+                self.assertEqual(run_row(run_to)["execution_generation"], 2)
+                polled_retry = await (await client.get(
+                    f"/momo/internal/superagent/triggers?after={cursor}", headers=bridge
+                )).json()
+                cursor = int(polled_retry["next_cursor"])
+                t_to_r1 = trig_row(run_to)
+                gateway._apply_dsh_projections(
+                    {
+                        "masterId": "orch",
+                        "paused": False,
+                        "health": base_health,
+                        "orchestratorError": {
+                            "sessionId": "orch",
+                            "turn": 3,
+                            "seq": 9,
+                            "at": iso_at(float(t_to_r1["polled_at"]) + 0.5),
+                            "code": "TIMEOUT",
+                            "message": "Request timed out after 120s at https://api.internal.example/v1",
+                            "provider": "custom",
+                            "triggerIds": [t_to_r1["id"]],
+                        },
+                    },
+                    [],
+                    [],
+                )
+                self.assertEqual(run_row(run_to)["status"], "failed")
+                to_reply = assistant_reply(run_to)
+                self.assertIn("请求超时", to_reply)
+                self.assertNotIn("未能确认受理", to_reply)
+                self.assertNotIn("api.internal.example", to_reply)
+
+                # 3. Polled trigger timing out with no provider notice surfaces timeout copy after retry.
+                run_idle_to, t_idle_to = await submit_and_poll("静默超时测试")
+                polled_ts = float(t_idle_to["polled_at"])
+                with patch("superagent_gateway.time.time", return_value=polled_ts + 125.0):
+                    gateway._apply_dsh_projections({"health": base_health}, [], [])
+                self.assertEqual(run_row(run_idle_to)["execution_generation"], 2)
+                polled_idle_r1 = await (await client.get(
+                    f"/momo/internal/superagent/triggers?after={cursor}", headers=bridge
+                )).json()
+                cursor = int(polled_idle_r1["next_cursor"])
+                t_idle_r1 = trig_row(run_idle_to)
+                with patch("superagent_gateway.time.time", return_value=float(t_idle_r1["polled_at"]) + 125.0):
+                    gateway._apply_dsh_projections({"health": base_health}, [], [])
+                self.assertEqual(run_row(run_idle_to)["status"], "failed")
+                self.assertEqual(assistant_reply(run_idle_to), "等待回复超时，请重新发送。")
+
+                # 4. dsh.log Chinese quota line surfaces quota notice without futile retry on unavailable/timeout.
+                run_log_quota, t_log_quota = await submit_and_poll("日志额度测试")
+                dsh_log = data / "superagent/dsh.log"
+                dsh_log.parent.mkdir(parents=True, exist_ok=True)
+                dsh_log.write_text(
+                    "ERROR llm request failed: 已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。\n",
+                    encoding="utf-8",
+                )
+                with patch("superagent_gateway.time.time", return_value=float(t_log_quota["polled_at"]) + 50.0):
+                    gateway._apply_dsh_projections(
+                        {"health": base_health},
+                        [],
+                        [{"id": "dec-u1", "kind": "unavailable", "triggerIds": [t_log_quota["id"]]}],
+                    )
+                self.assertEqual(run_row(run_log_quota)["status"], "failed")
+                self.assertEqual(run_row(run_log_quota)["execution_generation"], 1)
+                self.assertIn("当前额度已用完", assistant_reply(run_log_quota))
+
+                # 5. Cross-provider notice isolation: Codex quota notice must not be attributed to Claude timeout.
+                pn.clear_provider_notice(data)
+                pn.record_provider_issue(data, "usage_limit_reached", provider="openai-codex", now=time.time())
+                gateway.dsh_provider = "anthropic"
+                run_other_prov, t_other_prov = await submit_and_poll("切换服务后的超时")
+                with patch("superagent_gateway.time.time", return_value=float(t_other_prov["polled_at"]) + 125.0):
+                    gateway._apply_dsh_projections({"health": base_health}, [], [])
+                polled_other_r1 = await (await client.get(
+                    f"/momo/internal/superagent/triggers?after={cursor}", headers=bridge
+                )).json()
+                cursor = int(polled_other_r1["next_cursor"])
+                t_other_r1 = trig_row(run_other_prov)
+                with patch("superagent_gateway.time.time", return_value=float(t_other_r1["polled_at"]) + 125.0):
+                    gateway._apply_dsh_projections({"health": base_health}, [], [])
+                self.assertEqual(run_row(run_other_prov)["status"], "failed")
+                self.assertEqual(assistant_reply(run_other_prov), "等待回复超时，请重新发送。")
+
+                # 6. Accepted ticket failing due to quota/auth/timeout carries app-owned reason without leaking paths.
+                gateway.dsh_provider = "custom"
+                for idx, (label_name, reason_text, expected_substr) in enumerate((
+                    ("tkt-quota", "HTTP 429: 已达到 Token Plan 用量上限 /private/key", "当前额度已用完"),
+                    ("tkt-auth", "401 Unauthorized: invalid_api_key /etc/secret", "密钥不可用"),
+                    ("tkt-timeout", "LlmError: Request timed out after 300s /tmp/trace", "模型请求超时"),
+                ), start=1):
+                    r_tkt, tr_tkt = await submit_and_poll(f"任务 {label_name}")
+                    gateway._apply_dsh_projections(
+                        {"health": base_health},
+                        [{
+                            "id": label_name,
+                            "state": "ended",
+                            "strength": "explicit",
+                            "summary": reason_text,
+                            "ended": {"outcome": "failed", "reason": reason_text},
+                        }],
+                        [{"id": f"dec-tkt-{idx}", "kind": "accept", "triggerId": tr_tkt["id"], "ticketId": label_name}],
+                    )
+                    reply = assistant_reply(r_tkt)
+                    self.assertTrue(reply.startswith("这次交办的任务没能完成。"), reply)
+                    self.assertIn(expected_substr, reply)
+                    self.assertNotIn("/private/key", reply)
+                    self.assertNotIn("/etc/secret", reply)
+                    self.assertNotIn("/tmp/trace", reply)
+
+                # 7. Active same-scope quota notice also overrides generic "未能确认受理" on
+                #    ignore-without-delivery (120s) and unpolled-idle (120s) timeouts.
+                pn.clear_provider_notice(data)
+                gateway.dsh_provider = "anthropic"
+                pn.record_provider_issue(
+                    data,
+                    "Error code: 429 - {'type': 'error', 'error': {'type': 'rate_limit_error', "
+                    "'message': '已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。 (2056)', 'http_code': '429'}}",
+                    provider="anthropic",
+                    now=time.time(),
+                )
+                run_ign_quota, t_ign_quota = await submit_and_poll("忽略超时仍需报额度")
+                with patch("superagent_gateway.time.time", return_value=float(t_ign_quota["polled_at"]) + 125.0):
+                    gateway._apply_dsh_projections(
+                        {"health": base_health},
+                        [],
+                        [{"id": "dec-ign-q", "kind": "ignore", "triggerIds": [t_ign_quota["id"]]}],
+                    )
+                self.assertEqual(run_row(run_ign_quota)["status"], "failed")
+                ign_reply = assistant_reply(run_ign_quota)
+                self.assertIn("当前额度已用完", ign_reply)
+                self.assertNotIn("未能确认受理", ign_reply)
+
+                unpolled_resp = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers=auth,
+                    json={"operation_id": str(uuid.uuid4()), "content": "未领取超时仍需报额度"},
+                )
+                self.assertEqual(unpolled_resp.status, 200)
+                run_unp_quota = (await unpolled_resp.json())["run_id"]
+                with patch("superagent_gateway.time.time", return_value=time.time() + 125.0):
+                    gateway._apply_dsh_projections({"health": base_health}, [], [])
+                self.assertEqual(run_row(run_unp_quota)["status"], "failed")
+                unp_reply = assistant_reply(run_unp_quota)
+                self.assertIn("当前额度已用完", unp_reply)
+                self.assertNotIn("未能确认受理", unp_reply)
+
+                # 8. Gateway registers on_shutdown hook to wake/close active SSE streams before aiohttp cancels tasks.
+                app = gateway.create_app()
+                self.assertIn(gateway.on_shutdown, app.on_shutdown)
 
     async def test_live_transcript_windowed_coalescing_wake_fast_path_and_origin_scoping(self) -> None:
         import time
@@ -4630,6 +5478,83 @@ class BenchmarkContributeSkillContractTests(unittest.TestCase):
         self.assertIn("benchmark-contribute", momo_skill)
         self.assertIn("benchmark-contribute", orch_ov)
         self.assertIn("momo-choices", orch_ov)
+
+
+class CodexAuthAutoRefreshTests(unittest.IsolatedAsyncioTestCase):
+    async def test_codex_auth_error_triggers_bounded_refresh_and_dsh_restart(self) -> None:
+        import hashlib
+        import os
+        from unittest.mock import Mock, patch
+        import momo_agent as runtime
+        import provider_notice as pn
+        import superagent_gateway as sg
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "agent"
+            connection = runtime.initialize(data, 8793)
+            gateway = sg.SuperAgentGateway(
+                data,
+                connection,
+                python_executable=Path(sys.executable),
+                base_env=dict(os.environ),
+                manage_dsh=True,
+            )
+            self.addCleanup(gateway.store.db.close)
+            self.addCleanup(gateway.bridge.close)
+
+            gateway.dsh_provider = "openai-codex"
+            gateway.dsh_ready = True
+            gateway._dsh_codex_token_digest = hashlib.sha256(b"stale-plus-token").hexdigest()[:16]
+            stop_mock = Mock()
+            gateway._stop_dsh_process = stop_mock  # type: ignore[method-assign]
+
+            # 1. Recording an expired Codex auth issue flags a refresh attempt.
+            notice = gateway._record_provider_issue(
+                "Provided authentication token is expired. Please try signing in again.",
+                provider="openai-codex",
+                status_code=401,
+            )
+            self.assertIsNotNone(notice)
+            self.assertEqual(notice["kind"], "auth")
+            self.assertTrue(gateway._codex_auth_refresh_needed)
+            self.assertIsNotNone(pn.read_provider_notice(data))
+
+            # 2. Failed refresh preserves the auth notice and 24h background hold, without restarting dsh.
+            with patch.object(sg, "refresh_codex_runtime_token", side_effect=RuntimeError("revoked")):
+                refreshed = await gateway._try_refresh_codex_dsh_credentials()
+            self.assertFalse(refreshed)
+            self.assertTrue(gateway.dsh_ready)
+            stop_mock.assert_not_called()
+            self.assertIsNotNone(pn.read_provider_notice(data))
+            self.assertIsNotNone(pn.background_provider_hold(data, "openai-codex"))
+
+            # 3. Cooldown prevents immediate retry storm.
+            with patch.object(sg, "refresh_codex_runtime_token", return_value="fresh-pro-token") as refresh_fn:
+                refreshed_during_cooldown = await gateway._try_refresh_codex_dsh_credentials()
+            self.assertFalse(refreshed_during_cooldown)
+            refresh_fn.assert_not_called()
+
+            # 4. Unchanged token also preserves the auth notice and background hold, without restarting dsh.
+            gateway._last_codex_refresh_attempt = None
+            with patch.object(sg, "refresh_codex_runtime_token", return_value="stale-plus-token"):
+                refreshed_same = await gateway._try_refresh_codex_dsh_credentials()
+            self.assertFalse(refreshed_same)
+            self.assertTrue(gateway.dsh_ready)
+            stop_mock.assert_not_called()
+            self.assertIsNotNone(pn.read_provider_notice(data))
+            self.assertIsNotNone(pn.background_provider_hold(data, "openai-codex"))
+
+            # 5. A fresh token clears both notice and 24h background hold, invalidates quota cache, and restarts dsh.
+            gateway._last_codex_refresh_attempt = None
+            with patch.object(sg, "refresh_codex_runtime_token", return_value="fresh-pro-token"), \
+                    patch.object(gateway._quota_cache, "invalidate") as invalidate_quota:
+                refreshed_ok = await gateway._try_refresh_codex_dsh_credentials()
+            self.assertTrue(refreshed_ok)
+            self.assertFalse(gateway.dsh_ready)
+            stop_mock.assert_called_once()
+            invalidate_quota.assert_called_once()
+            self.assertIsNone(pn.read_provider_notice(data))
+            self.assertIsNone(pn.background_provider_hold(data, "openai-codex"))
 
 
 if __name__ == "__main__":

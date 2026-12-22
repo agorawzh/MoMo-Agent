@@ -64,9 +64,20 @@ it('defines the router preset the main Session runs under: the worker\'s 5-secon
   for (const name of ['@deepseek-ai/dsh-tool-skill', '@deepseek-ai/dsh-skill-filesystem', '@deepseek-ai/dsh-tool-bash', '@deepseek-ai/dsh-tool-jobs',
     '@deepseek-ai/dsh-agent-instructions', '@deepseek-ai/dsh-time-context', '@deepseek-ai/dsh-compaction-basic']) expect(named(plugins, name).length, name).toBeGreaterThan(0)
   // Avoid re-summarizing a checkpoint every step on 128K models.
+  const evalJs = (v: unknown) => v && typeof v === 'object' && '__jsExpr' in v
+    ? new Function(`return (${String((v as { __jsExpr: string }).__jsExpr)})`)()
+    : v
   for (const preset of [plugins, flat(worker.plugins)]) {
-    expect(named(preset, '@deepseek-ai/dsh-compaction-basic')).toEqual([
-      { headroomTokens: 8192, maxTokens: 4096, retainRatio: 0.06, compactionRetries: 0 },
+    const configs = named(preset, '@deepseek-ai/dsh-compaction-basic') as Array<Record<string, unknown>>
+    expect(configs.map(cfg => Object.fromEntries(Object.entries(cfg).map(([k, v]) => [k, evalJs(v)])))).toEqual([
+      {
+        headroomTokens: 8192,
+        maxTokens: 16384,
+        retainRatio: 0.06,
+        compactionRetries: 0,
+        summarizationProvider: '',
+        summarizationModel: '',
+      },
     ])
   }
   expect(named(plugins, '@deepseek-ai/dsh-tool-fs')).toEqual([{ write: false, edit: false }])
@@ -78,4 +89,35 @@ it('defines the router preset the main Session runs under: the worker\'s 5-secon
     '@deepseek-ai/dsh-tool-todo', '@deepseek-ai/dsh-tool-ask-user', '@deepseek-ai/dsh-tool-present', '@deepseek-ai/dsh-plan-mode',
     '@deepseek-ai/dsh-plugin-manager/tools', '@deepseek-ai/dsh-plugin-market/tools', '@deepseek-ai/dsh-tool-schedule', '@deepseek-ai/dsh-tool-goal',
     '@deepseek-ai/dsh-command-goal', '@deepseek-ai/dsh-tool-workflow', '@deepseek-ai/dsh-workflow-ptc']) expect(names, name).not.toContain(name)
+})
+
+it('routes preset compaction summarization to MOMO_LLM_PROVIDER/MOMO_LLM_MODEL when configured', async () => {
+  const evalJs = (v: unknown) => v && typeof v === 'object' && '__jsExpr' in v
+    ? new Function(`return (${String((v as { __jsExpr: string }).__jsExpr)})`)()
+    : v
+  const prevProvider = process.env.MOMO_LLM_PROVIDER
+  const prevModel = process.env.MOMO_LLM_MODEL
+  process.env.MOMO_LLM_PROVIDER = 'momo-custom'
+  process.env.MOMO_LLM_MODEL = 'deepseek-v4-flash'
+  try {
+    const rows = await patched()
+    const router = flat(presetOf(rows, ROUTER_PRESET).plugins)
+    const worker = flat(presetOf(rows, WORKER_PRESET).plugins)
+    const compactionConfigs = (list: Row[]) => list
+      .filter(row => row.name === '@deepseek-ai/dsh-compaction-basic')
+      .map(row => Object.fromEntries(Object.entries(row.config as Record<string, unknown>).map(([k, v]) => [k, evalJs(v)])))
+    for (const preset of [router, worker]) {
+      expect(compactionConfigs(preset)).toEqual([
+        expect.objectContaining({
+          summarizationProvider: 'momo-custom',
+          summarizationModel: 'deepseek-v4-flash',
+        }),
+      ])
+    }
+  } finally {
+    if (prevProvider === undefined) delete process.env.MOMO_LLM_PROVIDER
+    else process.env.MOMO_LLM_PROVIDER = prevProvider
+    if (prevModel === undefined) delete process.env.MOMO_LLM_MODEL
+    else process.env.MOMO_LLM_MODEL = prevModel
+  }
 })

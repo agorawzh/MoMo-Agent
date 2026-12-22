@@ -123,6 +123,7 @@ final class PhoneMacConnectionManager {
     private let probe: (Trigger) async throws -> Void
     private let onFailure: (Error) -> Void
     private let onRestored: () -> Void
+    private let onProbeConfirmed: (() -> Void)?
     private let onPathUpdate: ((NWPath) async -> Void)?
     private let checkHostFresh: (() async -> Bool)?
     private let onSilentSocketDetected: (() async -> Void)?
@@ -134,6 +135,7 @@ final class PhoneMacConnectionManager {
         probe: @escaping (Trigger) async throws -> Void,
         onFailure: @escaping (Error) -> Void,
         onRestored: @escaping () -> Void,
+        onProbeConfirmed: (() -> Void)? = nil,
         onPathUpdate: ((NWPath) async -> Void)? = nil,
         checkHostFresh: (() async -> Bool)? = nil,
         onSilentSocketDetected: (() async -> Void)? = nil,
@@ -144,6 +146,7 @@ final class PhoneMacConnectionManager {
         self.probe = probe
         self.onFailure = onFailure
         self.onRestored = onRestored
+        self.onProbeConfirmed = onProbeConfirmed
         self.onPathUpdate = onPathUpdate
         self.checkHostFresh = checkHostFresh
         self.onSilentSocketDetected = onSilentSocketDetected
@@ -175,8 +178,9 @@ final class PhoneMacConnectionManager {
         }
     }
 
-    func foreground(monitor: NWPathMonitor? = NWPathMonitor()) {
-        guard !active else { return }
+    @discardableResult
+    func foreground(monitor: NWPathMonitor? = NWPathMonitor()) -> Bool {
+        guard !active else { return false }
         active = true
         pathSessionID = UUID()
         let wasLongSuspension: Bool
@@ -188,7 +192,7 @@ final class PhoneMacConnectionManager {
         backgroundedAt = nil
         request(wasLongSuspension ? .longForeground : .foreground)
         startBetterRouteLoopIfNeeded()
-        guard let monitor else { return }
+        guard let monitor else { return wasLongSuspension }
         self.monitor = monitor
         monitor.pathUpdateHandler = { [weak self, weak monitor] path in
             let satisfied = path.status == .satisfied
@@ -203,6 +207,7 @@ final class PhoneMacConnectionManager {
             }
         }
         monitor.start(queue: DispatchQueue(label: "com.momoagent.remote.path"))
+        return wasLongSuspension
     }
 
     /// Serializes `NWPathMonitor` updates on `@MainActor` so async transport resets (`onPathUpdate`, e.g.
@@ -434,11 +439,16 @@ final class PhoneMacConnectionManager {
         request(.requestFailure)
     }
 
+    private var permitsSilentSocketCheck: Bool {
+        state == .ready || (state == .checking && lastTrigger == .foreground)
+    }
+
     /// Call when a live request has been waiting with zero inbound frames past the silent threshold.
-    /// Probes the host over a fresh connection; if the host answers while the live session is silent,
-    /// rotates stale pools immediately instead of waiting for 30-45s idle/PING timeouts.
+    /// Probes the host over a fresh connection; if the host answers while the live session or a
+    /// non-`breakDERP` warm `.foreground` probe stays silent, rotates stale pools immediately instead
+    /// of waiting for 12-45s idle/PING timeouts.
     func reportUnansweredRequest() {
-        guard active, state == .ready else { return }
+        guard active, permitsSilentSocketCheck else { return }
         scheduleSilentSocketCheck()
     }
 
@@ -462,13 +472,13 @@ final class PhoneMacConnectionManager {
     }
 
     private func scheduleSilentSocketCheck() {
-        guard silentCheckTask == nil, let checkHostFresh, active, state == .ready else { return }
+        guard silentCheckTask == nil, let checkHostFresh, active, permitsSilentSocketCheck else { return }
         let gen = self.generation
         let seenConfirmations = self.confirmations
         silentCheckTask = Task { [weak self] in
             defer { self?.silentCheckTask = nil }
             do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
-            guard let self, self.generation == gen, self.active, self.state == .ready,
+            guard let self, self.generation == gen, self.active, self.permitsSilentSocketCheck,
                   self.confirmations == seenConfirmations else { return }
             let hostAnswered = await checkHostFresh()
             guard !Task.isCancelled, self.generation == gen, self.active,
@@ -640,6 +650,8 @@ final class PhoneMacConnectionManager {
             needsRestoreNotification = false
             restorationCount &+= 1
             onRestored()
+        } else if active {
+            onProbeConfirmed?()
         }
     }
 

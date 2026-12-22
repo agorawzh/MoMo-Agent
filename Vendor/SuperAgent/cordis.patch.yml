@@ -90,12 +90,18 @@
               - id: compaction-basic
                 name: '@deepseek-ai/dsh-compaction-basic'
                 # DSH reserves 65,536 tokens in addition to the model's output by default.
-                # Leave room for the calibrated router cap before pressure compaction.
+                # Give reasoning models (MiniMax, DeepSeek, GLM, Kimi, Claude, Gemini) 16,384 output
+                # tokens so thinking tokens do not exhaust the cap before emitting the summary while
+                # still leaving room for the calibrated router cap before pressure compaction.
+                # Pin summarization to MoMo's active provider/model when set so switching
+                # models on a resumed session never summarizes through a removed prior model.
                 config:
                   headroomTokens: 8192
-                  maxTokens: 4096
+                  maxTokens: 16384
                   retainRatio: 0.06
                   compactionRetries: 0
+                  summarizationProvider: !!js "process.env.MOMO_LLM_PROVIDER?.trim() && process.env.MOMO_LLM_MODEL?.trim() ? process.env.MOMO_LLM_PROVIDER.trim() : ''"
+                  summarizationModel: !!js "process.env.MOMO_LLM_PROVIDER?.trim() && process.env.MOMO_LLM_MODEL?.trim() ? process.env.MOMO_LLM_MODEL.trim() : ''"
               - id: command-compact
                 name: '@deepseek-ai/dsh-command-compact'
               - id: tool-result-pruner
@@ -195,11 +201,17 @@
               - id: compaction-basic
                 name: '@deepseek-ai/dsh-compaction-basic'
                 # DSH reserves 65,536 tokens in addition to the model's output by default.
-                # Leave room for the calibrated router cap before pressure compaction.
+                # Give reasoning models (MiniMax, DeepSeek, GLM, Kimi, Claude, Gemini) 16,384 output
+                # tokens so thinking tokens do not exhaust the cap before emitting the summary while
+                # still leaving room for the calibrated router cap before pressure compaction.
+                # Pin summarization to MoMo's active provider/model when set so switching
+                # models on a resumed session never summarizes through a removed prior model.
                 config:
                   headroomTokens: 8192
-                  maxTokens: 4096
+                  maxTokens: 16384
                   retainRatio: 0.06
                   compactionRetries: 0
+                  summarizationProvider: !!js "process.env.MOMO_LLM_PROVIDER?.trim() && process.env.MOMO_LLM_MODEL?.trim() ? process.env.MOMO_LLM_PROVIDER.trim() : ''"
+                  summarizationModel: !!js "process.env.MOMO_LLM_PROVIDER?.trim() && process.env.MOMO_LLM_MODEL?.trim() ? process.env.MOMO_LLM_MODEL.trim() : ''"
               - id: command-compact
                 name: '@deepseek-ai/dsh-command-compact'

@@ -72,10 +72,14 @@ struct PhoneHeaderViewport<Content: View>: View {
                 .overlay {
                     content(max(0, visibleMinY - drawingMinY))
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .ignoresSafeArea(.container, edges: .top)
+                        // Measure inside `ignoresSafeArea` so `drawingMinY` reflects the expanded top
+                        // edge under the status bar & `safeAreaBar`; placing `onGeometryChange` outside
+                        // `ignoresSafeArea` reads the safe-area-clamped frame (`drawingMinY == visibleMinY`)
+                        // and collapses `headerInset` to 0.
                         .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { value in
                             if abs(drawingMinY - value) > 0.5 { drawingMinY = value }
                         }
+                        .ignoresSafeArea(.container, edges: .top)
                 }
         } else {
             content(0)

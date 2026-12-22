@@ -16,7 +16,7 @@ import type { Deployment, Machine } from '../deployment.ts'
 import type { DshExecutor } from '../executor/dsh.ts'
 import type { Health } from '../sources/host.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
-import type { Sessions } from './sessions.ts'
+import type { MasterSessionTelemetry, Sessions } from './sessions.ts'
 import type { Store } from './store.ts'
 import type { TextCache } from './cache.ts'
 import type { LinkTarget, ViewHost } from './views/records.ts'
@@ -47,6 +47,7 @@ export interface HttpHost {
   readonly deployment: Deployment
   readonly setupProblem?: SetupProblem | undefined
   readonly feishuProblem?: SetupProblem | undefined
+  masterSession?: () => MasterSessionTelemetry | null
   configured(): boolean
   links(): LinkTarget
   ticketEnvironment(ticket: Ticket): Variable[]
@@ -105,9 +106,10 @@ function setupView(runtime: HttpHost) {
 export function stateView(runtime: HttpHost) {
   const settings = runtime.store.settings()
   const orchestratorError = runtime.sessions.turnError(runtime.masterId) ?? null
+  const masterSession = runtime.masterSession?.() ?? null
   return { setup: setupView(runtime), load: { ...executorLoad(runtime.store, runtime.executor.activeCount()),
     maxWorkers: settings.executor.maxWorkers },
-    masterId: runtime.masterId, paused: settings.paused, health: runtime.health, orchestratorError }
+    masterId: runtime.masterId, paused: settings.paused, health: runtime.health, orchestratorError, masterSession }
 }
 const views = (runtime: HttpHost): ViewHost => ({ store: runtime.store, sources: runtime.sources, links: runtime.links() })
 const setupState = (runtime: HttpHost): SetupState => ({ deployment: runtime.configured() ? runtime.deployment : undefined,

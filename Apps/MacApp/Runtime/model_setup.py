@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 if sys.flags.isolated:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from momo_agent import SOURCE, profile_directory, atomic_private, child_environment, read_connection
+from momo_agent import profile_directory, atomic_private, child_environment, read_connection
 from provider_notice import classify_provider_issue, clear_verified_provider
 from backends import AutoBackend, ModelSetupError
 
@@ -46,8 +46,11 @@ def login(provider: str, authorize=lambda **fields: None, flow: str = "device") 
     return account(provider)
 
 
-def resolve_credentials(provider: str, model: str) -> dict:
-    return AutoBackend.auth_provider(provider).resolve_credentials(model)
+def resolve_credentials(provider: str, model: str, *, auth_dir: Path | None = None) -> dict:
+    auth_provider = AutoBackend.auth_provider(provider)
+    if auth_dir is not None and provider == "codex":
+        return auth_provider.resolve_credentials(model, auth_dir=auth_dir)
+    return auth_provider.resolve_credentials(model)
 
 
 def probe(provider: str, model: str, credentials: dict) -> None:
@@ -111,7 +114,7 @@ def verify_and_save(data: Path, provider: str, model: str) -> dict:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("status", "login", "verify", "custom-verified"))
+    parser.add_argument("command", choices=("status", "login", "verify", "custom-verified", "quota"))
     parser.add_argument("--provider", choices=(*_provider_map(), "api"), required=True)
     parser.add_argument("--model", default="")
     parser.add_argument("--flow", choices=("device", "browser"), default="device")
@@ -119,8 +122,11 @@ def main() -> int:
     parser.add_argument("--base-url")
     parser.add_argument("--probe-started", type=float)
     args = parser.parse_args()
-    if (args.provider == "api") != (args.command == "custom-verified") or (args.command == "custom-verified" and not (args.base_url and args.probe_started)):
-        parser.error("custom-verified requires a verified API endpoint")
+    if args.command == "custom-verified":
+        if args.provider != "api" or not (args.base_url and args.probe_started):
+            parser.error("custom-verified requires a verified API endpoint")
+    elif args.provider == "api" and args.command != "quota":
+        parser.error("api provider is only valid for custom-verified or quota")
     data = args.data_dir.expanduser().resolve()
     read_connection(data)
     preserved = {k: os.environ[k] for k in ("MOMO_AGY_BIN", "PYTHONDONTWRITEBYTECODE") if k in os.environ}
@@ -128,7 +134,6 @@ def main() -> int:
     environment["PATH"] = str(Path.home() / ".local/bin") + ":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
     environment.update(preserved)
     os.environ.clear(); os.environ.update(environment)
-    sys.path.insert(0, str(SOURCE))
     try:
         protocol = sys.stdout
         expires_at = time.time() + 300
@@ -148,6 +153,15 @@ def main() -> int:
             if args.command == "custom-verified":
                 cleared = clear_verified_provider(data, "custom", base_url=args.base_url, probe_started=args.probe_started)
                 result = {"provider": "api", "connected": True, "models": [], "loginAvailable": False, "clearedNoticeID": cleared}
+            elif args.command == "quota":
+                from provider_quota import fetch_active_model_quota
+
+                snap = fetch_active_model_quota(
+                    data,
+                    provider_override="custom" if args.provider == "api" else args.provider,
+                    model_override=args.model or None,
+                )
+                result = snap.to_dict()
             elif args.command == "verify":
                 result = verify_and_save(data, args.provider, args.model)
             else:
@@ -164,7 +178,7 @@ def main() -> int:
             message = str(error)
         elif (classified := classify_provider_issue(error, provider=args.provider, status_code=status)) is not None:
             message = classified["short_error"]
-        elif status in {401, 403}:
+        elif getattr(error, "relogin_required", False) is True or status in {401, 403}:
             message = "登录已失效或订阅不可用，请重新登录。"
         elif status == 429:
             message = "当前订阅额度暂时不可用，请稍后重试。"

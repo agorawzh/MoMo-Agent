@@ -317,6 +317,171 @@ test('chat.js escapes raw HTML momo-choices blocks while CommonMark fences and J
   const unicodeSpec = core.parseChoiceSpec('{"options":[{"label":"OK","reply":"\\u6211\\u786e\\u8ba4"}]}');
   assert.equal(core.formatChoiceReply(unicodeSpec, [0]), '我确认');
 });
+test('dual-form momo-choices supports binary decision cards, stable cardKey, and choiceDecision payloads', () => {
+  const binary = core.parseChoiceSpec(JSON.stringify({
+    id: 'prop_calendar_poc_0415',
+    kind: 'decision',
+    topic: 'calendar_sync',
+    title: '把明天 17:00 的客户 POC 评审同步进 Apple 日历？',
+    detail: '已核对明天 17:00 空闲',
+    reply: '把明天 17:00 的客户 POC 评审加进 Apple 日历'
+  }));
+  assert.equal(binary.mode, 'binary');
+  assert.equal(binary.kind, 'decision');
+  assert.equal(binary.options.length, 0);
+  assert.equal(binary.submitLabel, '推进');
+  assert.equal(binary.dismissLabel, '不推进');
+  assert.equal(binary.doneSubmitBadge, '已推进');
+  assert.equal(core.resolveChoiceCardKey(binary, 0), 'prop_calendar_poc_0415');
+  assert.equal(core.choiceStateKey('assistant-1', core.resolveChoiceCardKey(binary, 0)), 'assistant-1:prop_calendar_poc_0415');
+
+  const proceedBinary = core.buildChoiceDecisionPayload(binary, {
+    sessionID: 'main',
+    messageID: 'assistant-1',
+    cardKey: core.resolveChoiceCardKey(binary, 0),
+    disposition: 'proceed',
+    sendReply: true,
+    updateReason: true
+  });
+  assert.equal(proceedBinary.disposition, 'proceed');
+  assert.equal(proceedBinary.sendReply, true);
+  assert.equal(proceedBinary.updateReason, false);
+  assert.deepEqual(Array.from(proceedBinary.selectedOptionIDs), ['proceed']);
+  assert.deepEqual(Array.from(proceedBinary.selectedLabels), ['推进']);
+  assert.equal(proceedBinary.replyText, '把明天 17:00 的客户 POC 评审加进 Apple 日历');
+
+  const declineReason = core.buildChoiceDecisionPayload(binary, {
+    sessionID: 'main',
+    messageID: 'assistant-1',
+    cardKey: core.resolveChoiceCardKey(binary, 0),
+    disposition: 'decline',
+    reason: '临时改线下了',
+    sendReply: true,
+    updateReason: true
+  });
+  assert.equal(declineReason.disposition, 'decline');
+  assert.equal(declineReason.sendReply, false, 'Decline must never send a chat reply');
+  assert.equal(declineReason.updateReason, true);
+  assert.equal(declineReason.reason, '临时改线下了');
+  assert.equal(declineReason.replyText, '');
+
+  const binaryWithLegacyOpts = core.parseChoiceSpec(JSON.stringify({
+    kind: 'decision',
+    title: '发会议纪要给参会人',
+    options: [{ id: 'go', label: '推进', reply: '发吧' }]
+  }));
+  assert.equal(binaryWithLegacyOpts.mode, 'binary');
+  assert.equal(binaryWithLegacyOpts.kind, 'decision');
+  assert.equal(binaryWithLegacyOpts.options.length, 0);
+  assert.equal(binaryWithLegacyOpts.reply, '发吧');
+  assert.equal(core.resolveChoiceCardKey(binaryWithLegacyOpts, 2), 'card-2');
+
+  // P2-3: only kind==='decision' goes binary; empty-options legacy/choice cards or reply-less decisions are dropped.
+  assert.equal(core.parseChoiceSpec(JSON.stringify({ title: '帮我加个日程提醒？' })), null);
+  assert.equal(core.parseChoiceSpec(JSON.stringify({ kind: 'choice', title: '无选项', options: [] })), null);
+  assert.equal(core.parseChoiceSpec(JSON.stringify({ kind: 'decision', title: '无 reply 坏卡' })), null);
+  assert.equal(core.parseChoiceSpec('{}'), null);
+
+  // P1-1: host escalation action_confirm cards preserve kind='action_confirm' and mode='choice'.
+  const hostConfirm = core.parseChoiceSpec(JSON.stringify({
+    kind: 'action_confirm',
+    title: '是否确认继续？',
+    multi: false,
+    options: [{ label: '允许执行：git push', reply: '我确认授权执行这一项：[#a1b2c3d4e5f6] git push' }]
+  }));
+  assert.equal(hostConfirm.mode, 'choice');
+  assert.equal(hostConfirm.kind, 'action_confirm');
+  assert.equal(hostConfirm.options.length, 1);
+
+  // P1-8, P2-1, P2-9 static WebView contract assertions:
+  const chatJS = fs.readFileSync(path.join(web, 'chat.js'), 'utf8');
+  const chatCSS = fs.readFileSync(path.join(web, 'chat.css'), 'utf8');
+  const androidBridgeJS = fs.readFileSync(path.join(__dirname, '../../Apps/AndroidApp/app/src/main/assets/chat/android-bridge.js'), 'utf8');
+  assert.ok(!chatJS.includes('> 400'), 'P2-1: optimistic thumbs-up must not rely on fragile 400ms timer');
+  assert.ok(chatJS.includes('feedbackSyncEpoch'), 'P2-1: optimistic thumbs-up settles via feedbackSyncEpoch');
+  assert.ok(chatJS.includes("action.dataset.action === 'copy'") && chatJS.includes("'copy-code'"), 'P1-8: Android copy & copy-code actions preserved');
+  assert.ok(chatCSS.includes(':root:not([data-platform="android"]) body'), 'P1-8: Android text selection must not be disabled');
+  assert.ok(androidBridgeJS.includes("dataset.platform = 'android'"), 'P1-8: android-bridge marks data-platform=android');
+  assert.ok(
+    androidBridgeJS.includes("'bubbleRegions'") && androidBridgeJS.includes("'pressedBubble'") && androidBridgeJS.includes("'syncEntryScroll'"),
+    'P2-9: android-bridge drops high-frequency iOS-only events'
+  );
+  // iOS WKWebView inline decline-reason anti-zoom & touch keyboard hygiene:
+  const basePillInputIdx = chatCSS.indexOf('.pill-composer input {');
+  const coarseAntiZoomIdx = chatCSS.indexOf('font-size: 16px;', basePillInputIdx);
+  assert.ok(basePillInputIdx > 0 && coarseAntiZoomIdx > basePillInputIdx, 'iOS coarse-pointer .pill-composer input must override base font-size with 16px to prevent WKWebView auto-zoom');
+  assert.ok(chatJS.includes('!coarsePointer.matches'), 'choiceDismiss must not auto-focus decline input on coarse-pointer touch devices');
+  assert.ok(chatJS.includes("scrollIntoView({ block: 'center', behavior })"), 'focusing decline input must smoothly scroll into center view');
+  assert.ok(chatJS.includes('blurDeclineReasonInput('), 'outside tap/click must blur focused decline reason input');
+
+  // v9 MoMo Pebble Paper & Ink iMessage Tapback Redesign + Mac Bug #1/#3 contracts:
+  assert.ok(!chatJS.includes('feedbackThumbUp'), 'v9: legacy bottom AI-toolbar thumbs-up button must be removed');
+  assert.ok(!chatJS.includes('data-reply') && !chatJS.includes("t('回复')"), 'v9: floating action card must not render a fake reply button');
+  for (const rid of ['thumbs_up', 'heart', 'thumbs_down', 'spark', 'smile']) {
+    assert.ok(chatJS.includes(`'${rid}'`) || chatJS.includes(`${rid}:`), `v9: reaction ${rid} must be registered in chat.js`);
+    assert.ok(chatCSS.includes(`[data-rid="${rid}"]`), `v9: reaction ${rid} duotone tint must be styled in chat.css`);
+  }
+  assert.ok(chatCSS.includes('.momo-tapback-chip') && chatCSS.includes('top: -11px;') && chatCSS.includes('right: 10px;'), 'v9: Pebble Tapback Chip positioned top-right');
+  assert.ok(chatCSS.includes('.momo-float-stack') && chatCSS.includes('.momo-float-stack.flip-up') && chatCSS.includes('.turn.popover-open'), 'v9: zero-reflow split floating overlay with flip-up and stacking lift');
+  assert.ok(chatCSS.includes('.react-slot:hover svg { transform: scale(1.22) translateY(-1px); }'), 'v9: hover zero-clipping scales only inner SVG, never the 34x34 circular slot');
+  assert.ok(chatJS.includes("action.dataset.action === 'openReactionPopover'") && chatJS.includes("action.dataset.action === 'pickReaction'") && chatJS.includes("action.dataset.action === 'tapbackChip'") && chatJS.includes("action.dataset.action === 'popoverCopy'"), 'v9: side-trigger, reaction picker, chip toggle, and real copy actions wired');
+  // Mac Bug #1: standalone choice card decline input must expand full width outside @media (pointer: coarse).
+  const declineFullWidthRule = '.assistant .prose:has(.pill-composer) { width: 100%; }';
+  const declineFullWidthIdx = chatCSS.indexOf(declineFullWidthRule);
+  const declineCoarseMediaIdx = chatCSS.indexOf('@media (pointer: coarse)', basePillInputIdx);
+  assert.ok(declineFullWidthIdx > 0 && declineFullWidthIdx < declineCoarseMediaIdx, 'Mac Bug #1: .assistant .prose:has(.pill-composer) must be in common scope before @media (pointer: coarse)');
+  assert.ok(chatCSS.includes('.assistant-bubble-wrap:has(.pill-composer)'), 'Mac Bug #1: .assistant-bubble-wrap must also expand when containing .pill-composer');
+  // Observation #3: binary choice card proceed must omit duplicate doneText matching spec.title.
+  assert.ok(chatJS.includes("const omitDuplicate = spec.mode === 'binary' && (!rawSummary || rawSummary === titleText);"), 'Observation #3: binary card proceed omits duplicate title text');
+
+  const multiChoice = core.parseChoiceSpec(JSON.stringify({
+    topic: 'release',
+    title: '要怎么处理这条待办？',
+    multi: false,
+    options: [
+      { id: 'keep', label: '确认保留', detail: '下轮发布后再核对', reply: '确认保留这条待办' },
+      { id: 'done', label: '直接标为完成', reply: '直接标为完成' }
+    ]
+  }));
+  assert.equal(multiChoice.mode, 'choice');
+  assert.equal(multiChoice.multi, false);
+  assert.equal(multiChoice.submitLabel, '确认执行');
+  assert.equal(multiChoice.dismissLabel, '先不用');
+  assert.equal(multiChoice.doneSubmitBadge, '已确认');
+  assert.equal(core.resolveChoiceCardKey(multiChoice, 1), 'card-1');
+
+  const choiceProceed = core.buildChoiceDecisionPayload(multiChoice, {
+    sessionID: 'main',
+    messageID: 'assistant-2',
+    cardKey: 'card-1',
+    disposition: 'proceed',
+    selectedIndices: [0]
+  });
+  assert.deepEqual(Array.from(choiceProceed.selectedOptionIDs), ['keep']);
+  assert.deepEqual(Array.from(choiceProceed.selectedLabels), ['确认保留']);
+  assert.deepEqual(Array.from(choiceProceed.unselectedLabels), ['直接标为完成']);
+  assert.equal(choiceProceed.replyText, '确认保留这条待办');
+  assert.equal(choiceProceed.sendReply, true);
+});
+test('memory note inline path matcher supports core preferences, learnings and nested markdown paths', () => {
+  for (const valid of ['PROACTIVE_PREFERENCES.md', 'LEARNINGS.md', 'MEMORY.md', 'USER.md', 'BRIEFING.md', 'projects/momo/plan.md', 'topics/语音.md', 'people/张三.md', 'journal/2026-12-14.md']) {
+    assert.equal(core.isMemoryNotePath(valid), true, valid);
+  }
+  for (const invalid of ['', 'plain.md', '../MEMORY.md', './projects/a.md', '/etc/passwd.md', 'projects//a.md', 'projects/a b.md', 'projects/a.txt']) {
+    assert.equal(core.isMemoryNotePath(invalid), false, invalid);
+  }
+  for (const reaction of ['thumbs_up', 'heart', 'thumbs_down', 'spark', 'smile']) {
+    const turns = core.turns([{
+      id: `assistant-${reaction}`,
+      turnID: `run-${reaction}`,
+      role: 'assistant',
+      state: 'complete',
+      reaction,
+      blocks: [{ id: `b-${reaction}`, type: 'text', text: '已记录' }]
+    }]);
+    assert.equal(turns[0].reaction, reaction);
+  }
+});
 test('marked.js + parseChoiceSpec ignore nested/indented example fences and non-card JSON when assigning card order', () => {
   const iso = vm.createContext({ Intl, console });
   vm.runInContext(fs.readFileSync(path.join(web, 'vendor/marked.js'), 'utf8'), iso, { filename: 'vendor/marked.js' });
@@ -387,5 +552,244 @@ test('marked.js + parseChoiceSpec ignore nested/indented example fences and non-
   const validCards = extractRenderedCards(nonCardBeforeReal);
   assert.equal(validCards.length, 1, 'Invalid non-card JSON must not shift valid card index');
   assert.equal(validCards[0].title, 'Confirm');
+
+  const blockquotedCard = [
+    '> ```momo-choices',
+    '> {"id":"action-confirm-0123456789ab","kind":"action_confirm","title":"Host Confirm","options":[{"label":"Allow","reply":"yes"}]}',
+    '> ```',
+  ].join('\n');
+  const bqCards = extractRenderedCards(blockquotedCard);
+  assert.equal(bqCards.length, 1, 'Blockquoted momo-choices renders as card-0 in marked.js');
+  assert.equal(bqCards[0].kind, 'action_confirm');
+  assert.equal(core.resolveChoiceCardKey(bqCards[0], 0), 'action-confirm-0123456789ab');
+});
+test('collectBubbleRegions reports tapback chipRect and setBubbleHidden hides both bubble and tapback chip', () => {
+  const chatJS = fs.readFileSync(path.join(web, 'chat.js'), 'utf8');
+  const chatCSS = fs.readFileSync(path.join(web, 'chat.css'), 'utf8');
+
+  assert.ok(chatCSS.includes('[data-context-hidden="true"] { opacity: 0 !important; visibility: hidden !important; }'),
+    'chat.css must hide data-context-hidden elements with opacity: 0 and visibility: hidden');
+  assert.ok(chatJS.includes('const chipRect = measureTapbackChipRect(bubble, docRect.left, docRect.top);'),
+    'pointerdown pressedBubble must also report chipRect so fast iOS long-press includes the floating chip');
+  assert.ok(chatJS.includes('item.chipRect ? [Math.round(item.chipRect.x)'),
+    'flushBubbleRegions signature must include chipRect so adding/removing a reaction flushes updated bounds');
+
+  function extractFunction(src, name) {
+    const start = src.indexOf(`function ${name}(`);
+    assert.ok(start >= 0, `missing function ${name} in chat.js`);
+    let i = src.indexOf('{', start);
+    assert.ok(i >= 0, `missing body for ${name}`);
+    let depth = 0;
+    for (; i < src.length; i++) {
+      const ch = src[i];
+      if (ch === '{') depth++;
+      else if (ch === '}') {
+        depth--;
+        if (depth === 0) return src.slice(start, i + 1);
+      }
+    }
+    throw new Error(`unterminated function ${name}`);
+  }
+
+  function makeFakeNode({ bubbleId, messageId, copyText, isUser = false, rect, chip = null }) {
+    const attrs = new Map();
+    const wrap = isUser ? null : {
+      querySelector(sel) { return sel === '.momo-tapback-chip' ? chip : null; }
+    };
+    return {
+      dataset: { bubbleId, messageId, copyText },
+      classList: { contains(cls) { return cls === 'user-bubble' ? isUser : false; } },
+      getBoundingClientRect() { return rect; },
+      querySelectorAll() { return []; },
+      closest(sel) { return sel === '.assistant-bubble-wrap' ? wrap : null; },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      removeAttribute(k) { attrs.delete(k); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; }
+    };
+  }
+
+  function makeFakeChip(rect, hidden = false) {
+    const attrs = new Map();
+    return {
+      hidden,
+      getBoundingClientRect() { return rect; },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      removeAttribute(k) { attrs.delete(k); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; }
+    };
+  }
+
+  const visibleChip = makeFakeChip({ left: 315, top: 259, right: 344, bottom: 284, width: 29, height: 25 });
+  const hiddenChip = makeFakeChip({ left: 315, top: 500, right: 344, bottom: 525, width: 29, height: 25 }, true);
+  const bubbleWithChip = makeFakeNode({
+    bubbleId: 'm2:reply:body',
+    messageId: 'm2',
+    copyText: '周三下午空闲',
+    rect: { left: 28, top: 270, right: 354, bottom: 490, width: 326, height: 220 },
+    chip: visibleChip
+  });
+  const bubbleWithoutChip = makeFakeNode({
+    bubbleId: 'm3:reply:body',
+    messageId: 'm3',
+    copyText: '无角标消息',
+    rect: { left: 28, top: 511, right: 300, bottom: 580, width: 272, height: 69 },
+    chip: hiddenChip
+  });
+  const userBubble = makeFakeNode({
+    bubbleId: 'u1:user',
+    messageId: '',
+    copyText: '核对周三周会',
+    isUser: true,
+    rect: { left: 120, top: 180, right: 360, bottom: 224, width: 240, height: 44 }
+  });
+  const nodesById = new Map([
+    [bubbleWithChip.dataset.bubbleId, bubbleWithChip],
+    [bubbleWithoutChip.dataset.bubbleId, bubbleWithoutChip],
+    [userBubble.dataset.bubbleId, userBubble]
+  ]);
+  const fakeRows = [
+    { getBoundingClientRect: () => ({ top: 180, bottom: 224 }), querySelectorAll: () => [userBubble] },
+    { getBoundingClientRect: () => ({ top: 259, bottom: 490 }), querySelectorAll: () => [bubbleWithChip] },
+    { getBoundingClientRect: () => ({ top: 511, bottom: 580 }), querySelectorAll: () => [bubbleWithoutChip] }
+  ];
+  const harness = vm.createContext({
+    latest: { sessionID: 'test' },
+    window: { innerHeight: 844 },
+    document: { documentElement: { getBoundingClientRect: () => ({ left: 0, top: -120 }) } },
+    CSS: { escape: s => s },
+    root: {
+      children: fakeRows,
+      querySelector(sel) {
+        const m = /^\[data-bubble-id="(.+)"\]$/.exec(sel);
+        return m ? (nodesById.get(m[1]) || null) : null;
+      }
+    },
+    firstVisibleTurnIndex: () => 0
+  });
+  const snippet = [
+    extractFunction(chatJS, 'measureTapbackChipRect'),
+    extractFunction(chatJS, 'collectBubbleRegions'),
+    extractFunction(chatJS, 'setBubbleHidden'),
+    '({ collectBubbleRegions, setBubbleHidden })'
+  ].join('\n');
+  const { collectBubbleRegions, setBubbleHidden } = vm.runInContext(snippet, harness, { filename: 'chat-bubble-harness.js' });
+
+  const regions = collectBubbleRegions();
+  assert.equal(regions.length, 3);
+  assert.equal(regions[0].chipRect, null, 'User bubble never reports chipRect');
+  assert.deepEqual({ ...regions[1].chipRect }, {
+    x: 313,
+    y: 257,
+    docX: 313,
+    docY: 377,
+    w: 33,
+    h: 29
+  }, 'Assistant bubble with visible tapback chip reports viewport & doc chipRect with 2px paper-ring padding');
+  assert.equal(regions[2].chipRect, null, 'Hidden tapback chip must not report chipRect');
+
+  setBubbleHidden('m2:reply:body', true);
+  assert.equal(bubbleWithChip.getAttribute('data-context-hidden'), 'true');
+  assert.equal(visibleChip.getAttribute('data-context-hidden'), 'true',
+    'setBubbleHidden(true) must hide sibling .momo-tapback-chip alongside .prose');
+
+  setBubbleHidden('m2:reply:body', false);
+  assert.equal(bubbleWithChip.getAttribute('data-context-hidden'), null);
+  assert.equal(visibleChip.getAttribute('data-context-hidden'), null,
+    'setBubbleHidden(false) must restore both .prose and sibling .momo-tapback-chip');
+});
+
+test('NB2: multi-message assistant turns preserve per-part messageID, messageState, and reaction attribution', () => {
+  const result = core.turns([
+    {
+      id: 'm1',
+      turnID: 'run-42',
+      role: 'assistant',
+      state: 'complete',
+      reaction: 'thumbs_up',
+      blocks: [{ id: 'm1:t', type: 'text', text: '正在帮你查明天的日程…' }]
+    },
+    {
+      id: 'm2',
+      turnID: 'run-42',
+      role: 'assistant',
+      state: 'complete',
+      reaction: null,
+      blocks: [{ id: 'm2:t', type: 'text', text: '明天 17:00 有产品评审。' }]
+    }
+  ]);
+  assert.equal(result.length, 1, 'Same turnID merges into one assistant turn');
+  assert.equal(result[0].parts.length, 2, 'Both interim m1 and final m2 remain distinct prose parts');
+  assert.equal(result[0].parts[0].messageID, 'm1');
+  assert.equal(result[0].parts[0].messageState, 'complete');
+  assert.equal(result[0].parts[0].reaction, 'thumbs_up', 'm1 reaction must survive after m2 lands');
+  assert.equal(result[0].parts[1].messageID, 'm2');
+  assert.equal(result[0].parts[1].messageState, 'complete');
+  assert.equal(result[0].parts[1].reaction, null);
+
+  // Also verify chat.js binds piece.node.dataset.messageId to part.messageID (not turn.messageID)
+  // and toggles .has-pill-composer for older Android WebViews (NB5).
+  const chatJS = fs.readFileSync(path.join(web, 'chat.js'), 'utf8');
+  const chatCSS = fs.readFileSync(path.join(web, 'chat.css'), 'utf8');
+  assert.ok(chatJS.includes('const partMessageID = String(part.messageID || turn.messageID || \'\');'));
+  assert.ok(chatJS.includes('piece.node.dataset.messageId = partMessageID;'));
+  assert.ok(chatJS.includes('view.feedbackPieces = feedbackPieces;'));
+  assert.ok(chatJS.includes('syncPillComposerClasses(card)'));
+  assert.ok(chatCSS.includes('.assistant-bubble-wrap.has-pill-composer {'));
+  assert.ok(chatCSS.includes('.assistant .prose.has-pill-composer { width: 100%; }'));
+});
+
+test('focusNotification arms guarded message entry scroll on iOS and Android chat.js', () => {
+  const vm = require('node:vm');
+  function extractFunction(src, name) {
+    const start = src.indexOf(`function ${name}(`);
+    assert.ok(start >= 0, `missing function ${name}`);
+    let i = src.indexOf('{', start);
+    assert.ok(i >= 0, `missing body for ${name}`);
+    let depth = 0;
+    for (; i < src.length; i++) {
+      const ch = src[i];
+      if (ch === '{') depth++;
+      else if (ch === '}') {
+        depth--;
+        if (depth === 0) return src.slice(start, i + 1);
+      }
+    }
+    throw new Error(`unterminated function ${name}`);
+  }
+  const files = [
+    path.join(web, 'chat.js'),
+    path.join(__dirname, '../../Apps/AndroidApp/app/src/main/assets/chat/chat.js')
+  ];
+  for (const filePath of files) {
+    const src = fs.readFileSync(filePath, 'utf8');
+    const guardedCalls = [];
+    const immediateScrolls = [];
+    const harness = vm.createContext({
+      focusedRequest: null,
+      openingChat: true,
+      pin: { pinned: true, top: 0 },
+      scrollY: 0,
+      messageAnchor: id => (id === 'msg-1778' ? { getBoundingClientRect: () => ({ top: 1200 }) } : null),
+      cancelScrollIntent: () => {},
+      armEntryGuard: (kind, id) => { guardedCalls.push({ kind, id }); },
+      internalScrollTo: top => { immediateScrolls.push(top); },
+      maximumScrollTop: () => 2000,
+      headerInset: () => 60,
+      scheduleReadingPosition: () => {}
+    });
+    const snippet = [
+      extractFunction(src, 'showMessage'),
+      extractFunction(src, 'focusNotification'),
+      '({ focusNotification, getState: () => ({ focusedRequest, openingChat }) })'
+    ].join('\n');
+    const api = vm.runInContext(snippet, harness, { filename: path.basename(filePath) });
+    api.focusNotification({ requestID: 'req-1778', messageID: 'msg-1778' });
+    assert.equal(api.getState().focusedRequest, 'req-1778', `${filePath}: focusedRequest must record handled requestID`);
+    assert.equal(api.getState().openingChat, false, `${filePath}: focusNotification must clear openingChat`);
+    assert.deepEqual(guardedCalls, [{ kind: 'message', id: 'msg-1778' }],
+      `${filePath}: focusNotification must use guardEntry=true (armEntryGuard) so cold/late WebKit layout and native scrollView sync never clamp the new message off-screen`);
+    assert.equal(immediateScrolls.length, 0,
+      `${filePath}: focusNotification must delegate scroll placement to armEntryGuard instead of one-shot unguarded internalScrollTo`);
+  }
 });
 console.log(`${passed} renderer core tests passed`);

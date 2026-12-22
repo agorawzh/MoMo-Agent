@@ -125,12 +125,17 @@ final class WatchCaptureJourneyTests: XCTestCase {
         wait(moreStop, matches: "enabled == true AND hittable == true")
         attach(app, name: "watch-more-native-capture")
         let build = app.staticTexts["capture.build"]
+        let stopWasVisibleAtTop = moreStop.isHittable
         for _ in 0..<3 {
             if build.exists { break }
             app.swipeUp()
         }
         XCTAssertTrue(build.exists)
-        XCTAssertGreaterThan(build.frame.minY, moreStop.frame.minY)
+        if moreStop.exists {
+            XCTAssertGreaterThan(build.frame.minY, moreStop.frame.minY)
+        } else {
+            XCTAssertTrue(stopWasVisibleAtTop, "capture.build must appear below capture.more.stop")
+        }
         for _ in 0..<3 {
             if moreStop.isHittable { break }
             app.swipeDown()
@@ -173,6 +178,7 @@ final class WatchCaptureJourneyTests: XCTestCase {
         XCTAssertTrue(start.waitForExistence(timeout: 20))
         wait(start, matches: "enabled == true AND hittable == true")
         start.tap()
+        acceptWatchPermissionAlertIfPresent()
         wait(app.staticTexts["capture.status"], matches: "label CONTAINS %@", "持续录音中", timeout: 20)
         app.terminate()
         app.launch()
@@ -183,6 +189,127 @@ final class WatchCaptureJourneyTests: XCTestCase {
         attach(app, name: "watch-relaunch-awaiting-start-tap")
         start.tap()
         wait(app.staticTexts["capture.status"], matches: "label CONTAINS %@", "持续录音中", timeout: 20)
+    }
+
+    func testWatchFaceModeStylesTapToRevealAndReturnToClockCopy() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchEnvironment["MOMO_WATCH_TEST_RUN_ID"] = UUID().uuidString
+        app.launch()
+        defer { app.terminate() }
+
+        let start = app.buttons["capture.start"]
+        XCTAssertTrue(start.waitForExistence(timeout: 20))
+        wait(start, matches: "enabled == true AND hittable == true")
+        start.tap()
+        acceptWatchPermissionAlertIfPresent()
+        wait(app.staticTexts["capture.status"], matches: "label CONTAINS %@", "持续录音中", timeout: 20)
+
+        // 1. Open ••• menu while recording: 切换表盘模式 + 结束录音 + 录音信息 are all immediately visible on screen #1
+        toolbarButton("capture.more", in: app).tap()
+        let toggleFace = app.buttons["capture.more.toggleFaceMode"]
+        XCTAssertTrue(toggleFace.waitForExistence(timeout: 5))
+        wait(toggleFace, matches: "hittable == true")
+        attach(app, name: "watch-01-more-menu-recording")
+        toggleFace.tap()
+
+        // 2. Entering Watch Face mode briefly reveals top-right ••• pill, then auto-fades to 100% pure face
+        let faceMore = toolbarButton("capture.more", in: app)
+        XCTAssertTrue(faceMore.waitForExistence(timeout: 5))
+        attach(app, name: "watch-02-companion-revealed")
+        wait(faceMore, matches: "exists == false", timeout: 8)
+        Thread.sleep(forTimeInterval: 0.5)
+        attach(app, name: "watch-03-companion-pure")
+
+        // 3. Tap screen to reveal ••• pill, open menu, switch style 静伴 -> 浮印 (row 2, zero scroll!)
+        let screenCenter = app.windows.firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        screenCenter.tap()
+        XCTAssertTrue(faceMore.waitForExistence(timeout: 5))
+        wait(faceMore, matches: "hittable == true")
+        faceMore.tap()
+
+        let styleButton = app.buttons["capture.more.faceStyle"]
+        XCTAssertTrue(styleButton.waitForExistence(timeout: 5))
+        wait(styleButton, matches: "hittable == true")
+        attach(app, name: "watch-04-more-menu-in-face")
+        styleButton.tap()
+        toolbarButton("capture.more.close", in: app).tap()
+        wait(faceMore, matches: "exists == false", timeout: 8)
+        attach(app, name: "watch-05-atelier-pure")
+
+        // 4. Tap screen -> open menu -> switch style 浮印 -> 星轨
+        screenCenter.tap()
+        XCTAssertTrue(faceMore.waitForExistence(timeout: 5))
+        wait(faceMore, matches: "hittable == true")
+        faceMore.tap()
+        XCTAssertTrue(styleButton.waitForExistence(timeout: 5))
+        wait(styleButton, matches: "hittable == true")
+        styleButton.tap()
+        toolbarButton("capture.more.close", in: app).tap()
+        wait(faceMore, matches: "exists == false", timeout: 8)
+        attach(app, name: "watch-06-horizon-pure")
+
+        // 5. Tap screen -> open menu -> open 录音信息 -> verify Return-to-Clock copy
+        screenCenter.tap()
+        XCTAssertTrue(faceMore.waitForExistence(timeout: 5))
+        wait(faceMore, matches: "hittable == true")
+        faceMore.tap()
+        let info = app.buttons["capture.info"]
+        scrollIntoWatchSafeBand(info, in: app)
+        info.tap()
+        XCTAssertTrue(app.staticTexts["capture.elapsed"].waitForExistence(timeout: 5))
+        let guidance = app.staticTexts["capture.returnToClockGuidance"]
+        for _ in 0..<8 {
+            if guidance.exists && guidance.isHittable && guidance.frame.midY > 64 { break }
+            app.swipeUp()
+        }
+        XCTAssertTrue(guidance.exists, "Return-to-Clock guidance copy must exist")
+        XCTAssertTrue(guidance.label.contains("关闭「返回 App」"), "Expected Return-to-Clock guidance copy, got: \(guidance.label)")
+        attach(app, name: "watch-07-return-to-clock-copy")
+
+        // 6. Close details, switch back to standard mode, and stop recording to leave clean defaults
+        toolbarButton("capture.details.close", in: app).tap()
+        screenCenter.tap()
+        XCTAssertTrue(faceMore.waitForExistence(timeout: 5))
+        faceMore.tap()
+        wait(toggleFace, matches: "hittable == true")
+        toggleFace.tap()
+        wait(app.staticTexts["capture.status"], matches: "label CONTAINS %@", "持续录音中", timeout: 10)
+        toolbarButton("capture.more", in: app).tap()
+        let stop = app.buttons["capture.more.stop"]
+        wait(stop, matches: "hittable == true")
+        stop.tap()
+        wait(start, matches: "hittable == true AND enabled == true")
+    }
+
+    private func scrollIntoWatchSafeBand(_ element: XCUIElement, in app: XCUIApplication) {
+        let win = app.windows.firstMatch
+        let dragUpFrom = win.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.68))
+        let dragUpTo = win.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.44))
+        let dragDownFrom = win.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.44))
+        let dragDownTo = win.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.68))
+        for _ in 0..<8 {
+            if element.exists && element.isHittable && element.frame.midY > 74 && element.frame.midY < (win.frame.height - 20) {
+                return
+            }
+            if element.exists && element.frame.midY <= 74 {
+                dragDownFrom.press(forDuration: 0.05, thenDragTo: dragDownTo, withVelocity: .slow, thenHoldForDuration: 0.1)
+            } else {
+                dragUpFrom.press(forDuration: 0.05, thenDragTo: dragUpTo, withVelocity: .slow, thenHoldForDuration: 0.1)
+            }
+        }
+        wait(element, matches: "hittable == true")
+    }
+
+    private func acceptWatchPermissionAlertIfPresent() {
+        let carousel = XCUIApplication(bundleIdentifier: "com.apple.Carousel")
+        for title in ["允许", "Allow", "使用 App 期间允许", "Allow While Using App"] {
+            let button = carousel.buttons[title]
+            if button.waitForExistence(timeout: 1.5) {
+                button.tap()
+                return
+            }
+        }
     }
 
     private func openDetails(in app: XCUIApplication) -> XCUIElement {

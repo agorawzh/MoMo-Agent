@@ -808,4 +808,67 @@ final class PhoneMacConnectionManagerTests: XCTestCase {
         XCTAssertTrue(RemoteTaskRecoveryView.shouldShowBanner(storeConnectionState: .unavailable, connectionStatus: initialConnecting))
         XCTAssertTrue(RemoteTaskRecoveryView.shouldShowBanner(storeConnectionState: .authenticationRequired, connectionStatus: initialConnecting))
     }
+
+    func testRequestFailureProbeConfirmedWhileReadyInvokesOnProbeConfirmedCallback() async throws {
+        var restoredCount = 0
+        var probeConfirmedCount = 0
+        let manager = PhoneMacConnectionManager(
+            canProbe: { _ in true },
+            probe: { _ in },
+            onFailure: { _ in XCTFail("Unexpected probe failure") },
+            onRestored: { restoredCount += 1 },
+            onProbeConfirmed: { probeConfirmedCount += 1 }
+        )
+        defer { manager.background() }
+        manager.foreground(monitor: nil)
+        let initial = try XCTUnwrap(manager.request(.manual))
+        await initial.value
+        XCTAssertEqual(manager.state, .ready)
+        XCTAssertEqual(restoredCount, 1)
+        XCTAssertEqual(probeConfirmedCount, 0)
+
+        let reqFailureProbe = try XCTUnwrap(manager.request(.requestFailure))
+        await reqFailureProbe.value
+        XCTAssertEqual(manager.state, .ready)
+        XCTAssertEqual(restoredCount, 1, "Non-disruptive requestFailure probe while ready must preserve live session")
+        XCTAssertEqual(probeConfirmedCount, 1, "Confirmed requestFailure probe while ready must notify onProbeConfirmed so pending notification catch-up retries")
+    }
+
+    func testReportUnansweredRequestDetectsSilentSocketDuringWarmForegroundCheckingProbe() async throws {
+        var starts: [PhoneMacConnectionManager.Trigger] = []
+        var foregroundReply: CheckedContinuation<Void, Error>?
+        var silentDetections = 0
+        let foregroundStarted = expectation(description: "warm foreground probe started")
+        let restored = expectation(description: "silent socket recovery completed")
+        let manager = PhoneMacConnectionManager(
+            canProbe: { _ in true },
+            probe: { trigger in
+                starts.append(trigger)
+                if trigger == .foreground {
+                    try await withCheckedThrowingContinuation {
+                        foregroundReply = $0
+                        foregroundStarted.fulfill()
+                    }
+                }
+            },
+            onFailure: { _ in XCTFail("Silent socket recovery should replace hung foreground probe cleanly") },
+            onRestored: { restored.fulfill() },
+            checkHostFresh: { true },
+            onSilentSocketDetected: { silentDetections += 1 }
+        )
+        defer {
+            foregroundReply?.resume(throwing: CancellationError())
+            manager.background()
+        }
+        manager.foreground(monitor: nil)
+        await fulfillment(of: [foregroundStarted], timeout: 2)
+        XCTAssertEqual(manager.state, .checking)
+        XCTAssertEqual(manager.lastTrigger, .foreground)
+
+        manager.reportUnansweredRequest()
+        await fulfillment(of: [restored], timeout: 3)
+        XCTAssertEqual(silentDetections, 1, "Watchdog must trigger silent-socket check even when a warm non-breakDERP .foreground probe is hanging in .checking")
+        XCTAssertEqual(starts, [.foreground, .silentSocket])
+        XCTAssertEqual(manager.state, .ready)
+    }
 }

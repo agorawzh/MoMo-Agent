@@ -1,5 +1,6 @@
 """Device-scoped notification outbox. No Agent work or network runs in its transactions."""
 import asyncio
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -208,7 +209,7 @@ class PushOutbox:
     def paired(self, ident):
         if not self.pairing_path.exists(): return False
         try:
-            with sqlite3.connect(self.pairing_path.as_uri() + '?mode=ro', uri=True) as db:
+            with closing(sqlite3.connect(self.pairing_path.as_uri() + '?mode=ro', uri=True)) as db:
                 return db.execute("SELECT 1 FROM devices WHERE id=? AND state='approved'", (ident,)).fetchone() is not None
         except sqlite3.Error: return False
 

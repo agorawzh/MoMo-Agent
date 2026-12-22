@@ -2092,7 +2092,7 @@ final class NativeChatComposerBarView: UIView,
         }
         micButton.isEnabled = voiceEnabled && !isImportingAttachments && cameraRequest == nil
 
-        let atAttachmentLimit = attachments.count >= 4
+        let atAttachmentLimit = attachments.count >= AgentAttachment.maxAttachmentCount
         attachButton.isEnabled = !isImportingAttachments && cameraRequest == nil && !atAttachmentLimit
         attachCircleView.alpha = attachButton.isEnabled ? 1.0 : 0.45
 
@@ -2412,7 +2412,7 @@ final class NativeChatComposerBarView: UIView,
 
     private func openCamera() {
         let attachmentsCount = store?.draftAttachments.count ?? 0
-        guard cameraRequest == nil, !isImportingAttachments, attachmentsCount < 4 else { return }
+        guard cameraRequest == nil, !isImportingAttachments, attachmentsCount < AgentAttachment.maxAttachmentCount else { return }
         _ = flushComposerDraft(blur: true)
         let requestID = UUID()
         cameraRequestID = requestID
@@ -2464,12 +2464,12 @@ final class NativeChatComposerBarView: UIView,
 
     private func openPhotoLibrary() {
         let attachmentsCount = store?.draftAttachments.count ?? 0
-        guard !isImportingAttachments, attachmentsCount < 4,
+        guard !isImportingAttachments, attachmentsCount < AgentAttachment.maxAttachmentCount,
               let presenter = resolvePresentingViewController() else { return }
         _ = flushComposerDraft(blur: true)
         var configuration = PHPickerConfiguration()
         configuration.filter = .images
-        configuration.selectionLimit = max(1, 4 - attachmentsCount)
+        configuration.selectionLimit = max(1, AgentAttachment.maxAttachmentCount - attachmentsCount)
         // Deliver native HEIC/JPEG representation directly instead of blocking the Photos
         // extension process on synchronous HEIC -> JPEG transcoding before returning.
         configuration.preferredAssetRepresentationMode = .current
@@ -2480,7 +2480,7 @@ final class NativeChatComposerBarView: UIView,
 
     private func openDocumentPicker() {
         let attachmentsCount = store?.draftAttachments.count ?? 0
-        guard !isImportingAttachments, attachmentsCount < 4,
+        guard !isImportingAttachments, attachmentsCount < AgentAttachment.maxAttachmentCount,
               let presenter = resolvePresentingViewController() else { return }
         _ = flushComposerDraft(blur: true)
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: ClientAttachmentImporter.allowedTypes, asCopy: false)
@@ -2522,8 +2522,8 @@ final class NativeChatComposerBarView: UIView,
 
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
         guard !urls.isEmpty else { return }
-        guard urls.count + (store?.draftAttachments.count ?? 0) <= 4 else {
-            reportError(String(localized: "一次最多添加 4 个附件。"))
+        guard urls.count + (store?.draftAttachments.count ?? 0) <= AgentAttachment.maxAttachmentCount else {
+            reportError(String(localized: "一次最多添加 9 个附件。"))
             return
         }
         isImportingAttachments = true
@@ -2551,8 +2551,8 @@ final class NativeChatComposerBarView: UIView,
 
     private func handlePhotoPickerProviders(_ providers: [NSItemProvider]) {
         guard !providers.isEmpty else { return }
-        guard providers.count + (store?.draftAttachments.count ?? 0) <= 4 else {
-            reportError(String(localized: "一次最多添加 4 个附件。"))
+        guard providers.count + (store?.draftAttachments.count ?? 0) <= AgentAttachment.maxAttachmentCount else {
+            reportError(String(localized: "一次最多添加 9 个附件。"))
             return
         }
         isImportingAttachments = true
@@ -2610,10 +2610,10 @@ final class NativeChatComposerBarView: UIView,
                     continuation.resume(throwing: error ?? ClientAttachmentImportError.unreadable)
                     return
                 }
-                // Downscale directly from the temporary file URL via CGImageSourceCreateWithURL
-                // before returning from the completion handler (Photos deletes the temp file on return).
+                // Read the original image bytes and generate a 320px thumbnail before returning from
+                // the completion handler (Photos deletes the temporary file on return).
                 do {
-                    let attachment = try ClientAttachmentImporter.image(at: url)
+                    let attachment = try ClientAttachmentImporter.image(at: url, name: provider.suggestedName)
                     continuation.resume(returning: attachment)
                 } catch {
                     continuation.resume(throwing: error)

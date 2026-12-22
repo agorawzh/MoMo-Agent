@@ -72,6 +72,7 @@ final class MacSpeechHost {
     @ObservationIgnored private var server: MacSpeechHTTPServer?
     @ObservationIgnored private var bundleManager: CoreMLBundleManager?
     @ObservationIgnored private var downloadTask: Task<Void, Never>?
+    @ObservationIgnored private var statusRefreshGeneration: UInt64 = 0
 
     init() {
         let saved = UserDefaults.standard.string(forKey: Self.downloadSourceDefaultsKey)
@@ -82,9 +83,12 @@ final class MacSpeechHost {
 
     func start(port: UInt16, apiKey: String, dataDirectory: URL) {
         if isRunning && self.port == port {
-            refreshStatus()
-            if hasMissingModels && !downloadState.isActive {
-                ensureModelsDownloaded()
+            Task { [weak self] in
+                guard let self else { return }
+                _ = await self.refreshStatusAsync()
+                if self.hasMissingModels && !self.downloadState.isActive {
+                    self.ensureModelsDownloaded()
+                }
             }
             return
         }
@@ -99,13 +103,15 @@ final class MacSpeechHost {
             self.port = port
             self.isRunning = true
             self.lastError = nil
-            let currentStatus = manager.status()
-            self.status = currentStatus
-            if currentStatus.allAvailable {
-                manager.warmUpInBackground()
-            }
-            if !currentStatus.allCatalogModelsAvailable {
-                ensureModelsDownloaded()
+            Task { [weak self] in
+                guard let self, let currentStatus = await self.refreshStatusAsync() else { return }
+                guard self.bundleManager === manager else { return }
+                if currentStatus.allAvailable {
+                    manager.warmUpInBackground()
+                }
+                if !currentStatus.allCatalogModelsAvailable {
+                    self.ensureModelsDownloaded()
+                }
             }
         } catch {
             self.lastError = error.localizedDescription
@@ -115,21 +121,58 @@ final class MacSpeechHost {
 
     func stop() {
         cancelModelDownload()
+        statusRefreshGeneration &+= 1
         server?.stop()
         server = nil
-        bundleManager?.unloadAll()
+        let oldManager = bundleManager
         bundleManager = nil
+        status = nil
         isRunning = false
         port = 0
+        if let oldManager {
+            DispatchQueue.global(qos: .utility).async {
+                oldManager.unloadAll()
+            }
+        }
     }
 
+    /// Triggers a non-blocking status refresh off `@MainActor` so Settings tab switches never
+    /// stall the UI thread on CoreML locks or filesystem `stat()` calls.
     func refreshStatus() {
-        status = bundleManager?.status()
+        Task { [weak self] in
+            await self?.refreshStatusAsync()
+        }
+    }
+
+    @discardableResult
+    func refreshStatusAsync() async -> SpeechBundleStatus? {
+        guard let manager = bundleManager else {
+            status = nil
+            return nil
+        }
+        statusRefreshGeneration &+= 1
+        let generation = statusRefreshGeneration
+        let fetched = await Task.detached(priority: .userInitiated) {
+            manager.status()
+        }.value
+        guard bundleManager === manager else {
+            return nil
+        }
+        if statusRefreshGeneration == generation {
+            status = fetched
+            return fetched
+        }
+        return status ?? fetched
     }
 
     func unloadHeavyModels() {
-        bundleManager?.unloadHeavyModels()
-        refreshStatus()
+        guard let manager = bundleManager else { return }
+        Task { [weak self] in
+            await Task.detached(priority: .utility) {
+                manager.unloadHeavyModels()
+            }.value
+            await self?.refreshStatusAsync()
+        }
     }
 
     func selectDownloadSource(_ source: MacSpeechModelDownloadSource, restartDownload: Bool = true) {
@@ -148,8 +191,7 @@ final class MacSpeechHost {
 
     func ensureModelsDownloaded() {
         guard let manager = bundleManager else { return }
-        refreshStatus()
-        if manager.allCatalogModelsAvailable {
+        if status?.allCatalogModelsAvailable == true {
             downloadState = .idle
             return
         }
@@ -166,15 +208,31 @@ final class MacSpeechHost {
         }
 
         let initialHost = catalog.orderedBaseURLs(for: selectedSource).first?.host ?? ""
-        lastActiveSourceHost = initialHost
-        downloadState = .downloading(
-            receivedBytes: 0,
-            totalBytes: catalog.totalBytes,
-            currentFile: "",
-            sourceHost: initialHost
-        )
         let hostBox = WeakSpeechHostBox(self)
-        downloadTask = Task(priority: .utility) {
+        downloadTask = Task.detached(priority: .utility) {
+            let initialStatus = manager.status()
+            if initialStatus.allCatalogModelsAvailable {
+                await MainActor.run {
+                    guard let host = hostBox.host, host.bundleManager === manager else { return }
+                    host.statusRefreshGeneration &+= 1
+                    host.status = initialStatus
+                    host.downloadTask = nil
+                    host.downloadState = .idle
+                }
+                return
+            }
+            await MainActor.run {
+                guard let host = hostBox.host, host.bundleManager === manager else { return }
+                host.statusRefreshGeneration &+= 1
+                host.status = initialStatus
+                host.lastActiveSourceHost = initialHost
+                host.downloadState = .downloading(
+                    receivedBytes: 0,
+                    totalBytes: catalog.totalBytes,
+                    currentFile: "",
+                    sourceHost: initialHost
+                )
+            }
             let throttle = DownloadProgressThrottle()
             do {
                 let installer = try MacSpeechModelInstaller(
@@ -219,26 +277,32 @@ final class MacSpeechHost {
                         }
                     }
                 )
+                let finalStatus = manager.status()
                 await MainActor.run {
-                    guard let host = hostBox.host else { return }
+                    guard let host = hostBox.host, host.bundleManager === manager else { return }
+                    host.statusRefreshGeneration &+= 1
                     host.downloadTask = nil
                     host.downloadState = .idle
-                    host.refreshStatus()
-                    host.bundleManager?.warmUpInBackground()
+                    host.status = finalStatus
+                    manager.warmUpInBackground()
                 }
             } catch is CancellationError {
+                let cancelledStatus = manager.status()
                 await MainActor.run {
-                    guard let host = hostBox.host else { return }
+                    guard let host = hostBox.host, host.bundleManager === manager else { return }
+                    host.statusRefreshGeneration &+= 1
                     host.downloadTask = nil
                     host.downloadState = .idle
-                    host.refreshStatus()
+                    host.status = cancelledStatus
                 }
             } catch {
+                let failedStatus = manager.status()
                 await MainActor.run {
-                    guard let host = hostBox.host else { return }
+                    guard let host = hostBox.host, host.bundleManager === manager else { return }
+                    host.statusRefreshGeneration &+= 1
                     host.downloadTask = nil
                     host.downloadState = .failed(error.localizedDescription)
-                    host.refreshStatus()
+                    host.status = failedStatus
                 }
             }
         }

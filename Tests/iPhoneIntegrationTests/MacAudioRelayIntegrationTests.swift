@@ -126,7 +126,7 @@ final class MacAudioRelayIntegrationTests: XCTestCase {
     }
 
     /// Full dual-side live acceptance test exercising REAL iPhone App (`ArchiveStore` + `AudioUploadCoordinator`
-    /// + `AgentClient`) <-> REAL Mac `AccessService` <-> REAL `ContextService` (`MacAudioPipeline` +
+    /// + `AgentClient`) <-> REAL Mac `AccessService` <-> REAL `ContextService` (`AudioPipeline` +
     /// `VoiceprintStore`) <-> REAL Apple Silicon Native Core ML (`SileroVAD` + `MOSS 0.9B` + `ReDimNet2+`)
     /// using REAL human multi-speaker Chinese + English audio recordings.
     ///

@@ -7,7 +7,7 @@ extension PhoneSourceKind {
         case .visits: String(localized: "到访地点")
         case .calendar: String(localized: "日历")
         case .reminders: String(localized: "提醒事项")
-        case .motion: String(localized: "运动与出行状态")
+        case .motion: String(localized: "运动与出行")
         }
     }
     var symbol: String {
@@ -20,10 +20,10 @@ extension PhoneSourceKind {
     }
     var scope: String {
         switch self {
-        case .visits: String(localized: "最近 7 天的停留与移动轨迹。")
-        case .calendar: String(localized: "过去 24 小时和未来 7 天的日程，只读不修改。")
-        case .reminders: String(localized: "未完成的提醒事项，包含逾期和未设日期的事项，只读不修改。")
-        case .motion: String(localized: "最近 24 小时步行、跑步、骑行或乘车等出行状态，只读不修改。")
+        case .visits: String(localized: "同步近 7 天停留与常去地点，帮助 MoMo 结合场景整理记忆与提醒。")
+        case .calendar: String(localized: "只读同步近 7 天日程，用于会前提醒与安排问答，不会修改日历。")
+        case .reminders: String(localized: "只读同步未完成的待办事项，帮助 MoMo 梳理优先级与临期提醒。")
+        case .motion: String(localized: "只读同步近 24 小时步行、骑行或乘车状态，帮助 MoMo 避开通勤打扰。")
         }
     }
 }
@@ -39,16 +39,16 @@ struct PhoneSourcesSettingsView: View {
             VStack(alignment: .leading, spacing: 20) {
                 PhoneSettingsSurface {
                     HStack {
-                        Text("用于 MoMo 对话").phoneText(.body)
+                        Text("同步给 MoMo").phoneText(.body)
                         Spacer(minLength: 16)
-                        Toggle("用于 MoMo 对话", isOn: Binding(get: { preference.enabled }, set: { value in
+                        Toggle("同步给 MoMo", isOn: Binding(get: { preference.enabled }, set: { value in
                         Task { if value { await sources.enable(kind) } else { await sources.disable(kind) } }
                     }))
                     .labelsHidden().tint(MoMoPalette.ink).disabled(busy)
                     .accessibilityIdentifier("source.\(kind.rawValue).enabled")
                     }.padding(.horizontal, 18).frame(minHeight: 58)
                 }
-                Text(kind.scope + String(localized: "同步到你的 Mac，相关问题由所选 AI 服务分析。"))
+                Text(kind.scope)
                     .phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
                 if kind == .motion && sources.authorization(.motion) == "unavailable" {
                     Text("此设备不支持运动与出行状态检测。")
@@ -92,7 +92,7 @@ struct PhoneSourcesSettingsView: View {
                             }.disabled(busy)
                         }.phoneText(.body).buttonStyle(PhoneActionButtonStyle()).padding(18)
                     }
-                    Text("打开 App 时同步。关闭后移除 Mac 副本，已有聊天保留。")
+                    Text("打开 App 时自动更新；关闭后清除 Mac 上的同步副本，已有聊天保留。")
                         .phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
                 } else if preference.pending != nil {
                     Button { Task { await sources.refresh(kind) } } label: {
@@ -115,9 +115,9 @@ struct PhoneDeviceTelemetrySettingsView: View {
             VStack(alignment: .leading, spacing: 20) {
                 PhoneSettingsSurface {
                     HStack {
-                        Text("用于 MoMo 对话").phoneText(.body)
+                        Text("同步给 MoMo").phoneText(.body)
                         Spacer(minLength: 16)
-                        Toggle("用于 MoMo 对话", isOn: Binding(
+                        Toggle("同步给 MoMo", isOn: Binding(
                             get: { telemetry.enabled },
                             set: { value in
                                 Task {
@@ -131,7 +131,7 @@ struct PhoneDeviceTelemetrySettingsView: View {
                         .accessibilityIdentifier("deviceTelemetry.enabled")
                     }.padding(.horizontal, 18).frame(minHeight: 58)
                 }
-                Text("同步 iPhone 与配对 Apple Watch 的电量、充电状态、低电量模式、温度状态、剩余空间与音频连接方式，无需额外系统权限。同步到你的 Mac，帮助 MoMo 感知设备状态与适时提醒充电。")
+                Text("同步 iPhone 与配对 Apple Watch 的电量、充电与连接状态到本机 Mac，帮助 MoMo 在合适时机提醒充电，无需额外系统权限。")
                     .phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
                 if telemetry.enabled || telemetry.deletionPending {
                     PhoneSettingsSurface {
@@ -149,7 +149,7 @@ struct PhoneDeviceTelemetrySettingsView: View {
                         }.padding(18)
                     }
                 }
-                Text("默认开启，打开 App 或后台同步录音时更新。关闭后移除 Mac 副本，已有聊天保留。")
+                Text("打开 App 或后台同步录音时自动更新；关闭后清除 Mac 上的同步副本，已有聊天保留。")
                     .phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
                 if let failure = telemetry.failure {
                     Text(failure).phoneText(.metadata).foregroundStyle(MoMoPalette.failure)
@@ -158,7 +158,7 @@ struct PhoneDeviceTelemetrySettingsView: View {
             }.padding(24)
         }
         .phonePageSurface()
-        .navigationTitle("设备状态（电量与连接）")
+        .navigationTitle("设备电量与状态")
         .navigationBarTitleDisplayMode(.inline)
         .accessibilityIdentifier("deviceTelemetry.settings")
     }

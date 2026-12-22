@@ -751,6 +751,21 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
         ).fetchone()[0]
         self.assertEqual(before_msgs, after_msgs)
 
+        # Default background dynamic refresh interval is 90m (5400s), while GET /momo/v1/briefing/edition
+        # schedules a non-blocking background probe (>30m stale) without touching SQLite on the GET hot path.
+        import inspect
+        sig = inspect.signature(self.gateway._maybe_dynamic_refresh_today)
+        self.assertEqual(sig.parameters["min_interval_seconds"].default, 5400.0)
+        lazy_calls: list[float] = []
+        orig_lazy = self.gateway._schedule_lazy_today_refresh
+        self.gateway._schedule_lazy_today_refresh = lambda *, min_interval_seconds=1800.0: (lazy_calls.append(min_interval_seconds), None)[1]
+        try:
+            resp_today = await self.client.get("/momo/v1/briefing/edition", headers=headers)
+            self.assertEqual(resp_today.status, 200)
+        finally:
+            self.gateway._schedule_lazy_today_refresh = orig_lazy
+        self.assertEqual(lazy_calls, [1800.0])
+
     async def test_todo_tiered_rollover_cross_day_mutations_and_renew_route(self) -> None:
         headers = {"Authorization": f"Bearer {self.gateway.api_key}"}
         store = ir.InterestReadingStore(self.data_dir)
@@ -2474,6 +2489,194 @@ class InterestReadingSubscribedCoverFallbackTests(unittest.TestCase):
             loaded_after_v2 = store.load_edition(day=day, fallback_recent_days=0)
             self.assertEqual([it["id"] for it in loaded_after_v2["items"]], ["id_v2"])
             self.assertEqual(loaded_after_v2["items"][0]["image_file"], v2_cover_name)
+
+    def test_generate_interest_reading_raises_on_total_search_failure_without_locking_empty_or_clobbering_ready(self) -> None:
+        from unittest.mock import patch
+        import conversation_store
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            mem_dir = base / "memories"
+            mem_dir.mkdir(parents=True, exist_ok=True)
+            (mem_dir / "USER.md").write_text("# User\n\nBuilding local AI agents and climbing.\n", encoding="utf-8")
+            (base / "runtime").mkdir(parents=True, exist_ok=True)
+            conversation_store.ProductStore(base / "runtime/conversation.sqlite", {"assistant_id": "test"}).db.close()
+            store = ir.InterestReadingStore(base)
+            day = "2026-12-17"
+
+            def _fake_curator_all_search_fail(
+                data_dir, system_prompt, user_prompt, *, search_fn, extract_fn, discovered_urls, max_rounds=6, stop=None
+            ):
+                r1 = search_fn("local ai agents", 6)
+                r2 = search_fn("bouldering technique", 6)
+                self.assertFalse(r1.get("success"))
+                self.assertFalse(r2.get("success"))
+                return json.dumps({"related_reading": [], "notes": "all web searches failed"})
+
+            # 1. Fresh day with total web-search failure: must raise InterestReadingSearchError and NOT lock day as empty.
+            with patch.object(ir, "_run_llm_curator_loop", side_effect=_fake_curator_all_search_fail):
+                with self.assertRaises(ir.InterestReadingSearchError) as ctx:
+                    ir.generate_interest_reading(
+                        base,
+                        day=day,
+                        fill_covers=False,
+                        search_fn=lambda q, lim: {"success": False, "error": "ModuleNotFoundError: No module named 'plugins.web'"},
+                        extract_fn=lambda urls, clim: {"results": []},
+                    )
+            self.assertIn("plugins.web", str(ctx.exception))
+            self.assertFalse(store.has_edition_for_day(day))
+
+            # 2. Existing 'ready' edition must be preserved untouched if a manual refresh hits total search failure.
+            existing = store.save_edition(
+                day,
+                [
+                    {
+                        "id": "ir_existing_1",
+                        "day": day,
+                        "title": "Existing Verified Article",
+                        "source": "Example",
+                        "url": "https://example.org/existing-1",
+                        "hook": "Keep me on transient search outage",
+                        "reason": "Must not be clobbered",
+                    }
+                ],
+                status="ready",
+            )
+            self.assertEqual(existing["status"], "ready")
+            with patch.object(ir, "_run_llm_curator_loop", side_effect=_fake_curator_all_search_fail):
+                with self.assertRaises(ir.InterestReadingSearchError):
+                    ir.generate_interest_reading(
+                        base,
+                        day=day,
+                        fill_covers=False,
+                        search_fn=lambda q, lim: {"success": False, "error": "upstream search 503"},
+                        extract_fn=lambda urls, clim: {"results": []},
+                    )
+            after = store.load_edition(day=day, fallback_recent_days=0)
+            self.assertEqual(after["status"], "ready")
+            self.assertEqual([it["id"] for it in after["items"]], ["ir_existing_1"])
+
+            # 3. Genuine empty curation (at least one search returned candidates, curator picked 0) still saves status='empty'.
+            day_empty = "2026-12-18"
+
+            def _fake_curator_search_ok_zero_picked(
+                data_dir, system_prompt, user_prompt, *, search_fn, extract_fn, discovered_urls, max_rounds=6, stop=None
+            ):
+                r = search_fn("local ai agents", 6)
+                self.assertTrue(r.get("success"))
+                return json.dumps({"related_reading": [], "notes": "no high-signal match today"})
+
+            with patch.object(ir, "_run_llm_curator_loop", side_effect=_fake_curator_search_ok_zero_picked):
+                ed_empty = ir.generate_interest_reading(
+                    base,
+                    day=day_empty,
+                    fill_covers=False,
+                    search_fn=lambda q, lim: {
+                        "success": True,
+                        "data": {"web": [{"title": "Candidate", "url": "https://example.org/cand", "description": "d"}]},
+                    },
+                    extract_fn=lambda urls, clim: {"results": []},
+                )
+            self.assertEqual(ed_empty["status"], "empty")
+            self.assertTrue(store.has_edition_for_day(day_empty))
+
+    def test_host_web_search_logs_and_surfaces_primary_error_when_fallback_fails(self) -> None:
+        from unittest.mock import patch
+        import momo_cli
+        import web_search
+
+        web_search.clear_search_cache()
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            with patch.object(
+                web_search,
+                "_default_http_request",
+                side_effect=web_search.WebSearchError("upstream 503"),
+            ), self.assertLogs("momo.web_search", level="WARNING") as captured:
+                res = momo_cli.run_host_web_search(base, "test query", limit=4)
+
+        self.assertFalse(res.get("success"))
+        self.assertIn("upstream 503", str(res.get("error") or ""))
+        self.assertTrue(any("exhausted all providers" in line for line in captured.output))
+
+    def test_generate_today_todos_skips_llm_when_evidence_fingerprint_unchanged(self) -> None:
+        from conversation_store import ProductStore
+        import momo_agent
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "Agent"
+            conn = momo_agent.initialize(base, 19899)
+            day = "2026-12-19"
+            journal = base / "memories/journal/2026-12-19.md"
+            journal.parent.mkdir(parents=True, exist_ok=True)
+            journal.write_text("# 2026-12-19\n上午对齐了测试计划，明天交稿。\n", encoding="utf-8")
+            conv = ProductStore(base / "runtime/conversation.sqlite", conn)
+            db = conv.db
+            calls: list[str] = []
+
+            def fake_llm(prompt: str) -> str:
+                calls.append(prompt)
+                return json.dumps({
+                    "work": [{"title": "提交测试计划稿件", "detail": "明天交稿", "due": "明天", "source": "今日日志"}],
+                    "life": [],
+                    "completion_hints": [],
+                }, ensure_ascii=False)
+
+            t0 = 1_797_650_000.0
+            first = ir.generate_today_todos(base, day=day, chat_db=db, now=t0, llm_fn=fake_llm, force=False)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(len(first), 1)
+
+            # Same evidence + force=False skips LLM call completely.
+            second = ir.generate_today_todos(base, day=day, chat_db=db, now=t0 + 600, llm_fn=fake_llm, force=False)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual([it["title"] for it in second], ["提交测试计划稿件"])
+
+            # Explicit force=True re-runs LLM even with identical evidence.
+            ir.generate_today_todos(base, day=day, chat_db=db, now=t0 + 900, llm_fn=fake_llm, force=True)
+            self.assertEqual(len(calls), 2)
+
+            # Updated evidence + force=False re-runs LLM.
+            journal.write_text("# 2026-12-19\n上午对齐了测试计划，下午新增预约牙医。\n", encoding="utf-8")
+            ir.generate_today_todos(base, day=day, chat_db=db, now=t0 + 1200, llm_fn=fake_llm, force=False)
+            self.assertEqual(len(calls), 3)
+
+            # Volatile wall-clock / countdown / pending_hours / telemetry fields must NOT bust evidence_sha256.
+            pack_a = {
+                "situation_and_schedule": {
+                    "clock": {"timestamp": 1797650000, "time": "10:00"},
+                    "concise_summary": "10:00 距离开会还有 45 分钟",
+                    "upcoming_events": [{"title": "需求评审", "starts_in_minutes": 45}],
+                    "due_reminders": [{"title": "寄合同", "due_in_hours": 3.5}],
+                    "device_status": {"mac_battery": 90},
+                    "age_seconds": 12,
+                },
+                "recent_connector_updates": [{"title": "客户私聊", "awaiting_reply": True, "pending_hours": 1.2}],
+            }
+            pack_b = {
+                "situation_and_schedule": {
+                    "clock": {"timestamp": 1797653600, "time": "11:00"},
+                    "concise_summary": "11:00 距离开会还有 15 分钟",
+                    "upcoming_events": [{"title": "需求评审", "starts_in_minutes": 15}],
+                    "due_reminders": [{"title": "寄合同", "due_in_hours": 2.5}],
+                    "device_status": {"mac_battery": 82},
+                    "age_seconds": 72,
+                },
+                "recent_connector_updates": [{"title": "客户私聊", "awaiting_reply": True, "pending_hours": 2.2}],
+            }
+            sha_a = ir._compute_today_todos_evidence_sha256(
+                day, pack_a, dismissed_or_done=[], active_carried_todos=[], prior_auto_candidates=[], feedback_block=""
+            )
+            sha_b = ir._compute_today_todos_evidence_sha256(
+                day, pack_b, dismissed_or_done=[], active_carried_todos=[], prior_auto_candidates=[], feedback_block=""
+            )
+            self.assertEqual(sha_a, sha_b)
+            pack_c = {**pack_b, "recent_connector_updates": [{"title": "新飞书需求", "awaiting_reply": True, "pending_hours": 0.1}]}
+            sha_c = ir._compute_today_todos_evidence_sha256(
+                day, pack_c, dismissed_or_done=[], active_carried_todos=[], prior_auto_candidates=[], feedback_block=""
+            )
+            self.assertNotEqual(sha_a, sha_c)
+            db.close()
 
 
 if __name__ == "__main__":

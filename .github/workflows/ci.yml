@@ -30,7 +30,7 @@ jobs:
         run: python3 -B Tests/Support/check-architecture-invariants.py
 
       - name: Install minimal runtime test dependencies
-        run: python3 -m pip install --quiet aiohttp aiortc cryptography pillow openai rich pyyaml ruamel.yaml
+        run: python3 -m pip install --quiet aiohttp aiortc cryptography pillow httpx openai anthropic pyyaml ruamel.yaml mcp==2.3.0
 
       - name: Run core AgentRuntime & tooling unit tests
         run: python3 -B Tests/Support/run-agent-runtime-tests.py

@@ -6,7 +6,7 @@ Exercises:
        - SileroVAD.mlmodelc
        - MOSSAudioEncoder.mlmodelc + MOSSDecoder.mlmodelc + embedding.int8.bin
        - ReDimNet2Plus.mlmodelc (ANE static MultiFunction buckets)
-  2. `ContextService` HTTP server + `MacAudioPipeline` + `VoiceprintStore` on an isolated temp dir
+  2. `ContextService` HTTP server + `AudioPipeline` + `VoiceprintStore` on an isolated temp dir
   3. Full product workflow:
        - Remote speech settings GET / PATCH
        - Voiceprint profile creation + audio enrollment (real ReDimNet2+ ANE vector)

@@ -177,7 +177,7 @@ final class PhoneTimelineJourneyTests: XCTestCase {
         let profiles = app.buttons["settings.speakers"]
         for _ in 0..<4 where !profiles.isHittable { app.swipeUp() }
         profiles.tap()
-        XCTAssertTrue(app.navigationBars["人物与声纹"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.navigationBars["人物声纹"].waitForExistence(timeout: 5))
         attach(app, name: "speaker-profiles")
         app.buttons["管理\(name)"].tap()
         app.buttons["改名"].tap()

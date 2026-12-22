@@ -33,6 +33,7 @@ from .illustrations import (
     clear_availability_cache,
 )
 from .mcp_bridge import (
+    CHAT_ROUTER_MCP_TOOL_SPECS,
     MOMO_MCP_TOOL_SPECS,
     EphemeralMcpHttpServer,
     dream_readonly_tool_specs,
@@ -52,6 +53,7 @@ from .oneshot import (
     validate_json_schema,
 )
 from .policies import (
+    CHAT_ROUTER_MCP_TOOLS,
     DREAM_MCP_READ_TOOLS,
     MOMO_MCP_NETWORK_READ_TOOLS,
     MOMO_MCP_READONLY_TOOLS,
@@ -113,6 +115,8 @@ __all__ = [
     "AgyTriageRunner",
     "AgyWorkerRunner",
     "AllowAllPolicy",
+    "CHAT_ROUTER_MCP_TOOLS",
+    "CHAT_ROUTER_MCP_TOOL_SPECS",
     "CURATOR_MCP_TOOLS",
     "CURATOR_MCP_TOOL_SPECS",
     "DEFAULT_AGY_CLI_DIR_NAME",

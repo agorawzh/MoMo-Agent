@@ -16,7 +16,7 @@ import uuid
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from context_store import canonical, digest, read_day_start_hour, read_early_transcript_hour, source_clock
-from mac_audio_pipeline import aggregate_acoustic_tags, parse_acoustic_tags_json, query_acoustic_chunks
+from audio_pipeline import aggregate_acoustic_tags, parse_acoustic_tags_json, query_acoustic_chunks
 
 INTERVALS = (2, 3, 4, 6)
 SETTLE_SECONDS = 600
@@ -376,10 +376,8 @@ def evidence_for(context, start, end, source_entries=None, include_summaries=Tru
     if include_summaries:
         summaries = {row['fingerprint']: row['result'] for row in context.db.execute(
             "SELECT fingerprint,result FROM recording_summaries WHERE state='done' AND result IS NOT NULL")}
-        active = {row['fingerprint'] for row in context.db.execute(
-            "SELECT fingerprint FROM recording_summaries WHERE state IN ('pending','running')")}
     else:
-        summaries, active = {}, set()
+        summaries = {}
     entries = _preload_source_entries(context) if source_entries is None else source_entries
     for entry in entries:
         source_id, revision, all_spans, pending_ranges, min_ts, max_ts = entry[:6]
@@ -398,7 +396,8 @@ def evidence_for(context, start, end, source_entries=None, include_summaries=Tru
             matched_source_acoustics.append((src_acoustic, src_acoustic_windows))
         complete_summaries = []
         if include_summaries:
-            # Consume complete transcripts and complete matching summaries, never UI previews.
+            # Consume complete transcripts and attach already-completed summaries opportunistically;
+            # never block illustration admission or generation on the summary queue.
             groups = []
             for span in spans:
                 if groups and span['recorded_at'] - groups[-1][-1]['recorded_at'] - min(60, len(groups[-1][-1]['text']) * 0.22) <= 300:
@@ -406,7 +405,6 @@ def evidence_for(context, start, end, source_entries=None, include_summaries=Tru
                 else:
                     groups.append([span])
             fingerprints = [digest('\n\n'.join(span['text'] for span in group)) for group in groups]
-            pending |= any(fingerprint in active for fingerprint in fingerprints)
             complete_summaries = [summaries[fingerprint] for fingerprint in fingerprints if fingerprint in summaries]
         passages.append(dict(source_id=source_id, source_revision=revision,
                              summary='\n\n'.join(complete_summaries) or None, spans=spans))

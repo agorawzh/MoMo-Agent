@@ -1,0 +1,25 @@
+name = "momo-diagnostics-gateway"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+
+# Bind custom domain on Cloudflare DNS so Mainland China clients avoid *.workers.dev blocks.
+# Remove or replace with your own domain if self-hosting.
+routes = [
+  { pattern = "diag.momoagent.im", custom_domain = true }
+]
+
+[vars]
+MAX_BUNDLE_BYTES = "4194304"
+RETENTION_DAYS = "14"
+
+[[durable_objects.bindings]]
+name = "DIAGNOSTICS_STORE"
+class_name = "DiagnosticsStore"
+
+# SQLite-backed Durable Objects are supported on the Cloudflare Workers Free plan.
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["DiagnosticsStore"]
+
+# Required secret (configure via `npx wrangler secret put ADMIN_SECRET`, never commit):
+#   ADMIN_SECRET - Bearer token required for GET /admin/bundles, GET /admin/bundles/:id, DELETE /admin/bundles/:id

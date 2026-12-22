@@ -54,6 +54,10 @@ node Tests/Support/brand-motion.test.cjs
   ln -s <primary-checkout>/Vendor/SherpaOnnx/Binaries Vendor/SherpaOnnx/Binaries
   swift test --package-path Packages/MoMoAgentKit --filter MoMoRecordingTests
   ```
+- **Tailnet lifecycle & transport recovery (`EmbeddedTailnet` / `EmbeddedTailnetTransport`)** runs standalone against an offline `TailscaleKit` SDK double inside a self-cleaning temp directory:
+  ```sh
+  python3 -B Tests/Support/test-tailnet-recovery.py
+  ```
 - **Standalone macOS Desktop checks (`Tests/MacDesktop/`)** compile and run inside a self-cleaning temp scratch directory (reusing SwiftPM cache, leaving zero `.build` artifacts):
   ```sh
   python3 -B Tests/Support/run-mac-desktop-checks.py
@@ -61,6 +65,7 @@ node Tests/Support/brand-motion.test.cjs
   ```
   (`DesktopTranscriptSelectionChecks.swift` uses `@testable import MoMo_Agent` and requires a full Xcode `MoMoAgentMac` build.)
 - **Xcode iOS / macOS / watchOS builds** also require gitignored `Vendor/TailscaleKit/Build` (plus `libtailscale*.a` and `libtailscale_ios.h`, or rebuilding via `Vendor/TailscaleKit/Makefile`) and `Models` when bundling ASR weights. Symlink `Vendor/TailscaleKit/Build` and `Models` from the primary checkout as needed (`Vendor/SherpaOnnx/.gitignore`, `Vendor/TailscaleKit/.gitignore`, and root `.gitignore` ignore both directories and symlinks). If a symlinked `Vendor/TailscaleKit/Build/TailscaleKit.xcframework` is older than `Vendor/TailscaleKit/swift/` (e.g. missing newly added APIs like `TailscaleNode.create`), rebuild it via `make -C Vendor/TailscaleKit` rather than debugging Swift call sites.
+- **Compile `[test]`-only Xcode targets (`build-for-testing`)**: `project.yml` binds `MoMoAgentIntegrationTests`, `MoMoAgentUITests`, `MoMoAgentWatchIntegrationTests`, and `MoMoAgentWatchUITests` strictly to `[test]`, so plain `xcodebuild -scheme MoMoAgent build` skips them. Whenever changing app-layer types, stored properties, or memberwise initializers under `Apps/iPhoneApp/` or `Apps/WatchApp/`, run `xcodebuild -scheme MoMoAgent ... build-for-testing` (or grep `Tests/iPhoneIntegrationTests/` and `Tests/WatchIntegrationTests/` for call sites).
 - **Keep `-derivedDataPath` and `--scratch-path` out of `/tmp`**: macOS symlinks `/tmp -> /private/tmp`, which breaks SwiftPM `onnxruntime-libs` XCFramework extraction (`Paths differ`). Stage temporary `DerivedData` under `~/Library/Caches/...` and delete it once verification finishes.
 - **Local Xcode 27.0 vs CI Release Xcode 26.6 skew**: CI releases build on `macos-26` with Xcode 26.6 (Swift 6.2), where structs with plain `private var` stored properties synthesize a `private` memberwise `init` even when defaulted (unlike Xcode 27.0+). `Tests/Support/check-architecture-invariants.py` catches this statically on pre-push and Linux CI.
 - **Clean up before finishing**: remove temporary symlinks and SPM `.build` / `DerivedData` directories inside temporary worktrees once verification completes.
@@ -71,4 +76,4 @@ node Tests/Support/brand-motion.test.cjs
   ```sh
   Apps/AndroidApp/gradlew -p Apps/AndroidApp :app:testDebugUnitTest :app:lintDebug
   ```
-- Static Android invariants (Release cleartext/redirect guard, `strings.xml` multi-locale key/placeholder parity, `onRenderProcessGone` Compose `key(...)` remounting, and `markdown-document.js` `momoagent://` URI allowlist parity) run with zero SDK dependencies via `python3 -B Tests/Support/check-architecture-invariants.py`.
+- Static Android invariants (Release cleartext/redirect guard, `strings.xml` multi-locale key/placeholder parity, `onRenderProcessGone` Compose `key(...)` remounting, JS-bridge teardown & `evaluateJavascript` U+2028/U+2029 escaping, `markdown-document.js` `momoagent://` URI allowlist parity, and client `RelayTransport.kt` attachment body-limit parity when present) run with zero SDK dependencies via `python3 -B Tests/Support/check-architecture-invariants.py`.

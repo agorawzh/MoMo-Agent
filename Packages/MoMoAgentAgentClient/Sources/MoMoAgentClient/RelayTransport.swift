@@ -11,8 +11,17 @@ import Foundation
 /// - Active WebSocket ping liveness & generation fencing (`active -> fenced -> closed`)
 public struct RelayTransport: AgentTransport, Sendable {
     public static let maxRequestBodyBytes = 8 * 1024 * 1024
+    public static let maxAttachmentRequestBodyBytes = 50 * 1024 * 1024
     static let singleFrameBodyLimit = 256 * 1024
     static let requestChunkSize = 48 * 1024
+
+    static func maxRequestBodyBytes(for request: URLRequest) -> Int {
+        let method = (request.httpMethod ?? "GET").uppercased()
+        if method == "POST", request.url?.path == "/momo/v1/conversation/attachments" {
+            return maxAttachmentRequestBodyBytes
+        }
+        return maxRequestBodyBytes
+    }
 
     public var requiresExclusiveRouting: Bool { true }
     private let endpoint: URL
@@ -79,7 +88,64 @@ public struct RelayTransport: AgentTransport, Sendable {
         guard let url = request.url, url.scheme == endpoint.scheme, url.host == endpoint.host,
               url.port == endpoint.port, url.user == nil, url.password == nil, url.fragment == nil,
               request.httpBodyStream == nil else { throw RelayError.invalidConfiguration }
-        guard (request.httpBody?.count ?? 0) <= Self.maxRequestBodyBytes else { throw RelayError.requestTooLarge }
+        guard (request.httpBody?.count ?? 0) <= Self.maxRequestBodyBytes(for: request) else {
+            throw RelayError.requestTooLarge
+        }
+    }
+
+    struct LazyRequestFrames: Sequence, IteratorProtocol, Sendable {
+        private let id: String
+        private let method: String
+        private let path: String
+        private let headers: [String: String]
+        private let body: Data?
+        private var stage: Int = 0
+        private var offset: Data.Index
+
+        init(request: URLRequest, id: String) {
+            let url = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)!
+            self.id = id
+            self.method = request.httpMethod ?? "GET"
+            self.path = url.percentEncodedPath + (url.percentEncodedQuery.map { "?" + $0 } ?? "")
+            self.headers = request.allHTTPHeaderFields ?? [:]
+            self.body = request.httpBody
+            self.offset = request.httpBody?.startIndex ?? 0
+        }
+
+        mutating func next() -> RelayFrame? {
+            if let body, body.count > RelayTransport.singleFrameBodyLimit {
+                switch stage {
+                case 0:
+                    stage = 1
+                    return RelayFrame(t: "hreq_start", id: id, method: method, path: path, headers: headers)
+                case 1:
+                    if offset < body.endIndex {
+                        let end = body.index(offset, offsetBy: RelayTransport.requestChunkSize, limitedBy: body.endIndex) ?? body.endIndex
+                        let encoded = body[offset..<end].base64EncodedString()
+                        offset = end
+                        return RelayFrame(t: "hreq_chunk", id: id, b: encoded)
+                    }
+                    stage = 2
+                    return RelayFrame(t: "hreq_end", id: id)
+                default:
+                    return nil
+                }
+            }
+            guard stage == 0 else { return nil }
+            stage = 2
+            return RelayFrame(
+                t: "hreq",
+                id: id,
+                method: method,
+                path: path,
+                headers: headers,
+                b: body?.base64EncodedString()
+            )
+        }
+    }
+
+    static func lazyRequestFrames(for request: URLRequest, id: String) -> LazyRequestFrames {
+        LazyRequestFrames(request: request, id: id)
     }
 
     static func buildRequestFrames(for request: URLRequest, id: String) -> [RelayFrame] {
@@ -185,8 +251,8 @@ private actor RelaySessionPool {
         var idleDeadline: Task<Void, Never>?
 
         init() {
-            // 256 * 32 KiB = 8 MiB matches AgentClient's response cap.
-            (stream, continuation) = AsyncThrowingStream<Data, Error>.makeStream(bufferingPolicy: .bufferingOldest(256))
+            // 1792 * 32 KiB = 56 MiB covers 50 MiB raw attachment downloads with headroom above 8 MiB RPCs.
+            (stream, continuation) = AsyncThrowingStream<Data, Error>.makeStream(bufferingPolicy: .bufferingOldest(1792))
         }
     }
 
@@ -508,8 +574,7 @@ private actor RelaySessionPool {
         conn.idleTimer = nil
 
         let id = UUID().uuidString
-        let frames = RelayTransport.buildRequestFrames(for: request, id: id)
-        let headerTimeout = min(max(request.timeoutInterval, 5), 120)
+        let headerTimeout = min(max(request.timeoutInterval, 5), 300)
         let generation = conn.generation
 
         return try await withTaskCancellationHandler {
@@ -525,7 +590,7 @@ private actor RelaySessionPool {
                 item.senderTask = Task { [weak self] in
                     guard let self else { return }
                     do {
-                        for frame in frames {
+                        for frame in RelayTransport.lazyRequestFrames(for: request, id: id) {
                             if Task.isCancelled { return }
                             let sent = try await self.sendSealed(frame, on: conn, requirePendingID: id)
                             if !sent { return }
@@ -868,15 +933,16 @@ private actor DedicatedRelayExchange {
             guard case .string(let hello) = try await receive(timeout: handshakeTimeout), hello.utf8.count <= 2048 else { throw RelayError.authentication }
             let confirmation = try cipher.accept(JSONDecoder().decode(RelayFrame.self, from: Data(hello.utf8)))
             try await socket.send(.string(String(decoding: JSONEncoder().encode(confirmation), as: UTF8.self)))
-            for frame in RelayTransport.buildRequestFrames(for: request, id: id) {
+            for frame in RelayTransport.lazyRequestFrames(for: request, id: id) {
+                try Task.checkCancellation()
                 try await socket.send(.data(cipher.seal(frame)))
             }
-            let resolvedHeaderTimeout = headerTimeout ?? min(max(request.timeoutInterval, 5), 120)
+            let resolvedHeaderTimeout = headerTimeout ?? min(max(request.timeoutInterval, 5), 300)
             guard case .data(let data) = try await receive(timeout: resolvedHeaderTimeout) else { throw RelayError.protocolFailure }
             let head = try cipher.open(data)
             if head.t == "herr" { throw RelayError.unavailable }
             guard head.t == "hres", head.id == id, let status = head.status, (100...599).contains(status) else { throw RelayError.protocolFailure }
-            let (stream, continuation) = AsyncThrowingStream<Data, Error>.makeStream(bufferingPolicy: .bufferingOldest(256))
+            let (stream, continuation) = AsyncThrowingStream<Data, Error>.makeStream(bufferingPolicy: .bufferingOldest(1792))
             let worker = Task { await self.readBody(continuation) }
             let session = session, socket = socket
             let cancel: @Sendable () -> Void = {

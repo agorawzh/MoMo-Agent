@@ -24,6 +24,7 @@ struct PhoneRemoteView: View {
     @State private var tasksSheetDetent: PresentationDetent = .medium
     @State private var showingDesktop = false
     @State private var reconnecting = false
+    @State private var pendingPrefillPrompt: String?
 
     var body: some View {
         Group {
@@ -62,8 +63,20 @@ struct PhoneRemoteView: View {
         }
         .onChange(of: showingDesktop) { _, value in agent.notifications.desktopVisible = value }
         .onChange(of: agent.notifications.navigationRevision) { _, _ in showingDesktop = false; showingTasks = false }
-        .sheet(isPresented: $showingTasks, onDismiss: { tasksSheetDetent = .medium }) {
-            AgentActiveTasksSheet(store: agent.store) { isDetail in
+        .sheet(isPresented: $showingTasks, onDismiss: {
+            tasksSheetDetent = .medium
+            if let prompt = pendingPrefillPrompt {
+                pendingPrefillPrompt = nil
+                agent.store?.prefillDraftAndFocus(prompt)
+            }
+        }) {
+            AgentActiveTasksSheet(
+                store: agent.store,
+                onPrefillChat: { prompt in
+                    pendingPrefillPrompt = prompt
+                    showingTasks = false
+                }
+            ) { isDetail in
                 if isDetail { tasksSheetDetent = .large }
             }
             .presentationDetents([.medium, .large], selection: $tasksSheetDetent)
@@ -323,7 +336,7 @@ private struct RemoteConversationView: View {
             }
             .animation(reduceMotion ? nil : .smooth(duration: 0.35), value: isEmpty)
         }
-        .onChange(of: composerFocusToken, initial: true) { _, token in
+        .onChange(of: composerFocusToken &+ store.composerFocusRevision, initial: true) { _, token in
             if composerBridge.focusRequestToken != token {
                 composerBridge.focusRequestToken = token
             }
@@ -354,7 +367,9 @@ private struct RemoteConversationView: View {
             await memories
             await reading
         }
-        .clientAttachmentPreviewPresenter($previewAttachment)
+        .clientAttachmentPreviewPresenter($previewAttachment) { item in
+            try await store.resolveAttachment(item)
+        }
         .sheet(item: $previewingMemoryNote) { note in
             MemoryNotePreviewSheet(
                 memory: note,
@@ -520,6 +535,15 @@ private struct PhoneTranscriptHost: View {
                 } catch {
                     onError(error.localizedDescription)
                 }
+            },
+            onMessageFeedback: { messageID, reaction in
+                Task { await store.setMessageFeedback(messageID: messageID, reaction: reaction) }
+            },
+            onChoiceDecision: { decision in
+                if decision.disposition == "proceed" {
+                    onSentQuickReply()
+                }
+                Task { _ = await store.respondToChoice(decision) }
             },
             onLoadOlder: {
                 Task { await store.loadOlderPage() }

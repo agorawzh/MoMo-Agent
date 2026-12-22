@@ -8,12 +8,14 @@ import { runningJobs } from '../executor/background.ts'
 import { workerSessionId } from '../executor/dsh.ts'
 import { ticketCard, preview } from './cards.ts'
 import type { TurnErrorStatus } from './retry-health.ts'
+import type { MasterSessionTelemetry } from './sessions.ts'
 import type { Store } from './store.ts'
 
 const DEFAULT_ROTATE_BYTES = 24 * 1024 * 1024
 const DEFAULT_ROTATE_EVENTS = 20_000
 const MIN_ROTATE_BYTES = 2 * 1024 * 1024
 const MIN_ROTATE_EVENTS = 500
+const DEFAULT_AUTO_RECOVERY_COOLDOWN_MS = 10 * 60 * 1000
 const BOARD_MAX_OPEN = 20
 const BOARD_MAX_RECENT_ENDED = 5
 const RECENT_ENDED_WINDOW_MS = 24 * 60 * 60 * 1000
@@ -39,6 +41,23 @@ export interface SessionManagerHost {
   compactMain(signal?: AbortSignal): Promise<{ compacted: boolean; before_tokens?: number; after_tokens?: number; detail: string }>
   modelRetry(sessionId: string | undefined): { model_retry?: unknown }
   turnError(sessionId: string | undefined): TurnErrorStatus | undefined
+  onRotated?: (previousId: string, nextId: string, reason: string) => void
+  masterTelemetry?: (sessionId: string, stat?: SessionPersistenceStat) => MasterSessionTelemetry
+  checkMasterContextHealth?: (sessionId: string) => Promise<{
+    saturated: boolean
+    lastTurnEndReason?: string
+    consecutiveMaxTokensTurns: number
+    estimatedTokens?: number
+    contextWindow?: number
+  }>
+  resetMasterHealth?: () => void
+}
+
+function autoRecoveryCooldownMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.MOMO_AUTO_RECOVERY_ROTATE_COOLDOWN_MS?.trim()
+  if (!raw || !/^\d+$/.test(raw)) return DEFAULT_AUTO_RECOVERY_COOLDOWN_MS
+  const value = Number(raw)
+  return Number.isSafeInteger(value) && value >= 0 ? value : DEFAULT_AUTO_RECOVERY_COOLDOWN_MS
 }
 
 export function rotationThresholds(env: NodeJS.ProcessEnv = process.env): { maxBytes: number; maxEvents: number } {
@@ -137,9 +156,13 @@ function summarizeEvent(event: SessionEvent): { at?: string; type: string; summa
 export class SessionManager {
   private readonly disposers: (() => void)[] = []
   private lastMainStat: SessionPersistenceStat = {}
-  private pendingRotation?: { reason: string; requestedAt: string }
+  private pendingRotation?: { reason: string; requestedAt: string; autoRecovery?: boolean }
   private rotating?: Promise<{ rotated: boolean; previous_session_id: string; session_id: string; reason: string }>
   private rotationCounter = 0
+  private consecutiveMaxTokensTurns = 0
+  private consecutiveCompactionFailures = 0
+  private consecutiveEvalTimeouts = 0
+  private lastAutoRecoveryAt = 0
 
   constructor(private readonly host: SessionManagerHost) {}
 
@@ -203,6 +226,97 @@ export class SessionManager {
       : `startup events ${stat.eventCount} >= ${thresholds.maxEvents}`
     const result = await this.rotateMainNow(`automatic startup rotation (${detail})`)
     return result.rotated
+  }
+
+  /**
+   * Called during Runtime.initialize() AFTER loading the persisted main Session so a session left saturated or
+   * stuck in a `max-tokens` truncation loop on disk self-heals via compaction or rotation before serving new traffic.
+   */
+  async recoverMainOnStartup(): Promise<boolean> {
+    if (!this.host.checkMasterContextHealth) return false
+    const currentId = this.host.masterId()
+    let health = await this.host.checkMasterContextHealth(currentId)
+    const truncated = health.lastTurnEndReason === 'max-tokens' || health.consecutiveMaxTokensTurns >= 1
+    if (!truncated && !health.saturated) return false
+
+    if (health.saturated && !truncated) {
+      try {
+        const compacted = await this.host.compactMain()
+        if (compacted.compacted) {
+          health = await this.host.checkMasterContextHealth(currentId)
+          if (!health.saturated) return false
+        }
+      } catch (error) {
+        this.host.context.logger.warn('dsh-superagent startup main compaction failed: %s', String(error))
+      }
+    }
+
+    const detail = truncated
+      ? `startup last turn ended with max-tokens (streak=${health.consecutiveMaxTokensTurns})`
+      : `startup context saturated (${health.estimatedTokens ?? '?'}/${health.contextWindow ?? '?'} tokens)`
+    const result = await this.rotateMainNow(`automatic recovery: ${detail}`)
+    return result.rotated
+  }
+
+  /** Tracks terminal main-Session turn outcomes to auto-recover from repeated `max-tokens` truncation deadlocks. */
+  observeMasterTurnEnd(sessionId: string, reasonKind: string): void {
+    if (sessionId !== this.host.masterId() || this.host.closing()) return
+    if (reasonKind === 'max-tokens') {
+      this.consecutiveMaxTokensTurns += 1
+      if (this.consecutiveMaxTokensTurns >= 2 || (this.consecutiveMaxTokensTurns >= 1 && this.consecutiveCompactionFailures >= 2)) {
+        this.scheduleAutoRecoveryRotation(`repeated max-tokens truncation (streak=${this.consecutiveMaxTokensTurns})`)
+      }
+      return
+    }
+    if (reasonKind === 'completed') {
+      this.consecutiveMaxTokensTurns = 0
+      this.consecutiveEvalTimeouts = 0
+    }
+  }
+
+  /** Tracks orchestrator context-cap compaction failures and schedules recovery rotation when pinned near window limits. */
+  observeMasterCompactionFailure(consecutiveFailures: number, nearWindowLimit: boolean): void {
+    this.consecutiveCompactionFailures = consecutiveFailures
+    if (this.host.closing()) return
+    if (consecutiveFailures >= 3 && nearWindowLimit) {
+      this.scheduleAutoRecoveryRotation(`repeated compaction failures near context window (failures=${consecutiveFailures})`)
+    }
+  }
+
+  /** Tracks Engine evaluation decisions so consecutive timeout storms trigger automatic main-Session recovery rotation. */
+  observeDecision(kind: string, reasonCodes: readonly string[]): void {
+    if (this.host.closing()) return
+    if (kind === 'unavailable' && reasonCodes.includes('timeout')) {
+      this.consecutiveEvalTimeouts += 1
+      if (this.consecutiveEvalTimeouts >= 2) {
+        this.scheduleAutoRecoveryRotation(`consecutive evaluation timeouts (streak=${this.consecutiveEvalTimeouts})`)
+      }
+      return
+    }
+    if (kind !== 'unavailable') {
+      this.consecutiveEvalTimeouts = 0
+    }
+  }
+
+  /** Returns privacy-safe runtime telemetry for the current main Orchestrator session, when supported by the host. */
+  masterTelemetry(): MasterSessionTelemetry | null {
+    return this.host.masterTelemetry ? this.host.masterTelemetry(this.host.masterId(), this.lastMainStat) : null
+  }
+
+  private scheduleAutoRecoveryRotation(cause: string): void {
+    const cooldown = autoRecoveryCooldownMs()
+    if (this.lastAutoRecoveryAt > 0 && cooldown > 0 && (Date.now() - this.lastAutoRecoveryAt) < cooldown) {
+      return
+    }
+    const reason = `automatic recovery: ${cause}`
+    if (!this.pendingRotation) {
+      this.host.context.logger.warn('dsh-superagent scheduling main session rotation (%s)', reason)
+    }
+    this.pendingRotation = { reason, requestedAt: new Date().toISOString(), autoRecovery: true }
+    const masterAgent = this.host.context.agents.get(this.host.masterId() as SessionId)
+    if (masterAgent && !isAgentBusy(masterAgent) && !this.host.hasInFlightMasterDelivery()) {
+      void this.onMainIdle(masterAgent)
+    }
   }
 
   private async onMainIdle(agent: Agent): Promise<void> {
@@ -478,7 +592,14 @@ export class SessionManager {
       this.host.setMasterId(nextId)
       if (oldAgent) this.host.releaseAgent(oldAgent)
       this.lastMainStat = await this.statSession(nextId)
+      const wasAutoRecovery = Boolean(this.pendingRotation?.autoRecovery || reason.startsWith('automatic recovery:'))
       this.pendingRotation = undefined
+      this.consecutiveMaxTokensTurns = 0
+      this.consecutiveCompactionFailures = 0
+      this.consecutiveEvalTimeouts = 0
+      if (wasAutoRecovery) this.lastAutoRecoveryAt = Date.now()
+      this.host.resetMasterHealth?.()
+      this.host.onRotated?.(previousId, nextId, reason)
       return { rotated: true, previous_session_id: previousId, session_id: nextId, reason }
     }
     this.rotating = run().finally(() => { this.rotating = undefined })

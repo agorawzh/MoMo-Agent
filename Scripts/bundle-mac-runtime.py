@@ -22,21 +22,6 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 MAGICS = {bytes.fromhex(x) for x in ('feedface', 'cefaedfe', 'feedfacf', 'cffaedfe', 'cafebabe', 'bebafeca', 'cafebabf', 'bfbafeca')}
-EXCLUDED = {
-    'tests', 'website', 'apps', 'ui', 'ui-tui', 'docs', 'contributors', '.github',
-    '__pycache__', '.venv', 'node_modules',
-    # Unused upstream Hermes directories not imported by MoMo's Mac runtime.
-    'optional-skills', 'locales', 'skills', 'web', 'scripts', 'plugin-catalog',
-    'tui_gateway', 'evals', 'acp_adapter', 'cron', 'docker', 'benchmarks',
-    'examples', 'assets',
-}
-EXCLUDED_HERMES_PLUGINS = {
-    'platforms', 'hermes-achievements', 'kanban', 'google_meet',
-    'teams_pipeline', 'video_gen', 'dashboard_auth', 'browser',
-    'security-guidance', 'disk-cleanup', 'cron_providers',
-    'computer_use', 'context_engine', 'memory', 'image_gen',
-}
-RETIRED_ENTRY_POINTS = {'cli.py', 'run_agent.py', 'gateway/run.py', 'hermes_cli/main.py', 'uv.lock'}
 
 
 def run(*args, **kwargs):
@@ -45,20 +30,12 @@ def run(*args, **kwargs):
 
 def copy_sources(destination: Path) -> None:
     paths = run('git', '-C', ROOT, 'ls-files', '-z', 'Apps/MacApp/Runtime', 'Apps/MacApp/Access',
-                'Apps/MacApp/Context', 'Vendor/HermesAgent', 'Vendor/HermesAgent.UPSTREAM.json',
-                'Vendor/SuperAgent', 'Vendor/SuperAgent.UPSTREAM.json', capture_output=True).stdout
+                'Apps/MacApp/Context', 'Vendor/SuperAgent', 'Vendor/SuperAgent.UPSTREAM.json',
+                capture_output=True).stdout
     for raw in paths.split(b'\0'):
         if not raw:
             continue
         relative = Path(os.fsdecode(raw))
-        if relative.parts[:2] == ('Vendor', 'HermesAgent'):
-            upstream_path = relative.relative_to('Vendor/HermesAgent')
-            if (upstream_path.as_posix() in RETIRED_ENTRY_POINTS
-                    or any(p in EXCLUDED for p in upstream_path.parts)
-                    or (len(upstream_path.parts) >= 2
-                        and upstream_path.parts[0] == 'plugins'
-                        and upstream_path.parts[1] in EXCLUDED_HERMES_PLUGINS)):
-                continue
         source = ROOT / relative
         if source.name == '.env' or source.is_symlink():
             raise ValueError(f'Unexpected runtime source: {relative}')
@@ -68,10 +45,18 @@ def copy_sources(destination: Path) -> None:
 
 
 def load_module(name: str, path: Path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    parent = str(path.resolve().parent)
+    added = parent not in sys.path
+    if added:
+        sys.path.insert(0, parent)
+    try:
+        spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    finally:
+        if added and parent in sys.path:
+            sys.path.remove(parent)
 
 
 def bundle_node_and_superagent(stage: Path, node_home: Path) -> dict:
@@ -295,12 +280,24 @@ def bundle(app: Path, python_home: Path, node_home: Path, identity: str) -> None
                         lib = line.strip().split(' (')[0]
                         if lib.startswith('/') and not lib.startswith(('/usr/lib/', '/System/Library/')):
                             raise ValueError(f'External library {lib} in {path.relative_to(stage)}')
-                    run('codesign', '--force', '--sign', identity, path, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                    res = subprocess.run(
+                        ['codesign', '--force', '--sign', identity, '--timestamp=none', str(path)],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                    )
+                    if res.returncode != 0:
+                        if res.stderr:
+                            sys.stderr.write(res.stderr)
+                        raise subprocess.CalledProcessError(res.returncode, res.args, stderr=res.stderr)
         stage.rename(target)
     # Verify relocation with no user site, no developer PATH, and no downloads.
     env = {'PATH': '/usr/bin:/bin', 'HOME': '/var/empty', 'PYTHONDONTWRITEBYTECODE': '1', 'UV_OFFLINE': '1'}
     run(target / 'python/bin/python3.14', '-I', '-B', '-c',
-        'import ssl,sqlite3,aiohttp,aiortc,cryptography,openai,anthropic,mcp; print("Bundled Python imports passed")', env=env)
+        'import sys, ssl, sqlite3, aiohttp, aiortc, cryptography, httpx, openai, anthropic, mcp, requests; '
+        'sys.path.insert(0, sys.argv[1]); '
+        'import web_search, codex_auth, codex_transport, anthropic_transport; '
+        'assert web_search.KEYLESS_VENDORS == ("parallel", "exa", "keenable"), web_search.KEYLESS_VENDORS; '
+        'print("Bundled Python + standalone web_search + native provider imports passed")',
+        str(target / 'Apps/MacApp/Runtime'), env=env)
     run(target / 'superagent/node_modules/.bin/dsh', '--version', env=env)
     run(target / 'node/bin/node', '-e',
         'const { DatabaseSync } = require("node:sqlite"); const db = new DatabaseSync(":memory:"); db.close(); '
@@ -311,7 +308,7 @@ def bundle(app: Path, python_home: Path, node_home: Path, identity: str) -> None
     values = plistlib.loads(info.read_bytes())
     values.pop('MoMoRepositoryRoot', None)
     info.write_bytes(plistlib.dumps(values, fmt=plistlib.FMT_BINARY))
-    run('codesign', '--force', '--sign', identity, '--preserve-metadata=entitlements,requirements,flags,identifier', app)
+    run('codesign', '--force', '--sign', identity, '--timestamp=none', '--preserve-metadata=entitlements,requirements,flags,identifier', app)
     run('codesign', '--verify', '--deep', '--strict', app)
     print(json.dumps({'app': str(app), 'runtime_bytes': sum(p.stat().st_size for p in target.rglob('*') if p.is_file()), **manifest}))
 

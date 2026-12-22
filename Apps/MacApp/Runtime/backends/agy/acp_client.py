@@ -24,6 +24,7 @@ import time
 from typing import Any
 
 from .policies import (
+    CHAT_ROUTER_MCP_TOOLS,
     DREAM_MCP_READ_TOOLS,
     MOMO_MCP_NETWORK_READ_TOOLS,
     MOMO_MCP_READONLY_TOOLS,
@@ -100,7 +101,11 @@ class AcpProcessExitedError(AcpError):
 
 
 class AcpTimeoutError(AcpError, TimeoutError):
-    """Raised when an ACP RPC call exceeds its deadline."""
+    """Raised when an ACP RPC call exceeds its total or idle deadline."""
+
+    def __init__(self, message: str, *, reason: str = "timeout") -> None:
+        super().__init__(message)
+        self.reason = reason
 
 
 @dataclass
@@ -119,6 +124,77 @@ def _split_model_and_effort(model_id: str) -> tuple[str, str | None]:
         if model_id.endswith(suffix):
             return model_id[: -len(suffix)], suffix[1:]
     return model_id, None
+
+
+def _extract_session_model_id(result: dict[str, Any]) -> str:
+    """Return the active model ID reported by `session/new` or `session/resume`, if present."""
+    models = result.get("models")
+    if isinstance(models, dict):
+        cur = str(models.get("currentModelId") or models.get("current_model_id") or "").strip()
+        if cur:
+            return cur
+    config_options = result.get("configOptions")
+    if isinstance(config_options, list):
+        for opt in config_options:
+            if isinstance(opt, dict) and str(opt.get("id") or "").strip() == "model":
+                val = str(opt.get("currentValue") or opt.get("value") or "").strip()
+                if val:
+                    return val
+    return ""
+
+
+def _is_transient_set_model_error(exc: AcpRpcError) -> bool:
+    """Return True when `session/set_model` likely failed due to cold-start model-catalog cache miss/EOF."""
+    if exc.code in (-32602, -32603):
+        return True
+    msg = str(exc.rpc_message or "").lower()
+    return any(
+        token in msg
+        for token in (
+            "unknown model",
+            "model config",
+            "loadcodeassist",
+            "load code assist",
+            "eof",
+            "timeout",
+            "deadline",
+            "temporar",
+            "unavailable",
+        )
+    )
+
+
+def is_transient_acp_error(exc: Exception) -> bool:
+    """Return True when an ACP failure is likely transient (network/proxy EOF or cold-start blip).
+
+    Note: `agy acp` emits `-32000: Authentication required` when cold-start keyring token
+    validation hits a transient `oauth2.googleapis.com/token: EOF` network error, so generic
+    `-32000` remains retryable (resetting the poisoned ACP process between attempts) while
+    explicit permanent markers (`not logged in`, `quota`, `exhausted`, etc.) fail immediately.
+    """
+    msg = str(exc or "").lower()
+    permanent_markers = (
+        "quota",
+        "exhausted",
+        "not logged in",
+        "unauthenticated",
+        "unauthorized",
+        "invalid_api_key",
+        "permission denied",
+        "binary not found",
+    )
+    if any(tok in msg for tok in permanent_markers):
+        return False
+    if isinstance(exc, (TimeoutError, AcpTimeoutError, AcpProcessExitedError, OSError)):
+        return True
+    if isinstance(exc, AcpRpcError):
+        if exc.code in (-32602, -32603, -32000):
+            return True
+        return any(
+            tok in msg
+            for tok in ("eof", "timeout", "deadline", "temporar", "unavailable", "unknown model", "model config")
+        )
+    return False
 
 
 class AgyAcpClient:
@@ -154,6 +230,7 @@ class AgyAcpClient:
         self._pending: dict[Any, tuple[threading.Event, dict[str, Any], subprocess.Popen[str] | None]] = {}
         self._session_policies: dict[str, PermissionPolicy] = {}
         self._session_update_hooks: dict[str, Callable[[dict[str, Any]], None]] = {}
+        self._session_activity_ts: dict[str, float] = {}
         self._stderr_tail: deque[str] = deque(maxlen=100)
         self._initialized = False
         self._agent_info: dict[str, Any] = {}
@@ -340,6 +417,8 @@ class AgyAcpClient:
             params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
             sid = str(params.get("sessionId") or "")
             with self._state_lock:
+                if sid and sid in self._session_activity_ts:
+                    self._session_activity_ts[sid] = time.monotonic()
                 hook = self._session_update_hooks.get(sid)
             if hook is not None:
                 with contextlib.suppress(Exception):
@@ -349,9 +428,13 @@ class AgyAcpClient:
         req_id = msg["id"]
         method = str(msg.get("method") or "")
         params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+        sid = str(params.get("sessionId") or "")
+        if sid:
+            with self._state_lock:
+                if sid in self._session_activity_ts:
+                    self._session_activity_ts[sid] = time.monotonic()
 
         if method == "session/request_permission":
-            sid = str(params.get("sessionId") or "")
             tool_call = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
             options = params.get("options") if isinstance(params.get("options"), list) else []
             with self._state_lock:
@@ -381,7 +464,9 @@ class AgyAcpClient:
         method: str,
         params: dict[str, Any],
         *,
-        timeout: float = 45.0,
+        timeout: float | None = 45.0,
+        idle_timeout: float | None = None,
+        activity_session_id: str | None = None,
         stop: threading.Event | None = None,
         cancel_session_id: str | None = None,
         owner_proc: subprocess.Popen[str] | None = None,
@@ -399,28 +484,72 @@ class AgyAcpClient:
                 self._pending.pop(rid, None)
             raise
 
-        deadline = time.monotonic() + float(timeout)
+        start_mono = time.monotonic()
+        hard_deadline = (start_mono + float(timeout)) if timeout is not None else None
+        idle_limit = float(idle_timeout) if idle_timeout is not None else None
+        cancel_deadline: float | None = None
         cancel_sent = False
         while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                with self._state_lock:
-                    self._pending.pop(rid, None)
-                if cancel_session_id and not cancel_sent:
-                    with contextlib.suppress(Exception):
-                        self.cancel(cancel_session_id)
-                raise AcpTimeoutError(f"ACP {method} timed out after {timeout:.1f}s")
-            if stop is not None and stop.is_set() and not cancel_sent:
+            if ev.is_set():
+                break
+            now = time.monotonic()
+            if cancel_sent:
+                assert cancel_deadline is not None
+                remaining = cancel_deadline - now
+                if remaining <= 0:
+                    with self._state_lock:
+                        self._pending.pop(rid, None)
+                    raise AcpTimeoutError(f"ACP {method} cancelled", reason="cancelled")
+                if ev.wait(timeout=remaining):
+                    break
+                continue
+            if stop is not None and stop.is_set():
                 cancel_sent = True
                 if cancel_session_id:
                     with contextlib.suppress(Exception):
                         self.cancel(cancel_session_id)
-                    deadline = min(deadline, time.monotonic() + 5.0)
-                else:
-                    with self._state_lock:
-                        self._pending.pop(rid, None)
-                    raise AcpTimeoutError(f"ACP {method} cancelled")
-            wait_step = min(remaining, 0.2 if stop is not None else remaining)
+                    cancel_deadline = now + 5.0
+                    if hard_deadline is not None:
+                        cancel_deadline = min(cancel_deadline, hard_deadline)
+                    continue
+                with self._state_lock:
+                    self._pending.pop(rid, None)
+                raise AcpTimeoutError(f"ACP {method} cancelled", reason="cancelled")
+
+            hard_remaining = (hard_deadline - now) if hard_deadline is not None else None
+            idle_remaining: float | None = None
+            if idle_limit is not None:
+                with self._state_lock:
+                    last_act = self._session_activity_ts.get(activity_session_id or "", start_mono)
+                idle_remaining = (last_act + idle_limit) - now
+
+            if hard_remaining is not None and hard_remaining <= 0:
+                with self._state_lock:
+                    self._pending.pop(rid, None)
+                if cancel_session_id:
+                    with contextlib.suppress(Exception):
+                        self.cancel(cancel_session_id)
+                raise AcpTimeoutError(
+                    f"ACP {method} timed out after {float(timeout):.1f}s",
+                    reason="total_timeout",
+                )
+            if idle_remaining is not None and idle_remaining <= 0:
+                with self._state_lock:
+                    self._pending.pop(rid, None)
+                if cancel_session_id:
+                    with contextlib.suppress(Exception):
+                        self.cancel(cancel_session_id)
+                raise AcpTimeoutError(
+                    f"ACP {method} stalled with no activity for {idle_limit:.1f}s",
+                    reason="idle_timeout",
+                )
+
+            candidates = [r for r in (hard_remaining, idle_remaining) if r is not None]
+            if candidates:
+                min_rem = min(candidates)
+                wait_step: float | None = min(min_rem, 0.2) if stop is not None else min_rem
+            else:
+                wait_step = 0.2 if stop is not None else None
             if ev.wait(timeout=wait_step):
                 break
 
@@ -479,7 +608,8 @@ class AgyAcpClient:
         sid = str(result.get("sessionId") or "").strip()
         if not sid:
             raise AcpError("ACP session/new returned empty sessionId")
-        if model.strip():
+        current_model = _extract_session_model_id(result)
+        if model.strip() and current_model != model.strip():
             rem = deadline - time.monotonic()
             if rem <= 0.0:
                 raise AcpTimeoutError(f"ACP session/new budget exhausted before set_model ({timeout:.1f}s)")
@@ -515,24 +645,61 @@ class AgyAcpClient:
                 return self._rpc("session/load", params, timeout=timeout)
             raise
 
-    def set_model(self, session_id: str, model_id: str, *, timeout: float = 15.0) -> None:
-        """Switch session model via `session/set_model`, falling back to `set_config_option`."""
+    def set_model(
+        self,
+        session_id: str,
+        model_id: str,
+        *,
+        timeout: float = 15.0,
+        retries: int = 2,
+        retry_delay: float = 0.6,
+        stop: threading.Event | None = None,
+    ) -> None:
+        """Switch session model via `session/set_model`.
+
+        - Retries transient cold-start catalog errors (e.g. `-32602` when `availableModels`
+          failed `loadCodeAssist: EOF`) using the exact full `model_id` without mangling it.
+        - Falls back to `session/set_config_option` strictly when the server returns `-32601`
+          (legacy ACP server without `session/set_model`).
+        """
         deadline = time.monotonic() + float(timeout)
-        try:
-            self._rpc("session/set_model", {"sessionId": session_id, "modelId": model_id}, timeout=timeout)
-            return
-        except AcpRpcError:
-            base, effort = _split_model_and_effort(model_id)
+        max_attempts = max(1, int(retries) + 1)
+        for attempt in range(max_attempts):
             rem = deadline - time.monotonic()
             if rem <= 0.0:
-                raise AcpTimeoutError(f"ACP set_model fallback timed out ({timeout:.1f}s)")
-            self.set_config_option(session_id, "model", base, timeout=rem)
-            if effort:
-                rem2 = deadline - time.monotonic()
-                if rem2 <= 0.0:
-                    raise AcpTimeoutError(f"ACP set_model thought_level timed out ({timeout:.1f}s)")
-                with contextlib.suppress(AcpRpcError):
-                    self.set_config_option(session_id, "thought_level", effort, timeout=rem2)
+                raise AcpTimeoutError(f"ACP set_model timed out ({timeout:.1f}s)")
+            try:
+                self._rpc(
+                    "session/set_model",
+                    {"sessionId": session_id, "modelId": model_id},
+                    timeout=rem,
+                    stop=stop,
+                )
+                return
+            except AcpRpcError as exc:
+                if exc.code == -32601:
+                    base, effort = _split_model_and_effort(model_id)
+                    rem_fb = deadline - time.monotonic()
+                    if rem_fb <= 0.0:
+                        raise AcpTimeoutError(f"ACP set_model fallback timed out ({timeout:.1f}s)")
+                    self.set_config_option(session_id, "model", base, timeout=rem_fb)
+                    if effort:
+                        rem2 = deadline - time.monotonic()
+                        if rem2 <= 0.0:
+                            raise AcpTimeoutError(f"ACP set_model thought_level timed out ({timeout:.1f}s)")
+                        with contextlib.suppress(AcpRpcError):
+                            self.set_config_option(session_id, "thought_level", effort, timeout=rem2)
+                    return
+                if attempt + 1 < max_attempts and _is_transient_set_model_error(exc):
+                    sleep_for = min(float(retry_delay) * (attempt + 1), max(0.0, deadline - time.monotonic() - 0.25))
+                    if sleep_for > 0.0:
+                        if stop is not None:
+                            if stop.wait(timeout=sleep_for):
+                                raise AcpTimeoutError("ACP set_model cancelled")
+                        else:
+                            time.sleep(sleep_for)
+                        continue
+                raise
 
     def set_config_option(self, session_id: str, config_id: str, value: str, *, timeout: float = 15.0) -> dict[str, Any]:
         return self._rpc(
@@ -547,11 +714,17 @@ class AgyAcpClient:
         content: str | Sequence[dict[str, Any]],
         *,
         policy: PermissionPolicy | None = None,
-        timeout: float = 180.0,
+        timeout: float | None = 180.0,
+        idle_timeout: float | None = None,
         stop: threading.Event | None = None,
         on_update: Callable[[dict[str, Any]], None] | None = None,
     ) -> AcpTurnResult:
-        """Execute one `session/prompt` turn."""
+        """Execute one `session/prompt` turn.
+
+        When `timeout` is `None`, no hard wall-clock ceiling is enforced; pair with
+        `idle_timeout` to abort only if the ACP server goes completely silent (no
+        `session/update` notifications or server requests for `session_id`).
+        """
         if isinstance(content, str):
             blocks: list[dict[str, Any]] = [{"type": "text", "text": content}]
         else:
@@ -580,11 +753,14 @@ class AgyAcpClient:
         with self._state_lock:
             self._session_policies[session_id] = active_policy
             self._session_update_hooks[session_id] = _handle_update
+            self._session_activity_ts[session_id] = time.monotonic()
         try:
             result = self._rpc(
                 "session/prompt",
                 {"sessionId": session_id, "prompt": blocks},
                 timeout=timeout,
+                idle_timeout=idle_timeout,
+                activity_session_id=session_id if idle_timeout is not None else None,
                 stop=stop,
                 cancel_session_id=session_id,
             )
@@ -592,6 +768,7 @@ class AgyAcpClient:
             with self._state_lock:
                 self._session_update_hooks.pop(session_id, None)
                 self._session_policies.pop(session_id, None)
+                self._session_activity_ts.pop(session_id, None)
 
         raw_usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
         usage = {str(k): int(v) for k, v in raw_usage.items() if isinstance(v, (int, float))}
@@ -662,6 +839,8 @@ __all__ = [
     "PermissionDecision",
     "PermissionPolicy",
     "_decision_to_rpc_result",
+    "_extract_session_model_id",
     "_pick_option_id",
     "ensure_isolated_agy_cli_dir",
+    "is_transient_acp_error",
 ]

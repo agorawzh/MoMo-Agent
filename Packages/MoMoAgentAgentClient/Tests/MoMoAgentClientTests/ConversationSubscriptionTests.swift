@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import XCTest
 @testable import MoMoAgentClient
@@ -707,6 +708,135 @@ import XCTest
         store.requestNotificationCatchUp(throughMessageID: target) { outcomes.append($0) }
         try await eventually { outcomes == [.satisfied] }
         XCTAssertTrue(store.messages.contains { $0.id == target && $0.content == "same-cursor tail reply" })
+    }
+
+    func testNotificationCatchUpAutoRetriesAfterTransientHTTP503WithoutWaitingForHeartbeat() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.appendMessage("cached")
+        try await store.refreshInboxInBackground()
+        store.foreground()
+        defer { store.background() }
+        try await eventually { await wire.streams.count == 1 && store.connectionState == .ready }
+
+        await wire.appendMessage("reply after transient 503", broadcast: false)
+        let rawTarget = await wire.lastMessageID()
+        let target = try XCTUnwrap(rawTarget)
+        await wire.rejectNextSnapshot(status: 503)
+
+        var reportedFailures: [Error] = []
+        store.onNotificationCatchUpLinkFailure = { reportedFailures.append($0) }
+
+        var outcomes: [RemoteTaskStore.NotificationCatchUpOutcome] = []
+        store.requestNotificationCatchUp(throughMessageID: target) { outcomes.append($0) }
+        try await eventually { outcomes == [.satisfied] }
+        XCTAssertTrue(store.messages.contains { $0.id == target && $0.content == "reply after transient 503" })
+        XCTAssertEqual(reportedFailures.count, 1, "Transient HTTP 503 on notification snapshot must notify supervisor")
+    }
+
+    func testNotificationCatchUpAutoRetriesAfterTransientSocketFailureWithoutHeartbeat() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.appendMessage("cached")
+        try await store.refreshInboxInBackground()
+        await wire.appendMessage("reply after transient socket blip", broadcast: false)
+        let rawTarget = await wire.lastMessageID()
+        let target = try XCTUnwrap(rawTarget)
+        await wire.failNextSnapshot(with: .networkConnectionLost)
+
+        var outcomes: [RemoteTaskStore.NotificationCatchUpOutcome] = []
+        store.requestNotificationCatchUp(throughMessageID: target) { outcomes.append($0) }
+        try await eventually { await wire.snapshots == 2 }
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertTrue(outcomes.isEmpty, "Initial transient failure should not settle immediately before bounded retry")
+
+        // Without any external heartbeat or manual retryPendingNotificationCatchUp(), bounded retry must self-heal.
+        try await eventually { outcomes == [.satisfied] }
+        XCTAssertTrue(store.messages.contains { $0.id == target && $0.content == "reply after transient socket blip" })
+    }
+
+    func testNotificationSupersedePreservesPostRecoverySnapshotWhileSupersedingPreRecoverySnapshot() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.appendMessage("cached")
+        try await store.refreshInboxInBackground()
+        await wire.appendMessage("post-recovery reply")
+        let rawTarget1 = await wire.lastMessageID()
+        let target1 = try XCTUnwrap(rawTarget1)
+        await wire.holdSnapshots([2])
+
+        // Transport recovery happened BEFORE snapshot #2 started: recovery confirmation must NOT abort it.
+        store.noteTransportRecovery()
+        var outcomes1: [RemoteTaskStore.NotificationCatchUpOutcome] = []
+        store.requestNotificationCatchUp(throughMessageID: target1) { outcomes1.append($0) }
+        try await eventually { await wire.snapshots == 2 }
+        store.retryPendingNotificationCatchUp(queueIfInFlight: true, supersedeInFlight: true)
+        try await Task.sleep(for: .milliseconds(30))
+        let snapshotsWhileHeld = await wire.snapshots
+        XCTAssertEqual(snapshotsWhileHeld, 2, "Healthy post-recovery snapshot must not be cancelled and duplicated when SSE/capabilities confirms first")
+        await wire.holdSnapshots([])
+        try await eventually { outcomes1 == [.satisfied] }
+        XCTAssertTrue(store.messages.contains { $0.id == target1 })
+
+        // Now start snapshot #3, then perform a NEW transport recovery (e.g. silent-socket rotation):
+        // recovery confirmation MUST immediately supersede the pre-recovery hung snapshot #3.
+        await wire.appendMessage("after silent socket rotation")
+        let rawTarget2 = await wire.lastMessageID()
+        let target2 = try XCTUnwrap(rawTarget2)
+        await wire.holdSnapshots([3])
+        var outcomes2: [RemoteTaskStore.NotificationCatchUpOutcome] = []
+        store.requestNotificationCatchUp(throughMessageID: target2) { outcomes2.append($0) }
+        try await eventually { await wire.snapshots == 3 }
+        store.noteTransportRecovery()
+        store.retryPendingNotificationCatchUp(queueIfInFlight: true, supersedeInFlight: true)
+        try await eventually { outcomes2 == [.satisfied] }
+        XCTAssertTrue(store.messages.contains { $0.id == target2 })
+        let finalSnapshots = await wire.snapshots
+        XCTAssertEqual(finalSnapshots, 4)
+        await wire.holdSnapshots([])
+    }
+
+    func testMarkCurrentSubscriptionStalePreservesFreshPostRecoverySSEAndReplacesStalePreRecoverySSE() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.appendMessage("cached")
+        try await store.refreshInboxInBackground()
+
+        // Calling markCurrentSubscriptionStale before store.foreground() must NOT kill the brand-new SSE #1.
+        store.markCurrentSubscriptionStale()
+        store.foreground()
+        defer { store.background() }
+        try await eventually { await wire.streams.count == 1 && store.connectionState == .ready }
+        await store.retryConnection(ifNeeded: true)
+        try await Task.sleep(for: .milliseconds(30))
+        let subsAfterFresh = await wire.subscriptions.count
+        let detachedAfterFresh = await wire.detached
+        XCTAssertEqual(subsAfterFresh, 1, "Fresh post-recovery SSE #1 that already received ready must not be killed by retryConnection(ifNeeded: true)")
+        XCTAssertEqual(detachedAfterFresh, 0)
+
+        // Marking an ALREADY-connected old SSE stale (e.g. kept alive across backgrounding or Mac runtimeEpoch change)
+        // MUST replace it on retryConnection(ifNeeded: true).
+        store.markCurrentSubscriptionStale()
+        await store.retryConnection(ifNeeded: true)
+        try await eventually {
+            let subs = await wire.subscriptions.count
+            let detached = await wire.detached
+            return subs == 2 && detached >= 1
+        }
+    }
+
+    func testNotificationSnapshotCatchUpFetchesRunsForNonFinalNotificationEvenWithoutUnsettledLocalRuns() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.appendMessage("cached")
+        try await store.refreshInboxInBackground()
+        let root = await wire.root
+        await wire.pushRun(["run_id": "failed-bg-run", "session_id": root, "status": "failed", "error": "tool failed", "execution_generation": 1])
+        await wire.pushRun(["run_id": "control-bg-run", "session_id": root, "status": "waiting_for_input", "execution_generation": 1, "pending_controls": [["prompt_id": "p1", "kind": "approval", "title": "Allow?"]]])
+        let snapshotsBefore = await wire.snapshots
+
+        var outcomes: [RemoteTaskStore.NotificationCatchUpOutcome] = []
+        store.requestNotificationSnapshotCatchUp { outcomes.append($0) }
+        try await eventually { outcomes == [.satisfied] }
+        let snapshotsAfter = await wire.snapshots
+        XCTAssertEqual(snapshotsAfter, snapshotsBefore + 1, "Non-final notification catch-up must fetch /conversation/snapshot even when local store has no unsettled runs")
+        XCTAssertTrue(store.sharedRuns.contains { $0.runID == "failed-bg-run" && $0.status == "failed" })
+        XCTAssertTrue(store.sharedRuns.contains { $0.runID == "control-bg-run" && $0.status == "waiting_for_input" })
     }
 
     func testBackgroundInboxRefreshFailureDoesNotBackOffForegroundConnection() async throws {
@@ -1563,6 +1693,251 @@ import XCTest
         let postCount = await wire.requests.filter { $0.url?.path == "/momo/v1/conversation/messages" && $0.httpMethod == "POST" }.count
         XCTAssertEqual(postCount, 1)
     }
+
+    func testRebindConnectionCancelsHungAttachmentUploadAndRecoversOutboxImmediately() async throws {
+        let (wire1, store, _, _) = try fixture()
+        await wire1.enableBinaryAttachmentUpload()
+        await wire1.setHoldAttachmentUploads(true)
+        try await store.refreshInboxInBackground()
+
+        let img1 = AgentAttachment(name: "p1.png", kind: .image, mediaType: "image/png", byteCount: 64, data: Data(repeating: 0x11, count: 64))
+        let img2 = AgentAttachment(name: "p2.png", kind: .image, mediaType: "image/png", byteCount: 64, data: Data(repeating: 0x22, count: 64))
+        try store.addAttachments([img1, img2])
+        store.setDraft("两张图")
+        let taskID = try store.enqueue()
+
+        let stuckRefresh = Task { await store.refresh(userInitiated: true) }
+        try await eventually { await wire1.attachmentUploadAttempts == 1 }
+
+        // Fail over to a new route/client for the same paired Mac while attachment #1 is wedged on wire1.
+        let connection2 = AgentConnection(
+            workspaceID: store.connection.workspaceID,
+            assistantID: store.connection.assistantID,
+            instanceID: store.connection.instanceID,
+            baseURL: URL(string: "https://relay-rebound.invalid")!,
+            network: "relay",
+            relayCode: "ABCDEFGH"
+        )
+        let wire2 = LiveWire(connection2)
+        await wire2.enableBinaryAttachmentUpload()
+        let client2 = try AgentClient(baseURL: connection2.baseURL, credential: "paired", assistantID: connection2.assistantID, transport: wire2)
+        try store.rebindConnection(connection2, client: client2)
+
+        // The hung upload on wire1 MUST be cancelled promptly so serialSubmissionInFlight is released.
+        try await eventually { await wire1.cancelledAttachmentUploads == 1 }
+        if await wire1.cancelledAttachmentUploads == 1 {
+            await stuckRefresh.value
+        } else {
+            await wire1.setHoldAttachmentUploads(false)
+            stuckRefresh.cancel()
+        }
+
+        await store.refresh()
+        XCTAssertNotNil(store.tasks.first(where: { $0.id == taskID })?.admittedAt,
+                        "Rebinding must release serialSubmissionInFlight so outbox uploads immediately on the new route")
+        let wire2Uploads = await wire2.attachmentUploadAttempts
+        XCTAssertEqual(wire2Uploads, 2)
+    }
+
+    func testBackgroundAndNoteTransportRecoveryCancelHungAttachmentUpload() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.enableBinaryAttachmentUpload()
+        await wire.setHoldAttachmentUploads(true)
+        try await store.refreshInboxInBackground()
+
+        let img = AgentAttachment(name: "stuck.png", kind: .image, mediaType: "image/png", byteCount: 64, data: Data(repeating: 0x33, count: 64))
+        try store.addAttachments([img])
+        store.setDraft("发张图")
+        let taskID = try store.enqueue()
+
+        // 1) background() must cancel a wedged attachment upload instead of stranding serialSubmissionInFlight.
+        let firstAttempt = Task { await store.refresh(userInitiated: true) }
+        try await eventually { await wire.attachmentUploadAttempts == 1 }
+        store.background()
+        try await eventually { await wire.cancelledAttachmentUploads == 1 }
+        if await wire.cancelledAttachmentUploads == 1 {
+            await firstAttempt.value
+        } else {
+            await wire.setHoldAttachmentUploads(false)
+            firstAttempt.cancel()
+            return
+        }
+
+        // 2) noteTransportRecovery() must also cancel a pre-recovery wedged attachment upload so reconnect retries cleanly.
+        let secondAttempt = Task { await store.refresh(userInitiated: true) }
+        try await eventually { await wire.attachmentUploadAttempts == 2 }
+        store.noteTransportRecovery()
+        try await eventually { await wire.cancelledAttachmentUploads == 2 }
+        if await wire.cancelledAttachmentUploads == 2 {
+            await secondAttempt.value
+        } else {
+            await wire.setHoldAttachmentUploads(false)
+            secondAttempt.cancel()
+            return
+        }
+
+        // Release hold and verify immediate clean delivery.
+        await wire.setHoldAttachmentUploads(false)
+        await store.refresh()
+        XCTAssertNotNil(store.tasks.first(where: { $0.id == taskID })?.admittedAt)
+    }
+
+    func testIsolatedAttachment408WhileLiveSSEHealthyKeepsConnectionReadyAndRetriesOnce() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.enableBinaryAttachmentUpload()
+        store.foreground()
+        defer { store.background() }
+        try await eventually { await wire.streams.count == 1 && store.connectionState == .ready }
+
+        // First attachment succeeds; second hits HTTP 408 once (server receive-body reset) then succeeds on immediate retry.
+        await wire.enqueueAttachmentStatuses([200, 408, 200])
+        let img1 = AgentAttachment(name: "a.png", kind: .image, mediaType: "image/png", byteCount: 64, data: Data(repeating: 0x41, count: 64))
+        let img2 = AgentAttachment(name: "b.png", kind: .image, mediaType: "image/png", byteCount: 64, data: Data(repeating: 0x42, count: 64))
+        try store.addAttachments([img1, img2])
+        store.setDraft("2张图测试408")
+        let taskID = try store.enqueue()
+        await store.refresh(userInitiated: true)
+
+        XCTAssertEqual(store.connectionState, .ready, "Isolated attachment 408 while live SSE is healthy must not flip global connection to .retrying")
+        XCTAssertNil(store.nextConnectionAttempt, "Isolated attachment 408 while live SSE is healthy must not install global backoff")
+        XCTAssertNotNil(store.tasks.first(where: { $0.id == taskID })?.admittedAt,
+                        "Idempotent attachment upload should retry once immediately after 408 and admit the message")
+        let uploads = await wire.attachmentUploadAttempts
+        XCTAssertEqual(uploads, 3)
+    }
+
+    func testInvalidResponseOnAttachmentDoesNotPermanentlyStrandTask() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.enableBinaryAttachmentUpload()
+        try await store.refreshInboxInBackground()
+
+        // Fail attachment upload with AgentClientError.invalidResponse (truncated HTTP response during disconnect).
+        await wire.enqueueAttachmentErrors([AgentClientError.invalidResponse])
+        let img = AgentAttachment(name: "truncated.png", kind: .image, mediaType: "image/png", byteCount: 64, data: Data(repeating: 0x55, count: 64))
+        try store.addAttachments([img])
+        store.setDraft("断联响应截断")
+        let taskID = try store.enqueue()
+        await store.refresh(userInitiated: true)
+
+        let afterFailure = try XCTUnwrap(store.tasks.first(where: { $0.id == taskID }))
+        XCTAssertFalse(afterFailure.deliveryFailed, "Transient invalidResponse on disconnect must not permanently mark deliveryFailed")
+        XCTAssertEqual(afterFailure.retryableDeliveryError, true)
+        XCTAssertTrue(store.hasPendingOutboxDelivery)
+
+        // Once network recovers, normal deliverPending sweep must automatically send it without manual retry.
+        await store.retryConnection()
+        XCTAssertNotNil(store.tasks.first(where: { $0.id == taskID })?.admittedAt)
+        let uploadsAfterRecovery = await wire.attachmentUploadAttempts
+        XCTAssertEqual(uploadsAfterRecovery, 2)
+    }
+
+    func testBackgroundOutboxDeliveryDrainsRetryingMessageAndReportsPrivacySafeDiagnostics() async throws {
+        var clock = Date(timeIntervalSince1970: 1_700_000_000)
+        let (wire, store, _, _) = try fixture(now: { clock })
+        await wire.enableBinaryAttachmentUpload()
+        try await store.refreshInboxInBackground()
+
+        // First attachment uploads; second fails twice with 408 so the task sits pending with retryableDeliveryError == true.
+        await wire.enqueueAttachmentStatuses([200, 408, 408])
+        let img1 = AgentAttachment(name: "secret-photo-1.png", kind: .image, mediaType: "image/png", byteCount: 64, data: Data(repeating: 0x61, count: 64))
+        let img2 = AgentAttachment(name: "secret-photo-2.png", kind: .image, mediaType: "image/png", byteCount: 64, data: Data(repeating: 0x62, count: 64))
+        try store.addAttachments([img1, img2])
+        store.setDraft("私密内容不应该出现在诊断日志里")
+        let taskID = try store.enqueue()
+        await store.refresh(userInitiated: true)
+
+        XCTAssertTrue(store.hasPendingOutboxDelivery, "A retrying outbox task must remain eligible for background delivery and PhoneReplyContinuation")
+        XCTAssertEqual(store.tasks.first(where: { $0.id == taskID })?.retryableDeliveryError, true)
+
+        // Diagnostics summary reports exact aggregate counts and age with ZERO user text or attachment filenames.
+        clock = clock.addingTimeInterval(120)
+        let diag = store.outboxDiagnosticsSummary()
+        XCTAssertEqual(diag["outbox_pending_count"], "1")
+        XCTAssertEqual(diag["outbox_retrying_count"], "1")
+        XCTAssertEqual(diag["outbox_failed_count"], "0")
+        XCTAssertEqual(diag["outbox_pending_attachments"], "1/2")
+        XCTAssertEqual(diag["outbox_oldest_pending_age_s"], "120")
+        let diagJoined = diag.map { "\($0.key)=\($0.value)" }.joined(separator: "\n")
+        XCTAssertFalse(diagJoined.contains("私密内容"))
+        XCTAssertFalse(diagJoined.contains("secret-photo"))
+
+        // Background delivery fails transiently -> throws so BGTask reschedules, while keeping foreground connectionState clean.
+        await wire.enqueueAttachmentStatuses([408, 408])
+        do {
+            _ = try await store.deliverPendingInBackground()
+            XCTFail("Expected background delivery to signal transient failure for OS rescheduling")
+        } catch {
+            XCTAssertEqual((error as? URLError)?.code, .networkConnectionLost)
+        }
+        XCTAssertTrue(store.hasPendingOutboxDelivery)
+
+        // Next background wake succeeds -> uploads only the remaining attachment #2 and admits the message.
+        let delivered = try await store.deliverPendingInBackground()
+        XCTAssertTrue(delivered)
+        XCTAssertFalse(store.hasPendingOutboxDelivery)
+        let admittedTask = try XCTUnwrap(store.tasks.first(where: { $0.id == taskID }))
+        XCTAssertNotNil(admittedTask.admittedAt)
+        XCTAssertNil(admittedTask.lastError)
+        // Upload attempts: #1 ok (1), #2 408+408 (3), bg wake #2 408+408 (5), final bg wake #2 ok (6).
+        let totalUploads = await wire.attachmentUploadAttempts
+        XCTAssertEqual(totalUploads, 6)
+    }
+
+    func testNineAttachmentsUploadAndAdmitEndToEnd() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.enableBinaryAttachmentUpload()
+        try await store.refreshInboxInBackground()
+
+        XCTAssertEqual(AgentAttachment.maxAttachmentCount, 9)
+        let attachments = (1...9).map { idx in
+            AgentAttachment(
+                name: "grid-\(idx).png",
+                kind: .image,
+                mediaType: "image/png",
+                byteCount: 32,
+                data: Data(repeating: UInt8(idx), count: 32)
+            )
+        }
+        try store.addAttachments(attachments)
+        store.setDraft("九宫格发图")
+        let taskID = try store.enqueue()
+        await store.refresh(userInitiated: true)
+
+        XCTAssertNotNil(store.tasks.first(where: { $0.id == taskID })?.admittedAt)
+        let totalUploads = await wire.attachmentUploadAttempts
+        XCTAssertEqual(totalUploads, 9)
+    }
+
+    func testDeliverPendingInBackgroundSkipsCleanlyWhenObservingOrMultiItemSerialUploadInFlight() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.enableBinaryAttachmentUpload()
+        await wire.setHoldAttachmentUploads(true)
+        store.foreground()
+        defer { store.background() }
+        try await eventually { await wire.streams.count == 1 && store.connectionState == .ready }
+
+        // Enqueue 2 attachment tasks: M1 starts uploading serially while M2 waits queued behind it.
+        let img1 = AgentAttachment(name: "m1.png", kind: .image, mediaType: "image/png", byteCount: 32, data: Data(repeating: 0x11, count: 32))
+        let img2 = AgentAttachment(name: "m2.png", kind: .image, mediaType: "image/png", byteCount: 32, data: Data(repeating: 0x22, count: 32))
+        try store.addAttachments([img1])
+        store.setDraft("第一条图")
+        _ = try store.enqueue()
+        let firstUpload = Task { await store.refresh(userInitiated: true) }
+        try await eventually { await wire.attachmentUploadAttempts == 1 }
+
+        try store.addAttachments([img2])
+        store.setDraft("第二条图")
+        _ = try store.enqueue()
+
+        // While foreground observation + M1 upload are active, deliverPendingInBackground() must
+        // return false cleanly instead of throwing networkConnectionLost and aborting PhoneContextDelivery.
+        let bgDeliveredWhileObserving = try await store.deliverPendingInBackground()
+        XCTAssertFalse(bgDeliveredWhileObserving)
+        XCTAssertEqual(store.connectionState, .ready)
+
+        await wire.setHoldAttachmentUploads(false)
+        await firstUpload.value
+    }
 }
 
 private actor LiveWire: AgentTransport {
@@ -1601,11 +1976,23 @@ private actor LiveWire: AgentTransport {
     func failNextInboxRead(with code: URLError.Code) { inboxReadFailure = code }
     private var snapshotFailure: URLError.Code?
     func failNextSnapshot(with code: URLError.Code) { snapshotFailure = code }
+    private var snapshotStatusFailure: Int?
+    func rejectNextSnapshot(status: Int) { snapshotStatusFailure = status }
     var linkDown = false
     var badSubscriptionContentType = false
     private var delayResponses = false
     func delayPostResponses() { delayResponses = true }
     var holdCompletion = false
+    var binaryAttachmentUploadEnabled = false
+    var holdAttachmentUploads = false
+    var attachmentUploadAttempts = 0
+    var cancelledAttachmentUploads = 0
+    var attachmentStatuses: [Int] = []
+    var attachmentErrors: [Error] = []
+    func enableBinaryAttachmentUpload() { binaryAttachmentUploadEnabled = true }
+    func setHoldAttachmentUploads(_ hold: Bool) { holdAttachmentUploads = hold }
+    func enqueueAttachmentStatuses(_ statuses: [Int]) { attachmentStatuses.append(contentsOf: statuses) }
+    func enqueueAttachmentErrors(_ errors: [Error]) { attachmentErrors.append(contentsOf: errors) }
     enum InterruptedTransport: Error { case closed }
     func failSubscriptionOnce() { failedSubscription = true }
     func failSocketOnceOnSubscribe(_ code: URLError.Code) { socketSubscribeFailure = code }
@@ -1672,13 +2059,46 @@ private actor LiveWire: AgentTransport {
         if linkDown { throw URLError(.badURL) }
         let path = request.url!.path
         if path == "/momo/v1/conversation" {
-            return try json(["conversation_id":conversationID,"session_id":root,"assistant_id":connection.assistantID.uuidString,"instance_id":connection.instanceID.uuidString,
-                "capabilities":["shared_conversation":true,"server_owned_completion":true,"durable_steering":true,"independent_chat_while_waiting":true,"system_push":false,"conversation_events":true,
-                    "message_idempotency":["supported":true,"durable":true,"retention_seconds":86400]]])
+            var caps: [String: Any] = [
+                "shared_conversation": true, "server_owned_completion": true, "durable_steering": true,
+                "independent_chat_while_waiting": true, "system_push": false, "conversation_events": true,
+                "message_idempotency": ["supported": true, "durable": true, "retention_seconds": 86400]
+            ]
+            if binaryAttachmentUploadEnabled { caps["binary_attachment_upload"] = true }
+            return try json(["conversation_id": conversationID, "session_id": root,
+                             "assistant_id": connection.assistantID.uuidString,
+                             "instance_id": connection.instanceID.uuidString,
+                             "capabilities": caps])
+        }
+        if path == "/momo/v1/conversation/attachments", request.httpMethod == "POST" {
+            attachmentUploadAttempts += 1
+            if holdAttachmentUploads {
+                while holdAttachmentUploads {
+                    do { try await Task.sleep(for: .milliseconds(5)) }
+                    catch {
+                        cancelledAttachmentUploads += 1
+                        throw error
+                    }
+                }
+            }
+            if !attachmentErrors.isEmpty {
+                let err = attachmentErrors.removeFirst()
+                throw err
+            }
+            if !attachmentStatuses.isEmpty {
+                let status = attachmentStatuses.removeFirst()
+                if status != 200 {
+                    return try json(["error": "request_timeout"], status: status)
+                }
+            }
+            let body = request.httpBody ?? Data()
+            let digest = SHA256.hash(data: body).map { String(format: "%02x", $0) }.joined()
+            return try json(["asset_sha256": digest, "byte_count": body.count, "media_type": request.value(forHTTPHeaderField: "Content-Type") ?? "application/octet-stream"])
         }
         if path == "/momo/v1/conversation/snapshot" {
             snapshots += 1
             if let code = snapshotFailure { snapshotFailure = nil; throw URLError(code) }
+            if let status = snapshotStatusFailure { snapshotStatusFailure = nil; return try json(["error": "temporary"], status: status) }
             let number = snapshots
             let continuation = request.url?.query == "runs_before=2"
             let tail = continuation ? [] : Array(messages.suffix(50))

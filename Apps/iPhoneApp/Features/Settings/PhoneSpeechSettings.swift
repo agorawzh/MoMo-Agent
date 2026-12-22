@@ -28,7 +28,7 @@ final class PhoneSpeechSettings {
 
     func selectDayStartHour(_ value: Int) {
         guard Self.dayStartHourRange.contains(value) else {
-            failure = String(localized: "凌晨记录默认折叠至须在 00:00 至 23:00 之间。")
+            failure = String(localized: "新的一天起始时间须在 00:00 至 23:00 之间。")
             return
         }
         let changed = dayStartHour != value

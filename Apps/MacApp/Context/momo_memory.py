@@ -7,6 +7,7 @@ file store (`memories/USER.md`, `memories/MEMORY.md`, `memories/BRIEFING.md`,
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import contextmanager
 from functools import wraps
 import fcntl
@@ -158,14 +159,34 @@ def sanitize_notebook_slug(raw: str) -> str:
     return "/".join(sanitized)
 
 
+_HELD_FILE_LOCKS = threading.local()
+
+
 @contextmanager
 def _file_lock(path: Path):
+    """Process-wide exclusive flock with same-thread reentrancy for outer `.notebooks.lock` scopes."""
+    key = str(path.resolve())
+    held: dict[str, int] | None = getattr(_HELD_FILE_LOCKS, "counts", None)
+    if held is None:
+        held = {}
+        _HELD_FILE_LOCKS.counts = held
+    if held.get(key, 0) > 0:
+        held[key] += 1
+        try:
+            yield
+        finally:
+            held[key] -= 1
+        return
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         os.fchmod(fd, 0o600)
         fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
+        held[key] = 1
+        try:
+            yield
+        finally:
+            held.pop(key, None)
     finally:
         os.close(fd)
 
@@ -182,6 +203,20 @@ def _notebook_mutation(method):
 
 def _page_id(relative_path: str) -> str:
     return "momo-page-" + hashlib.sha256(relative_path.encode()).hexdigest()
+
+
+from chat_feedback_store import (
+    ARCHIVE_BLOCK_END as _MANAGED_FB_ARCHIVE_END,
+    ARCHIVE_BLOCK_START as _MANAGED_FB_ARCHIVE_START,
+    MANAGED_BLOCK_END as _MANAGED_FB_END,
+    MANAGED_BLOCK_START as _MANAGED_FB_START,
+    _ANY_RULE_MARKER_RE as _MANAGED_FB_LINE_RE,
+    _COLD_ARCHIVE_HEADING as _MANAGED_FB_ARCHIVE_HEADING,
+    _MANAGED_HEADING_BY_FILE as _MANAGED_FB_HEADING_BY_FILE,
+    extract_marked_block as _extract_marked_block,
+    preserve_managed_feedback_blocks as _preserve_managed_feedback_blocks,
+    replace_or_insert_marked_block as _replace_or_insert_marked_block,
+)
 
 
 def _atomic_write_markdown(path: Path, text: str) -> None:
@@ -389,6 +424,13 @@ class MoMoMemoryStore:
             **extra,
             "note": "Saved." if changed else "Already up to date.",
         }
+
+    @contextmanager
+    def user_md_lock(self):
+        """Acquire `USER.md.lock` (reentrant on the same thread) before dual-store SQLite+USER.md writes."""
+        path = self._path_for("user")
+        with _file_lock(path.with_suffix(path.suffix + ".lock")):
+            yield
 
     def _mutate(self, target: str, mutate) -> dict[str, Any]:
         path = self._path_for(target)
@@ -1016,6 +1058,8 @@ class MoMoMemory:
             return "briefing", "BRIEFING", "BRIEFING.md", self.memories_dir / "BRIEFING.md"
         if len(combined) == 1 and combined[0].upper() in {"PROACTIVE_PREFERENCES", "PROACTIVE-PREFERENCES"}:
             return "note", "PROACTIVE_PREFERENCES", "PROACTIVE_PREFERENCES.md", self.memories_dir / "PROACTIVE_PREFERENCES.md"
+        if len(combined) == 1 and combined[0].upper() == "LEARNINGS":
+            return "note", "LEARNINGS", "LEARNINGS.md", self.memories_dir / "LEARNINGS.md"
 
         if len(combined) >= 2 and combined[0].lower() in _STANDARD_ROOT_FOLDERS:
             kind = _STANDARD_ROOT_FOLDERS[combined[0].lower()]
@@ -1088,6 +1132,66 @@ class MoMoMemory:
             "characters": len(text),
         }
 
+    @contextmanager
+    def notebook_lock(self):
+        """Acquire `.notebooks.lock` (reentrant on the same thread) before dual-store SQLite+Markdown writes."""
+        with _file_lock(self.memories_dir / ".notebooks.lock"):
+            yield
+
+    @contextmanager
+    def user_md_lock(self):
+        """Acquire `USER.md.lock` (reentrant on the same thread); always nest inside `notebook_lock()`."""
+        with _file_lock(self.memories_dir / "USER.md.lock"):
+            yield
+
+    @_notebook_mutation
+    def read_modify_write_notebook(
+        self,
+        path: str,
+        transform_fn: Callable[[str | None], str | None],
+        *,
+        category: str | None = None,
+        slug: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically read, transform, and persist a notebook file while holding `.notebooks.lock`."""
+        kind, clean_slug, rel_posix, full_path = self.resolve_notebook_target(category, slug, path=path)
+        if self._is_deleted_notebook(kind, clean_slug, rel_posix):
+            return {
+                "success": False,
+                "error": f"Notebook {rel_posix} was deleted by user; do not recreate it.",
+            }
+        existing: str | None = None
+        if full_path.is_file():
+            existing = full_path.read_text(encoding="utf-8")
+        updated = transform_fn(existing)
+        if updated is None:
+            return {
+                "success": True,
+                "changed": False,
+                "category": kind,
+                "slug": clean_slug,
+                "path": rel_posix,
+                "characters": len((existing or "").strip()),
+                "updated_at": round(full_path.stat().st_mtime, 2) if full_path.is_file() else 0.0,
+            }
+        body = str(updated).strip()
+        if not body:
+            return {"success": False, "error": "Markdown content is required."}
+        if len(body) > 32_000:
+            return {"success": False, "error": "Markdown note exceeds 32,000 characters; keep notes concise and focused."}
+        changed = body != (existing or "").strip()
+        if changed:
+            _atomic_write_markdown(full_path, body + "\n")
+        return {
+            "success": True,
+            "changed": changed,
+            "category": kind,
+            "slug": clean_slug,
+            "path": rel_posix,
+            "characters": len(body),
+            "updated_at": round(full_path.stat().st_mtime, 2) if full_path.is_file() else 0.0,
+        }
+
     @_notebook_mutation
     def write_notebook(
         self,
@@ -1099,6 +1203,7 @@ class MoMoMemory:
         *,
         path: str | None = None,
         deduplicate_append: bool = False,
+        preserve_managed_blocks: bool = True,
     ) -> dict:
         kind, clean_slug, rel_posix, full_path = self.resolve_notebook_target(category, slug or (None if path else title), path=path)
         if self._is_deleted_notebook(kind, clean_slug, rel_posix):
@@ -1121,12 +1226,16 @@ class MoMoMemory:
                 body = existing
             else:
                 body = existing + "\n\n" + body
+        elif mode == "replace" and existing and preserve_managed_blocks:
+            body = _preserve_managed_feedback_blocks(existing, body, rel_posix)
         if not re.match(r"^#\s+\S", body.lstrip()):
             derived_title = (title or "").strip()
             if not derived_title:
                 first_h2 = next((ln.lstrip("# ").strip() for ln in body.splitlines() if ln.strip().startswith("#")), "")
                 derived_title = re.sub(r"^\d{4}-\d{2}-\d{2}(?:\s+\d{1,2}:\d{2}(?:[–—-]\d{1,2}:\d{2})?)?\s*[·•—–:：\-]?\s*", "", first_h2).strip() or Path(rel_posix).stem
             body = f"# {derived_title}\n\n{body}"
+        if mode != "append" and len(body) > 32_000:
+            return {"success": False, "error": "Markdown note exceeds 32,000 characters; keep notes concise and focused."}
         changed = body != existing
         if changed:
             _atomic_write_markdown(full_path, body + "\n")

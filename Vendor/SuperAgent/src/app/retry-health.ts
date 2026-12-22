@@ -12,6 +12,10 @@ export interface TurnErrorStatus {
   provider?: string
   triggerIds?: string[]
 }
+export interface SessionTurnSummary {
+  lastTurnEndReason?: string
+  consecutiveMaxTokensTurns: number
+}
 type Chain = { id: string; provider: string; status: BudgetRetryStatus }
 type State = {
   seq: number
@@ -24,6 +28,8 @@ type State = {
   turnClaimedMessage: boolean
   turnTriggers: string[]
   turnError?: TurnErrorStatus
+  lastTurnEndReason?: string
+  consecutiveMaxTokensTurns: number
 }
 const PROVIDER_NAME = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/
 const MAX_TURN_TRIGGERS = 32
@@ -136,7 +142,22 @@ export class RetryHealth {
   /** Clear any recorded terminal turn error (such as when a session is disposed) while preserving the sequence watermark. */
   clearTurnError(sessionId: string): void {
     const state = this.sessions.get(sessionId)
-    if (state) { state.turnError = undefined; state.turnClaimedMessage = false; state.turnTriggers = [] }
+    if (state) {
+      state.turnError = undefined
+      state.turnClaimedMessage = false
+      state.turnTriggers = []
+      state.consecutiveMaxTokensTurns = 0
+    }
+  }
+
+  /** Returns detached summary of the latest terminal turn reason and consecutive `max-tokens` truncation streak. */
+  turnSummary(sessionId: string): SessionTurnSummary {
+    const state = this.sessions.get(sessionId)
+    if (!state) return { consecutiveMaxTokensTurns: 0 }
+    return {
+      ...(state.lastTurnEndReason ? { lastTurnEndReason: state.lastTurnEndReason } : {}),
+      consecutiveMaxTokensTurns: state.consecutiveMaxTokensTurns,
+    }
   }
 
   get(sessionId: string): BudgetRetryStatus | undefined {
@@ -157,7 +178,7 @@ export class RetryHealth {
   observe(sessionId: string, event: RetryHealthEvent): void {
     if (!ordinal(event.seq) || !Number.isFinite(event.time) || event.time < 0 || event.time > 8.64e15) return
     let state = this.sessions.get(sessionId)
-    if (!state) { state = { seq: -1, turn: -1, step: -1, ended: false, settled: false, turnClaimedMessage: false, turnTriggers: [] }; this.sessions.set(sessionId, state) }
+    if (!state) { state = { seq: -1, turn: -1, step: -1, ended: false, settled: false, turnClaimedMessage: false, turnTriggers: [], consecutiveMaxTokensTurns: 0 }; this.sessions.set(sessionId, state) }
     if (event.seq <= state.seq) return
     state.seq = event.seq
     const data = record(event.data)
@@ -186,8 +207,14 @@ export class RetryHealth {
         state.active = undefined
         state.ended = true
         const reason = record(data.reason)
-        if (reason?.kind === 'error') {
-          const parsed = extractTurnError(reason.error)
+        const reasonKind = typeof reason?.kind === 'string' ? reason.kind.trim().slice(0, 40) : undefined
+        if (reasonKind) state.lastTurnEndReason = reasonKind
+        if (reasonKind === 'error' || reasonKind === 'max-tokens') {
+          const parsed = reasonKind === 'error'
+            ? extractTurnError(reason?.error)
+            : { code: 'MAX_TOKENS', message: 'Model output was truncated at the token limit before completing the turn' }
+          if (reasonKind === 'max-tokens') state.consecutiveMaxTokensTurns += 1
+          else state.consecutiveMaxTokensTurns = 0
           // Preserve triggerIds from prior consecutive failing turns so a queued ambient turn failing within the poll window cannot hide an earlier failed chat trigger.
           const priorTriggers = state.turnError?.triggerIds
           let triggerIds: string[] | undefined
@@ -206,6 +233,7 @@ export class RetryHealth {
           }
         } else {
           state.turnError = undefined
+          state.consecutiveMaxTokensTurns = 0
         }
         state.turnClaimedMessage = false
         state.turnTriggers = []

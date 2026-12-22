@@ -5,6 +5,8 @@ import argparse
 import os
 from pathlib import Path
 import subprocess
+import sys
+import time
 
 MAGICS = {
     b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe",
@@ -25,12 +27,39 @@ def is_macho(path: Path) -> bool:
         return False
 
 
-def codesign(path: Path, identity: str, entitlements: Path | None = None) -> None:
+TRANSIENT_CODESIGN_MARKERS = (
+    "timestamp",
+    "timed out",
+    "connection",
+    "network",
+    "temporarily unavailable",
+)
+
+
+def codesign(path: Path, identity: str, entitlements: Path | None = None, attempts: int = 4) -> None:
     cmd = ["codesign", "--force", "--sign", identity, "--timestamp", "--options", "runtime"]
     if entitlements is not None:
         cmd.extend(["--entitlements", str(entitlements)])
     cmd.append(str(path))
-    subprocess.run(cmd, check=True)
+    for attempt in range(1, attempts + 1):
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode == 0:
+            return
+        stderr = (result.stderr or "").strip()
+        lower = stderr.lower()
+        if attempt < attempts and any(marker in lower for marker in TRANSIENT_CODESIGN_MARKERS):
+            delay = attempt * 2
+            print(
+                f"[sign-mac-hardened] transient codesign error on {path.name} "
+                f"(attempt {attempt}/{attempts}): {stderr}; retrying in {delay}s",
+                file=sys.stderr,
+                flush=True,
+            )
+            time.sleep(delay)
+            continue
+        if stderr:
+            print(stderr, file=sys.stderr, flush=True)
+        raise subprocess.CalledProcessError(result.returncode, cmd, output=result.stdout, stderr=result.stderr)
 
 
 def sign_app(app: Path, identity: str, entitlements: Path) -> None:

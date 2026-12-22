@@ -71,6 +71,7 @@ final class PhoneRemoteAgent {
     @ObservationIgnored var onConnectionConfirmed: (@MainActor () -> Void)?
     @ObservationIgnored var onRemoteTranscriptsInvalidated: (@MainActor () -> Void)?
     private(set) var connection: AgentConnection?
+    private(set) var learnedPreferencesRefreshToken = 0
     var failure: String?
     @ObservationIgnored private(set) var readingPosition: ChatReadingPosition?
     var connecting: Bool { pairingInProgress || connectionManager.state == .checking }
@@ -89,7 +90,6 @@ final class PhoneRemoteAgent {
     @ObservationIgnored private var hasCompletedInitialColdAncillary = false
     @ObservationIgnored var isChatTabPreferredForColdStart = false
     @ObservationIgnored private var contentRefresh: Task<Void, Never>?
-    @ObservationIgnored private var requiresForceStreamResync = false
     @ObservationIgnored private var notificationOpeningUntil: ContinuousClock.Instant?
     @ObservationIgnored private var needsRelayForegroundReset = false
     @ObservationIgnored private var notificationSilentSocketWatchdog: Task<Void, Never>?
@@ -108,6 +108,9 @@ final class PhoneRemoteAgent {
         },
         onFailure: { [weak self] error in self?.macProbeFailed(error) },
         onRestored: { [weak self] in self?.startConnectedServices() },
+        onProbeConfirmed: { [weak self] in
+            self?.store?.retryPendingNotificationCatchUp(queueIfInFlight: false)
+        },
         onPathUpdate: { [weak self] path in
             await self?.handleNetworkPathUpdate(path)
         },
@@ -127,70 +130,96 @@ final class PhoneRemoteAgent {
             return (self.tailnet.state, self.tailnet.hasPacHealthError, self.tailnet.controlPlaneWarning)
         }
     )
-    @ObservationIgnored lazy var contextDelivery = PhoneContextDelivery(
-        needsDelivery: { [weak self] in
-            guard let self, self.store?.canContactServer != false else { return false }
-            return self.hasPendingAudioUpload?() == true
-                || self.context?.needsDelivery == true
-                || self.context?.needsIllustrationRefresh == true
-                || self.interestReading.hasPendingMutations
-        }, deliver: { [weak self] in
-            guard let self, let context = self.context else { throw CancellationError() }
-            if self.connection?.network == "tailscale" {
-                await self.tailnet.ensureForegroundReady(peer: self.connection?.baseURL.host)
-            } else {
-                self.network?.resume()
-            }
-            do {
-                try await self.onAudioRelayCycle?()
-            } catch {
-                if case AgentClientError.http(401, _, _, _) = error { self.store?.recordConnectionFailure(error) }
-                throw error
-            }
-            if context.needsDelivery { try await context.synchronize(includeMemories: false) }
-            if self.interestReading.hasPendingMutations {
+    @ObservationIgnored lazy var contextDelivery: PhoneContextDelivery = makeContextDelivery()
+
+    private func makeContextDelivery() -> PhoneContextDelivery {
+        PhoneContextDelivery(
+            needsDelivery: { [weak self] in
+                guard let self, self.store?.canContactServer != false else { return false }
+                return self.store?.hasPendingOutboxDelivery == true
+                    || self.hasPendingAudioUpload?() == true
+                    || self.context?.needsDelivery == true
+                    || self.context?.needsIllustrationRefresh == true
+                    || self.interestReading.hasPendingMutations
+            }, deliver: { [weak self] in
+                guard let self else { throw CancellationError() }
+                let isColdBackgroundWake = !self.active && self.store?.isObserving != true && !self.replyContinuation.isActive
+                if self.connection?.network == "tailscale" {
+                    let armedFreshBreakDERP = await self.tailnet.ensureForegroundReady(
+                        peer: self.connection?.baseURL.host,
+                        breakDERP: isColdBackgroundWake
+                    )
+                    if isColdBackgroundWake && armedFreshBreakDERP {
+                        self.store?.noteTransportRecovery()
+                    }
+                } else if self.connection?.network == "relay" {
+                    if isColdBackgroundWake && self.needsRelayForegroundReset {
+                        self.needsRelayForegroundReset = false
+                        self.store?.noteTransportRecovery()
+                        await self.relayTransport?.resetConnection()
+                    }
+                } else {
+                    self.network?.resume()
+                }
+                if let store = self.store, store.hasPendingOutboxDelivery {
+                    try await store.deliverPendingInBackground()
+                }
+                guard let context = self.context else { return }
                 do {
-                    try await self.interestReading.synchronizePendingMutations()
+                    try await self.onAudioRelayCycle?()
                 } catch {
                     if case AgentClientError.http(401, _, _, _) = error { self.store?.recordConnectionFailure(error) }
                     throw error
                 }
-            }
-            let sourceRevision = context.sourceChangeRevision
-            do {
-                try context.requestIllustrationRefresh()
-                try await self.lifeIllustrations.synchronize()
-                try context.didRefreshIllustrations(enabled: self.lifeIllustrations.settings.enabled, sourceRevision: sourceRevision)
-            } catch {
-                if case AgentClientError.http(401, _, _, _) = error { self.store?.recordConnectionFailure(error) }
-                throw error
-            }
-            await self.piggybackSituationalContextAfterDelivery()
-        }, prepare: { [weak self] in
-            guard let self else { return }
-            if self.connection?.network == "tailscale" {
-                self.tailnet.prepareForForeground(peer: self.connection?.baseURL.host)
-            } else { self.network?.resume() }
-        }, suspend: { [weak self] in self?.suspendTransportIfIdle() },
-        cancel: { [weak self] in
-            guard let self else { return }
-            self.onAudioRelayCancel?()
-            self.context?.cancelSynchronization()
-            self.lifeIllustrations.cancelSynchronization()
-        },
-        schedule: { [weak self] pending in
-            guard let self else { return }
-            let urgent = self.hasPendingAudioUpload?() == true
-                || self.context?.needsDelivery == true
-                || self.lifeIllustrations.error != nil
-                || self.context?.hasUnfinishedIllustrationDownload == true
-                || self.lifeIllustrations.settings.pendingCount > 0
-                || self.interestReading.hasPendingMutations
-            PhoneContextDeliveryScheduler.schedule(pending: pending, minimumDelay: urgent ? 5 * 60 : 15 * 60)
-        })
+                if context.needsDelivery { try await context.synchronize(includeMemories: false) }
+                if self.interestReading.hasPendingMutations {
+                    do {
+                        try await self.interestReading.synchronizePendingMutations()
+                    } catch {
+                        if case AgentClientError.http(401, _, _, _) = error { self.store?.recordConnectionFailure(error) }
+                        throw error
+                    }
+                }
+                let sourceRevision = context.sourceChangeRevision
+                do {
+                    try context.requestIllustrationRefresh()
+                    try await self.lifeIllustrations.synchronize()
+                    try context.didRefreshIllustrations(enabled: self.lifeIllustrations.settings.enabled, sourceRevision: sourceRevision)
+                } catch {
+                    if case AgentClientError.http(401, _, _, _) = error { self.store?.recordConnectionFailure(error) }
+                    throw error
+                }
+                await self.piggybackSituationalContextAfterDelivery()
+            }, prepare: { [weak self] in
+                guard let self else { return }
+                if self.connection?.network == "tailscale" {
+                    self.tailnet.prepareForForeground(peer: self.connection?.baseURL.host)
+                } else { self.network?.resume() }
+            }, suspend: { [weak self] in self?.suspendTransportIfIdle() },
+            cancel: { [weak self] in
+                guard let self else { return }
+                self.onAudioRelayCancel?()
+                self.context?.cancelSynchronization()
+                self.lifeIllustrations.cancelSynchronization()
+                if !self.active {
+                    self.store?.cancelBackgroundOutboxDelivery()
+                }
+            },
+            schedule: { [weak self] pending in
+                guard let self else { return }
+                let urgent = self.store?.hasPendingOutboxDelivery == true
+                    || self.hasPendingAudioUpload?() == true
+                    || self.context?.needsDelivery == true
+                    || self.lifeIllustrations.error != nil
+                    || self.context?.hasUnfinishedIllustrationDownload == true
+                    || self.lifeIllustrations.settings.pendingCount > 0
+                    || self.interestReading.hasPendingMutations
+                PhoneContextDeliveryScheduler.schedule(pending: pending, minimumDelay: urgent ? 5 * 60 : 15 * 60)
+            })
+    }
     @ObservationIgnored private lazy var replyContinuation = PhoneReplyContinuation(
         pending: { [weak self] in
-            self?.store.map { $0.hasActiveTask || $0.waitingForReply } ?? false
+            self?.store.map { $0.hasActiveTask || $0.waitingForReply || $0.hasPendingOutboxDelivery } ?? false
         },
         suspend: { [weak self] in
             self?.suspendTransportIfIdle()
@@ -459,20 +488,22 @@ final class PhoneRemoteAgent {
             // A single data request or passive liveness check can run against the live session before waking the tunnel.
             if trigger != .requestFailure && trigger != .liveness {
                 let shouldBreakDERP = trigger == .longForeground || trigger == .manual
-                if shouldBreakDERP {
-                    requiresForceStreamResync = true
-                }
-                await tailnet.ensureForegroundReady(
+                let armedFreshBreakDERP = await tailnet.ensureForegroundReady(
                     peer: connection.baseURL.host,
                     breakDERP: trigger == .longForeground || trigger == .manual,
                     forceWake: trigger == .manual
                 )
+                if shouldBreakDERP && armedFreshBreakDERP {
+                    store.markCurrentSubscriptionStale()
+                    store.noteTransportRecovery()
+                }
             }
             try Task.checkCancellation()
         } else if connection.network == "relay" {
             if (trigger == .longForeground && needsRelayForegroundReset) || trigger == .manual {
                 needsRelayForegroundReset = false
-                requiresForceStreamResync = true
+                store.markCurrentSubscriptionStale()
+                store.noteTransportRecovery()
                 await relayTransport?.resetConnection()
                 try Task.checkCancellation()
             }
@@ -501,7 +532,8 @@ final class PhoneRemoteAgent {
             } else if connection.network == "relay", !Task.isCancelled,
                       AgentTransportFailure.isSocketOrLinkFailure(effectiveError) {
                 needsRelayForegroundReset = false
-                requiresForceStreamResync = true
+                store.markCurrentSubscriptionStale()
+                store.noteTransportRecovery()
                 await relayTransport?.resetConnection()
             }
             if !Task.isCancelled,
@@ -527,7 +559,7 @@ final class PhoneRemoteAgent {
         guard let meta else { return }
         connectionManager.recordHostStall(meta.lastStall)
         if connectionManager.recordRuntimeEpoch(meta.runtimeEpoch) {
-            requiresForceStreamResync = true
+            store?.markCurrentSubscriptionStale()
             tailnet.diagnostics.recordLink("recovery", "runtime-epoch-changed", details: connectionManager.traceIDs)
         }
         let reported = meta.directEndpoints ?? []
@@ -603,7 +635,8 @@ final class PhoneRemoteAgent {
         routeCatalog?.resetSilentBackoff()
         let routeChanged = tailnet.handleNetworkPathUpdate(path)
         if routeChanged {
-            requiresForceStreamResync = true
+            store?.markCurrentSubscriptionStale()
+            store?.noteTransportRecovery()
             needsRelayForegroundReset = false
             if let relay = relayTransport {
                 await relay.handleNetworkPathChange(shouldReset: true)
@@ -612,7 +645,8 @@ final class PhoneRemoteAgent {
     }
 
     private func handleSilentSocketDetected() async {
-        requiresForceStreamResync = true
+        store?.markCurrentSubscriptionStale()
+        store?.noteTransportRecovery()
         tailnet.diagnostics.recordLink("recovery", "silent-socket-detected", details: connectionManager.traceIDs)
         if connection?.network == "tailscale" {
             await tailnet.rotatePoolsForSilentSocket(peer: connection?.baseURL.host)
@@ -959,7 +993,14 @@ final class PhoneRemoteAgent {
         case .illustrations:
             lifeIllustrations.requestRefresh(minimumInterval: 0)
         case .memories:
+            learnedPreferencesRefreshToken &+= 1
             Task { [weak self] in await self?.context?.refreshMemories(minimumInterval: 0) }
+        case .chatFeedback:
+            // Per-message reaction/choice sync is handled inside RemoteTaskStore via incremental
+            // /conversation/feedback without amplifying /memories/learned-preferences over DERP (§5).
+            break
+        case .scheduledTasks:
+            break
         case .summaries:
             context?.recordingSummaries?.requestRefresh()
         case .today:
@@ -1036,6 +1077,13 @@ final class PhoneRemoteAgent {
         Task { [weak self] in
             _ = try? await self?.refreshVoiceprintProfiles(compact: true, timeout: 15)
         }
+        // Pre-warm user-defined scheduled tasks once the link is settled so opening the
+        // Tasks sheet renders immediately without waiting on a cold fetch.
+        if let taskStore = store, !taskStore.scheduledTasksLoaded, taskStore.canContactServer {
+            Task { @MainActor [weak taskStore] in
+                _ = try? await taskStore?.refreshScheduledTasks()
+            }
+        }
     }
 
     @discardableResult
@@ -1102,11 +1150,9 @@ final class PhoneRemoteAgent {
 
     private func refreshChatContent() {
         contentRefresh?.cancel()
-        let forceResync = requiresForceStreamResync
-        requiresForceStreamResync = false
         contentRefresh = Task { [weak store] in
             guard let store, !Task.isCancelled else { return }
-            await store.retryConnection(ifNeeded: !forceResync)
+            await store.retryConnection(ifNeeded: true)
         }
     }
 
@@ -1201,9 +1247,11 @@ final class PhoneRemoteAgent {
         switch connection.network {
         case "tailscale":
             if tailnet.node != nil {
-                requiresForceStreamResync = true
+                store?.markCurrentSubscriptionStale()
             }
-            tailnet.prepareForNotificationWake(peer: connection.baseURL.host)
+            if tailnet.prepareForNotificationWake(peer: connection.baseURL.host) {
+                store?.noteTransportRecovery()
+            }
         case "relay":
             if !needsRelayForegroundReset {
                 relayTransport?.prewarm()
@@ -1218,20 +1266,26 @@ final class PhoneRemoteAgent {
     func resetStaleRelayForNotificationOpenIfNeeded() async {
         guard needsStaleRelayResetForNotificationOpen, let relay = relayTransport else { return }
         needsRelayForegroundReset = false
-        requiresForceStreamResync = true
+        store?.markCurrentSubscriptionStale()
+        store?.noteTransportRecovery()
         await relay.resetConnection()
         relay.prewarm()
     }
 
-    /// Detects a silently dead foreground `.ready` socket when a tapped notification's snapshot
-    /// gets zero response within 2.5s, triggering `PhoneMacConnectionManager`'s fresh-probe check.
+    /// Detects a silently dead foreground `.ready` socket (or a warm non-`breakDERP` `.foreground`
+    /// probe that raced ahead of `didReceive`) when a tapped notification's snapshot gets zero
+    /// response within 2.5s, triggering `PhoneMacConnectionManager`'s fresh-probe check.
     func armNotificationSilentSocketWatchdog() {
         notificationSilentSocketWatchdog?.cancel()
         notificationSilentSocketWatchdog = Task { @MainActor [weak self] in
             do { try await Task.sleep(for: .milliseconds(2_500)) } catch { return }
             guard let self, !Task.isCancelled else { return }
             self.notificationSilentSocketWatchdog = nil
-            guard self.active, self.connectionManager.state == .ready,
+            let canDetectSilentSocket = self.connectionManager.state == .ready
+                || (self.connectionManager.state == .checking
+                    && self.connectionManager.lastTrigger == .foreground
+                    && (self.connection?.network != "tailscale" || self.tailnet.state == "Running"))
+            guard self.active, canDetectSilentSocket,
                   self.store?.hasActiveNotificationCatchUp == true else { return }
             self.connectionManager.reportUnansweredRequest()
         }
@@ -1306,11 +1360,17 @@ final class PhoneRemoteAgent {
         ancillaryStarted = false
         if store?.isObserving == true {
             // `PhoneReplyContinuation` or `contextDelivery` kept the previous observation alive
-            // across backgrounding; force SSE resync once foreground reachability is confirmed.
-            requiresForceStreamResync = true
+            // across backgrounding; mark that pre-sleep stream stale so it resyncs once foreground
+            // reachability is confirmed (unless it already reconnected and received a fresh `ready`).
+            store?.markCurrentSubscriptionStale()
         }
         replyContinuation.foreground()
-        connectionManager.foreground()
+        let wasLongSuspension = connectionManager.foreground()
+        if wasLongSuspension, let connection, connection.network == "tailscale" {
+            if tailnet.prepareForLongForegroundWake(peer: connection.baseURL.host) {
+                store?.noteTransportRecovery()
+            }
+        }
         if let store, store.canContactServer {
             if let connection {
                 prewarmActiveRoute(for: connection, includeTailscale: false)
@@ -1353,7 +1413,8 @@ final class PhoneRemoteAgent {
         if wasOffline {
             // Avoid launching an immediate background delivery pass when the device is already offline;
             // schedule a deferred OS background task that wakes once connectivity returns.
-            let pending = hasPendingAudioUpload?() == true
+            let pending = store?.hasPendingOutboxDelivery == true
+                || hasPendingAudioUpload?() == true
                 || context?.needsDelivery == true
                 || context?.needsIllustrationRefresh == true
                 || interestReading.hasPendingMutations
@@ -1373,22 +1434,31 @@ final class PhoneRemoteAgent {
     func refreshInboxInBackground() async throws -> Bool {
         guard !active else { return false }
         guard let store, store.canContactServer else { throw URLError(.resourceUnavailable) }
+        guard !store.isObserving else { return false }
         backgroundInboxReads += 1
         defer {
             backgroundInboxReads -= 1
             suspendTransportIfIdle()
         }
         if connection?.network == "tailscale" {
-            await tailnet.ensureForegroundReady(peer: connection?.baseURL.host, breakDERP: true)
+            if await tailnet.ensureForegroundReady(peer: connection?.baseURL.host, breakDERP: true) {
+                store.noteTransportRecovery()
+            }
         } else if connection?.network == "relay" {
             if needsRelayForegroundReset {
                 needsRelayForegroundReset = false
+                store.noteTransportRecovery()
                 await relayTransport?.resetConnection()
             }
         } else {
             network?.resume()
         }
-        return try await store.refreshInboxInBackground()
+        let refreshed = try await store.refreshInboxInBackground()
+        if store.hasPendingOutboxDelivery {
+            let delivered = (try? await store.deliverPendingInBackground()) ?? false
+            return refreshed || delivered
+        }
+        return refreshed
     }
 
     private func suspendTransportIfIdle() {

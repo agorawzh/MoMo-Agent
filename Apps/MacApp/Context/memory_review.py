@@ -7,12 +7,12 @@ import sqlite3
 import time
 import uuid
 
+from chat_feedback_sources import LEARNINGS_HOT_MAX_CHARS, PROACTIVE_PREFERENCES_HOT_MAX_CHARS
 from context_store import Conflict, canonical, digest
 from personal_context import INSTRUCTION as PERSONAL_CONTEXT
 
 CHAT_IDLE_SECONDS = 10 * 60
 DREAM_INTERVAL = 24 * 60 * 60
-AUTO_DREAM_RUNS_PER_DAY = 12
 AUTOMATIC_INTERVAL = DREAM_INTERVAL
 CURATION_POLICY_VERSION = "v13-people-dossier-and-cooccurrence"
 MAX_BYTES = 32_000
@@ -707,10 +707,11 @@ def next_review(store, data, now):
     return daily_review.enqueue(store, data, now)[0]
 
 
-DREAM_INSTRUCTION = """
+DREAM_INSTRUCTION = f"""
 在隔离记忆整理线程中，围绕 `review_window` 自主核查一手来源（`list_recordings(since, until)`、`read_recording`、`list_connector_activity(since, until, sender)`、`list_people_roster`、`session_search(since, until)`、`phone_context` 与 `search_memory` + `read_memory_evidence`），多段长录音或多位重要人物需深挖时主动调用 `subagent` 派生只读子线程并行查证，收回精炼事实后由你统一落盘：
 - **人物盘点必做项**：结合 `people` 上下文中的 `direct_dms`（真 1v1 私聊）、`recent_speakers`、`focused_group_collaborators`、`co_occurring_peers` 与 `alias_clues`，完成三件事：① 为新晋高频核心人物补建 `people/<姓名>.md`；② 用 `mode='replace'` 瘦身重写近期活跃但臃肿或停滞的人物页，补齐 `[[people/...]]` 与 `[[projects/...]]` 双链；③ 对有独立硬证据的跨模态重复档案执行合并清理。
-- **生活与主线维护**：同步更新 `USER.md`（家庭与同住成员、宠物与节律）、`MEMORY.md`、`journal/YYYY-MM/YYYY-MM-DD.md`、`projects/`、`LEARNINGS.md`（显式纠偏与高频流程，命中 ≥2 次自动晋升）与 `PROACTIVE_PREFERENCES.md`（结合 `proactive_feedback`）。
+- **生活与主线维护**：同步更新 `USER.md`（家庭与同住成员、宠物与节律）、`MEMORY.md`、`journal/YYYY-MM/YYYY-MM-DD.md`、`projects/`、`LEARNINGS.md`（显式纠偏与高频流程，命中 ≥2 次自动晋升）与 `PROACTIVE_PREFERENCES.md`（结合 `proactive_feedback` 与 `chat_feedback`）。
+- **对话反馈只读语境与托管区块保护（`chat_feedback`）**：`final_synthesis_context.chat_feedback` 仅供只读语境参考（反馈游标、提案审批、规则侧表与托管区块由独立反馈整理器统一维护）。使用 `write_memory_notebook(mode='replace')` 整理 `LEARNINGS.md` / `PROACTIVE_PREFERENCES.md` 时，**必须完整保留既有 `<!-- momo-fb:start -->` 至 `<!-- momo-fb:end -->`（以及 `<!-- momo-fb-archive:start -->` 至 `<!-- momo-fb-archive:end -->` 和 `<!-- momo-fb:... -->` 标记行）托管区块，严禁删除、改写或移除其中的规则与标记**；同时绝不复活 `revoked_rules` 中已被用户删除/忽略的规则，`LEARNINGS.md` 活跃段控在 {LEARNINGS_HOT_MAX_CHARS} 字内、`PROACTIVE_PREFERENCES.md` 控在 {PROACTIVE_PREFERENCES_HOT_MAX_CHARS} 字内。
 - **晨报昼夜分工**：`00:00–07:59` 睡前整理不提前写死次日 `BRIEFING.md`；白天（`08:00` 及之后）结合健康节律、近期原音、日志、日程与待回应外部实质来信等全源动态更新当日 `BRIEFING.md`，仅写 `## 状态与节律` 与 `## 昨日原音与推进脉络`（2–5 条，不再重复生成 `## 今日焦点与必办` 或 `## 卡片：`）。若全部内容已最新整洁且无需修改，返回 `no_change`。"""
 
 
@@ -830,7 +831,13 @@ STALLED_REVIEW = "review_read_loop"
 
 def handle_failed_run(store, table, job, snapshot):
     error = snapshot.get("error") or "Native review failed"
-    if error in (STALLED_REVIEW, InvalidReviewReceipt.code) or not retry_completed(store, table, job, error):
+    non_retryable = bool(snapshot.get("non_retryable")) or error in (
+        STALLED_REVIEW,
+        InvalidReviewReceipt.code,
+        "content_rejected",
+        "unprocessable_entity",
+    )
+    if non_retryable or not retry_completed(store, table, job, error):
         raise Conflict(str(error))
 
 

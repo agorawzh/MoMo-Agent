@@ -3,7 +3,7 @@ import json
 import time
 import uuid
 from context_store import canonical, digest
-from mac_audio_pipeline import aggregate_acoustic_tags, parse_acoustic_tags_json, query_acoustic_chunks
+from audio_pipeline import aggregate_acoustic_tags, parse_acoustic_tags_json, query_acoustic_chunks
 from memory_review import AUTOMATIC_INTERVAL, POLICY, RECEIPT
 from transcript_speakers import classify_transcript_span
 

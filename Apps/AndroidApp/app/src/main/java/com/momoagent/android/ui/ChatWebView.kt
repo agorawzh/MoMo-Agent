@@ -76,10 +76,11 @@ private class ChatWebController {
     var onEvent: ((String, JSONObject) -> Unit)? = null
     private var ready = false
     private var pending: String? = null
+    private var lastSent: String? = null
 
     fun render(payload: String) {
         pending = payload
-        if (ready) flush()
+        if (ready && payload != lastSent) flush()
     }
 
     fun receive(raw: String) {
@@ -88,6 +89,7 @@ private class ChatWebController {
         if (type == "ready") {
             Handler(Looper.getMainLooper()).post {
                 ready = true
+                lastSent = null
                 flush()
             }
             return
@@ -99,7 +101,12 @@ private class ChatWebController {
 
     private fun flush() {
         val payload = pending ?: return
-        web?.evaluateJavascript("window.MoMoChat && window.MoMoChat.render($payload)", null)
+        if (payload == lastSent) return
+        lastSent = payload
+        val quoted = JSONObject.quote(payload)
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+        web?.evaluateJavascript("window.MoMoChat && window.MoMoChat.render(JSON.parse($quoted))", null)
     }
 
     fun destroy() {
@@ -108,5 +115,6 @@ private class ChatWebController {
         web?.destroy()
         web = null
         ready = false
+        lastSent = null
     }
 }

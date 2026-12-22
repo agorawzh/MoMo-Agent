@@ -15,6 +15,7 @@ PROTOCOL = 'momo-rpc-v1'
 MAX_FRAME = 32_768
 CHUNK_BYTES = 12_000
 MAX_RESPONSE = 8 * 1024 * 1024
+MAX_ATTACHMENT_RESPONSE = 50 * 1024 * 1024
 
 
 def rtc_backend():
@@ -63,6 +64,18 @@ def permitted_route(method, path):
         if method in ('GET', 'POST') and (method == 'POST' or parts.path == '/momo/v1/proactive'):
             return parts.path, False, False
         return None
+    if not context and parts.path == '/momo/v1/model/quota':
+        query = parse_qs(parts.query, keep_blank_values=True)
+        if method == 'GET' and (
+            not query
+            or (set(query) == {'refresh'} and len(query['refresh']) == 1 and query['refresh'][0] in ('0', '1', 'true', 'false'))
+        ):
+            return path, False, False
+        return None
+    if not context and parts.path == '/momo/v1/diagnostics/upload' and not parts.query:
+        if method == 'POST':
+            return parts.path, False, False
+        return None
     if not context and parts.path in ('/momo/v1/briefing/editions', '/momo/v1/briefing/edition'):
         query = parse_qs(parts.query, keep_blank_values=True)
         if method == 'GET' and parts.path == '/momo/v1/briefing/editions':
@@ -76,6 +89,13 @@ def permitted_route(method, path):
         if method == 'POST':
             return parts.path, False, False
         return None
+    if not context and parts.path.startswith('/momo/v1/scheduled-tasks') and not parts.query:
+        suffix = parts.path.removeprefix('/momo/v1/scheduled-tasks')
+        if suffix == '' and method == 'GET':
+            return parts.path, False, False
+        if method == 'POST' and re.fullmatch(r'/[A-Za-z0-9_-]{4,64}/(?:toggle|delete|run)', suffix):
+            return parts.path, False, False
+        return None
     if not context and parts.path.startswith('/momo/v1/briefing/reading'):
         suffix = parts.path.removeprefix('/momo/v1/briefing/reading')
         query = parse_qs(parts.query, keep_blank_values=True)
@@ -87,12 +107,32 @@ def permitted_route(method, path):
         if method == 'GET' and re.fullmatch(r'/image/[a-f0-9]{16,64}\.jpg', suffix) and not parts.query:
             return parts.path, False, False
         return None
+    if not context and parts.path.startswith('/momo/v1/memories/learned-preferences') and not parts.query:
+        if method == 'GET' and parts.path == '/momo/v1/memories/learned-preferences':
+            return parts.path, False, False
+        if method == 'POST' and parts.path in (
+            '/momo/v1/memories/learned-preferences/decide',
+            '/momo/v1/memories/learned-preferences/edit',
+            '/momo/v1/memories/learned-preferences/revoke',
+        ):
+            return parts.path, False, False
+        return None
     if not context and target.startswith('/momo/v1/conversation'):
         suffix = target[len('/momo/v1/conversation'):]
+        if method == 'GET' and re.fullmatch(r'/attachments/[a-f0-9]{64}', suffix) and not parts.query: return path, False, False
+        if method == 'POST' and suffix == '/attachments' and not parts.query: return path, False, False
         if method == 'POST' and re.fullmatch(r'/work/[A-Za-z0-9_%:-]+/(cancel|report-retry)', suffix) and '..' not in suffix and not parts.query: return path, False, False
         if method == 'GET' and re.fullmatch(r'/work/[A-Za-z0-9_%:-]+', suffix) and '..' not in suffix and not parts.query: return path, False, False
         query = parse_qs(parts.query, keep_blank_values=True)
         if method == 'GET' and suffix in ('','/push','/mode') and not parts.query: return path, False, False
+        if (
+            method == 'GET'
+            and suffix == '/feedback'
+            and set(query) <= {'after_ts', 'limit'}
+            and ('after_ts' not in query or (len(query['after_ts']) == 1 and re.fullmatch(r'\d+(?:\.\d+)?', query['after_ts'][0])))
+            and ('limit' not in query or (len(query['limit']) == 1 and query['limit'][0].isascii() and query['limit'][0].isdigit() and 1 <= int(query['limit'][0]) <= 1000))
+        ):
+            return path, False, False
         if method == 'GET' and suffix == '/snapshot' and (not parts.query or (set(query) == {'runs_before'} and len(query['runs_before']) == 1 and query['runs_before'][0].isascii() and query['runs_before'][0].isdigit())): return path, False, False
         if method == 'GET' and suffix == '/works' and set(query) <= {'limit'} and all(len(v) == 1 and v[0].isdigit() for v in query.values()): return path, False, False
         if (
@@ -109,7 +149,7 @@ def permitted_route(method, path):
         if method == 'GET' and suffix in ('/messages', '/events'):
             if set(query) <= {'after', 'before', 'limit'} and not {'after','before'} <= set(query) and all(len(v) == 1 and v[0].isdigit() for v in query.values()):
                 return path, False, False
-        if method == 'POST' and suffix in ('/messages', '/read', '/adopt', '/mode', '/push', '/push/revoke', '/push/visible') and not parts.query: return path, False, False
+        if method == 'POST' and suffix in ('/messages', '/read', '/adopt', '/mode', '/push', '/push/revoke', '/push/visible', '/feedback', '/choices/respond') and not parts.query: return path, False, False
         return None
     if context and target.startswith('/v1/audio/'):
         suffix = target.removeprefix('/v1/audio/')
@@ -142,9 +182,9 @@ def permitted_route(method, path):
         return None
     if context and target.startswith('/v1/voiceprints/'):
         suffix = target.removeprefix('/v1/voiceprints/')
-        if method == 'GET' and suffix == 'profiles':
+        if method == 'GET' and suffix in ('profiles', 'guests'):
             return target + ('?' + parts.query if parts.query else ''), True, False
-        if method == 'POST' and suffix in ('profiles', 'bind-transcript', 'reject', 'rematch'):
+        if method == 'POST' and suffix in ('profiles', 'bind-transcript', 'reject', 'rematch', 'guests/claim', 'guests/dismiss'):
             return target + ('?' + parts.query if parts.query else ''), True, False
         if method in ('GET', 'PATCH', 'DELETE') and re.fullmatch(r'profiles/[A-Za-z0-9_-]+', suffix):
             return target + ('?' + parts.query if parts.query else ''), True, False
@@ -360,10 +400,15 @@ class Peer:
                                 and headers.get('Accept') == 'text/event-stream')
             async with await self.owner.service.upstream(method, target, body if method in ('POST', 'PATCH', 'PUT', 'DELETE') else None, context, headers, streaming=stream) as response:
                 await self.send(dict(kind='head', id=ident, status=response.status, content_type=response.content_type,retry_after=response.headers.get('Retry-After')))
+                response_limit = (
+                    MAX_ATTACHMENT_RESPONSE
+                    if target.startswith('/momo/v1/conversation/attachments/')
+                    else MAX_RESPONSE
+                )
                 total = 0
                 async for chunk in response.content.iter_chunked(CHUNK_BYTES):
                     total += len(chunk)
-                    if not stream and total > MAX_RESPONSE: raise ValueError('Response exceeds data channel limit; use pagination')
+                    if not stream and total > response_limit: raise ValueError('Response exceeds data channel limit; use pagination')
                     await self.send(dict(kind='chunk', id=ident, body=base64.b64encode(chunk).decode('ascii')))
                 await self.send(dict(kind='end', id=ident))
         except asyncio.CancelledError:

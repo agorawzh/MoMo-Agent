@@ -20,9 +20,9 @@ from context_store import ContextStore
 import daily_review
 import life_context
 import life_illustrations
-import mac_audio_pipeline as pipeline_mod
-from mac_audio_pipeline import (
-    MacAudioPipeline,
+import audio_pipeline as pipeline_mod
+from audio_pipeline import (
+    AudioPipeline,
     aggregate_acoustic_tags,
     format_acoustic_cue,
     init_audio_pipeline_schema,
@@ -86,7 +86,7 @@ class AcousticContextIntegrationTests(unittest.TestCase):
         self.data = Path(self.tmp.name)
         self.ctx_dir = self.data / "context"
         self.store = ContextStore(self.ctx_dir)
-        self.pipeline = MacAudioPipeline(self.store, data_dir=self.data)
+        self.pipeline = AudioPipeline(self.store, data_dir=self.data)
 
     def tearDown(self):
         self.store.close()

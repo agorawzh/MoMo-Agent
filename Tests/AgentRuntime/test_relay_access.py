@@ -390,6 +390,28 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
             else:
                 self.fail('Expected room-over to be closed with 1008 on limit overflow')
 
+            # 4) Attachment upload route uses MAX_ATTACHMENT_REQUEST_BODY_BYTES (spooled) even when > MAX_REQUEST_BODY_BYTES.
+            tunnel.MAX_REQUEST_BODY_BYTES = 100 * 1024
+            tunnel.MAX_ATTACHMENT_REQUEST_BODY_BYTES = 250 * 1024
+            received_event.clear()
+            c2s_att, seq_att = await open_and_handshake('room-att')
+            att_payload = bytes(range(256)) * 600  # 153,600 bytes (> 100 KiB general limit, <= 250 KiB attachment limit)
+            await send_sealed('room-att', c2s_att, seq_att, dict(
+                t='hreq_start', id='up-att', method='POST', path='/momo/v1/conversation/attachments',
+                headers={'Content-Type': 'image/png', 'Idempotency-Key': 'att-op-1'},
+            ))
+            for offset in range(0, len(att_payload), chunk_size):
+                await send_sealed('room-att', c2s_att, seq_att, dict(
+                    t='hreq_chunk', id='up-att', b=base64.b64encode(att_payload[offset:offset + chunk_size]).decode(),
+                ))
+            await send_sealed('room-att', c2s_att, seq_att, dict(t='hreq_end', id='up-att'))
+            await asyncio.wait_for(received_event.wait(), 3.0)
+            att_req = received[-1]
+            self.assertEqual(att_req['path'], '/momo/v1/conversation/attachments')
+            self.assertEqual(att_req['body_size'], len(att_payload))
+            self.assertEqual(att_req['body_spool'].read(), att_payload)
+            att_req['body_spool'].close()
+
             await sock.close()
             await serve_task
 

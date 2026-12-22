@@ -291,6 +291,11 @@ def _build_dream_system_prompt(base_context: str = "") -> str:
     return agy_protocol
 
 
+DEFAULT_DREAM_TOTAL_TIMEOUT: float | None = None
+DEFAULT_DREAM_IDLE_TIMEOUT = 360.0
+DEFAULT_DREAM_REPAIR_IDLE_TIMEOUT = 180.0
+
+
 class AgyDreamRunner:
     """Runs isolated read-only Dream curation via AGY ACP native MCP and commits validated proposals via MoMoMemory."""
 
@@ -422,7 +427,8 @@ class AgyDreamRunner:
                         sid,
                         next_input,
                         policy=policy,
-                        timeout=300.0 if attempt == 0 else 120.0,
+                        timeout=DEFAULT_DREAM_TOTAL_TIMEOUT,
+                        idle_timeout=DEFAULT_DREAM_IDLE_TIMEOUT if attempt == 0 else DEFAULT_DREAM_REPAIR_IDLE_TIMEOUT,
                         stop=effective_stop,
                         on_update=_on_update,
                     )

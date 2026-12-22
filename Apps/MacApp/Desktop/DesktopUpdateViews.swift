@@ -123,14 +123,14 @@ struct DesktopUpdateSettingsSection: View {
 
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("更新方式").font(.system(size: 14))
+                    Text("自动更新").font(.system(size: 14))
                     Text(updater.automaticMode.modeDescription)
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 16)
-                Picker("更新方式", selection: $updater.automaticMode) {
+                Picker("自动更新", selection: $updater.automaticMode) {
                     ForEach(DesktopAutomaticUpdateMode.allCases) { mode in
                         Text(mode.shortLabel).tag(mode)
                     }

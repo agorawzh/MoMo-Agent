@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT / "Apps/MacApp/Runtime"))
 sys.path.insert(0, str(ROOT / "Apps/MacApp/Context"))
 
 from backends.agy.acp_client import (
+    CHAT_ROUTER_MCP_TOOLS,
     DEFAULT_AGY_CLI_DIR_NAME,
     AcpProcessExitedError,
     AcpRpcError,
@@ -34,6 +35,9 @@ cancelled = set()
 perm_counter = 0
 write_lock = threading.Lock()
 pending_perms = {}
+set_model_calls = []
+set_config_calls = []
+transient_model_failures = {}
 
 def emit(obj):
     with write_lock:
@@ -83,6 +87,71 @@ def handle_prompt(rid, params):
         emit({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "quota_exceeded: usage limit reached"}})
         return
 
+    if "STREAM_SLOW:" in text:
+        parts = text.split("STREAM_SLOW:", 1)[1].strip().split()[0].split(":")
+        count = int(parts[0])
+        interval_s = int(parts[1]) / 1000.0
+        for idx in range(count):
+            if sid in cancelled:
+                cancelled.discard(sid)
+                emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "cancelled"}})
+                return
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": f"slow-{idx}",
+                        "name": "search_web",
+                        "status": "in_progress",
+                    },
+                },
+            })
+            time.sleep(interval_s)
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": f"STREAM_DONE={count}"},
+                },
+            },
+        })
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        return
+
+    if "STREAM_THEN_STALL:" in text:
+        parts = text.split("STREAM_THEN_STALL:", 1)[1].strip().split()[0].split(":")
+        count = int(parts[0])
+        interval_s = int(parts[1]) / 1000.0
+        for idx in range(count):
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": f"stall-{idx}",
+                        "name": "search_web",
+                        "status": "in_progress",
+                    },
+                },
+            })
+            time.sleep(interval_s)
+        for _ in range(200):
+            if sid in cancelled:
+                cancelled.discard(sid)
+                emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "cancelled"}})
+                return
+            time.sleep(0.05)
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        return
+
     if "HANG_FOREVER" in text:
         for _ in range(200):
             if sid in cancelled:
@@ -130,7 +199,7 @@ def handle_prompt(rid, params):
         })
         reply = f"PERM_RESULT={'ALLOW' if allowed else 'DENY'}"
     else:
-        reply = f"MODEL={sess.get('model','')}|SYS={sess.get('sys','')}|ECHO={text}"
+        reply = f"MODEL={sess.get('model','')}|SYS={sess.get('sys','')}|SET_MODEL={len(set_model_calls)}|SET_CFG={len(set_config_calls)}|ECHO={text}"
 
     emit({
         "jsonrpc": "2.0",
@@ -187,16 +256,33 @@ for raw in sys.stdin:
         sid = f"sess-{len(sessions) + 1}"
         sys_append = (((params.get("_meta") or {}).get("antigravity") or {}).get("systemPrompt") or {}).get("append", "")
         sessions[sid] = {"cwd": params.get("cwd", ""), "sys": sys_append, "model": "default-model"}
-        emit({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": sid}})
+        res = {"sessionId": sid}
+        if "PREMATCH_MODEL" in sys_append:
+            sessions[sid]["model"] = "gemini-4-neon-high"
+            res["models"] = {"currentModelId": "gemini-4-neon-high"}
+        emit({"jsonrpc": "2.0", "id": rid, "result": res})
     elif method == "session/set_model":
         sid = params["sessionId"]
-        if params.get("modelId") == "force-fallback-high":
+        mid = params.get("modelId")
+        set_model_calls.append(mid)
+        if mid == "force-fallback-high":
             emit({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "method not found"}})
+        elif mid == "flaky-32602-once-high":
+            cnt = transient_model_failures.get(mid, 0) + 1
+            transient_model_failures[mid] = cnt
+            if cnt == 1:
+                emit({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": f"Unknown model ID: {mid}"}})
+            else:
+                sessions[sid]["model"] = mid
+                emit({"jsonrpc": "2.0", "id": rid, "result": {}})
+        elif mid == "always-32602-high":
+            emit({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": f"Unknown model ID: {mid}"}})
         else:
-            sessions[sid]["model"] = params["modelId"]
+            sessions[sid]["model"] = mid
             emit({"jsonrpc": "2.0", "id": rid, "result": {}})
     elif method == "session/set_config_option":
         sid = params["sessionId"]
+        set_config_calls.append((params.get("configId"), params.get("value")))
         if params.get("configId") == "model":
             sessions[sid]["model"] = params["value"]
         elif params.get("configId") == "thought_level":
@@ -496,6 +582,156 @@ class AgyAcpClientTests(unittest.TestCase):
                 client.prompt(sid2, "CRASH_NOW", policy=DenyAllPolicy(), timeout=5.0)
         finally:
             client.close()
+
+    def test_set_model_retries_transient_32602_without_mangling_model_id_and_skips_prematched(self) -> None:
+        client = self._make_client()
+        try:
+            client.start()
+            # 1. Pre-matched currentModelId in session/new skips redundant session/set_model RPC.
+            sid_pre = client.new_session(
+                cwd=self.worktree,
+                system_prompt_append="PREMATCH_MODEL",
+                model="gemini-4-neon-high",
+            )
+            turn_pre = client.prompt(sid_pre, "check", policy=DenyAllPolicy())
+            self.assertIn("MODEL=gemini-4-neon-high", turn_pre.text)
+            self.assertIn("SET_MODEL=0|SET_CFG=0", turn_pre.text)
+
+            # 2. Transient -32602 retries with exact full model ID (never mangling to bare prefix via set_config_option).
+            client.set_model(sid_pre, "flaky-32602-once-high", retries=2, retry_delay=0.02)
+            turn_retry = client.prompt(sid_pre, "after-retry", policy=DenyAllPolicy())
+            self.assertIn("MODEL=flaky-32602-once-high", turn_retry.text)
+            self.assertIn("SET_MODEL=2|SET_CFG=0", turn_retry.text)
+
+            # 3. Persistent -32602 surfaces exact full model ID error without calling set_config_option.
+            with self.assertRaises(AcpRpcError) as ctx:
+                client.set_model(sid_pre, "always-32602-high", retries=1, retry_delay=0.02)
+            self.assertEqual(ctx.exception.code, -32602)
+            self.assertIn("always-32602-high", str(ctx.exception))
+            turn_after_fail = client.prompt(sid_pre, "after-fail", policy=DenyAllPolicy())
+            self.assertIn("SET_CFG=0", turn_after_fail.text)
+        finally:
+            client.close()
+
+    def test_idle_timeout_renews_on_activity_and_aborts_on_silence(self) -> None:
+        client = self._make_client()
+        try:
+            client.start()
+            sid = client.new_session(cwd=self.worktree)
+
+            # 1. With timeout=None and idle_timeout=0.22, continuous updates totaling ~0.40s succeed!
+            turn = client.prompt(
+                sid,
+                "STREAM_SLOW:5:80",
+                policy=DenyAllPolicy(),
+                timeout=None,
+                idle_timeout=0.22,
+            )
+            self.assertEqual(turn.stop_reason, "end_turn")
+            self.assertEqual(turn.text, "STREAM_DONE=5")
+
+            # 2. If server goes silent after initial updates, idle_timeout aborts with reason="idle_timeout".
+            with self.assertRaises(AcpTimeoutError) as idle_ctx:
+                client.prompt(
+                    sid,
+                    "STREAM_THEN_STALL:2:50",
+                    policy=DenyAllPolicy(),
+                    timeout=None,
+                    idle_timeout=0.20,
+                )
+            self.assertEqual(idle_ctx.exception.reason, "idle_timeout")
+            self.assertIn("stalled with no activity", str(idle_ctx.exception))
+
+            # 3. Explicit hard timeout still caps total wall-clock time even while updates keep arriving.
+            sid_cap = client.new_session(cwd=self.worktree)
+            with self.assertRaises(AcpTimeoutError) as cap_ctx:
+                client.prompt(
+                    sid_cap,
+                    "STREAM_SLOW:10:60",
+                    policy=DenyAllPolicy(),
+                    timeout=0.25,
+                    idle_timeout=0.50,
+                )
+            self.assertEqual(cap_ctx.exception.reason, "total_timeout")
+
+            # 4. Stop event cancels promptly when timeout=None.
+            sid_stop = client.new_session(cwd=self.worktree)
+            stop = threading.Event()
+            threading.Timer(0.12, stop.set).start()
+            cancelled_turn = client.prompt(
+                sid_stop,
+                "HANG_FOREVER",
+                policy=DenyAllPolicy(),
+                timeout=None,
+                idle_timeout=30.0,
+                stop=stop,
+            )
+            self.assertEqual(cancelled_turn.stop_reason, "cancelled")
+        finally:
+            client.close()
+
+    def test_mcp_only_policy_chat_router_scope_and_on_denied_callback(self) -> None:
+        denied: list[tuple[str, str]] = []
+        policy = McpOnlyPolicy(
+            allowed_tools=CHAT_ROUTER_MCP_TOOLS,
+            allowed_servers=("momo",),
+            on_denied=lambda tc, reason: denied.append((str(tc.get("name") or ""), reason)),
+        )
+        opts = [
+            {"optionId": "allow", "name": "Allow Once", "kind": "allow_once"},
+            {"optionId": "deny", "name": "Reject Once", "kind": "reject_once"},
+        ]
+
+        # Allowed router MCP tool passes with allow_once.
+        ok = policy.evaluate(
+            {
+                "name": "call_mcp_tool",
+                "kind": "execute",
+                "rawInput": {"ServerName": "momo", "ToolName": "momo_dispatch_worker", "Arguments": {}},
+            },
+            opts,
+        )
+        self.assertTrue(ok.allow)
+        self.assertEqual(ok.option_id, "allow")
+        self.assertEqual(denied, [])
+
+        # Built-in shell tool is denied and invokes on_denied.
+        bad_shell = policy.evaluate(
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": "ls"}},
+            opts,
+        )
+        self.assertFalse(bad_shell.allow)
+        self.assertEqual(bad_shell.option_id, "deny")
+
+        # Non-router MoMo MCP tool is denied and invokes on_denied.
+        bad_mcp = policy.evaluate(
+            {
+                "name": "call_mcp_tool",
+                "kind": "execute",
+                "rawInput": {"ServerName": "momo", "ToolName": "momo_write_notebook", "Arguments": {}},
+            },
+            opts,
+        )
+        self.assertFalse(bad_mcp.allow)
+        self.assertEqual(bad_mcp.option_id, "deny")
+
+        # Wrong MCP server is denied and invokes on_denied.
+        bad_srv = policy.evaluate(
+            {
+                "name": "call_mcp_tool",
+                "kind": "execute",
+                "rawInput": {"ServerName": "other", "ToolName": "momo_dispatch_worker", "Arguments": {}},
+            },
+            opts,
+        )
+        self.assertFalse(bad_srv.allow)
+        self.assertEqual(bad_srv.option_id, "deny")
+
+        self.assertEqual(len(denied), 3)
+        self.assertEqual(denied[0][0], "run_command")
+        self.assertIn("non-MCP", denied[0][1])
+        self.assertIn("momo/momo_write_notebook", denied[1][1])
+        self.assertIn("other/momo_dispatch_worker", denied[2][1])
 
 
 if __name__ == "__main__":

@@ -1588,7 +1588,7 @@ class AgyIllustrationGeneratorIntegrationTests(unittest.TestCase):
         self.assertGreaterEqual(c1.close_calls, 1)  # type: ignore[attr-defined]
         self.assertFalse(c1.alive)  # type: ignore[attr-defined]
         self.assertEqual(c1.close_session_calls, 0)  # type: ignore[attr-defined]
-        self.assertTrue(pool._idle.empty())
+        self.assertEqual(len(pool._idle_slots), 0)
         self.assertEqual(len(pool._all_slots), 0)
 
         # (b) Timeout + ImageRejected -> evicted!
@@ -1600,7 +1600,7 @@ class AgyIllustrationGeneratorIntegrationTests(unittest.TestCase):
         self.assertGreaterEqual(c2.close_calls, 1)  # type: ignore[attr-defined]
         self.assertFalse(c2.alive)  # type: ignore[attr-defined]
         self.assertEqual(c2.close_session_calls, 0)  # type: ignore[attr-defined]
-        self.assertTrue(pool._idle.empty())
+        self.assertEqual(len(pool._idle_slots), 0)
         self.assertEqual(len(pool._all_slots), 0)
 
         # (c) Subsequent healthy calls spawn a fresh client and recycle it normally!
@@ -1612,7 +1612,7 @@ class AgyIllustrationGeneratorIntegrationTests(unittest.TestCase):
         self.assertEqual(len(created_clients), 3)
         c3 = created_clients[2]
         self.assertTrue(c3.alive)  # type: ignore[attr-defined]
-        self.assertEqual(pool._idle.qsize(), 1)
+        self.assertEqual(len(pool._idle_slots), 1)
         self.assertEqual(len(pool._all_slots), 1)
 
     def test_scan_fallback_on_corrupt_slug_and_streamed_agent_message_chunk_on_timeout(self) -> None:

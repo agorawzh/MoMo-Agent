@@ -951,6 +951,11 @@ final class ChatRendererTests: XCTestCase {
         }
         let geomBefore = try await chatWeb.evaluateJavaScript("JSON.stringify({scrollY, innerHeight, scrollHeight: document.documentElement.scrollHeight, headerInset: getComputedStyle(document.documentElement).getPropertyValue('--header-inset'), jumpHidden: document.querySelector('#jump').hidden})")
         print("[ColdStartDiag] before stale-zero: \(String(describing: geomBefore)) nativeOffset=\(chatWeb.scrollView.contentOffset) inset=\(chatWeb.scrollView.adjustedContentInset) bounds=\(chatWeb.bounds)")
+        if #available(iOS 26, *) {
+            let appliedInset = try await chatWeb.evaluateJavaScript("parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--header-inset')) || 0") as? Double ?? 0
+            XCTAssertGreaterThanOrEqual(appliedInset, 98,
+                                        "PhoneHeaderViewport must report the safeAreaBar overlap as --header-inset on iOS 26+, not 0: \(String(describing: geomBefore))")
+        }
         XCTAssertGreaterThan(chatWeb.scrollView.contentOffset.y, 1000,
                              "Cold start must sync native UIScrollView.contentOffset to bottom instead of leaving viewport at y=0")
         // Inject the exact non-user native UIScrollView reset to top (no touchstart/wheel, no JS window.scrollTo) right after openChat.
@@ -1007,6 +1012,64 @@ final class ChatRendererTests: XCTestCase {
         try await prependRenderer.wait("document.querySelectorAll('.turn').length === 220")
         let m151Top = try await prependRenderer.web.evaluateJavaScript("document.querySelector('[data-source-message=m151]').getBoundingClientRect().top") as? Double ?? -9999
         XCTAssertEqual(m151Top, 120, accuracy: 4, "Prepending older messages while reading must preserve viewport anchor instead of jumping up")
+    }
+
+    func testSingleShortMessageWithPhoneHeaderViewportRendersBelowHeader() async throws {
+        guard #available(iOS 26, *) else { return }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+        let session = UUID()
+        let briefing = AgentChatMessage(
+            id: "briefing-1",
+            turnID: "t-briefing-1",
+            role: "assistant",
+            blocks: [.init(id: "b-briefing-1", content: .text("晨间简报 · 今日身体节律与日程已同步，祝你今天顺心。"))],
+            state: .complete
+        )
+        let snapshot = ChatRenderSnapshot(sessionID: session, messages: [briefing], busy: false, readingPosition: nil)
+        let root = TabView(selection: .constant(0)) {
+            Tab("聊天", systemImage: "bubble.left.and.bubble.right", value: 0) {
+                VStack(spacing: 0) {
+                    PhoneHeaderViewport { inset in
+                        ChatRendererView(snapshot: snapshot, isChatVisible: true, isChatSelected: true, headerInset: inset)
+                    }
+                    .phoneScrollHeader { Color.clear.frame(height: 98) }
+                }
+                .safeAreaInset(edge: .bottom) { Color.clear.frame(height: 60) }
+            }
+        }.environment(\.scenePhase, .active)
+
+        let host = UIHostingController(rootView: root)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+        host.view.layoutIfNeeded()
+
+        func findWeb(_ view: UIView) -> WKWebView? {
+            if let web = view as? WKWebView { return web }
+            return view.subviews.lazy.compactMap(findWeb).first
+        }
+        var web: WKWebView?
+        for _ in 0..<80 {
+            if let found = findWeb(host.view),
+               (try? await found.evaluateJavaScript("document.querySelectorAll('.turn').length === 1")) as? Bool == true {
+                web = found
+                break
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let chatWeb = try XCTUnwrap(web)
+        for _ in 0..<40 {
+            let inset = (try? await chatWeb.evaluateJavaScript("parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--header-inset')) || 0")) as? Double ?? 0
+            if inset >= 98 { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let headerInset = try await chatWeb.evaluateJavaScript("parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--header-inset')) || 0") as? Double ?? 0
+        let bubbleTop = try await chatWeb.evaluateJavaScript("document.querySelector('.assistant .prose')?.getBoundingClientRect().top ?? -1") as? Double ?? -1
+        XCTAssertGreaterThanOrEqual(headerInset, 98, "PhoneHeaderViewport must propagate non-zero top header overlap to CSS --header-inset")
+        XCTAssertGreaterThanOrEqual(bubbleTop, headerInset, "First short message must start cleanly below the top safeAreaBar soft-edge blur mask")
     }
 
     func testReadingPositionRestoresOnlyItsSessionAcrossRendererRecreation() async throws {

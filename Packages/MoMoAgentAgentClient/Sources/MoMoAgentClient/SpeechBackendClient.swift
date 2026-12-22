@@ -121,6 +121,8 @@ public struct MacSpeechSettings: Codable, Sendable, Equatable {
     public var audioRetentionDays: Int
     public var audioMaxGb: Double
     public var autoEnrollFromConfirm: Bool
+    public var autoAdaptVoiceprints: Bool
+    public var autoClaimGuests: Bool
 
     public init(
         enabled: Bool = true,
@@ -128,13 +130,15 @@ public struct MacSpeechSettings: Codable, Sendable, Equatable {
         vadThreshold: Double = 0.45,
         speakerLockThreshold: Double = 0.56,
         speakerLockMargin: Double = 0.08,
-        windowMaxSeconds: Int = 180,
+        windowMaxSeconds: Int = 60,
         windowFlushSilenceSeconds: Int = 12,
         languageHint: String = "auto",
         customHotwords: [String] = [],
         audioRetentionDays: Int = 30,
         audioMaxGb: Double = 10.0,
-        autoEnrollFromConfirm: Bool = true
+        autoEnrollFromConfirm: Bool = true,
+        autoAdaptVoiceprints: Bool = true,
+        autoClaimGuests: Bool = true
     ) {
         self.enabled = enabled
         self.paused = paused
@@ -148,6 +152,26 @@ public struct MacSpeechSettings: Codable, Sendable, Equatable {
         self.audioRetentionDays = audioRetentionDays
         self.audioMaxGb = audioMaxGb
         self.autoEnrollFromConfirm = autoEnrollFromConfirm
+        self.autoAdaptVoiceprints = autoAdaptVoiceprints
+        self.autoClaimGuests = autoClaimGuests
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        paused = try c.decodeIfPresent(Bool.self, forKey: .paused) ?? false
+        vadThreshold = try c.decodeIfPresent(Double.self, forKey: .vadThreshold) ?? 0.45
+        speakerLockThreshold = try c.decodeIfPresent(Double.self, forKey: .speakerLockThreshold) ?? 0.56
+        speakerLockMargin = try c.decodeIfPresent(Double.self, forKey: .speakerLockMargin) ?? 0.08
+        windowMaxSeconds = try c.decodeIfPresent(Int.self, forKey: .windowMaxSeconds) ?? 180
+        windowFlushSilenceSeconds = try c.decodeIfPresent(Int.self, forKey: .windowFlushSilenceSeconds) ?? 12
+        languageHint = try c.decodeIfPresent(String.self, forKey: .languageHint) ?? "auto"
+        customHotwords = try c.decodeIfPresent([String].self, forKey: .customHotwords) ?? []
+        audioRetentionDays = try c.decodeIfPresent(Int.self, forKey: .audioRetentionDays) ?? 30
+        audioMaxGb = try c.decodeIfPresent(Double.self, forKey: .audioMaxGb) ?? 10.0
+        autoEnrollFromConfirm = try c.decodeIfPresent(Bool.self, forKey: .autoEnrollFromConfirm) ?? true
+        autoAdaptVoiceprints = try c.decodeIfPresent(Bool.self, forKey: .autoAdaptVoiceprints) ?? true
+        autoClaimGuests = try c.decodeIfPresent(Bool.self, forKey: .autoClaimGuests) ?? true
     }
 }
 
@@ -205,6 +229,7 @@ public struct VoiceprintProfile: Codable, Sendable, Identifiable, Equatable {
     public let id: String
     public let name: String
     public let isOwner: Bool
+    public let autoClaimed: Bool
     public let aliases: [String]
     public let memoryFile: String?
     public let notes: String
@@ -219,6 +244,7 @@ public struct VoiceprintProfile: Codable, Sendable, Identifiable, Equatable {
         id: String,
         name: String,
         isOwner: Bool,
+        autoClaimed: Bool = false,
         aliases: [String] = [],
         memoryFile: String? = nil,
         notes: String = "",
@@ -232,6 +258,7 @@ public struct VoiceprintProfile: Codable, Sendable, Identifiable, Equatable {
         self.id = id
         self.name = name
         self.isOwner = isOwner
+        self.autoClaimed = autoClaimed
         self.aliases = aliases
         self.memoryFile = memoryFile
         self.notes = notes
@@ -242,10 +269,84 @@ public struct VoiceprintProfile: Codable, Sendable, Identifiable, Equatable {
         self.updatedAt = updatedAt
         self.samples = samples
     }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        isOwner = try c.decode(Bool.self, forKey: .isOwner)
+        autoClaimed = try c.decodeIfPresent(Bool.self, forKey: .autoClaimed) ?? false
+        aliases = try c.decodeIfPresent([String].self, forKey: .aliases) ?? []
+        memoryFile = try c.decodeIfPresent(String.self, forKey: .memoryFile)
+        notes = try c.decodeIfPresent(String.self, forKey: .notes) ?? ""
+        sampleCount = try c.decodeIfPresent(Int.self, forKey: .sampleCount) ?? 0
+        totalCleanSeconds = try c.decodeIfPresent(Double.self, forKey: .totalCleanSeconds) ?? 0
+        rejectionCount = try c.decodeIfPresent(Int.self, forKey: .rejectionCount) ?? 0
+        createdAt = try c.decodeIfPresent(Double.self, forKey: .createdAt) ?? 0
+        updatedAt = try c.decodeIfPresent(Double.self, forKey: .updatedAt) ?? 0
+        samples = try c.decodeIfPresent([VoiceprintSample].self, forKey: .samples) ?? []
+    }
+}
+
+public struct VoiceprintGuestClusterRef: Codable, Sendable, Equatable {
+    public let sourceId: String
+    public let clusterKey: String
+    public let spanIds: [String]?
+
+    public init(sourceId: String, clusterKey: String, spanIds: [String]? = nil) {
+        self.sourceId = sourceId
+        self.clusterKey = clusterKey
+        self.spanIds = spanIds
+    }
+}
+
+public struct VoiceprintGuestPreviewClip: Codable, Sendable, Equatable {
+    public let chunkId: String
+    public let startUs: Int64
+    public let endUs: Int64
+    public let durationSec: Double
+}
+
+public struct VoiceprintUnclaimedGuest: Codable, Sendable, Identifiable, Equatable {
+    public let id: String
+    public let recordingCount: Int
+    public let dayCount: Int
+    public let clusterCount: Int
+    public let spanCount: Int
+    public let totalCleanSeconds: Double
+    public let lastSeenAt: Double
+    public let sampleExcerpt: String
+    public let representativeSourceId: String
+    public let representativeClusterKey: String
+    public let previewClip: VoiceprintGuestPreviewClip?
+    public let clusters: [VoiceprintGuestClusterRef]
 }
 
 public struct VoiceprintProfilesResponse: Codable, Sendable {
     public let profiles: [VoiceprintProfile]
+    public let unclaimedGuests: [VoiceprintUnclaimedGuest]?
+}
+
+public struct VoiceprintGuestsResponse: Codable, Sendable {
+    public let guests: [VoiceprintUnclaimedGuest]
+}
+
+public struct VoiceprintGuestClaimResponse: Codable, Sendable {
+    public let success: Bool
+    public let profileId: String?
+    public let targetName: String
+    public let isOwner: Bool
+    public let claimedClusters: Int
+    public let enrolledSamples: Int
+    public let updatedSpanCount: Int
+    public let touchedSources: [String]
+    public let rematch: VoiceprintRematchSummary?
+    public let rematchScheduled: Bool?
+}
+
+public struct VoiceprintGuestDismissResponse: Codable, Sendable {
+    public let success: Bool
+    public let dismissalId: String
 }
 
 public struct VoiceprintRematchSummary: Codable, Sendable, Equatable {
@@ -461,8 +562,16 @@ extension AgentClient {
     }
 
     public func fetchAudioClip(chunkID: UUID, startMicroseconds: Int64, endMicroseconds: Int64) async throws -> Data {
+        try await fetchAudioClip(
+            chunkIDString: chunkID.uuidString.lowercased(),
+            startMicroseconds: startMicroseconds,
+            endMicroseconds: endMicroseconds
+        )
+    }
+
+    public func fetchAudioClip(chunkIDString: String, startMicroseconds: Int64, endMicroseconds: Int64) async throws -> Data {
         try await rawRequest(path: ["v1", "audio", "clip"], query: [
-            URLQueryItem(name: "chunk_id", value: chunkID.uuidString.lowercased()),
+            URLQueryItem(name: "chunk_id", value: chunkIDString),
             URLQueryItem(name: "start_us", value: String(startMicroseconds)),
             URLQueryItem(name: "end_us", value: String(endMicroseconds))
         ], timeout: 30, bypassDataChannel: true)
@@ -544,6 +653,91 @@ extension AgentClient {
         let query = compact ? [URLQueryItem(name: "compact", value: "1")] : []
         let data = try await rawRequest(path: ["v1", "voiceprints", "profiles"], method: "GET", query: query, timeout: timeout)
         return try Self.speechDecoder().decode(VoiceprintProfilesResponse.self, from: data).profiles
+    }
+
+    public func voiceprintRoster(
+        compact: Bool = false,
+        includeGuests: Bool = true,
+        timeout: TimeInterval = 15
+    ) async throws -> VoiceprintProfilesResponse {
+        var query: [URLQueryItem] = []
+        if compact { query.append(URLQueryItem(name: "compact", value: "1")) }
+        if includeGuests { query.append(URLQueryItem(name: "include_guests", value: "1")) }
+        let data = try await rawRequest(path: ["v1", "voiceprints", "profiles"], method: "GET", query: query, timeout: timeout)
+        return try Self.speechDecoder().decode(VoiceprintProfilesResponse.self, from: data)
+    }
+
+    public func unclaimedVoiceprintGuests(
+        limit: Int = 8,
+        minRecordings: Int = 2,
+        timeout: TimeInterval = 15
+    ) async throws -> [VoiceprintUnclaimedGuest] {
+        let query = [
+            URLQueryItem(name: "limit", value: String(limit)),
+            URLQueryItem(name: "min_recordings", value: String(minRecordings))
+        ]
+        let data = try await rawRequest(path: ["v1", "voiceprints", "guests"], method: "GET", query: query, timeout: timeout)
+        return try Self.speechDecoder().decode(VoiceprintGuestsResponse.self, from: data).guests
+    }
+
+    public func claimUnclaimedGuest(
+        clusters: [VoiceprintGuestClusterRef],
+        profileID: String? = nil,
+        targetName: String? = nil,
+        isOwner: Bool = false,
+        enrollVoiceprint: Bool = true,
+        rematchHistory: Bool = true,
+        asyncRematch: Bool = false,
+        timeout: TimeInterval = 30
+    ) async throws -> VoiceprintGuestClaimResponse {
+        struct Payload: Encodable {
+            let clusters: [VoiceprintGuestClusterRef]
+            let profileId: String?
+            let targetName: String?
+            let isOwner: Bool
+            let enrollVoiceprint: Bool
+            let rematchHistory: Bool
+            let asyncRematch: Bool
+        }
+        let body = try Self.speechEncoder().encode(
+            Payload(
+                clusters: clusters,
+                profileId: profileID,
+                targetName: targetName,
+                isOwner: isOwner,
+                enrollVoiceprint: enrollVoiceprint,
+                rematchHistory: rematchHistory,
+                asyncRematch: asyncRematch
+            )
+        )
+        let digest = SHA256.hash(data: body).prefix(12).map { String(format: "%02x", $0) }.joined()
+        let data = try await rawRequest(
+            path: ["v1", "voiceprints", "guests", "claim"],
+            method: "POST",
+            body: body,
+            extraHeaders: ["Idempotency-Key": "claim-guest-\(digest)"],
+            timeout: timeout
+        )
+        return try Self.speechDecoder().decode(VoiceprintGuestClaimResponse.self, from: data)
+    }
+
+    public func dismissUnclaimedGuest(
+        clusters: [VoiceprintGuestClusterRef],
+        timeout: TimeInterval = 20
+    ) async throws -> VoiceprintGuestDismissResponse {
+        struct Payload: Encodable {
+            let clusters: [VoiceprintGuestClusterRef]
+        }
+        let body = try Self.speechEncoder().encode(Payload(clusters: clusters))
+        let digest = SHA256.hash(data: body).prefix(12).map { String(format: "%02x", $0) }.joined()
+        let data = try await rawRequest(
+            path: ["v1", "voiceprints", "guests", "dismiss"],
+            method: "POST",
+            body: body,
+            extraHeaders: ["Idempotency-Key": "dismiss-guest-\(digest)"],
+            timeout: timeout
+        )
+        return try Self.speechDecoder().decode(VoiceprintGuestDismissResponse.self, from: data)
     }
 
     public func voiceprintProfile(id: String, timeout: TimeInterval = 15) async throws -> VoiceprintProfile {

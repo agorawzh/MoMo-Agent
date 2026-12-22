@@ -283,3 +283,45 @@ it('scopes non-candidate turns to empty triggerIds, accumulates consecutive fail
     turn: 3, seq: 11, provider: 'google', triggerIds: ['momo:user-chat-1', 'momo:transcript:s1'],
   })
 })
+
+it('surfaces terminal max-tokens truncation as MAX_TOKENS turnError with triggerIds and tracks consecutive streak', () => {
+  const health = new RetryHealth()
+  health.observe('master', event('request/context', 1, { provider: 'momo-custom', model: 'MiniMax-M3.1-Flash' }))
+  health.observe('master', event('turn/start', 2, { turn: 1 }))
+  health.observe('master', event('user/message', 3, {
+    id: 'dsh-superagent:cand-1', role: 'user', source: { kind: 'dsh-superagent', form: 'relay' },
+    content: [{ type: 'text', text: JSON.stringify({ kind: 'candidate', trigger_id: 'momo:user-1' }) }],
+  }))
+  health.observe('master', success(4, 1, 0, 'momo-custom'))
+  health.observe('master', event('turn/end', 5, { turn: 1, reason: { kind: 'max-tokens' } }))
+
+  expect(health.turnError('master')).toMatchObject({
+    sessionId: 'master',
+    turn: 1,
+    seq: 5,
+    code: 'MAX_TOKENS',
+    provider: 'momo-custom',
+    triggerIds: ['momo:user-1'],
+  })
+  expect(health.turnSummary('master')).toEqual({ lastTurnEndReason: 'max-tokens', consecutiveMaxTokensTurns: 1 })
+
+  // Second consecutive max-tokens turn increments streak and preserves prior failed triggerIds.
+  health.observe('master', event('turn/start', 6, { turn: 2 }))
+  health.observe('master', event('user/message', 7, {
+    id: 'dsh-superagent:cand-2', role: 'user', source: { kind: 'dsh-superagent', form: 'relay' },
+    content: [{ type: 'text', text: JSON.stringify({ kind: 'candidate', trigger_id: 'momo:user-2' }) }],
+  }))
+  health.observe('master', event('turn/end', 8, { turn: 2, reason: { kind: 'max-tokens' } }))
+  expect(health.turnError('master')).toMatchObject({
+    turn: 2,
+    code: 'MAX_TOKENS',
+    triggerIds: ['momo:user-1', 'momo:user-2'],
+  })
+  expect(health.turnSummary('master')).toEqual({ lastTurnEndReason: 'max-tokens', consecutiveMaxTokensTurns: 2 })
+
+  // Subsequent completed turn clears both turnError and consecutiveMaxTokensTurns.
+  health.observe('master', event('turn/start', 9, { turn: 3 }))
+  health.observe('master', event('turn/end', 10, { turn: 3, reason: { kind: 'completed' } }))
+  expect(health.turnError('master')).toBeUndefined()
+  expect(health.turnSummary('master')).toEqual({ lastTurnEndReason: 'completed', consecutiveMaxTokensTurns: 0 })
+})

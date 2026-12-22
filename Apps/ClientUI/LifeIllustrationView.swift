@@ -553,22 +553,22 @@ struct LifeIllustrationSettingsControls: View {
         }))
         .disabled(!store.settings.supported || saving)
         .accessibilityIdentifier("lifeIllustration.settings.enabled")
-        Text("对话结束约 10 分钟、转录完成后自动生成。已保存的插画会保留。")
+        Text("对话转录完成约 10 分钟后自动绘制当日插画，关闭后已保存的插画仍会保留。")
             .font(.footnote).foregroundStyle(.secondary)
         Text(store.settingsDetailStatus).font(.footnote).foregroundStyle(.secondary)
             .accessibilityIdentifier("lifeIllustration.settings.subscription")
             .task { await store.refresh() }
         if store.settings.pendingCount > 0 {
-            Text("后台排队待生成：\(store.settings.pendingCount) 张")
+            Text("正在后台绘制 \(store.settings.pendingCount) 张插画")
                 .font(.footnote).foregroundStyle(.secondary)
                 .accessibilityIdentifier("lifeIllustration.settings.pendingCount")
         }
         if store.settings.retryableCount > 0 {
             HStack {
-                Text("未完成的历史时段：\(store.settings.retryableCount) 张")
+                Text("有 \(store.settings.retryableCount) 个历史时段尚未生成插画")
                     .font(.footnote).foregroundStyle(.secondary)
                 Spacer()
-                Button("重新入队生成") { retry() }
+                Button("补绘") { retry() }
                     .font(.footnote)
                     .disabled(!store.settings.supported || !store.settings.enabled || saving)
                     .accessibilityIdentifier("lifeIllustration.settings.retry")

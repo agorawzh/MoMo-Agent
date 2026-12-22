@@ -160,13 +160,14 @@ def contextual_memory_recall(
     seen_ids: set[str] = set()
     candidates: list[dict] = []
 
-    # Reserve up to half the slots for distilled notes (excluding USER.md/MEMORY.md which are already in core memory),
+    # Reserve up to half the slots for distilled notes (excluding hot-injected core files),
     # then fill remaining slots with fused cross-source hits (notes, past recordings, user chats).
+    hot_injected = {"USER.md", "MEMORY.md", "PROACTIVE_PREFERENCES.md", "LEARNINGS.md"}
     note_Quota = max(2, limit // 2)
     ordered_raw: list[dict] = []
     for m in note_res.get("matches") or []:
         m_path = str(m.get("path") or "")
-        if m_path not in ("USER.md", "MEMORY.md", "BRIEFING.md") and not m_path.startswith("archive/"):
+        if m_path not in hot_injected and m_path != "BRIEFING.md" and not m_path.startswith("archive/"):
             ordered_raw.append(m)
             if len(ordered_raw) >= note_Quota:
                 break
@@ -185,7 +186,7 @@ def contextual_memory_recall(
             continue
         kind = match.get("kind")
         match_path = str(match.get("path") or "")
-        if kind == "note" and (match_path in ("USER.md", "MEMORY.md") or match_path.startswith("archive/")):
+        if kind == "note" and (match_path in hot_injected or match_path.startswith("archive/")):
             continue
         if kind == "recording":
             sid = str(match.get("source_id") or "")

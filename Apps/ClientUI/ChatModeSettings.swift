@@ -11,12 +11,12 @@ struct ChatModeSettings: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if let mode {
-                Picker("对话模式", selection: Binding(get: { mode }, set: { choice in
+                Picker("对话方式", selection: Binding(get: { mode }, set: { choice in
                     guard choice != mode else { return }
                     Task { await update(choice) }
                 })) {
-                    Text("聊天模式").tag(ChatMode.standard)
-                    Text("创作模式").tag(ChatMode.creator)
+                    Text("日常对话").tag(ChatMode.standard)
+                    Text("扩展创作").tag(ChatMode.creator)
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
@@ -26,9 +26,11 @@ struct ChatModeSettings: View {
                 .disabled(busy)
                 .accessibilityIdentifier("settings.chatMode")
             } else if failure == nil || busy {
-                ProgressView("对话模式").controlSize(.small)
+                ProgressView("对话方式").controlSize(.small)
             }
-            Text("在创作模式下，可以让 MoMo 添加个人扩展。扩展保存在 Mac 上。")
+            Text(mode == .creator
+                 ? "允许 MoMo 为你编写并保存专属小工具与自动化扩展（保存在本机 Mac）。"
+                 : "专注日常问答、检索记忆与执行任务，也可随时在聊天顶部切换。")
                 .font(.footnote).foregroundStyle(.secondary)
             if let failure {
                 HStack {

@@ -20,44 +20,37 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 
-CORE_TEST_FILES: tuple[str, ...] = (
-    "Tests/AgentRuntime/test_architecture_invariants.py",
-    "Tests/AgentRuntime/test_attach_testflight_build.py",
-    "Tests/AgentRuntime/test_momo_doctor.py",
-    "Tests/AgentRuntime/test_context.py",
-    "Tests/AgentRuntime/test_memory_review.py",
-    "Tests/AgentRuntime/test_interest_reading.py",
-    "Tests/AgentRuntime/test_transcript_ingestion.py",
-    "Tests/AgentRuntime/test_dream_evidence.py",
-    "Tests/AgentRuntime/test_voice_feedback.py",
-    "Tests/AgentRuntime/test_acoustic_context.py",
-    "Tests/AgentRuntime/test_webrtc.py",
-    "Tests/AgentRuntime/test_relay_access.py",
-    "Tests/AgentRuntime/test_momo_memory.py",
-    "Tests/AgentRuntime/test_morning_briefing.py",
-    "Tests/AgentRuntime/test_weekly_wrapped.py",
-    "Tests/AgentRuntime/test_recording_summary.py",
-    "Tests/AgentRuntime/test_background_quota.py",
-    "Tests/AgentRuntime/test_proactive_feedback.py",
-    "Tests/AgentRuntime/test_conversation_events.py",
-    "Tests/AgentRuntime/test_deliverable_attachments.py",
-    "Tests/AgentRuntime/test_push_notifications.py",
-    "Tests/AgentRuntime/test_superagent_runtime.py",
-    "Tests/AgentRuntime/test_connectors.py",
-    "Tests/AgentRuntime/test_apple_pim_delivery.py",
-    "Tests/AgentRuntime/test_model_setup.py",
-    "Tests/AgentRuntime/test_backends_registry.py",
-    "Tests/AgentRuntime/test_agy_acp_client.py",
-    "Tests/AgentRuntime/test_agy_backend.py",
-    "Tests/AgentRuntime/test_agy_illustrations.py",
-)
+# Auto-discover all Tests/AgentRuntime/test_*.py suites by default so newly added tests
+# never silently rot outside CI and concurrent PRs never collide on an append-only list.
+# Exclude ONLY host-toolchain or live-network suites that cannot run on headless Linux CI.
+NON_CI_TEST_FILES: dict[str, str] = {
+    "Tests/AgentRuntime/test_relay_server_e2e.py": "requires Go toolchain (go build on Deploy/relay)",
+}
+
+REQUIRED_TEST_MODULES: tuple[str, ...] = ("aiohttp", "mcp", "anthropic", "httpx")
 
 
-def _python_has_aiohttp(python_bin: Path) -> bool:
+def discover_core_test_files(root: Path = ROOT) -> tuple[str, ...]:
+    test_dir = root / "Tests/AgentRuntime"
+    if not test_dir.is_dir():
+        return ()
+    discovered: list[str] = []
+    for path in sorted(test_dir.glob("test_*.py")):
+        rel = path.relative_to(root).as_posix()
+        if rel not in NON_CI_TEST_FILES:
+            discovered.append(rel)
+    return tuple(discovered)
+
+
+CORE_TEST_FILES: tuple[str, ...] = discover_core_test_files()
+
+
+def _python_has_modules(python_bin: Path, modules: tuple[str, ...]) -> bool:
     if not python_bin.is_file():
         return False
+    check_expr = "; ".join(f"import {mod}" for mod in modules)
     probe = subprocess.run(
-        [str(python_bin), "-B", "-c", "import aiohttp"],
+        [str(python_bin), "-B", "-c", check_expr],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
@@ -65,7 +58,7 @@ def _python_has_aiohttp(python_bin: Path) -> bool:
 
 
 def _resolve_python() -> str | None:
-    if importlib.util.find_spec("aiohttp") is not None:
+    if all(importlib.util.find_spec(mod) is not None for mod in REQUIRED_TEST_MODULES):
         return sys.executable
 
     candidates: list[Path] = []
@@ -77,7 +70,12 @@ def _resolve_python() -> str | None:
         Path.home() / "Library/Application Support/MoMoAgent/Agent/runtime/venv/bin/python3",
     ])
     for candidate in candidates:
-        if _python_has_aiohttp(candidate):
+        if _python_has_modules(candidate, REQUIRED_TEST_MODULES):
+            return str(candidate)
+    if importlib.util.find_spec("aiohttp") is not None:
+        return sys.executable
+    for candidate in candidates:
+        if _python_has_modules(candidate, ("aiohttp",)):
             return str(candidate)
     return None
 
@@ -101,8 +99,8 @@ def main(argv: list[str] | None = None) -> int:
     python_bin = _resolve_python()
     if python_bin is None:
         print(
-            "ERROR: No Python interpreter with 'aiohttp' found.\n"
-            "Install test dependencies (aiohttp aiortc cryptography pillow openai rich pyyaml)\n"
+            "ERROR: No Python interpreter with runtime test dependencies found.\n"
+            "Install test dependencies (aiohttp aiortc cryptography pillow httpx openai anthropic pyyaml ruamel.yaml mcp==2.3.0)\n"
             "or point MOMO_TEST_PYTHON to a runtime venv.",
             file=sys.stderr,
         )

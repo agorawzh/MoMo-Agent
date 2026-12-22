@@ -1,4 +1,4 @@
-"""Model setup uses Hermes credentials and commits only a verified provider route."""
+"""Model setup uses native Codex/Claude OAuth helpers and commits only a verified provider route."""
 from contextlib import redirect_stdout, redirect_stderr
 import importlib.util
 import io
@@ -73,8 +73,10 @@ class ModelSetupTests(unittest.TestCase):
     def test_codex_does_not_silently_adopt_a_cli_refresh_token(self):
         resolve = Mock()
         with modules(**{
-            'hermes_cli.auth_codex': {'resolve_codex_runtime_credentials': resolve},
-            'hermes_cli.auth': {'get_codex_auth_status': lambda: {'logged_in': False}},
+            'codex_auth': {
+                'get_codex_auth_status': lambda auth_dir=None: {'logged_in': False},
+                'resolve_codex_runtime_credentials': resolve,
+            },
         }):
             with self.assertRaises(setup.ModelSetupError):
                 setup.resolve_credentials('codex', 'model')
@@ -83,8 +85,11 @@ class ModelSetupTests(unittest.TestCase):
     def test_claude_subscription_rejects_api_key_before_a_network_call(self):
         build = Mock()
         with modules(**{
-            'agent.anthropic_adapter': {'build_anthropic_client': build, 'build_anthropic_kwargs': Mock()},
-            'agent.anthropic_credentials': {'_is_oauth_token': lambda token: token.startswith('oauth-')},
+            'anthropic_transport': {
+                'build_anthropic_client': build,
+                'build_anthropic_kwargs': Mock(),
+                'is_oauth_token': lambda token: token.startswith('oauth-'),
+            },
         }):
             with self.assertRaises(setup.ModelSetupError):
                 setup.probe('claude', 'model', {'api_key': 'api-key', 'base_url': 'https://api.anthropic.com'})
@@ -96,7 +101,7 @@ class ModelSetupTests(unittest.TestCase):
         child.wait.return_value = 0
         child.poll.return_value = 0
         authorize = Mock()
-        with modules(**{'agent.anthropic_adapter': {'find_claude_code_cli': lambda command: '/official/claude'}}), \
+        with modules(**{'anthropic_transport': {'find_claude_code_cli': lambda command: '/official/claude'}}), \
                 patch.object(setup.subprocess, 'Popen', return_value=child) as launch, \
                 patch.object(setup, 'account', return_value={'connected': True}):
             self.assertTrue(setup.login('claude', authorize)['connected'])
@@ -112,11 +117,12 @@ class ModelSetupTests(unittest.TestCase):
         poll = Mock(side_effect=lambda *a, **kw: events.append('poll') or {'authorization_code': 'approved'})
         save = Mock(side_effect=lambda *a, **kw: events.append('save'))
         with modules(**{
-            'hermes_cli.auth_constants': {'CODEX_OAUTH_CLIENT_ID': 'public-client'},
-            'hermes_cli.auth_codex': {
-                '_codex_request_device_code': Mock(return_value={'user_code': 'ABCD-1234', 'device_auth_id': 'private-id', 'interval': 5}),
-                '_codex_poll_authorization_code': poll,
-                '_codex_exchange_authorization_code': Mock(return_value=tokens), '_save_codex_tokens': save,
+            'codex_auth': {
+                'CODEX_OAUTH_CLIENT_ID': 'public-client',
+                'request_device_code': Mock(return_value={'user_code': 'ABCD-1234', 'device_auth_id': 'private-id', 'interval': 5}),
+                'poll_authorization_code': poll,
+                'exchange_authorization_code': Mock(return_value=tokens),
+                'save_codex_tokens': save,
             },
         }), patch.object(setup, 'account', return_value={'connected': True}):
             def authorize(**fields):
@@ -134,44 +140,58 @@ class ModelSetupTests(unittest.TestCase):
                     'https://claude.ai/other']:
             self.assertFalse(setup.authorization_url(url, 'claude'))
 
-    def test_browser_fallback_uses_the_same_hermes_pkce_flow(self):
+    def test_browser_fallback_uses_native_pkce_flow(self):
         authorize = Mock()
         def browser(**options):
             self.assertFalse(options['open_browser'])
             options['on_authorize']('https://auth.openai.com/oauth/authorize?state=test')
             return {'tokens': {'access_token': 'private'}, 'last_refresh': 'now'}
         save = Mock()
-        with modules(**{'hermes_cli.auth_codex_browser': {'_codex_browser_login': browser},
-                       'hermes_cli.auth_codex': {'_save_codex_tokens': save}}), \
+        with modules(**{'codex_auth': {'codex_browser_login': browser, 'save_codex_tokens': save}}), \
                 patch.object(setup, 'account', return_value={'connected': True}):
             self.assertTrue(setup.login('codex', authorize, 'browser')['connected'])
         self.assertEqual(authorize.call_args.kwargs['url'], 'https://auth.openai.com/oauth/authorize?state=test')
         save.assert_called_once_with({'access_token': 'private'}, last_refresh='now')
 
-    def test_real_hermes_browser_helper_publishes_link_before_waiting(self):
+    def test_real_native_browser_helper_publishes_link_before_waiting(self):
         from urllib.parse import parse_qs, urlsplit
-        with patch.object(sys, 'path', [str(setup.SOURCE), *sys.path]), \
-                patch.dict(os.environ, {'HERMES_HOME': str(self.data / 'hermes')}):
-            spec = importlib.util.spec_from_file_location('momo_browser_helper_probe', setup.SOURCE / 'hermes_cli/auth_codex_browser.py')
-            browser = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(browser)
-            callback, events = {}, []
-            def authorize(url):
-                query = parse_qs(urlsplit(url).query)
-                self.assertEqual(query['code_challenge_method'], ['S256'])
-                callback.update(code='approved', state=query['state'][0])
-                events.append('link')
-            def wait(*args, **kwargs):
+        import codex_auth
+
+        events = []
+        captured_state = {}
+
+        class _FakeServer:
+            server_address = ('127.0.0.1', 1455)
+            timeout = 0.25
+
+            def __init__(self, _addr, handler_cls):
+                self.handler_cls = handler_cls
+
+            def handle_request(self):
                 events.append('wait')
-                return callback
-            with patch.object(browser, '_make_loopback_callback_handler', return_value=(object, {})), \
-                    patch.object(browser, '_bind_loopback_callback_server', return_value=Mock(server_address=('127.0.0.1', 1455))), \
-                    patch.object(browser, '_serve_loopback_callback', side_effect=wait), \
-                    patch.object(browser, '_codex_browser_exchange_code', return_value={'access_token': 'test-access'}), \
-                    redirect_stdout(io.StringIO()):
-                result = browser._codex_browser_login(open_browser=False, on_authorize=authorize)
-            self.assertEqual(events, ['link', 'wait'])
-            self.assertEqual(result['tokens']['access_token'], 'test-access')
+                # Trigger the callback handler closure via a synthetic GET.
+                handler = self.handler_cls.__new__(self.handler_cls)
+                handler.path = f"/auth/callback?code=approved&state={captured_state['state']}"
+                handler.send_response = Mock()
+                handler.send_header = Mock()
+                handler.end_headers = Mock()
+                handler.wfile = io.BytesIO()
+                handler.do_GET()
+
+            def server_close(self):
+                return None
+
+        def authorize(url):
+            query = parse_qs(urlsplit(url).query)
+            self.assertEqual(query['code_challenge_method'], ['S256'])
+            captured_state['state'] = query['state'][0]
+            events.append('link')
+
+        with patch.object(codex_auth, '_ReusableLoopbackHTTPServer', _FakeServer), \
+                patch.object(codex_auth, '_codex_browser_exchange_code', return_value={'access_token': 'test-access', 'refresh_token': 'test-refresh'}):
+            result = codex_auth.codex_browser_login(open_browser=False, on_authorize=authorize)
+        self.assertEqual(events, ['link', 'wait'])
+        self.assertEqual(result['tokens']['access_token'], 'test-access')
 
     def test_codex_probe_requires_text_and_a_successful_stream_completion(self):
         delta = SimpleNamespace(type='response.output_text.delta', delta='OK')
@@ -187,8 +207,10 @@ class ModelSetupTests(unittest.TestCase):
                 factory = Mock(return_value=client)
                 transport = Mock()
                 with modules(**{'openai': {'OpenAI': factory},
-                        'agent.process_bootstrap': {'build_keepalive_http_client': Mock(return_value=transport)},
-                        'agent.codex_headers': {'apply_required_codex_headers': Mock()}}):
+                        'codex_transport': {
+                            'build_keepalive_http_client': Mock(return_value=transport),
+                            'apply_required_codex_headers': Mock(),
+                        }}):
                     if succeeds:
                         setup.probe('codex', 'model', {'api_key': 'private-token', 'base_url': 'https://chatgpt.com/backend-api/codex'})
                     else:
@@ -199,14 +221,144 @@ class ModelSetupTests(unittest.TestCase):
                 self.assertEqual(factory.call_args.kwargs['max_retries'], 0)
                 self.assertIs(factory.call_args.kwargs['http_client'], transport)
 
-    def test_claude_probe_uses_hermes_oauth_adapter_without_tools(self):
+    def test_codex_probe_retries_once_with_forced_refresh_on_auth_error(self):
+        expired_event = SimpleNamespace(
+            type='response.failed',
+            error=SimpleNamespace(message='Provided authentication token is expired. Please try signing in again.'),
+        )
+        ok_events = [
+            SimpleNamespace(type='response.output_text.delta', delta='OK'),
+            SimpleNamespace(type='response.completed', response=SimpleNamespace(status='completed')),
+        ]
+        seen_keys = []
+
+        def fake_openai(**kwargs):
+            seen_keys.append(kwargs['api_key'])
+            stream = MagicMock()
+            stream.__enter__.return_value = [expired_event] if kwargs['api_key'] == 'stale-plus-token' else ok_events
+            client = MagicMock()
+            client.__enter__.return_value = client
+            client.responses.create.return_value = stream
+            return client
+
+        refresh = Mock(return_value={'api_key': 'fresh-pro-token', 'base_url': 'https://chatgpt.com/backend-api/codex'})
+        creds = {'api_key': 'stale-plus-token', 'base_url': 'https://chatgpt.com/backend-api/codex'}
+        with modules(**{
+            'openai': {'OpenAI': fake_openai},
+            'codex_transport': {
+                'build_keepalive_http_client': Mock(return_value=Mock()),
+                'apply_required_codex_headers': Mock(),
+            },
+            'codex_auth': {
+                'get_codex_auth_status': lambda: {'logged_in': True},
+                'resolve_codex_runtime_credentials': refresh,
+            },
+        }):
+            setup.probe('codex', 'gpt-5.3-codex', creds)
+        self.assertEqual(seen_keys, ['stale-plus-token', 'fresh-pro-token'])
+        refresh.assert_called_once_with(force_refresh=True)
+        self.assertEqual(creds['api_key'], 'fresh-pro-token')
+
+        # When forced refresh fails (e.g. refresh token revoked on plan upgrade), surface auth error once without looping.
+        seen_keys.clear()
+        revoked_refresh = Mock(side_effect=RuntimeError('refresh_token_revoked'))
+        stale_creds = {'api_key': 'stale-plus-token', 'base_url': 'https://chatgpt.com/backend-api/codex'}
+        with modules(**{
+            'openai': {'OpenAI': fake_openai},
+            'codex_transport': {
+                'build_keepalive_http_client': Mock(return_value=Mock()),
+                'apply_required_codex_headers': Mock(),
+            },
+            'codex_auth': {
+                'get_codex_auth_status': lambda: {'logged_in': True},
+                'resolve_codex_runtime_credentials': revoked_refresh,
+            },
+        }):
+            with self.assertRaises(setup.ModelSetupError) as ctx:
+                setup.probe('codex', 'gpt-5.3-codex', stale_creds)
+        self.assertIn('重新登录', str(ctx.exception))
+        self.assertNotIn('refresh_token_revoked', str(ctx.exception))
+        self.assertEqual(seen_keys, ['stale-plus-token'])
+        revoked_refresh.assert_called_once_with(force_refresh=True)
+
+        # Non-auth quota errors must NOT call force_refresh.
+        quota_event = SimpleNamespace(
+            type='response.failed',
+            error=SimpleNamespace(message='usage_limit_reached: You have hit your usage limit'),
+        )
+        quota_refresh = Mock()
+
+        def quota_openai(**kwargs):
+            stream = MagicMock()
+            stream.__enter__.return_value = [quota_event]
+            client = MagicMock()
+            client.__enter__.return_value = client
+            client.responses.create.return_value = stream
+            return client
+
+        with modules(**{
+            'openai': {'OpenAI': quota_openai},
+            'codex_transport': {
+                'build_keepalive_http_client': Mock(return_value=Mock()),
+                'apply_required_codex_headers': Mock(),
+            },
+            'codex_auth': {
+                'get_codex_auth_status': lambda: {'logged_in': True},
+                'resolve_codex_runtime_credentials': quota_refresh,
+            },
+        }):
+            with self.assertRaises(setup.ModelSetupError):
+                setup.probe('codex', 'gpt-5.3-codex', {'api_key': 'stale-plus-token', 'base_url': 'https://chatgpt.com/backend-api/codex'})
+        quota_refresh.assert_not_called()
+
+    def test_refresh_codex_runtime_token_scopes_auth_dir_and_guards_logged_out(self):
+        from superagent_runtime import refresh_codex_runtime_token
+
+        seen_dirs = []
+        original_home = os.environ.get('HERMES_HOME')
+
+        def fake_resolve(*, auth_dir=None, force_refresh=False):
+            self.assertTrue(force_refresh)
+            seen_dirs.append(auth_dir)
+            return {'api_key': 'fresh-pro-token'}
+
+        (self.data / 'profile/auth.json').write_text('{}', encoding='utf-8')
+        with patch.dict(os.environ, {'HERMES_HOME': '/sentinel/hermes'}, clear=False), modules(**{
+            'codex_auth': {
+                'get_codex_auth_status': lambda auth_dir=None: {'logged_in': True},
+                'resolve_codex_runtime_credentials': fake_resolve,
+            },
+        }):
+            token = refresh_codex_runtime_token(self.data)
+            self.assertEqual(os.environ.get('HERMES_HOME'), '/sentinel/hermes')
+        self.assertEqual(token, 'fresh-pro-token')
+        self.assertEqual(seen_dirs, [self.data / 'profile'])
+        self.assertEqual(os.environ.get('HERMES_HOME'), original_home)
+
+        # Logged-out status must not invoke resolve_codex_runtime_credentials.
+        skipped = Mock()
+        with modules(**{
+            'codex_auth': {
+                'get_codex_auth_status': lambda auth_dir=None: {'logged_in': False},
+                'resolve_codex_runtime_credentials': skipped,
+            },
+        }):
+            self.assertIsNone(refresh_codex_runtime_token(self.data))
+        skipped.assert_not_called()
+
+    def test_claude_probe_uses_native_oauth_adapter_without_tools(self):
         client = MagicMock()
         client.__enter__.return_value = client
         client.messages.create.return_value = SimpleNamespace(content=[SimpleNamespace(text='OK')])
         build = Mock(return_value=client)
         kwargs = Mock(return_value={'model': 'model', 'messages': []})
-        with modules(**{'agent.anthropic_adapter': {'build_anthropic_client': build, 'build_anthropic_kwargs': kwargs},
-                'agent.anthropic_credentials': {'_is_oauth_token': lambda token: token.startswith('oauth-')}}):
+        with modules(**{
+            'anthropic_transport': {
+                'build_anthropic_client': build,
+                'build_anthropic_kwargs': kwargs,
+                'is_oauth_token': lambda token: token.startswith('oauth-'),
+            },
+        }):
             setup.probe('claude', 'model', {'api_key': 'oauth-test', 'base_url': 'https://api.anthropic.com'})
         self.assertTrue(kwargs.call_args.kwargs['is_oauth'])
         self.assertIsNone(kwargs.call_args.kwargs['tools'])
@@ -218,7 +370,7 @@ class ModelSetupTests(unittest.TestCase):
         child.wait.side_effect = [subprocess.TimeoutExpired('claude auth login', 300),
                                  subprocess.TimeoutExpired('claude auth login', 1), 0]
         child.poll.return_value = None
-        with modules(**{'agent.anthropic_adapter': {'find_claude_code_cli': lambda command: '/official/claude'}}), \
+        with modules(**{'anthropic_transport': {'find_claude_code_cli': lambda command: '/official/claude'}}), \
                 patch.object(setup.subprocess, 'Popen', return_value=child), \
                 patch.object(setup.os, 'killpg') as kill:
             with self.assertRaises(subprocess.TimeoutExpired):
@@ -301,6 +453,57 @@ class ModelSetupTests(unittest.TestCase):
         self.assertEqual(pn.classify_provider_issue('code=INVALID_CREDENTIAL bad key', provider='custom')['kind'], 'auth')
         self.assertEqual(pn.classify_provider_issue('code=QUOTA limit reached', provider='codex')['kind'], 'quota')
         self.assertEqual(pn.classify_provider_issue('code=ACCOUNT_QUOTA exhausted', provider='codex')['kind'], 'quota')
+
+        # 6. General multi-provider Chinese & English plan/quota caps wrapped in HTTP 429 rate_limit_error
+        for quota_err in (
+            "Error code: 429 - {'type': 'error', 'error': {'type': 'rate_limit_error', 'message': '已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。 (2056)', 'http_code': '429'}}",
+            'HTTP 429: 您的套餐配额已用完，请充值或升级套餐',
+            'Error 429: 达到本月免费额度上限',
+            '429: 账户余额不足，请先充值',
+            '429: 积分已耗尽',
+            'HTTP 429: You have reached your Token Plan usage limit',
+            'HTTP 429: Coding Plan limit reached; please upgrade your plan',
+            '429 rate_limit_error: Monthly spending limit exceeded',
+            'Credit balance is depleted',
+        ):
+            classified = pn.classify_provider_issue(quota_err, provider='custom')
+            self.assertIsNotNone(classified, quota_err)
+            self.assertEqual(classified['kind'], 'quota', quota_err)
+            self.assertTrue(pn.looks_like_provider_issue_line(quota_err), quota_err)
+
+        # Short-term rate limits and service overload must remain rate_limit (never misclassified as quota).
+        for busy_err in (
+            "Error code: 529 - {'type': 'error', 'error': {'type': 'overloaded_error', 'message': '当前服务集群负载较高，请稍后重试，感谢您的耐心等待。 (2064)', 'http_code': '529'}}",
+            '当前服务集群负载较高，请稍后重试',
+            '429 Too Many Requests: Rate limit exceeded (RPM limit reached)',
+            '请求过于频繁，触发每分钟速率限制',
+        ):
+            classified = pn.classify_provider_issue(busy_err, provider='custom')
+            self.assertIsNotNone(classified, busy_err)
+            self.assertEqual(classified['kind'], 'rate_limit', busy_err)
+            self.assertTrue(pn.looks_like_provider_issue_line(busy_err), busy_err)
+
+        # Context/token length limits and normal prose must NOT be classified as quota/rate-limit notices.
+        for non_notice in (
+            '400 Bad Request: context length exceeded: maximum context length is 128000 tokens',
+            '400 Bad Request: max_tokens limit exceeded',
+            '今天天气不错，顺便聊一下日常安排',
+        ):
+            self.assertIsNone(pn.classify_provider_issue(non_notice, provider='custom'), non_notice)
+        self.assertFalse(pn.looks_like_provider_issue_line('普通日志：开始整理今日会议纪要'))
+
+        # Plan quota errors must enforce 24h background backoff (not 60s short-term rate_limit backoff).
+        now = 2_000_000_000.0
+        pn.record_provider_issue(
+            self.data,
+            "Error code: 429 - {'type': 'error', 'error': {'type': 'rate_limit_error', 'message': '已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。 (2056)', 'http_code': '429'}}",
+            provider='custom',
+            now=now,
+        )
+        hold = pn.background_provider_hold(self.data, 'custom', now=now + 1)
+        self.assertIsNotNone(hold)
+        self.assertEqual(hold['kind'], 'quota')
+        self.assertGreaterEqual(hold['until'], now + 86400 - 1)
 
     def test_provider_notice_coalesces_retries_and_clears_on_verified_model_save(self):
         import provider_notice as pn
